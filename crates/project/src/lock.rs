@@ -171,6 +171,13 @@ impl ProjectLock {
     }
 }
 
+impl ProjectLock {
+    /// The locked folder was renamed to `dir` (with the lock file in it): this lock now guards it.
+    pub(crate) fn moved_to(&mut self, dir: &Path) {
+        self.path = dir.join(LOCK_FILE);
+    }
+}
+
 impl Drop for ProjectLock {
     fn drop(&mut self) {
         if Self::read(self.path.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."))).as_ref() == Some(&self.info) {

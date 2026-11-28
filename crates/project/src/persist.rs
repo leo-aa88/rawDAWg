@@ -34,6 +34,8 @@ pub enum PersistError {
     NotAProject(PathBuf),
     #[error("{0}")]
     Replace(String),
+    #[error("{0} changed or was taken by another rawDAWg after you agreed to replace it")]
+    ReplaceTargetChanged(PathBuf),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> PersistError + '_ {
@@ -333,6 +335,32 @@ pub fn save_as_target_is_free(dst: &Path) -> bool {
 /// manifest and every referenced asset and plugin-state file copied from `src`. The source
 /// is never modified. Returns the project as saved (same ids; the name is kept).
 pub fn save_as(src: Option<&Path>, dst: &Path, p: &Project) -> Result<(), PersistError> {
+    check_save_as_target(src, dst)?;
+    write_copy(src, dst, p)
+}
+
+/// Save As holding the new folder's lock from before its manifest exists, so no other rawDAWg
+/// can open it first; the lock is handed to the caller. If it cannot be taken nothing is written
+/// (a folder made for it is removed again).
+pub fn save_as_locked(src: Option<&Path>, dst: &Path, p: &Project) -> Result<crate::lock::ProjectLock, PersistError> {
+    check_save_as_target(src, dst)?;
+    let made = !dst.exists();
+    let recovery = dst.join(RECOVERY_DIR);
+    fs::create_dir_all(&recovery).map_err(io(&recovery))?;
+    let lock = match crate::lock::ProjectLock::acquire(dst, false) {
+        Ok(l) => l,
+        Err(e) => {
+            if made {
+                let _ = fs::remove_dir_all(dst);
+            }
+            return Err(PersistError::Replace(format!("could not lock {}: {e}", dst.display())));
+        }
+    };
+    write_copy(src, dst, p)?;
+    Ok(lock)
+}
+
+fn check_save_as_target(src: Option<&Path>, dst: &Path) -> Result<(), PersistError> {
     if !save_as_target_is_free(dst) {
         return Err(PersistError::Collision(dst.to_path_buf()));
     }
@@ -342,6 +370,11 @@ pub fn save_as(src: Option<&Path>, dst: &Path, p: &Project) -> Result<(), Persis
     {
         return Err(PersistError::Collision(dst.to_path_buf()));
     }
+    Ok(())
+}
+
+/// The manifest and every referenced asset and plugin-state file of `src`, written into `dst`.
+fn write_copy(src: Option<&Path>, dst: &Path, p: &Project) -> Result<(), PersistError> {
     fs::create_dir_all(dst).map_err(io(dst))?;
     for sub in [ASSETS_DIR, PLUGIN_STATE_DIR, RECOVERY_DIR, CACHE_DIR] {
         let d = dst.join(sub);
@@ -401,6 +434,19 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn save_as_locked_holds_the_new_folder_from_before_its_manifest_and_hands_the_lock_over() {
+        let root = tmpdir("save-as-locked");
+        let dst = root.join("Song.rawdawg");
+        let lock = save_as_locked(None, &dst, &Project::new_default("Song", serde_json::json!({}))).unwrap();
+        assert!(dst.join(PROJECT_FILE).is_file());
+        assert_eq!(crate::lock::ProjectLock::read(&dst).as_ref(), Some(&lock.info), "locked by the caller");
+        drop(lock);
+        assert!(crate::lock::ProjectLock::read(&dst).is_none());
+        // the same collision rules as save_as
+        assert!(matches!(save_as_locked(None, &dst, &Project::new_default("x", serde_json::json!({}))), Err(PersistError::Collision(_))));
     }
 
     #[test]

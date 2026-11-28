@@ -192,6 +192,10 @@ impl Harness {
 
     /// Events for an OS window (it takes the keyboard), then a main-window frame that draws it.
     fn in_window(&mut self, id: egui::ViewportId, events: Vec<egui::Event>) {
+        // a person acts after what they see has settled (the window's checks run on threads)
+        if !events.is_empty() {
+            self.settle_workers();
+        }
         {
             let mut w = self.windows.borrow_mut();
             if w.focus != Some(id) {
@@ -203,6 +207,12 @@ impl Harness {
         self.frame(vec![]);
     }
 
+    /// Events for an OS window at once, without waiting for its checks (a fast hand).
+    fn in_window_now(&mut self, id: egui::ViewportId, events: Vec<egui::Event>) {
+        self.windows.borrow_mut().pending.entry(id).or_default().extend(events);
+        self.frame(vec![]);
+    }
+
     /// Whether the last frame drew this OS window, and how it was built.
     fn window(&self, id: egui::ViewportId) -> Option<(egui::ViewportBuilder, egui::ViewportClass)> {
         self.windows.borrow().shown.get(&id).cloned()
@@ -211,6 +221,7 @@ impl Harness {
     /// Text and bounds (in the window) of every labelled widget an OS window draws.
     fn window_nodes(&mut self, id: egui::ViewportId) -> Vec<(String, egui::Rect)> {
         self.ctx.enable_accesskit();
+        self.settle_workers();
         self.frame(vec![]);
         let nodes = self.windows.borrow().nodes.get(&id).cloned().unwrap_or_default();
         nodes
@@ -304,6 +315,18 @@ impl Harness {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         panic!("the trash worker never answered");
+    }
+
+    /// Frames until the Save As window's worker threads answered (a few milliseconds).
+    fn settle_workers(&mut self) {
+        for _ in 0..1000 {
+            if !self.app.files.save_as.busy() {
+                return;
+            }
+            self.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the Save As window's checks never answered");
     }
 
     /// Frames until the Save As window read its folder and the sidebar.
@@ -5606,7 +5629,8 @@ fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_tra
     assert!(texts.iter().any(|t| t == "Replace “Old.rawdawg”?"), "{texts:?}");
     assert!(texts.iter().any(|t| t.starts_with("The project “Old” · last saved ") && t.ends_with(" · 0 samples")), "{texts:?}");
     assert!(texts.iter().any(|t| t == "1 autosave with work never saved into it go with it."), "{texts:?}");
-    assert!(texts.iter().any(|t| t == "It goes to the trash; your project is saved in its place."), "{texts:?}");
+    let goes = format!("It goes to the {}; your project is saved in its place.", super::project_files::TRASH_NAME);
+    assert!(texts.contains(&goes), "{texts:?}");
     assert!(lock_file(&old).is_file(), "nobody else opens it while the question is open");
     // Enter with nothing focused does not replace (only a click does)
     let away = h.window_node(id, "Replace “Old.rawdawg”?").unwrap();
@@ -5652,7 +5676,7 @@ fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_tra
     assert!(lock_file(&old).is_file(), "and ours, locked");
     assert!(!old.join(rawdawg_project::persist::AUTOSAVE_DIR).read_dir().is_ok_and(|mut d| d.next().is_some()), "the old autosaves went with it");
     h.settle_trash();
-    assert!(h.app.status_line.ends_with("the project it replaced is in the trash"), "{}", h.app.status_line);
+    assert!(h.app.status_line.ends_with(&format!("the project it replaced is in the {}", super::project_files::TRASH_NAME)), "{}", h.app.status_line);
     let binned = h.trash.contents();
     assert_eq!(binned.len(), 1, "{binned:?}");
     assert!(binned[0].file_name().unwrap().to_string_lossy().starts_with(".Old.rawdawg.replaced-"));
@@ -5696,6 +5720,12 @@ fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
     // another name is fine
     h.window_click(id, "Use “Old 2”");
     assert_eq!(h.app.files.save_as.name, "Old 2");
+    // a long message never pushes that button out of the window (Windows host names are long)
+    let long = "Old, the version with the long name from the session in March";
+    rawdawg_project::save_project_dir(&music.join(format!("{long}.rawdawg")), &rawdawg_project::Project::new_default(long, serde_json::json!({}))).unwrap();
+    h.app.files.save_as.name = long.into();
+    h.window_click(id, &format!("Use “{long} 2”"));
+    assert_eq!(h.app.files.save_as.name, format!("{long} 2"));
     h.window_click(id, "Cancel");
     // the lock is gone (that rawDAWg ended); the trash refuses: the old project stays, and we are told
     std::fs::remove_file(lock_file(&old)).unwrap();
@@ -5705,7 +5735,7 @@ fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
     h.window_click(id, "Save");
     h.window_click(id, "Replace");
     h.settle_trash();
-    assert!(h.app.status_line.contains("could not go to the trash (this test's trash refuses): it is still in "), "{}", h.app.status_line);
+    assert!(h.app.status_line.contains(&format!("could not go to the {} (this test's trash refuses): it is still in ", super::project_files::TRASH_NAME)), "{}", h.app.status_line);
     let kept: Vec<PathBuf> =
         std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".Old.rawdawg.replaced-")).collect();
     assert_eq!(kept.len(), 1, "never deleted outright");
@@ -5831,5 +5861,59 @@ fn the_save_as_list_keeps_the_selected_row_in_view() {
     assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Folder 49").as_path()));
     assert!(h.window_node(id, "Folder 49").is_some(), "the selected row was scrolled into view");
     assert!(h.window_node(id, "Drafts").is_none(), "the top of the list scrolled away");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn behind_the_replace_question_the_browser_takes_no_keys_and_nothing_else_saves() {
+    let music = save_as_fixture("prompt-keys");
+    let old = music.join("Old.rawdawg");
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    assert!(h.app.files.save_as.confirm.is_some());
+    // nothing focused (a click on the question's heading), then the browser's keys
+    let heading = h.window_node(id, "Replace “Old.rawdawg”?").unwrap();
+    h.window_click_at(id, heading.center(), 1);
+    for key in [egui::Key::Backspace, egui::Key::ArrowDown, egui::Key::ArrowUp, egui::Key::Enter] {
+        h.window_key(id, key, egui::Modifiers::NONE);
+        assert_eq!(h.app.files.save_as.dir, music, "{key:?} did not move the browser behind the question");
+        assert!(h.app.files.save_as.confirm.as_ref().is_some_and(|c| c.check.target == old), "{key:?}: the question stands");
+    }
+    assert!(!music.parent().unwrap().join("Old.rawdawg").exists(), "nothing was saved in the parent folder");
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Current.rawdawg").as_path()));
+    assert!(h.app.history.is_dirty(), "nothing saved at all");
+    assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn the_name_is_checked_off_the_ui_thread_and_a_quick_enter_still_saves() {
+    let music = save_as_fixture("checked-later");
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    open_save_as_from_the_menu(&mut h);
+    // asking what Save does starts a check and returns at once
+    h.app.files.save_as.name = "Quick".into();
+    assert!(h.app.files.save_as.target().is_none(), "not read on the UI thread");
+    assert!(h.app.files.save_as.busy());
+    h.settle_workers();
+    assert!(h.window_texts(id).iter().any(|t| *t == format!("Creates {}", music.join("Quick.rawdawg").display())));
+    // the name typed and Enter pressed in the same frame, before the check answered: saved once it did
+    h.window_key(id, egui::Key::A, egui::Modifiers::COMMAND);
+    h.in_window_now(
+        id,
+        vec![egui::Event::Text("Fast".into()), egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+    );
+    assert!(!music.join("Fast.rawdawg").exists(), "not before the check answered");
+    h.settle_workers();
+    h.frame(vec![]);
+    assert!(music.join("Fast.rawdawg/project.json").is_file(), "saved once it did");
+    assert!(h.app.files.dialog.is_none());
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

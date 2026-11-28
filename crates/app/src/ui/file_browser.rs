@@ -255,35 +255,74 @@ pub(crate) enum TargetState {
     Problem(String),
 }
 
+/// What Save does with `typed` in `dir`. Reads the disk (a few metadata calls): call it off the
+/// UI thread (`target_info`).
 pub(crate) fn target_state(dir: &Path, typed: &str) -> TargetState {
     let target = match resolve_target(dir, typed) {
         Ok(t) => t,
         Err(e) => return TargetState::Problem(e),
     };
     let name = folder_label(&target);
+    // a file where a folder of the path should be (Windows reports such a path as missing): the
+    // nearest part of the path that exists decides
+    let nearest = target.ancestors().skip(1).find_map(|a| std::fs::symlink_metadata(a).ok().map(|m| (a, m.is_dir())));
+    if let Some((file, false)) = nearest {
+        return TargetState::Problem(format!("“{}” is a file, not a folder", folder_label(file)));
+    }
     match classify_save_target(&target) {
         SaveTarget::Free => TargetState::New(target),
         SaveTarget::Project => TargetState::Project(target),
         SaveTarget::Occupied => TargetState::Problem(format!("A folder named “{name}” is already here and is not a rawDAWg project: choose another name")),
         SaveTarget::NotAFolder if std::fs::symlink_metadata(&target).is_ok() => TargetState::Problem(format!("A file named “{name}” is already here: choose another name")),
-        SaveTarget::NotAFolder => match target.ancestors().skip(1).find(|a| std::fs::symlink_metadata(a).is_ok_and(|m| !m.is_dir())) {
-            Some(file) => TargetState::Problem(format!("“{}” is a file, not a folder", folder_label(file))),
-            None => TargetState::Problem(format!("{} cannot be read", target.display())),
-        },
+        SaveTarget::NotAFolder => TargetState::Problem(format!("{} cannot be read", target.display())),
     }
 }
 
-/// The first free "Song 2", "Song 3", … in `dir` ("Song 2" goes on with "Song 3").
+/// How many names `free_name` tries before it gives up on numbers.
+const FREE_NAME_TRIES: u64 = 200;
+
+/// The first free "Song 2", "Song 3", … in `dir` ("Song 2" goes on with "Song 3"). Reads the
+/// disk (up to `FREE_NAME_TRIES` names): call it off the UI thread.
 pub(crate) fn free_name(dir: &Path, stem: &str) -> String {
     let stem = stem.strip_suffix(".rawdawg").unwrap_or(stem).trim();
-    let (base, from) = match stem.rsplit_once(' ') {
-        Some((b, n)) if !b.trim().is_empty() && n.parse::<u32>().is_ok_and(|n| n >= 2) => (b.trim(), n.parse::<u32>().unwrap_or(1) + 1),
+    // "Song 41" goes on from 42; a number too large to count on is part of the name
+    let (base, from) = match stem.rsplit_once(' ').and_then(|(b, n)| Some((b.trim(), n.parse::<u64>().ok()?.checked_add(1)?))) {
+        Some((b, next)) if !b.is_empty() && next >= 3 => (b, next),
         _ => (stem, 2),
     };
-    (from..from + 10_000)
-        .map(|n| format!("{base} {n}"))
-        .find(|n| classify_save_target(&with_project_suffix(dir.join(n))) == SaveTarget::Free)
-        .unwrap_or_else(|| format!("{base} copy"))
+    let free = |n: &String| classify_save_target(&with_project_suffix(dir.join(n))) == SaveTarget::Free;
+    (0..FREE_NAME_TRIES).filter_map(|i| from.checked_add(i)).map(|n| format!("{base} {n}")).find(free).unwrap_or_else(|| format!("{base} copy"))
+}
+
+/// What Save does with a name in a folder, and a free name to offer beside a project there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TargetInfo {
+    pub state: TargetState,
+    pub free: Option<String>,
+}
+
+/// `target_state`, the open project (saved with Save, never replaced by Save As) told apart, and
+/// the free name, all read from the disk: run it on a worker thread.
+pub(crate) fn target_info(dir: &Path, typed: &str, open_project: Option<&Path>) -> TargetInfo {
+    let state = match target_state(dir, typed) {
+        TargetState::Project(p) if open_project.is_some_and(|o| same_folder(o, &p)) => {
+            TargetState::Problem("This is the project you have open: Save (Ctrl+S) saves it in place".into())
+        }
+        state => state,
+    };
+    let free = match &state {
+        TargetState::Project(p) => Some(free_name(p.parent().unwrap_or(dir), &folder_label(p))),
+        _ => None,
+    };
+    TargetInfo { state, free }
+}
+
+/// Whether two paths are the same folder (by their real paths where they exist).
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +469,21 @@ mod tests {
         assert_eq!(free_name(&root, "Song 2"), "Song 3");
         assert_eq!(free_name(&root, "Song 2.rawdawg"), "Song 3");
         assert_eq!(free_name(&root, "Docs"), "Docs 2");
+        // numbers too large to count on are part of the name (no overflow)
+        assert_eq!(free_name(&root, "Song 4294967295"), "Song 4294967296");
+        assert_eq!(free_name(&root, &format!("Song {}", u64::MAX)), format!("Song {} 2", u64::MAX));
+        assert_eq!(free_name(&root, "Song 99999999999999999999999"), "Song 99999999999999999999999 2");
+        // the tries are bounded: past them it offers a copy name
+        for n in 2..(2 + FREE_NAME_TRIES) {
+            std::fs::create_dir_all(root.join(format!("Many {n}.rawdawg"))).unwrap();
+            std::fs::write(root.join(format!("Many {n}.rawdawg/x")), "").unwrap();
+        }
+        assert_eq!(free_name(&root, "Many"), "Many copy");
+        // the open project is not offered for replacing; another one comes with a free name
+        let info = target_info(&root, "Song", Some(&root.join("Song.rawdawg")));
+        assert!(matches!(info.state, TargetState::Problem(p) if p.starts_with("This is the project you have open")));
+        let info = target_info(&root, "Song", None);
+        assert_eq!(info, TargetInfo { state: TargetState::Project(root.join("Song.rawdawg")), free: Some("Song 3".into()) });
     }
 
     #[test]

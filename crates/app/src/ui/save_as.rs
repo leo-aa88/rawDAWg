@@ -4,7 +4,7 @@
 //! the same contents in an embedded window instead.
 
 use super::App;
-use super::file_browser::{self, Entry, EntryKind, Lister, Listing, Place, TargetState};
+use super::file_browser::{self, Entry, EntryKind, Lister, Listing, Place, TargetInfo, TargetState};
 use crate::theme;
 use rawdawg_project::replace::{ReplaceCheck, check_replace};
 use std::path::{Path, PathBuf};
@@ -40,8 +40,15 @@ pub(crate) struct SaveAsState {
     places_rx: Option<mpsc::Receiver<Vec<Place>>>,
     pub selected: Option<PathBuf>,
     pub show_hidden: bool,
-    /// What Save does with the typed name in the shown folder (kept until either changes).
-    target: Option<(PathBuf, String, TargetState)>,
+    /// What Save does with the typed name in the shown folder (kept until either changes), and
+    /// the check of a newer name or folder running on a worker thread.
+    target: Option<((PathBuf, String), TargetInfo)>,
+    target_job: Option<((PathBuf, String), mpsc::Receiver<TargetInfo>)>,
+    /// Save was asked for while the name was still being checked: done once it is, if the name
+    /// and folder are still these.
+    save_when_checked: Option<(PathBuf, String)>,
+    /// Checking whether a project may be replaced (it is read: on a worker thread).
+    replace_job: Option<(PathBuf, bool, mpsc::Receiver<ReplaceAnswer>)>,
     /// Where the window opens (centered on the main window; none where the system places it).
     pub position: Option<egui::Pos2>,
     /// The open project's folder (it is saved with Save, never replaced by Save As).
@@ -66,8 +73,13 @@ pub(crate) struct SaveAsState {
     pub has_focus: bool,
 }
 
+/// The replace check's answer: the question's facts and a free name, or why it cannot be.
+type ReplaceAnswer = Result<(ReplaceCheck, String), String>;
+
 pub(crate) struct Confirm {
     pub check: ReplaceCheck,
+    /// A free name to offer instead.
+    pub free: String,
     /// The project changed on disk while the question was open (asked again).
     pub changed: bool,
     /// Give Cancel the keyboard once, when the question appears.
@@ -86,6 +98,9 @@ impl Default for SaveAsState {
             selected: None,
             show_hidden: false,
             target: None,
+            target_job: None,
+            save_when_checked: None,
+            replace_job: None,
             position: None,
             open_project: None,
             refusal: None,
@@ -112,6 +127,7 @@ impl SaveAsState {
         self.list_offset = 0.0;
         self.listing = None;
         self.target = None;
+        self.target_job = None;
         self.lister.request(dir);
     }
 
@@ -127,7 +143,9 @@ impl SaveAsState {
         if let Some(l) = self.lister.poll() {
             let unreadable = l.error.is_some();
             self.listing = Some(l);
+            // the folder's contents may have changed: check the name again
             self.target = None;
+            self.target_job = None;
             match self.fallback.take() {
                 Some(f) if unreadable => self.go(f),
                 _ => {}
@@ -139,23 +157,40 @@ impl SaveAsState {
             self.places = p;
             self.places_rx = None;
         }
+        if let Some((key, rx)) = &self.target_job
+            && let Ok(info) = rx.try_recv()
+        {
+            self.target = Some((key.clone(), info));
+            self.target_job = None;
+        }
     }
 
-    /// What Save does with the typed name (a few file-system reads when name or folder change).
-    pub fn target(&mut self) -> TargetState {
-        match &self.target {
-            Some((dir, name, t)) if *dir == self.dir && *name == self.name => t.clone(),
-            _ => {
-                let mut t = file_browser::target_state(&self.dir, &self.name);
-                if let TargetState::Project(p) = &t
-                    && self.open_project.as_ref().is_some_and(|o| same_folder(o, p))
-                {
-                    t = TargetState::Problem("This is the project you have open: Save (Ctrl+S) saves it in place".into());
-                }
-                self.target = Some((self.dir.clone(), self.name.clone(), t.clone()));
-                t
+    fn key(&self) -> (PathBuf, String) {
+        (self.dir.clone(), self.name.clone())
+    }
+
+    /// What Save does with the typed name in the shown folder; `None` while that is being
+    /// checked (on a worker thread: a network folder can take seconds to answer).
+    pub fn target(&mut self) -> Option<TargetInfo> {
+        let key = self.key();
+        if let Some((k, info)) = &self.target
+            && *k == key
+        {
+            return Some(info.clone());
+        }
+        if self.target_job.as_ref().is_none_or(|(k, _)| *k != key) {
+            let (tx, rx) = mpsc::channel();
+            let open = self.open_project.clone();
+            let (dir, name) = key.clone();
+            let started = std::thread::Builder::new().name("rawdawg-save-target".into()).spawn(move || {
+                let _ = tx.send(file_browser::target_info(&dir, &name, open.as_deref()));
+            });
+            match started {
+                Ok(_) => self.target_job = Some((key, rx)),
+                Err(e) => return Some(TargetInfo { state: TargetState::Problem(format!("Could not check the name: {e}")), free: None }),
             }
         }
+        None
     }
 
     /// Why the target project cannot be replaced, if that was found out.
@@ -163,9 +198,17 @@ impl SaveAsState {
         self.refusal.as_ref().filter(|(t, _)| t == target).map(|(_, r)| r.as_str())
     }
 
-    /// Still reading the folder or the sidebar.
+    /// The window closed: its pending checks are not wanted any more (their threads end alone).
+    pub fn forget_checks(&mut self) {
+        self.confirm = None;
+        self.target_job = None;
+        self.replace_job = None;
+        self.save_when_checked = None;
+    }
+
+    /// Still reading the folder or the sidebar, or checking the name or a project to replace.
     pub fn busy(&self) -> bool {
-        self.lister.pending || self.places_rx.is_some()
+        self.lister.pending || self.places_rx.is_some() || self.target_job.is_some() || self.replace_job.is_some()
     }
 
     /// Create the folder being named, select it, and read the folder again.
@@ -219,13 +262,6 @@ impl SaveAsState {
     }
 }
 
-fn same_folder(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
-}
-
 impl App {
     /// Open File › Save As: in the open project's folder (never the hidden one of a project that
     /// was never saved), named after the project.
@@ -242,6 +278,8 @@ impl App {
         st.has_focus = false;
         st.refusal = None;
         st.confirm = None;
+        st.replace_job = None;
+        st.save_when_checked = None;
         st.open_project = parent.as_ref().and(self.project_path.clone());
         st.go(dir);
         let (tx, rx) = mpsc::channel();
@@ -305,6 +343,11 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
     let active = ctx.input(|i| i.focused) || app.files.save_as.has_focus;
     builder = builder.with_window_level(if active { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
     let action = ctx.show_viewport_immediate(viewport_id(), builder, |ui, class| contents(app, ui, class, just_opened));
+    // while the replace question is open it is the only thing that can save
+    let action = match action {
+        Some(Action::Save(_) | Action::AskReplace(_)) if app.files.save_as.confirm.is_some() || app.files.save_as.replace_job.is_some() => None,
+        a => a,
+    };
     let saved = match action {
         None => false,
         Some(Action::Cancel) => {
@@ -323,10 +366,15 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
                 ask_replace(app, target, true);
                 false
             }
-            Some(c) => {
-                app.replace_project_with(c.check);
-                true
-            }
+            Some(c) => match app.replace_project_with(c.check) {
+                // changed or taken at the swap itself: nothing was replaced, ask again
+                Err(rawdawg_project::PersistError::ReplaceTargetChanged(target)) => {
+                    app.files.error = None;
+                    ask_replace(app, target, true);
+                    false
+                }
+                r => r.is_ok(),
+            },
             None => false,
         },
         Some(Action::Save(target)) => {
@@ -346,14 +394,44 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
     }
 }
 
-/// Check whether the project at `target` may be replaced and, if so, ask.
+/// Check (on a worker thread: the project is read) whether the project at `target` may be
+/// replaced; `poll_replace_check` asks once the answer is there.
 fn ask_replace(app: &mut App, target: PathBuf, changed: bool) {
-    match check_replace(app.project_path.as_deref(), &target) {
-        Ok(check) => {
-            app.files.save_as.refusal = None;
-            app.files.save_as.confirm = Some(Confirm { check, changed, focus: true });
+    let src = app.project_path.clone();
+    let stem = app.files.save_as.name.clone();
+    let (tx, rx) = mpsc::channel();
+    let t = target.clone();
+    let started = std::thread::Builder::new().name("rawdawg-replace-check".into()).spawn(move || {
+        let answer = check_replace(src.as_deref(), &t)
+            .map(|check| {
+                let free = file_browser::free_name(t.parent().unwrap_or(&t), &stem);
+                (check, free)
+            })
+            .map_err(|r| format!("It cannot be replaced: {r}"));
+        let _ = tx.send(answer);
+    });
+    match started {
+        Ok(_) => app.files.save_as.replace_job = Some((target, changed, rx)),
+        Err(e) => app.files.save_as.refusal = Some((target, format!("Could not check it: {e}"))),
+    }
+}
+
+/// The replace check's answer, once there: the question, or why it cannot be replaced.
+fn poll_replace_check(st: &mut SaveAsState) {
+    let Some((target, changed, rx)) = &st.replace_job else { return };
+    let answer = match rx.try_recv() {
+        Ok(a) => a,
+        Err(mpsc::TryRecvError::Empty) => return,
+        Err(mpsc::TryRecvError::Disconnected) => Err("The check stopped unexpectedly".into()),
+    };
+    let (target, changed) = (target.clone(), *changed);
+    st.replace_job = None;
+    match answer {
+        Ok((check, free)) => {
+            st.refusal = None;
+            st.confirm = Some(Confirm { check, free, changed, focus: true });
         }
-        Err(r) => app.files.save_as.refusal = Some((target, format!("It cannot be replaced: {r}"))),
+        Err(r) => st.refusal = Some((target, r)),
     }
 }
 
@@ -386,6 +464,7 @@ fn fresh_escape(ui: &egui::Ui) -> bool {
 
 fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_opened: bool) -> Option<Action> {
     app.files.save_as.poll();
+    poll_replace_check(&mut app.files.save_as);
     app.files.save_as.has_focus = class != egui::ViewportClass::EmbeddedWindow && ui.input(|i| i.focused);
     let own_window = class != egui::ViewportClass::EmbeddedWindow;
     // the window's close button and Escape cancel (embedded, the main window routes Escape)
@@ -406,16 +485,28 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     if app.files.save_as.busy() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
+    // Save asked for while the name was being checked, now that it is
+    let st = &mut app.files.save_as;
     let mut action = None;
-    // while the replace question is open, the folder and name stay as they are
-    let browsing = app.files.save_as.confirm.is_none();
+    if st.save_when_checked.as_ref().is_some_and(|k| *k != st.key()) {
+        st.save_when_checked = None;
+    }
+    if st.save_when_checked.is_some() && st.target().is_some() {
+        st.save_when_checked = None;
+        action = save_action(st);
+    }
+    // while the replace question is open (or being prepared), the folder and name stay as they
+    // are, and only the question takes input
+    let browsing = st.confirm.is_none() && st.replace_job.is_none();
     egui::Panel::top("save-as-path").show(ui, |ui| ui.add_enabled_ui(browsing, |ui| path_bar(app, ui)));
     egui::Panel::bottom("save-as-name").show(ui, |ui| {
-        action = if browsing { name_row(app, ui, just_opened) } else { confirm_row(app, ui) };
+        if let Some(a) = if browsing { name_row(app, ui, just_opened) } else { confirm_row(app, ui) } {
+            action = Some(a);
+        }
     });
     egui::Panel::left("save-as-places").resizable(true).default_size(180.0).show(ui, |ui| ui.add_enabled_ui(browsing, |ui| places(app, ui)));
     egui::CentralPanel::default().show(ui, |ui| {
-        if let Some(a) = ui.add_enabled_ui(browsing, |ui| list(app, ui, just_opened)).inner {
+        if let Some(a) = ui.add_enabled_ui(browsing, |ui| list(app, ui, just_opened, browsing)).inner {
             action = Some(a);
         }
     });
@@ -581,11 +672,12 @@ fn list_keys(st: &mut SaveAsState, ui: &egui::Ui) -> Option<Action> {
     None
 }
 
-fn list(app: &mut App, ui: &mut egui::Ui, just_opened: bool) -> Option<Action> {
+fn list(app: &mut App, ui: &mut egui::Ui, just_opened: bool, browsing: bool) -> Option<Action> {
     let entries = app.files.save_as.visible();
     let st = &mut app.files.save_as;
     new_folder_row(st, ui);
-    let mut action = if just_opened { None } else { list_keys(st, ui) };
+    // the list's keys only while browsing (not behind the replace question)
+    let mut action = if just_opened || !browsing { None } else { list_keys(st, ui) };
     if let Some(err) = st.listing.as_ref().and_then(|l| l.error.clone()) {
         ui.colored_label(theme::WARNING, err);
         return action;
@@ -656,10 +748,15 @@ fn list(app: &mut App, ui: &mut egui::Ui, just_opened: bool) -> Option<Action> {
 
 /// What Save does now: a new folder, or the question before replacing a project.
 fn save_action(st: &mut SaveAsState) -> Option<Action> {
-    match st.target() {
-        TargetState::New(t) => Some(Action::Save(t)),
-        TargetState::Project(t) if st.refusal_for(&t).is_none() => Some(Action::AskReplace(t)),
-        _ => None,
+    match st.target().map(|i| i.state) {
+        // still being checked: save once it is
+        None => {
+            st.save_when_checked = Some(st.key());
+            None
+        }
+        Some(TargetState::New(t)) => Some(Action::Save(t)),
+        Some(TargetState::Project(t)) if st.refusal_for(&t).is_none() => Some(Action::AskReplace(t)),
+        Some(_) => None,
     }
 }
 
@@ -680,26 +777,32 @@ fn name_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool) -> Option<Actio
         }
     });
     let target = app.files.save_as.target();
-    match &target {
-        TargetState::New(t) => {
+    let checking_replace = app.files.save_as.replace_job.as_ref().map(|(t, ..)| file_browser::folder_label(t));
+    match (&target, checking_replace) {
+        (_, Some(name)) => {
+            ui.label(egui::RichText::new(format!("Checking “{name}”…")).color(theme::TEXT_SECONDARY));
+        }
+        (None, None) => {
+            ui.label(egui::RichText::new("Checking the name…").color(theme::TEXT_SECONDARY));
+        }
+        (Some(TargetInfo { state: TargetState::New(t), .. }), None) => {
             ui.label(egui::RichText::new(format!("Creates {}", t.display())).color(theme::TEXT_SECONDARY));
         }
-        TargetState::Project(t) => {
-            ui.horizontal(|ui| {
-                let why = app.files.save_as.refusal_for(t).map(str::to_owned);
-                let line = match &why {
-                    Some(r) => format!("A project named “{}” is already here. {r}", file_browser::folder_label(t)),
-                    None => format!("A project named “{}” is already here: Save replaces it (you are asked first).", file_browser::folder_label(t)),
-                };
-                ui.add(egui::Label::new(egui::RichText::new(line).color(theme::WARNING)).truncate());
-                let stem = app.files.save_as.name.clone();
-                let free = file_browser::free_name(t.parent().unwrap_or(&app.files.save_as.dir), &stem);
-                if ui.button(format!("Use “{free}”")).clicked() {
-                    app.files.save_as.name = free;
-                }
-            });
+        (Some(TargetInfo { state: TargetState::Project(t), free }), None) => {
+            let why = app.files.save_as.refusal_for(t).map(str::to_owned);
+            let line = match &why {
+                Some(r) => format!("A project named “{}” is already here. {r}", file_browser::folder_label(t)),
+                None => format!("A project named “{}” is already here: Save replaces it (you are asked first).", file_browser::folder_label(t)),
+            };
+            // its own line (wrapped), so the button below always fits
+            ui.colored_label(theme::WARNING, line);
+            if let Some(free) = free
+                && ui.button(format!("Use “{free}”")).clicked()
+            {
+                app.files.save_as.name = free.clone();
+            }
         }
-        TargetState::Problem(p) => {
+        (Some(TargetInfo { state: TargetState::Problem(p), .. }), None) => {
             ui.colored_label(theme::WARNING, p);
         }
     }
@@ -709,10 +812,12 @@ fn name_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool) -> Option<Actio
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Assets are copied; the current folder is left as is.").color(theme::TEXT_SECONDARY));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let can = match &target {
-                TargetState::New(_) => true,
-                TargetState::Project(t) => app.files.save_as.refusal_for(t).is_none(),
-                TargetState::Problem(_) => false,
+            // while the name is checked, Save is taken and done once it is
+            let can = match target.as_ref().map(|i| &i.state) {
+                None => true,
+                Some(TargetState::New(_)) => true,
+                Some(TargetState::Project(t)) => app.files.save_as.refusal_for(t).is_none(),
+                Some(TargetState::Problem(_)) => false,
             };
             if ui.add_enabled(can, egui::Button::new("Save")).clicked() {
                 action = save_action(&mut app.files.save_as);
@@ -749,8 +854,7 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
         ui.colored_label(theme::WARNING, "It changed while you were deciding: check again.");
     }
     let focus = std::mem::take(&mut c.focus);
-    let stem = st.name.clone();
-    let free = file_browser::free_name(target.parent().unwrap_or(&st.dir), &stem);
+    let free = c.free.clone();
     ui.horizontal(|ui| {
         if ui.button(format!("Use “{free}”")).clicked() {
             st.confirm = None;

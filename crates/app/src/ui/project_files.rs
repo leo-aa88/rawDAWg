@@ -464,16 +464,17 @@ impl App {
 
     /// Save As into a new folder (assets copied); the new folder becomes the project path.
     pub(crate) fn save_project_as(&mut self, dst: PathBuf) {
-        self.save_project_to(dst, None);
+        let _ = self.save_project_to(dst, None);
     }
 
     /// Save As over a project the user agreed to replace (`replace::check_replace`): the old
     /// one goes to the trash once the new one is in its place.
-    pub(crate) fn replace_project_with(&mut self, check: rawdawg_project::replace::ReplaceCheck) {
-        self.save_project_to(check.target.clone(), Some(check));
+    /// `Err(ReplaceTargetChanged)`: the project changed or was taken after the question (ask again).
+    pub(crate) fn replace_project_with(&mut self, check: rawdawg_project::replace::ReplaceCheck) -> Result<(), rawdawg_project::PersistError> {
+        self.save_project_to(check.target.clone(), Some(check))
     }
 
-    fn save_project_to(&mut self, dst: PathBuf, replacing: Option<rawdawg_project::replace::ReplaceCheck>) {
+    fn save_project_to(&mut self, dst: PathBuf, replacing: Option<rawdawg_project::replace::ReplaceCheck>) -> Result<(), rawdawg_project::PersistError> {
         // an absolute path, so the project (and its recent entry) opens from any folder later
         let dst = crate::prefs::absolute(&dst);
         // "Song v1.2" becomes "Song v1.2.rawdawg" (not "Song v1.rawdawg")
@@ -491,15 +492,18 @@ impl App {
         {
             self.project.name = stem;
         }
+        // both hand over the new project's lock, taken before anyone could open it
         let saved = match replacing {
-            None => rawdawg_project::save_as(src.as_deref(), &dst, &self.project).map(|()| None),
-            Some(check) => rawdawg_project::replace::replace_with(src.as_deref(), check, &self.project).map(Some),
+            None => rawdawg_project::save_as_locked(src.as_deref(), &dst, &self.project).map(|lock| (None, lock)),
+            Some(check) => rawdawg_project::replace::replace_with(src.as_deref(), check, &self.project).map(|r| (Some(r.old), r.lock)),
         };
         match saved {
-            Ok(old) => {
+            Ok((old, lock)) => {
                 // saved for real now: this session's autosaves (in the old folder) are not a crash
                 self.forget_session_autosaves();
-                self.files.lock = ProjectLock::acquire(&dst, false).ok();
+                // the new folder was ours from before its manifest existed (no other rawDAWg could
+                // open it first); the old folder's lock is let go here
+                self.files.lock = Some(lock);
                 self.files.read_only = None;
                 self.files.last_autosave_note = None;
                 // a never-saved project's per-user folder is done with (its media were copied)
@@ -519,10 +523,12 @@ impl App {
                     None => format!("Saved as {}", dst.display()),
                 };
                 self.tidy_in_background(dst, old);
+                Ok(())
             }
             Err(e) => {
                 self.project.name = old_name;
                 self.files.error = Some(e.to_string());
+                Err(e)
             }
         }
     }
@@ -798,8 +804,9 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     if !matches!(app.files.dialog, Some(FileDialog::SaveAs)) {
         app.files.close_after_save = false;
         app.files.open_after_save = None;
-        // a replace question ends with its window (and lets go of the project it held)
-        app.files.save_as.confirm = None;
+        // a replace question ends with its window (and lets go of the project it held), and so
+        // do the checks it had running
+        app.files.save_as.forget_checks();
     }
     // ---- file dialog (dark, in-app: a path field plus the recent list)
     let just_opened = (app.files.dialog != app.files.shown_dialog).then_some(());
