@@ -114,6 +114,20 @@ impl Harness {
 
     /// Text and on-screen bounds of every labelled widget drawn in one frame.
     fn drawn_nodes(&mut self) -> Vec<(String, egui::Rect)> {
+        self.accessibility_nodes()
+            .iter()
+            .flat_map(|n| {
+                let r = Self::node_rect(n);
+                n.label().into_iter().chain(n.value()).map(move |t| (t.to_owned(), r))
+            })
+            .collect()
+    }
+
+    fn node_rect(node: &egui::accesskit::Node) -> egui::Rect {
+        node.bounds().map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))).unwrap_or(egui::Rect::NOTHING)
+    }
+
+    fn accessibility_nodes(&mut self) -> Vec<egui::accesskit::Node> {
         self.ctx.enable_accesskit();
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
         let app = &mut self.app;
@@ -123,15 +137,7 @@ impl Harness {
             app.draw_parts(ui, parts);
         });
         out.textures_delta.clear();
-        let update = out.platform_output.accesskit_update.expect("accessibility tree");
-        update
-            .nodes
-            .iter()
-            .flat_map(|(_, n)| {
-                let r = n.bounds().map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))).unwrap_or(egui::Rect::NOTHING);
-                n.label().into_iter().chain(n.value()).map(move |t| (t.to_owned(), r))
-            })
-            .collect()
+        out.platform_output.accesskit_update.expect("accessibility tree").nodes.into_iter().map(|(_, node)| node).collect()
     }
 
     fn rect(&self, id: egui::Id) -> egui::Rect {
@@ -2445,6 +2451,599 @@ fn with_audio_off_the_ruler_seeks_and_clips_split_at_the_playhead_or_where_right
     assert!(ends.iter().any(|e| (e - here).abs() <= 240), "split where right-clicked: {ends:?} vs {here}");
 }
 
+fn open_mixer_rename_dialog(h: &mut Harness, channel_name: &str, double_click: bool) -> egui::Rect {
+    h.app.editor_view = EditorView::Mixer;
+    h.frame(vec![]);
+    let strip = h.drawn_nodes().into_iter().filter(|(t, _)| t == channel_name).map(|(_, r)| r).max_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    if double_click {
+        h.click_at(strip.center(), egui::PointerButton::Primary);
+        h.click_at(strip.center(), egui::PointerButton::Primary);
+    } else {
+        h.click_at(strip.center(), egui::PointerButton::Secondary);
+        let rename = h.node("Rename").expect("strip context menu");
+        h.click_at(rename.center(), egui::PointerButton::Primary);
+    }
+    // Let the newly opened window finish its initial sizing frame.
+    h.frame(vec![]);
+    strip
+}
+
+#[test]
+fn mixer_rename_dialog_commits_on_enter_and_button_and_undoes_cleanly() {
+    let mut h = Harness::new(None);
+    h.app.typing_enabled = true;
+    h.app.live_log.clear();
+
+    // 1. Context menu → type → Enter commits in one undo step without triggering typing notes.
+    let strip = open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    let title = h.node("Rename channel").expect("dialog is open");
+    assert!((title.center().x - W * 0.5).abs() < 120.0 && (title.center().y - H * 0.5).abs() < 120.0, "dialog appears centered in the window, not top-left: {title:?}");
+    let depth = h.app.history.undo_len();
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }, egui::Event::Text("Drums".into())]);
+    assert!(h.app.live_log.is_empty(), "keys typed in the dialog do not trigger typing notes");
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Drums");
+    assert_eq!(h.app.history.undo_len(), depth + 1);
+    assert!(h.node("Rename channel").is_none(), "dialog closed after Enter");
+    // The strip stays a normal control and undo restores the old name.
+    h.click_at(strip.center(), egui::PointerButton::Secondary);
+    assert!(h.node("Rename").is_some());
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.app.undo();
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1");
+
+    // 2. Double-click → type → Rename button commits in one undo step.
+    let mut h = Harness::new(None);
+    open_mixer_rename_dialog(&mut h, "Insert 1", true);
+    assert!(h.node("Rename channel").is_some(), "double-click opened the rename dialog");
+    let depth = h.app.history.undo_len();
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Vocals".into())]);
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
+    assert_eq!(h.app.history.undo_len(), depth + 1);
+    assert!(h.node("Rename channel").is_none(), "dialog closed after clicking Rename");
+}
+
+#[test]
+fn mixer_rename_dialog_cancels_on_escape_and_cancel_and_rejects_empty_names() {
+    let mut h = Harness::new(None);
+    h.app.held_notes.track(&TimedEvent::note_on(0, rawdawg_types::events::EventSource::Mouse, 0, 1, 60, 0.8));
+
+    // 1. Escape cancels the dialog without committing or triggering panic.
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    let depth = h.app.history.undo_len();
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Draft".into())]);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_none(), "Escape closed the dialog");
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1");
+    assert_eq!(h.app.history.undo_len(), depth);
+    assert!(h.app.held_notes.contains(60), "Escape closed the dialog instead of triggering panic");
+
+    // 2. Cancel button discards edits.
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Draft".into())]);
+    let cancel = h.node("Cancel").expect("Cancel button");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    assert!(h.node("Rename channel").is_none());
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1");
+
+    // 3. Whitespace-only name cannot be confirmed by Enter.
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("   ".into())]);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_some(), "empty name keeps the dialog open");
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_none());
+}
+
+#[test]
+fn mixer_rename_dialog_survives_fader_drag_and_editor_switch_with_separate_undo() {
+    let mut h = Harness::new(None);
+    let strip = open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Vocals".into())]);
+
+    // Dragging the channel's fader keeps the dialog open and records its own undo step.
+    let fader = h
+        .accessibility_nodes()
+        .iter()
+        .filter(|n| n.role() == egui::Role::Slider && n.min_numeric_value() == Some(-60.0) && n.max_numeric_value() == Some(12.0))
+        .map(Harness::node_rect)
+        .find(|r| strip.x_range().contains(r.center().x))
+        .expect("the channel's fader");
+    let gain = h.app.project.mixer.channels[1].gain_db;
+    let depth = h.app.history.undo_len();
+    h.drag(fader.center(), egui::pos2(fader.center().x, fader.bottom() - 10.0), egui::PointerButton::Primary);
+    assert_ne!(h.app.project.mixer.channels[1].gain_db, gain);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1", "not committed yet");
+    assert!(h.node("Rename channel").is_some(), "dialog survives dragging the fader");
+
+    // Switching to another editor keeps the dialog open; confirming commits as a second undo step.
+    let rack = h.node("Rack").unwrap().center();
+    h.click_at(rack, egui::PointerButton::Primary);
+    assert!(h.app.editor_view == EditorView::Rack);
+    assert!(h.node("Rename channel").is_some(), "dialog survives leaving the mixer");
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
+    assert_eq!(h.app.history.undo_len(), depth + 2);
+    h.app.undo();
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1");
+    assert_ne!(h.app.project.mixer.channels[1].gain_db, gain);
+    h.app.undo();
+    assert_eq!(h.app.project.mixer.channels[1].gain_db, gain);
+}
+
+#[test]
+fn mixer_rename_dialog_handles_ime_composition_and_closes_when_channel_is_deleted() {
+    let mut h = Harness::new(None);
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ka".into(), active_range_chars: None })]);
+    assert!(h.ctx.memory(|m| m.focused().is_some()), "IME preedit keeps focus in the dialog");
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }), egui::Event::Ime(egui::ImeEvent::Commit("Song".into()))]);
+    assert!(h.ctx.memory(|m| m.focused().is_some()));
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Song");
+
+    // If the target channel disappears while the dialog is open, the dialog closes cleanly.
+    let plus = h.drawn_nodes().into_iter().find(|(t, _)| t == "+ Bus").unwrap().1;
+    h.click_at(plus.center(), egui::PointerButton::Primary);
+    open_mixer_rename_dialog(&mut h, "Bus 2", false);
+    assert!(h.node("Rename channel").is_some());
+    h.app.undo();
+    h.frame(vec![]);
+    assert!(h.node("Rename channel").is_none(), "dialog closed after its channel was removed");
+}
+
+#[test]
+fn mixer_rename_dialog_closes_on_project_switch_and_survives_failed_open() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-mixer-rename-project-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("Source.rawdawg");
+    let copy = root.join("Copy.rawdawg");
+
+    let mut h = Harness::new(None);
+    h.app.new_project();
+    h.app.save_project_as(source.clone());
+    h.app.save_project_as(copy.clone());
+    assert!(h.app.open_project_checked(source.clone()));
+
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Source draft".into())]);
+    assert!(h.node("Rename channel").is_some());
+
+    // A failed open preserves the current project and its rename draft.
+    assert!(!h.app.open_project_checked(root.join("Missing.rawdawg")));
+    h.frame(vec![]);
+    assert!(h.node("Rename channel").is_some(), "failed open keeps the dialog open");
+    assert!(h.drawn_texts().iter().any(|t| t == "Source draft"), "draft preserved after failed open");
+
+    // Opening Copy (which shares the same channel IDs from Save As) clears Source's rename dialog.
+    assert!(h.app.open_project_checked(copy.clone()));
+    h.frame(vec![]);
+    assert!(h.node("Rename channel").is_none(), "switching projects closes the old rename dialog");
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mixer_rename_dialog_drops_provisional_ime_preedit_and_keeps_draft_on_rejected_edit() {
+    let mut h = Harness::new(None);
+
+    // 1. Clicking Rename while IME preedit is active commits confirmed text only, never preedit.
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Vocals".into())]);
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ka".into(), active_range_chars: None })]);
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
+    assert!(h.node("Rename channel").is_none());
+
+    // 2. If a command is rejected (e.g. an active history gesture), the dialog keeps its draft open.
+    open_mixer_rename_dialog(&mut h, "Vocals", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Lead".into())]);
+    h.app.history.begin_gesture().unwrap();
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
+    assert!(h.app.status_line.contains("Edit rejected"), "{}", h.app.status_line);
+    assert!(h.node("Rename channel").is_some(), "rejected rename keeps the dialog open");
+    assert!(h.drawn_texts().iter().any(|t| t == "Lead"), "draft preserved after rejection");
+    // Once the gesture ends, clicking Rename commits the preserved draft.
+    h.app.history.commit_gesture().unwrap();
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Lead");
+    assert!(h.node("Rename channel").is_none());
+}
+
+#[test]
+fn mixer_rename_dialog_escape_closes_focused_save_as_before_background_rename() {
+    let mut h = Harness::new(None);
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Draft".into())]);
+
+    // Ctrl+S on a never-saved project opens and focuses Save As on top of Rename channel.
+    h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    h.frame(vec![egui::Event::Text("MySong".into())]);
+
+    // Escape closes the focused Save As dialog and preserves the background Rename channel draft.
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Escape dismissed Save As");
+    assert!(h.node("Rename channel").is_some(), "background Rename channel dialog stayed open");
+    assert!(h.drawn_texts().iter().any(|t| t == "Draft"), "Rename channel draft survived Escape");
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Draft");
+}
+
+#[test]
+fn mixer_rename_dialog_enter_and_ctrl_s_order_controls_what_is_saved() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-mixer-rename-save-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let project_dir = root.join("RenameDialogSave.rawdawg");
+
+    let mut h = Harness::new(None);
+    h.app.new_project();
+    h.app.save_project_as(project_dir.clone());
+
+    // 1. Text + Enter followed by Ctrl+S in one frame commits first, then saves "Vocals".
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Vocal".into())]);
+    h.frame(vec![
+        egui::Event::Text("s".into()),
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+    ]);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
+    assert!(!h.app.history.is_dirty());
+    assert_eq!(rawdawg_project::load_project_dir(&project_dir).unwrap().mixer.channels[1].name, "Vocals");
+
+    // 2. Shift+Enter followed by Ctrl+S commits and saves "Drums".
+    open_mixer_rename_dialog(&mut h, "Vocals", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Drums".into())]);
+    h.frame(vec![
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT },
+        egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+    ]);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Drums");
+    assert!(!h.app.history.is_dirty());
+    assert_eq!(rawdawg_project::load_project_dir(&project_dir).unwrap().mixer.channels[1].name, "Drums");
+
+    // 3. Ctrl+S followed by Enter saves the old name first and leaves the committed rename dirty.
+    open_mixer_rename_dialog(&mut h, "Drums", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Lead".into())]);
+    h.frame(vec![
+        egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Lead");
+    assert!(h.app.history.is_dirty());
+    assert_eq!(rawdawg_project::load_project_dir(&project_dir).unwrap().mixer.channels[1].name, "Drums");
+
+    // 4. Ctrl+S on both sides of Enter saves the old revision first and the new name second.
+    open_mixer_rename_dialog(&mut h, "Lead", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Bass".into())]);
+    h.frame(vec![
+        egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+    ]);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Bass");
+    assert!(!h.app.history.is_dirty());
+    assert_eq!(rawdawg_project::load_project_dir(&project_dir).unwrap().mixer.channels[1].name, "Bass");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mixer_rename_dialog_tracks_same_frame_ime_transitions_and_enter_during_preedit() {
+    let mut h = Harness::new(None);
+
+    // 1. Preedit("") + Commit("Song") + next Preedit("na") in one frame preserves "Song" and drops "na".
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Vocal".into())]);
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ka".into(), active_range_chars: None })]);
+    h.frame(vec![
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }),
+        egui::Event::Ime(egui::ImeEvent::Commit("Song".into())),
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: "na".into(), active_range_chars: None }),
+    ]);
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "VocalSong");
+    assert!(h.node("Rename channel").is_none());
+
+    // 2. Ordinary Text("s") followed by Preedit("ka") in one frame preserves "s" and drops "ka".
+    open_mixer_rename_dialog(&mut h, "VocalSong", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Vocal".into())]);
+    h.frame(vec![egui::Event::Text("s".into()), egui::Event::Ime(egui::ImeEvent::Preedit { text: "ka".into(), active_range_chars: None })]);
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
+    assert!(h.node("Rename channel").is_none());
+
+    // 3. Preedit("ka") followed by Enter in one frame discards "ka" instead of committing "Vocalska".
+    open_mixer_rename_dialog(&mut h, "Vocals", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Drums".into())]);
+    h.frame(vec![
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: "ka".into(), active_range_chars: None }),
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Drums");
+    assert!(h.node("Rename channel").is_none());
+}
+
+/// Texts painted this frame (shapes, not the accessibility tree: the IME composition is painted).
+fn painted_texts(h: &mut Harness) -> Vec<String> {
+    h.shapes().into_iter().filter_map(|c| if let egui::Shape::Text(t) = c.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
+}
+
+fn preedit(text: &str) -> egui::Event {
+    egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+}
+
+fn key_down(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+}
+
+/// Open the rename dialog on "Insert 1" with the confirmed text `name` typed in.
+fn rename_draft(h: &mut Harness, name: &str) {
+    open_mixer_rename_dialog(h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text(name.into())]);
+}
+
+fn confirm_rename(h: &mut Harness) -> String {
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert!(h.node("Rename channel").is_none(), "Rename closed the dialog");
+    h.app.project.mixer.channels[1].name.clone()
+}
+
+#[test]
+fn mixer_rename_dialog_keeps_ime_composition_out_of_the_confirmed_name() {
+    // 1. A selection made before the composition starts survives it: the composition never
+    //    replaced it in the buffer (review: Shift+Left + Preedit saved "Vocal").
+    let mut h = Harness::new(None);
+    rename_draft(&mut h, "Vocals");
+    h.frame(vec![key_down(egui::Key::ArrowLeft, egui::Modifiers::SHIFT), preedit("ka")]);
+    assert!(painted_texts(&mut h).iter().any(|t| t == "ka"), "the composition is shown at the caret");
+    assert!(h.drawn_texts().iter().any(|t| t == "Vocals"), "the field holds the confirmed text only");
+    assert_eq!(confirm_rename(&mut h), "Vocals");
+
+    // 2. Moving the caret during a composition does not turn it into text (review: Preedit +
+    //    ArrowLeft + Enter saved "Vocalska").
+    let mut h = Harness::new(None);
+    rename_draft(&mut h, "Vocals");
+    h.frame(vec![preedit("ka"), key_down(egui::Key::ArrowLeft, egui::Modifiers::NONE), key_down(egui::Key::Enter, egui::Modifiers::NONE)]);
+    assert!(h.node("Rename channel").is_none(), "Enter confirmed");
+    assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
+
+    // 3. A middle-click paste during a composition inserts the paste only (review: "Vocalska 2").
+    let mut h = Harness::new(None);
+    rename_draft(&mut h, "Vocals");
+    h.frame(vec![preedit("ka")]);
+    let field = h.node("Vocals").expect("rename field");
+    let at = egui::pos2(field.right() - 4.0, field.center().y);
+    h.move_to(at);
+    h.frame(vec![egui::Event::MiddleClickPaste { pos: at, text: " 2".into() }]);
+    assert_eq!(confirm_rename(&mut h), "Vocals 2");
+
+    // 4. Committing replaces the selection, the way typed text does.
+    let mut h = Harness::new(None);
+    rename_draft(&mut h, "Vocals");
+    h.frame(vec![key_down(egui::Key::ArrowLeft, egui::Modifiers::SHIFT), preedit("ka")]);
+    h.frame(vec![preedit(""), egui::Event::Ime(egui::ImeEvent::Commit("é".into()))]);
+    assert!(!painted_texts(&mut h).iter().any(|t| t == "ka"), "nothing is composed any more");
+    assert_eq!(confirm_rename(&mut h), "Vocalé");
+
+    // 5. Cancelling the composition leaves the selection selected: the next key replaces it.
+    let mut h = Harness::new(None);
+    rename_draft(&mut h, "Vocals");
+    h.frame(vec![key_down(egui::Key::ArrowLeft, egui::Modifiers::SHIFT), preedit("ka")]);
+    h.frame(vec![preedit("")]);
+    h.frame(vec![egui::Event::Text("z".into())]);
+    assert_eq!(confirm_rename(&mut h), "Vocalz");
+
+    // 6. A composition started after typing in the same frame keeps the typing, and a later
+    //    composition after a commit stays provisional.
+    let mut h = Harness::new(None);
+    rename_draft(&mut h, "Voc");
+    h.frame(vec![egui::Event::Text("al".into()), preedit("ka"), egui::Event::Ime(egui::ImeEvent::Commit("s".into())), preedit("na")]);
+    assert!(painted_texts(&mut h).iter().any(|t| t == "na"));
+    assert_eq!(confirm_rename(&mut h), "Vocals");
+}
+
+/// One keystroke as the OS sends it: the key (which the typing keyboard plays) and its text.
+fn type_key(h: &mut Harness, key: egui::Key, text: &str) {
+    h.frame(vec![key_down(key, egui::Modifiers::NONE), egui::Event::Text(text.into())]);
+    h.frame(vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+}
+
+#[test]
+fn mixer_rename_dialog_keeps_the_keyboard_after_a_refused_submission() {
+    let mut h = Harness::new(None);
+    h.app.typing_enabled = true;
+
+    // 1. Enter on a blank name is refused; the correction is typed into the field, not played.
+    rename_draft(&mut h, "   ");
+    h.app.live_log.clear();
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_some(), "a blank name is refused");
+    type_key(&mut h, egui::Key::Z, "z");
+    assert!(h.app.live_log.is_empty(), "the correction plays no notes: {:?}", h.app.live_log);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_none(), "the corrected name is confirmed by Enter");
+    assert_eq!(h.app.project.mixer.channels[1].name, "z");
+    assert!(h.app.live_log.is_empty(), "{:?}", h.app.live_log);
+
+    // 2. A rename the project refuses (an edit gesture is open) keeps the keyboard in the field too.
+    open_mixer_rename_dialog(&mut h, "z", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Lea".into())]);
+    h.app.history.begin_gesture().unwrap();
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.app.status_line.contains("Edit rejected"), "{}", h.app.status_line);
+    h.app.history.commit_gesture().unwrap();
+    type_key(&mut h, egui::Key::D, "d");
+    assert!(h.app.live_log.is_empty(), "{:?}", h.app.live_log);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Lead");
+    assert!(h.app.live_log.is_empty(), "{:?}", h.app.live_log);
+}
+
+#[test]
+fn mixer_rename_dialog_shows_the_whole_ime_composition_inside_the_field() {
+    // Where the composition is painted and what of it is visible (its rect clipped to the clip rect).
+    fn composition(h: &mut Harness, text: &str) -> (egui::Rect, egui::Rect) {
+        h.shapes()
+            .into_iter()
+            .find_map(|c| match c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some((egui::Rect::from_min_size(t.pos, t.galley.size()), c.clip_rect)),
+                _ => None,
+            })
+            .expect("the composition is painted")
+    }
+    let long = "A channel name far too long for the field";
+    let mut h = Harness::new(None);
+    rename_draft(&mut h, long);
+    let field = h.node(long).expect("rename field");
+
+    // A composition that fits the field is drawn in full, inside it, even with the caret at the
+    // right edge of a scrolled name.
+    h.frame(vec![preedit("composition preview")]);
+    let (painted, clip) = composition(&mut h, "composition preview");
+    assert!(painted.width() < field.width(), "the sample fits the field: {painted:?} in {field:?}");
+    assert!(field.contains_rect(painted), "inside the field: {painted:?} in {field:?}");
+    assert!(clip.contains_rect(painted), "not clipped: {painted:?} clipped to {clip:?}");
+
+    // One wider than the field shows its end, where the input method is typing.
+    let wide = "a composition much wider than the whole name field";
+    h.frame(vec![preedit(wide)]);
+    let (painted, clip) = composition(&mut h, wide);
+    assert!(painted.width() > field.width());
+    assert!(
+        painted.right() <= field.right() && clip.max.x >= painted.right() && clip.max.x <= field.right() + 1.0,
+        "its end is visible inside the field: {painted:?} clipped to {clip:?} in {field:?}"
+    );
+    assert_eq!(confirm_rename(&mut h), long, "the composition never became part of the name");
+}
+
+#[test]
+fn mixer_rename_dialog_escape_closes_settings_brought_to_front_over_the_rename() {
+    let mut h = Harness::new(None);
+    rename_draft(&mut h, "Draft");
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    // Click inside Settings: it comes to the front and the rename field loses keyboard focus.
+    let audio = h.node("Audio").expect("Settings window");
+    h.click_at(audio.center(), egui::PointerButton::Primary);
+    assert!(h.ctx.memory(|m| m.focused()).is_none(), "no widget has keyboard focus");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!h.app.show_settings, "Escape closed the frontmost Settings window");
+    assert!(h.node("Rename channel").is_some(), "the rename behind it stayed open");
+    assert!(h.drawn_texts().iter().any(|t| t == "Draft"), "with its draft");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_none(), "the next Escape closes the rename");
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1");
+}
+
+#[test]
+fn mixer_rename_dialog_escape_closes_rename_when_its_button_has_focus_over_save_as() {
+    let mut h = Harness::new(None);
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Draft".into())]);
+
+    // Open Save As above Rename channel via Ctrl+S.
+    h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+
+    // Click back into the Rename channel field, then Tab to its Rename button.
+    let field = h.node("Draft").expect("Rename channel field");
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    let field_focus = h.ctx.memory(|m| m.focused()).expect("field focused");
+    h.key(egui::Key::Tab, egui::Modifiers::NONE);
+    let button_focus = h.ctx.memory(|m| m.focused()).expect("Rename button focused");
+    assert_ne!(button_focus, field_focus, "Tab moved focus from the text field to a dialog button");
+
+    // Escape must close the focused Rename channel dialog and leave Save As open.
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_none(), "Escape closed Rename channel");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As remained open");
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1");
+
+    // A second Escape closes Save As.
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "second Escape closed Save As");
+}
+
+#[test]
+fn file_dialogs_open_and_save_as_do_not_share_text_undo_history() {
+    let mut h = Harness::new(None);
+
+    // Type into Save As, let the TextEdit undoer settle an undo point, then cancel.
+    h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    h.frame(vec![egui::Event::Text("PreviousSavePath".into())]);
+    assert_eq!(h.app.files.path_input, "PreviousSavePath");
+    for _ in 0..75 {
+        h.frame(vec![]);
+    }
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+
+    // Open File › Open… (starts empty): Ctrl+Z must not restore the cancelled Save As path.
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let open = h.node("Open…").expect("Open menu item");
+    h.click_at(open.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    assert_eq!(h.app.files.path_input, "");
+    h.key(egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(h.app.files.path_input, "", "Open dialog must not undo into Save As history");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+
+    // Reopening Save As also starts with a fresh undo history.
+    h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    assert_eq!(h.app.files.path_input, "");
+    h.key(egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(h.app.files.path_input, "", "reopened Save As must not undo into a cancelled session");
+}
+
 #[test]
 fn mixer_strips_are_deleted_from_their_menu_and_a_deleted_channel_takes_its_own_strip() {
     let mut h = Harness::new(None);
@@ -4331,19 +4930,20 @@ fn escape_goes_to_a_gesture_then_a_menu_then_the_dialog_and_otherwise_is_panic()
     h.key(egui::Key::Escape, egui::Modifiers::NONE);
     assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closed the menu");
     assert!(h.app.files.rename.is_some(), "not the dialog");
-    // holding Escape closes the frontmost dialog only, not the one under it as the key repeats
+    // holding Escape closes the frontmost dialog only, not the one under it as the key repeats;
+    // Settings opens over the rename, so it is the frontmost
     h.app.show_settings = true;
     h.frame(vec![]);
     let esc = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
     h.frame(vec![esc(true)]);
-    assert!(h.app.files.rename.is_none(), "a fresh press closes the frontmost");
+    assert!(!h.app.show_settings, "a fresh press closes the frontmost");
     for _ in 0..3 {
         h.frame(vec![esc(true)]); // the platform's key repeat (egui marks it as a repeat)
     }
     h.frame(vec![esc(false)]);
-    assert!(h.app.show_settings, "the repeats did not close Settings");
+    assert!(h.app.files.rename.is_some(), "the repeats did not close the rename under it");
     h.key(egui::Key::Escape, egui::Modifiers::NONE);
-    assert!(!h.app.show_settings, "the next press does");
+    assert!(h.app.files.rename.is_none(), "the next press does");
     // with nothing to cancel it is the panic key: held notes are released
     h.app.held_notes.track(&TimedEvent::note_on(0, rawdawg_types::events::EventSource::Mouse, 0, 7, 60, 0.8));
     assert!(h.app.held_notes.contains(60));

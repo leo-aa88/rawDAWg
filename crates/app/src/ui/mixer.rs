@@ -18,13 +18,30 @@ use std::collections::HashMap;
 const STRIP_W: f32 = 118.0;
 const FADER_H: f32 = 150.0;
 
+struct MixerRename {
+    id: MixerChannelId,
+    /// The edit buffer. It only ever holds confirmed text: IME composition is kept out of it.
+    name: String,
+    /// The input method's provisional composition (pre-edit), drawn at the caret; empty when
+    /// nothing is being composed. It reaches `name` only when the input method commits it.
+    preedit: String,
+    focus: bool,
+    shown: bool,
+}
+
+impl MixerRename {
+    fn new(id: MixerChannelId, name: String) -> Self {
+        Self { id, name, preedit: String::new(), focus: true, shown: false }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MixerState {
     pub selected: Option<MixerChannelId>,
     /// Peak hold per mixer channel: (value, frames since set) for L and R, and clip flags.
     hold: HashMap<MixerChannelId, [(f32, u32); 2]>,
     clip: HashMap<MixerChannelId, bool>,
-    rename: Option<(MixerChannelId, String)>,
+    rename: Option<MixerRename>,
     add_search: String,
     pub add_open: bool,
     /// Give the search field the keyboard focus once, when the search opens.
@@ -98,6 +115,14 @@ impl MixerState {
 
     pub(crate) fn new() -> Self {
         Self { chaos: 35.0, ..Default::default() }
+    }
+
+    pub(crate) fn close_rename(&mut self) -> bool {
+        self.rename.take().is_some()
+    }
+
+    pub(crate) fn has_rename(&self) -> bool {
+        self.rename.is_some()
     }
 }
 
@@ -192,6 +217,189 @@ fn strip_meter(ui: &mut egui::Ui, hold: [(f32, u32); 2], clip: bool) -> bool {
     resp.on_hover_text("Peak meters with hold; red bar = clipped (click to reset)").clicked()
 }
 
+pub(super) fn rename_window_layer_id() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Rename channel"))
+}
+
+fn rename_field_id(id: MixerChannelId) -> egui::Id {
+    egui::Id::unique(("mixer-rename", id))
+}
+
+fn is_save_event(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: egui::Key::S, pressed: true, modifiers, .. } if modifiers.matches_logically(egui::Modifiers::CTRL))
+}
+
+fn is_enter_event(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.matches_logically(egui::Modifiers::NONE))
+}
+
+/// Keep IME composition out of the rename buffer. egui's `TextEdit` writes pre-edit text into
+/// the buffer and, at the moment the composition starts, deletes the selection it replaces; its
+/// public API exposes neither the composition range nor the replaced text, so confirmed text
+/// cannot be recovered from the buffer afterwards. Instead the field's IME events are taken here,
+/// before `TextEdit` sees them: pre-edit goes to `preedit`, and a commit becomes ordinary typed
+/// text, which `TextEdit` inserts in place of the selection exactly as it would insert the commit.
+/// Everything else (caret movement, selection, paste, deletion, undo) stays with `TextEdit`.
+fn take_ime_composition(ctx: &egui::Context, preedit: &mut String) {
+    ctx.input_mut(|i| {
+        i.events.retain_mut(|event| {
+            let egui::Event::Ime(ime) = event else { return true };
+            let commit = match ime {
+                // a line break belongs to the Enter key, as in `TextEdit`
+                egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text) if text == "\n" || text == "\r" => return false,
+                egui::ImeEvent::Preedit { text, .. } => {
+                    *preedit = std::mem::take(text);
+                    return false;
+                }
+                egui::ImeEvent::Commit(text) => std::mem::take(text),
+                // `DeleteSurrounding` edits the confirmed text around the caret, which is what
+                // the buffer holds; `TextEdit` applies it.
+                _ => return true,
+            };
+            preedit.clear();
+            if commit.is_empty() {
+                return false;
+            }
+            *event = egui::Event::Text(commit);
+            true
+        });
+    });
+}
+
+/// Draw the composition at the caret, over the text after it, underlined like a native pre-edit,
+/// so the user sees what the input method is composing. It is kept inside the field's text area:
+/// when it would run past the right edge (a caret at the end of a scrolled name) it moves left,
+/// and one wider than the field shows its end, where the input method is typing.
+fn paint_composition(ui: &egui::Ui, out: &egui::text_edit::TextEditOutput, preedit: &str) {
+    let caret = out.cursor_range.map_or(out.galley.end(), |r| r.sorted_cursors()[0]);
+    let color = ui.visuals().strong_text_color();
+    let galley = ui.painter().layout_no_wrap(preedit.to_owned(), egui::TextStyle::Body.resolve(ui.style()), color);
+    let area = out.text_clip_rect;
+    let caret_at = out.galley_pos + out.galley.pos_from_cursor(caret).min.to_vec2();
+    let width = galley.size().x;
+    let x = if width <= area.width() { caret_at.x.clamp(area.left(), area.right() - width) } else { area.right() - width };
+    let at = egui::pos2(x, caret_at.y);
+    let rect = egui::Rect::from_min_size(at, galley.size());
+    let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    painter.rect_filled(rect.expand(1.0), 0.0, ui.visuals().extreme_bg_color);
+    painter.hline(rect.x_range(), rect.bottom() - 1.0, egui::Stroke::new(1.0, color));
+    painter.galley(at, galley, color);
+}
+
+/// When the Rename channel text field has focus and this frame contains both `Enter` and a later
+/// `Ctrl+S`, handle any `Ctrl+S` before `Enter` now and defer the post-`Enter` `Ctrl+S` until
+/// `rename_window` has committed the rename.
+pub(super) fn split_save_around_rename_enter(app: &mut App, ctx: &egui::Context) -> bool {
+    let Some(rename) = &app.mixer.rename else { return false };
+    if !rename.shown || !ctx.memory(|m| m.has_focus(rename_field_id(rename.id))) {
+        return false;
+    }
+    let (enter_idx, save_before, save_after) = ctx.input(|i| {
+        let Some(enter_idx) = i.events.iter().position(is_enter_event) else {
+            return (None, false, false);
+        };
+        let save_before = i.events[..enter_idx].iter().any(is_save_event);
+        let save_after = i.events[enter_idx + 1..].iter().any(is_save_event);
+        (Some(enter_idx), save_before, save_after)
+    });
+    let (Some(enter_idx), true) = (enter_idx, save_after) else {
+        return false;
+    };
+    if save_before {
+        app.save_project_checked();
+        ctx.input_mut(|i| {
+            let mut idx = 0;
+            i.events.retain(|e| {
+                let keep = idx >= enter_idx || !is_save_event(e);
+                idx += 1;
+                keep
+            });
+        });
+    }
+    true
+}
+
+/// Dedicated dialog for renaming a mixer channel (explicit Enter / Rename confirmation,
+/// Cancel / Escape to discard). `TextEdit` does the editing; IME composition is held apart from
+/// the buffer (`take_ime_composition`), so confirming always uses the buffer as it stands.
+pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
+    let Some(current_name) = app.mixer.rename.as_ref().and_then(|r| app.project.mixer_channel(r.id).map(|c| c.name.clone())) else {
+        app.mixer.rename = None;
+        return;
+    };
+    let Some(mut rename) = app.mixer.rename.take() else { return };
+    let field_id = rename_field_id(rename.id);
+    let just_opened = !rename.shown;
+    rename.shown = true;
+    if just_opened && let Some(mut state) = egui::TextEdit::load_state(ctx, field_id) {
+        state.clear_undoer();
+        state.store(ctx, field_id);
+    }
+    let mut open = true;
+    let mut commit = false;
+    let mut cancel = false;
+    let mut enter_refused = false;
+    let center = ctx.content_rect().center();
+    let mut window = egui::Window::new("Rename channel")
+        .id(rename_window_layer_id().id)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(center);
+    if just_opened {
+        window = window.current_pos(center);
+    }
+    window.show(ctx, |ui| {
+        if ui.memory(|m| m.has_focus(field_id)) {
+            take_ime_composition(ui.ctx(), &mut rename.preedit);
+        }
+        let out = egui::TextEdit::singleline(&mut rename.name).id(field_id).desired_width(260.0).show(ui);
+        if std::mem::take(&mut rename.focus) {
+            out.response.request_focus();
+        }
+        if !rename.preedit.is_empty() {
+            if ui.memory(|m| m.has_focus(field_id)) {
+                paint_composition(ui, &out, &rename.preedit);
+            } else {
+                // without a focused field egui turns the input method off, which ends the composition
+                rename.preedit.clear();
+            }
+        }
+        let valid = !rename.name.trim().is_empty();
+        let enter = !just_opened && out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        enter_refused = enter && !valid;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() || (enter && valid) {
+                commit = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    // A refused Enter (empty name) has already taken the keyboard from the field; give it back
+    // in this frame, so the user's correction is typed into the name and plays no notes.
+    let mut refocus = enter_refused;
+    let closing = cancel || !open || commit;
+    if closing && !std::mem::take(&mut rename.preedit).is_empty() {
+        ctx.memory_mut(|m| m.interrupt_ime());
+    }
+    if commit {
+        let trimmed = rename.name.trim();
+        let applied = !trimmed.is_empty() && (trimmed == current_name || app.try_apply(Command::RenameMixerChannel { id: rename.id, name: trimmed.to_owned() }));
+        if !applied {
+            app.mixer.rename = Some(rename);
+            refocus = true;
+        }
+    } else if !closing {
+        app.mixer.rename = Some(rename);
+    }
+    if refocus {
+        ctx.memory_mut(|m| m.request_focus(field_id));
+    }
+}
+
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     poll_meters(app);
     let mut cmds: Vec<Command> = Vec::new();
@@ -272,40 +480,26 @@ fn strip(app: &mut App, ui: &mut egui::Ui, m: &MixerChannel, all: &[MixerChannel
         ui.spacing_mut().slider_width = FADER_H;
         ui.vertical(|ui| {
             // name
-            let editing = app.mixer.rename.as_ref().is_some_and(|(id, _)| *id == m.id);
-            if editing {
-                if let Some((_, name)) = app.mixer.rename.as_mut() {
-                    let te = ui.add(egui::TextEdit::singleline(name).desired_width(STRIP_W - 10.0));
-                    te.request_focus();
-                    if te.lost_focus() {
-                        let n = name.trim().to_owned();
-                        if !n.is_empty() && n != m.name {
-                            cmds.push(Command::RenameMixerChannel { id: m.id, name: n });
-                        }
-                        app.mixer.rename = None;
-                    }
+            let r = ui.add(egui::Button::selectable(selected, egui::RichText::new(&m.name).strong()).min_size(vec2(STRIP_W - 10.0, 0.0)));
+            if r.clicked() {
+                app.mixer.selected = Some(m.id);
+            }
+            let mut rename = r.double_clicked();
+            r.context_menu(|ui| {
+                if ui.button("Rename").clicked() {
+                    rename = true;
+                    ui.close();
                 }
-            } else {
-                let r = ui.add(egui::Button::selectable(selected, egui::RichText::new(&m.name).strong()).min_size(vec2(STRIP_W - 10.0, 0.0)));
-                if r.clicked() {
-                    app.mixer.selected = Some(m.id);
-                }
-                if r.double_clicked() {
-                    app.mixer.rename = Some((m.id, m.name.clone()));
-                }
-                r.context_menu(|ui| {
-                    if ui.button("Rename").clicked() {
-                        app.mixer.rename = Some((m.id, m.name.clone()));
-                        ui.close();
+                if !is_master && ui.button("Delete strip (undoable)").on_hover_text("What plays into it is rerouted to where it plays; sends to it are removed").clicked() {
+                    if let Ok((cmd, rerouted)) = rawdawg_project::routing::remove_mixer_channel(&app.project, m.id) {
+                        app.status_line = deleted_strip_message(&m.name, &rerouted);
+                        cmds.push(cmd);
                     }
-                    if !is_master && ui.button("Delete strip (undoable)").on_hover_text("What plays into it is rerouted to where it plays; sends to it are removed").clicked() {
-                        if let Ok((cmd, rerouted)) = rawdawg_project::routing::remove_mixer_channel(&app.project, m.id) {
-                            app.status_line = deleted_strip_message(&m.name, &rerouted);
-                            cmds.push(cmd);
-                        }
-                        ui.close();
-                    }
-                });
+                    ui.close();
+                }
+            });
+            if rename {
+                app.mixer.rename = Some(MixerRename::new(m.id, m.name.clone()));
             }
             ui.horizontal(|ui| {
                 let mut mute = m.mute;
