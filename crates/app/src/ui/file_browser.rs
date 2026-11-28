@@ -265,7 +265,11 @@ pub(crate) fn target_state(dir: &Path, typed: &str) -> TargetState {
         SaveTarget::Free => TargetState::New(target),
         SaveTarget::Project => TargetState::Project(target),
         SaveTarget::Occupied => TargetState::Problem(format!("A folder named “{name}” is already here and is not a rawDAWg project: choose another name")),
-        SaveTarget::NotAFolder => TargetState::Problem(format!("A file named “{name}” is already here: choose another name")),
+        SaveTarget::NotAFolder if std::fs::symlink_metadata(&target).is_ok() => TargetState::Problem(format!("A file named “{name}” is already here: choose another name")),
+        SaveTarget::NotAFolder => match target.ancestors().skip(1).find(|a| std::fs::symlink_metadata(a).is_ok_and(|m| !m.is_dir())) {
+            Some(file) => TargetState::Problem(format!("“{}” is a file, not a folder", folder_label(file))),
+            None => TargetState::Problem(format!("{} cannot be read", target.display())),
+        },
     }
 }
 
@@ -418,6 +422,7 @@ mod tests {
         assert!(matches!(target_state(&root, "Docs"), TargetState::Problem(p) if p.contains("not a rawDAWg project")));
         std::fs::write(root.join("File.rawdawg"), "x").unwrap();
         assert!(matches!(target_state(&root, "File"), TargetState::Problem(p) if p.contains("A file named")));
+        assert!(matches!(target_state(&root, "File.rawdawg/inside"), TargetState::Problem(p) if p.contains("“File.rawdawg” is a file, not a folder")));
         assert!(matches!(target_state(&root, "a?b"), TargetState::Problem(_)));
         assert_eq!(free_name(&root, "Song"), "Song 2");
         song(&root, "Song 2.rawdawg");

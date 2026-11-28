@@ -6,8 +6,6 @@ mod channels;
 mod effect_panel;
 mod evolve;
 mod export;
-// the Save As window draws it (next slice)
-#[allow(dead_code)]
 mod file_browser;
 mod graph_editor;
 mod held;
@@ -19,6 +17,7 @@ mod playlist;
 mod presets;
 mod project_files;
 mod recording;
+mod save_as;
 mod sequencer;
 mod settings;
 mod synth_panel;
@@ -1798,10 +1797,7 @@ impl App {
                     ui.close();
                 }
                 if ui.button("Save As…").clicked() {
-                    self.files.path_input = self.project_path.as_ref().filter(|_| !self.is_never_saved()).map(|p| p.display().to_string()).unwrap_or_default();
-                    self.files.error = None;
-                    self.files.dialog = Some(project_files::FileDialog::SaveAs);
-                    self.files.focus_field = true;
+                    self.open_save_as();
                     ui.close();
                 }
                 if ui.button(format!("Rename project ({})…", self.project.name)).on_hover_text("The name proposes export file names").clicked() {

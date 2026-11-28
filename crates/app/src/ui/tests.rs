@@ -11,7 +11,32 @@ struct Harness {
     parts: u8,
     /// Window size in points (W × H unless a test resizes it).
     size: egui::Vec2,
+    /// The app's other OS windows (Save As): the harness plays their backend.
+    windows: std::rc::Rc<std::cell::RefCell<Windows>>,
 }
+
+/// What the harness knows of the app's other OS windows (egui immediate viewports). Each one
+/// runs with its own input, as a real window does, whenever the main window draws it.
+#[derive(Default)]
+struct Windows {
+    /// Events waiting for a window's next frame.
+    pending: std::collections::HashMap<egui::ViewportId, Vec<egui::Event>>,
+    /// Its close button was pressed.
+    close: std::collections::HashSet<egui::ViewportId>,
+    /// The window with the keyboard (None: the main window).
+    focus: Option<egui::ViewportId>,
+    /// The windows the last main-window frame drew, with how they were built.
+    shown: std::collections::HashMap<egui::ViewportId, (egui::ViewportBuilder, egui::ViewportClass)>,
+    /// Their last accessibility trees.
+    nodes: std::collections::HashMap<egui::ViewportId, Vec<egui::accesskit::Node>>,
+    /// Commands the app sent to each window, oldest first.
+    commands: std::collections::HashMap<egui::ViewportId, Vec<egui::ViewportCommand>>,
+    /// Each window's clock (seconds; a frame is 1/60 s, a pause between clicks longer).
+    time: std::collections::HashMap<egui::ViewportId, f64>,
+}
+
+/// Where the main window is on the screen in tests (the Save As window centres on it).
+const MAIN_WINDOW_AT: egui::Pos2 = egui::pos2(100.0, 50.0);
 
 const W: f32 = 1400.0;
 const H: f32 = 900.0;
@@ -51,7 +76,9 @@ impl Harness {
             recovery_dir: Some(recovery),
         };
         let app = App::build(&ctx, opts, Preferences::default(), false);
-        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H) };
+        // a backend with OS windows: the harness renders them (Harness::render_window)
+        ctx.set_embed_viewports(false);
+        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), windows: Default::default() };
         // fixed randomize seeds, so a test that randomizes can be reproduced (the app draws
         // them from launch entropy; `randomize_starts_from_a_different_seed_every_launch` checks that)
         h.app.synth_panel.evolve.seed_counter = 0x5EED_1234;
@@ -62,8 +89,21 @@ impl Harness {
         h
     }
 
-    fn frame(&mut self, events: Vec<egui::Event>) {
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), events, ..Default::default() };
+    /// One main-window frame (input to the main window gives it the keyboard back).
+    fn run(&mut self, mut input: egui::RawInput) -> egui::FullOutput {
+        if !input.events.is_empty() && input.focused {
+            let mut w = self.windows.borrow_mut();
+            if let Some(other) = w.focus.take() {
+                w.pending.entry(other).or_default().push(egui::Event::WindowFocused(false));
+                input.events.insert(0, egui::Event::WindowFocused(true));
+            }
+        }
+        input.focused &= self.windows.borrow().focus.is_none();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().outer_rect = Some(egui::Rect::from_min_size(MAIN_WINDOW_AT, self.size));
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(input.focused);
+        self.windows.borrow_mut().shown.clear();
+        let windows = self.windows.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, vp| Self::render_window(&windows, ctx, vp));
         let app = &mut self.app;
         let parts = self.parts;
         let mut out = self.ctx.run_ui(input, |ui| {
@@ -72,19 +112,148 @@ impl Harness {
         });
         // no renderer here: acknowledge the font texture deltas explicitly
         out.textures_delta.clear();
+        let mut w = self.windows.borrow_mut();
+        for (id, vo) in &out.viewport_output {
+            w.commands.entry(*id).or_default().extend(vo.commands.iter().cloned());
+        }
+        drop(w);
+        out
+    }
+
+    /// The backend side of an OS window: one frame with its own input.
+    fn render_window(windows: &std::rc::Rc<std::cell::RefCell<Windows>>, ctx: &egui::Context, vp: egui::ImmediateViewport<'_>) {
+        let id = vp.ids.this;
+        let (events, close, focused, time) = {
+            let mut w = windows.borrow_mut();
+            w.shown.insert(id, (vp.builder.clone(), egui::ViewportClass::Immediate));
+            let time = w.time.entry(id).or_default();
+            *time += 1.0 / 60.0;
+            let time = *time;
+            (w.pending.remove(&id).unwrap_or_default(), w.close.remove(&id), w.focus == Some(id), time)
+        };
+        let size = vp.builder.inner_size.unwrap_or(egui::vec2(800.0, 600.0));
+        let mut info = egui::ViewportInfo { focused: Some(focused), ..Default::default() };
+        if close {
+            info.events.push(egui::ViewportEvent::Close);
+        }
+        let input = egui::RawInput {
+            viewport_id: id,
+            viewports: std::iter::once((id, info)).collect(),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            focused,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut ui_cb = vp.viewport_ui_cb;
+        let mut out = ctx.run_ui(input, |ui| ui_cb(ui));
+        out.textures_delta.clear();
+        if let Some(u) = out.platform_output.accesskit_update {
+            windows.borrow_mut().nodes.insert(id, u.nodes.into_iter().map(|(_, n)| n).collect());
+        }
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), events, ..Default::default() };
+        self.run(input);
     }
 
     /// The shapes one frame paints.
     fn shapes(&mut self) -> Vec<egui::epaint::ClippedShape> {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
-        let app = &mut self.app;
-        let parts = self.parts;
-        let mut out = self.ctx.run_ui(input, |ui| {
-            app.step(ui.ctx());
-            app.draw_parts(ui, parts);
-        });
-        out.textures_delta.clear();
-        out.shapes
+        self.run(input).shapes
+    }
+
+    /// Events for an OS window (it takes the keyboard), then a main-window frame that draws it.
+    fn in_window(&mut self, id: egui::ViewportId, events: Vec<egui::Event>) {
+        {
+            let mut w = self.windows.borrow_mut();
+            if w.focus != Some(id) {
+                w.focus = Some(id);
+                w.pending.entry(id).or_default().push(egui::Event::WindowFocused(true));
+            }
+            w.pending.entry(id).or_default().extend(events);
+        }
+        self.frame(vec![]);
+    }
+
+    /// Whether the last frame drew this OS window, and how it was built.
+    fn window(&self, id: egui::ViewportId) -> Option<(egui::ViewportBuilder, egui::ViewportClass)> {
+        self.windows.borrow().shown.get(&id).cloned()
+    }
+
+    /// Text and bounds (in the window) of every labelled widget an OS window draws.
+    fn window_nodes(&mut self, id: egui::ViewportId) -> Vec<(String, egui::Rect)> {
+        self.ctx.enable_accesskit();
+        self.frame(vec![]);
+        let nodes = self.windows.borrow().nodes.get(&id).cloned().unwrap_or_default();
+        nodes
+            .iter()
+            .flat_map(|n| {
+                let r = Self::node_rect(n);
+                n.label().into_iter().chain(n.value()).map(move |t| (t.to_owned(), r))
+            })
+            .collect()
+    }
+
+    fn window_texts(&mut self, id: egui::ViewportId) -> Vec<String> {
+        self.window_nodes(id).into_iter().map(|(t, _)| t).collect()
+    }
+
+    fn window_node(&mut self, id: egui::ViewportId, text: &str) -> Option<egui::Rect> {
+        self.window_nodes(id).into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).min_by(|a, b| a.top().total_cmp(&b.top()))
+    }
+
+    fn window_click_at(&mut self, id: egui::ViewportId, pos: egui::Pos2, clicks: usize) {
+        // a separate click, as a person makes it (not part of the previous one's double click)
+        *self.windows.borrow_mut().time.entry(id).or_default() += 1.0;
+        self.in_window(id, vec![egui::Event::PointerMoved(pos)]);
+        for _ in 0..clicks {
+            let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            self.in_window(id, vec![b(true)]);
+            self.in_window(id, vec![b(false)]);
+        }
+        self.in_window(id, vec![]);
+    }
+
+    /// Click the widget with this text in an OS window.
+    fn window_click(&mut self, id: egui::ViewportId, label: &str) {
+        let r = self.window_node(id, label).unwrap_or_else(|| panic!("{label:?} not drawn in {id:?}: {:?}", self.window_texts(id)));
+        self.window_click_at(id, r.center(), 1);
+    }
+
+    fn window_double_click(&mut self, id: egui::ViewportId, label: &str) {
+        let r = self.window_node(id, label).unwrap_or_else(|| panic!("{label:?} not drawn in {id:?}: {:?}", self.window_texts(id)));
+        self.window_click_at(id, r.center(), 2);
+    }
+
+    fn window_key(&mut self, id: egui::ViewportId, key: egui::Key, modifiers: egui::Modifiers) {
+        self.in_window(id, vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        self.in_window(id, vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
+        self.in_window(id, vec![]);
+    }
+
+    fn window_type(&mut self, id: egui::ViewportId, text: &str) {
+        self.in_window(id, vec![egui::Event::Text(text.to_owned())]);
+    }
+
+    /// The window's own close button (the system's title bar).
+    fn window_close(&mut self, id: egui::ViewportId) {
+        self.windows.borrow_mut().close.insert(id);
+        self.in_window(id, vec![]);
+    }
+
+    /// Frames until the Save As window read its folder and the sidebar.
+    fn settle_save_as(&mut self) {
+        for _ in 0..1000 {
+            self.frame(vec![]);
+            if !self.app.files.save_as.busy() {
+                self.frame(vec![]);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the Save As window never finished reading {}", self.app.files.save_as.dir.display());
     }
 
     /// The topmost drawn widget with exactly this text.
@@ -130,14 +299,7 @@ impl Harness {
     fn accessibility_nodes(&mut self) -> Vec<egui::accesskit::Node> {
         self.ctx.enable_accesskit();
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
-        let app = &mut self.app;
-        let parts = self.parts;
-        let mut out = self.ctx.run_ui(input, |ui| {
-            app.step(ui.ctx());
-            app.draw_parts(ui, parts);
-        });
-        out.textures_delta.clear();
-        out.platform_output.accesskit_update.expect("accessibility tree").nodes.into_iter().map(|(_, node)| node).collect()
+        self.run(input).platform_output.accesskit_update.expect("accessibility tree").nodes.into_iter().map(|(_, node)| node).collect()
     }
 
     fn rect(&self, id: egui::Id) -> egui::Rect {
@@ -205,13 +367,7 @@ impl Harness {
             events: vec![egui::Event::WindowFocused(false)],
             ..Default::default()
         };
-        let app = &mut self.app;
-        let parts = self.parts;
-        let mut out = self.ctx.run_ui(input, |ui| {
-            app.step(ui.ctx());
-            app.draw_parts(ui, parts);
-        });
-        out.textures_delta.clear();
+        self.run(input);
     }
 
     /// A key event as the OS sends it (`repeat`: auto-repeat while held).
@@ -2401,16 +2557,21 @@ fn save_and_close_on_a_new_project_closes_after_the_save_as() {
     h.app.files.close_prompt = true;
     click(&mut h, "Save and close");
     assert!(!h.app.files.closing, "not yet: there is no folder to save to");
-    click(&mut h, "Cancel");
+    let save_as = super::save_as::viewport_id();
+    h.window_click(save_as, "Cancel");
     assert!(!h.app.files.closing && !h.app.files.close_after_save, "cancelled: rawDAWg stays open");
     // again, and this time save
     h.app.files.close_prompt = true;
     click(&mut h, "Save and close");
-    h.app.files.path_input = root.join("closetest").display().to_string();
-    click(&mut h, "Save as");
+    h.settle_save_as();
+    h.app.files.save_as.name = root.join("closetest").display().to_string();
+    h.window_click(save_as, "Save");
     assert!(!h.app.history.is_dirty(), "saved");
     assert!(root.join("closetest.rawdawg/project.json").is_file());
     assert!(h.app.files.closing, "and rawDAWg closes, as asked");
+    let closes = |h: &Harness, id| h.windows.borrow().commands.get(&id).is_some_and(|c| c.iter().any(|c| matches!(c, egui::ViewportCommand::Close)));
+    assert!(closes(&h, egui::ViewportId::ROOT), "the main window is the one asked to close");
+    assert!(!closes(&h, save_as));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2681,10 +2842,14 @@ fn mixer_rename_dialog_escape_closes_focused_save_as_before_background_rename() 
     h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
     h.frame(vec![]);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
-    h.frame(vec![egui::Event::Text("MySong".into())]);
+    // the Save As window has the keyboard: typing goes into its name field, not the rename
+    let save_as = super::save_as::viewport_id();
+    h.window_key(save_as, egui::Key::A, egui::Modifiers::COMMAND);
+    h.window_type(save_as, "MySong");
+    assert_eq!(h.app.files.save_as.name, "MySong");
 
-    // Escape closes the focused Save As dialog and preserves the background Rename channel draft.
-    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    // Escape closes the focused Save As window and preserves the background Rename channel draft.
+    h.window_key(save_as, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.app.files.dialog.is_none(), "Escape dismissed Save As");
     assert!(h.node("Rename channel").is_some(), "background Rename channel dialog stayed open");
     assert!(h.drawn_texts().iter().any(|t| t == "Draft"), "Rename channel draft survived Escape");
@@ -3008,18 +3173,21 @@ fn mixer_rename_dialog_escape_closes_rename_when_its_button_has_focus_over_save_
 #[test]
 fn file_dialogs_open_and_save_as_do_not_share_text_undo_history() {
     let mut h = Harness::new(None);
+    let save_as = super::save_as::viewport_id();
 
     // Type into Save As, let the TextEdit undoer settle an undo point, then cancel.
     h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
     h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
     h.frame(vec![]);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
-    h.frame(vec![egui::Event::Text("PreviousSavePath".into())]);
-    assert_eq!(h.app.files.path_input, "PreviousSavePath");
+    assert_eq!(h.app.files.save_as.name, "Untitled", "named after the project");
+    h.window_key(save_as, egui::Key::A, egui::Modifiers::COMMAND);
+    h.window_type(save_as, "PreviousSavePath");
+    assert_eq!(h.app.files.save_as.name, "PreviousSavePath");
     for _ in 0..75 {
-        h.frame(vec![]);
+        h.in_window(save_as, vec![]);
     }
-    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.window_key(save_as, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.app.files.dialog.is_none());
 
     // Open File › Open… (starts empty): Ctrl+Z must not restore the cancelled Save As path.
@@ -3039,9 +3207,9 @@ fn file_dialogs_open_and_save_as_do_not_share_text_undo_history() {
     h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
     h.frame(vec![]);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
-    assert_eq!(h.app.files.path_input, "");
-    h.key(egui::Key::Z, egui::Modifiers::COMMAND);
-    assert_eq!(h.app.files.path_input, "", "reopened Save As must not undo into a cancelled session");
+    assert_eq!(h.app.files.save_as.name, "Untitled");
+    h.window_key(save_as, egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(h.app.files.save_as.name, "Untitled", "reopened Save As must not undo into a cancelled session");
 }
 
 #[test]
@@ -3644,8 +3812,9 @@ fn save_and_close_is_forgotten_when_its_save_as_is_left_for_another_dialog() {
     h.app.files.dialog = None;
     // a later ordinary Save As saves and stays open
     h.app.save_project_checked();
-    h.app.files.path_input = root.join("later").display().to_string();
-    click(&mut h, "Save as");
+    h.settle_save_as();
+    h.app.files.save_as.name = root.join("later").display().to_string();
+    h.window_click(super::save_as::viewport_id(), "Save");
     assert!(root.join("later.rawdawg/project.json").is_file());
     assert!(!h.app.files.closing, "an ordinary Save As does not quit");
     let _ = std::fs::remove_dir_all(&root);
@@ -3980,8 +4149,9 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     h.app.request_open(a.clone());
     click(&mut h, "Save and open");
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
-    h.app.files.path_input = root.join("Fresh").display().to_string();
-    click(&mut h, "Save as");
+    h.settle_save_as();
+    h.app.files.save_as.name = root.join("Fresh").display().to_string();
+    h.window_click(super::save_as::viewport_id(), "Save");
     assert!(root.join("Fresh.rawdawg/project.json").is_file());
     assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "then the project asked for opened");
     let _ = std::fs::remove_dir_all(&root);
@@ -4304,11 +4474,13 @@ fn a_crash_in_a_never_saved_project_is_offered_at_the_next_start() {
     h.click_at(recover.center(), egui::PointerButton::Primary);
     assert_eq!(note_count(&h), 4, "the four notes are back");
     assert!(h.app.is_never_saved() && h.app.history.is_dirty());
-    // Save asks where (an empty field); Save As keeps it, and the per-user folder is done with
-    h.app.files.path_input = "/somewhere/typed/for/another/dialog".into();
+    // Save asks where (in a folder of the user's, named after the project); Save As keeps it, and
+    // the per-user folder is done with
+    h.app.files.save_as.name = "/somewhere/typed/for/another/dialog".into();
     h.app.save_project_checked();
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "never into the hidden folder");
-    assert!(h.app.files.path_input.is_empty(), "no stale path proposed");
+    assert_eq!(h.app.files.save_as.name, h.app.project.name, "no stale path proposed");
+    assert!(!h.app.files.save_as.dir.starts_with(&recovery), "the window does not show the per-user folder");
     h.app.save_project_as(base.join("Kept"));
     assert!(!h.app.history.is_dirty() && base.join("Kept.rawdawg/project.json").is_file());
     assert!(!own.exists(), "the per-user folder is removed once the project is saved elsewhere");
@@ -4799,15 +4971,16 @@ fn enter_confirms_and_escape_cancels_dialogs_and_the_effect_search() {
     std::fs::create_dir_all(&root).unwrap();
     let mut h = Harness::new(None);
     add_note(&mut h, 0);
-    // Ctrl+S on a new project: type a path, Enter saves
+    // Ctrl+S on a new project: type a path into the Save As window's name, Enter saves
     h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
     h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
     h.frame(vec![]);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
-    h.frame(vec![]);
-    h.frame(vec![egui::Event::Text(root.join("EnterTest").display().to_string())]);
-    h.key(egui::Key::Enter, egui::Modifiers::NONE);
-    assert!(root.join("EnterTest.rawdawg/project.json").is_file(), "{:?} {:?}", h.app.files.path_input, h.app.files.error);
+    let save_as = super::save_as::viewport_id();
+    h.window_key(save_as, egui::Key::A, egui::Modifiers::COMMAND);
+    h.window_type(save_as, &root.join("EnterTest").display().to_string());
+    h.window_key(save_as, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(root.join("EnterTest.rawdawg/project.json").is_file(), "{:?} {:?}", h.app.files.save_as.name, h.app.files.error);
     assert!(h.app.files.dialog.is_none() && !h.app.history.is_dirty());
     // File › Open…: Escape closes it, also with the field unfocused (and it is not a panic)
     h.app.files.dialog = Some(super::project_files::FileDialog::Open);
@@ -5069,4 +5242,157 @@ fn the_file_menus_autosave_line_is_short_and_fits() {
     let export = nodes.iter().find(|(t, _)| t == "Export…").map(|(_, r)| *r).unwrap();
     assert!(line.1.right() <= export.right() + 1.0 && line.1.height() < 20.0, "one line inside the menu: {:?} vs {export:?}", line.1);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A folder for a Save As test, with a few things in it.
+fn save_as_fixture(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-save-as-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let music = root.join("Music");
+    for d in ["Drafts", ".hidden-stuff"] {
+        std::fs::create_dir_all(music.join(d)).unwrap();
+    }
+    rawdawg_project::save_project_dir(&music.join("Old.rawdawg"), &rawdawg_project::Project::new_default("Old", serde_json::json!({}))).unwrap();
+    std::fs::write(music.join("notes.txt"), "not a project").unwrap();
+    music
+}
+
+/// File › Save As… from the main window's menu.
+fn open_save_as_from_the_menu(h: &mut Harness) {
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let item = h.node("Save As…").expect("Save As… in the File menu");
+    h.click_at(item.center(), egui::PointerButton::Primary);
+    h.settle_save_as();
+}
+
+#[test]
+fn save_as_opens_a_window_of_its_own_and_saves_where_the_user_browsed() {
+    let music = save_as_fixture("browse");
+    let mut h = Harness::new(None);
+    add_note(&mut h, 0);
+    h.app.save_project_as(music.join("Current"));
+    assert_eq!(h.app.project.name, "Current");
+    add_note(&mut h, 240);
+    open_save_as_from_the_menu(&mut h);
+    let id = super::save_as::viewport_id();
+    // an OS window of its own, centred on the main window, dark, a dialog that is not in the taskbar
+    let (builder, class) = h.window(id).expect("Save As drew its own window");
+    assert!(class == egui::ViewportClass::Immediate);
+    assert_eq!(builder.title.as_deref(), Some("Save project as"));
+    assert_eq!(builder.inner_size, Some(super::save_as::SIZE));
+    assert_eq!(builder.min_inner_size, Some(egui::vec2(520.0, 340.0)));
+    assert_eq!((builder.taskbar, builder.window_type), (Some(false), Some(egui::X11WindowType::Dialog)));
+    assert_eq!(builder.position, Some(MAIN_WINDOW_AT + egui::vec2(W, H) / 2.0 - super::save_as::SIZE / 2.0));
+    assert!(h.windows.borrow().commands.get(&id).is_some_and(|c| c.contains(&egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark))), "its title bar is asked to be dark");
+    // it starts in the open project's folder, named after the project, and lists what is there
+    assert_eq!(h.app.files.save_as.dir, music);
+    assert_eq!(h.app.files.save_as.name, "Current");
+    let texts = h.window_texts(id);
+    for t in ["Drafts", "Old.rawdawg", "Current.rawdawg", "notes.txt", "folder", "project", "file", "Music"] {
+        assert!(texts.iter().any(|x| x == t), "{t:?} in {texts:?}");
+    }
+    assert!(!texts.iter().any(|t| t == ".hidden-stuff"), "hidden entries are left out");
+    // the open project's own name: Save is refused and a free name offered
+    assert!(texts.iter().any(|t| t.contains("A project named “Current.rawdawg” is already here")), "{texts:?}");
+    h.window_click(id, "Save");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "nothing saved over a project");
+    // into a folder and back up
+    h.window_double_click(id, "Drafts");
+    h.settle_save_as();
+    assert_eq!(h.app.files.save_as.dir, music.join("Drafts"));
+    assert!(h.window_texts(id).iter().any(|t| t == "This folder is empty"));
+    h.window_click(id, "Up");
+    h.settle_save_as();
+    assert_eq!(h.app.files.save_as.dir, music);
+    // hidden entries on request
+    h.window_click(id, "Show hidden");
+    assert!(h.window_texts(id).iter().any(|t| t == ".hidden-stuff"));
+    // a project in the list gives its name; Use "Old 2" picks a free one
+    h.window_click(id, "Old.rawdawg");
+    assert_eq!(h.app.files.save_as.name, "Old");
+    h.window_click(id, "Use “Old 2”");
+    assert_eq!(h.app.files.save_as.name, "Old 2");
+    let target = music.join("Old 2.rawdawg");
+    assert!(h.window_texts(id).iter().any(|t| *t == format!("Creates {}", target.display())));
+    // a file is not something to pick
+    h.window_click(id, "notes.txt");
+    assert_eq!(h.app.files.save_as.selected.as_ref(), Some(&music.join("Old.rawdawg")), "the file was not selected");
+    h.window_click(id, "Save");
+    assert!(target.join("project.json").is_file());
+    assert_eq!(h.app.project_path.as_deref(), Some(target.as_path()));
+    assert!(!h.app.history.is_dirty());
+    assert!(h.app.files.dialog.is_none());
+    h.frame(vec![]);
+    assert!(h.window(id).is_none(), "the window is gone");
+    assert!(rawdawg_project::load_project_dir(&music.join("Old.rawdawg")).unwrap().name == "Old", "the other project untouched");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn the_save_as_windows_close_button_and_escape_cancel_and_a_failed_save_keeps_it_open() {
+    let music = save_as_fixture("close");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    let id = super::save_as::viewport_id();
+    open_save_as_from_the_menu(&mut h);
+    h.window_close(id);
+    assert!(h.app.files.dialog.is_none(), "the title bar's close button cancels");
+    h.frame(vec![]);
+    assert!(h.window(id).is_none());
+    open_save_as_from_the_menu(&mut h);
+    h.window_key(id, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Escape in the window cancels");
+    assert!(h.app.history.is_dirty(), "nothing was saved");
+    // a name under a file is refused before saving, and says why
+    open_save_as_from_the_menu(&mut h);
+    h.app.files.save_as.name = "notes.txt/inside".into();
+    h.window_click(id, "Save");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    assert!(h.window_texts(id).iter().any(|t| t == "“notes.txt” is a file, not a folder"));
+    // a save the system refuses says why and stays open
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = music.join("Read-only");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // (root writes anyway: nothing to check then)
+        if std::fs::write(ro.join("probe"), "x").is_err() {
+            h.app.files.save_as.name = "Read-only/Song".into();
+            h.window_click(id, "Save");
+            assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+            let err = h.app.files.error.clone().expect("the save failed");
+            assert!(h.window_texts(id).contains(&err), "the reason is shown in the window");
+        }
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(h.app.history.is_dirty());
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn without_os_windows_save_as_is_drawn_inside_the_main_window() {
+    let music = save_as_fixture("embedded");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    // a backend that cannot open windows
+    h.ctx.set_embed_viewports(true);
+    open_save_as_from_the_menu(&mut h);
+    assert!(h.window(super::save_as::viewport_id()).is_none(), "no OS window");
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Save project as") && texts.iter().any(|t| t == "Old.rawdawg"), "{texts:?}");
+    // Escape in the main window closes it (it is the frontmost dialog there), not a panic
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    // and it saves from there too
+    open_save_as_from_the_menu(&mut h);
+    h.app.files.save_as.name = "Embedded".into();
+    click(&mut h, "Save");
+    assert!(music.join("Embedded.rawdawg/project.json").is_file());
+    assert!(h.app.files.dialog.is_none());
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

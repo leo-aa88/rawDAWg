@@ -72,6 +72,8 @@ pub(crate) struct ProjectFilesState {
     /// The recovery offer's Compare view: the chosen autosave (`recovery_selected`), what it
     /// changes, and which version the engine plays.
     pub compare: Option<RecoveryCompare>,
+    /// The Save As window's folder browser and name.
+    pub save_as: super::save_as::SaveAsState,
 }
 
 pub(crate) struct RecoveryCompare {
@@ -417,11 +419,8 @@ impl App {
         }
         // a never-saved project (also one with media in its per-user folder) asks where to go
         let Some(path) = self.project_path.clone().filter(|_| !self.is_never_saved()) else {
-            // an empty field: never the per-user folder, nor a path typed for something else
-            self.files.path_input.clear();
-            self.files.error = None;
-            self.files.dialog = Some(FileDialog::SaveAs);
-            self.files.focus_field = true;
+            // never the per-user folder, nor a path typed for something else
+            self.open_save_as();
             return;
         };
         let revision = self.history.revision();
@@ -653,11 +652,18 @@ fn file_dialog_title(kind: FileDialog) -> &'static str {
 }
 
 fn file_dialog_layer_id(kind: FileDialog) -> egui::LayerId {
-    egui::LayerId::new(egui::Order::Middle, egui::Id::unique(file_dialog_title(kind)))
+    match kind {
+        // drawn in the main window only where the backend cannot open the window of its own
+        FileDialog::SaveAs => super::save_as::embedded_layer_id(),
+        _ => egui::LayerId::new(egui::Order::Middle, egui::Id::unique(file_dialog_title(kind))),
+    }
 }
 
 fn file_dialog_field_id(kind: FileDialog) -> egui::Id {
-    egui::Id::unique(("file-dialog-path", file_dialog_title(kind)))
+    match kind {
+        FileDialog::SaveAs => super::save_as::name_field_id(),
+        _ => egui::Id::unique(("file-dialog-path", file_dialog_title(kind))),
+    }
 }
 
 fn project_rename_layer_id() -> egui::LayerId {
@@ -684,7 +690,16 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     app.files.shown_dialog = app.files.dialog;
     let rename_just_opened = app.files.rename.is_some() && !app.files.shown_rename;
     app.files.shown_rename = app.files.rename.is_some();
-    if let Some(kind) = app.files.dialog {
+    if app.files.dialog == Some(FileDialog::SaveAs) {
+        let field_id = file_dialog_field_id(FileDialog::SaveAs);
+        if just_opened.is_some()
+            && let Some(mut state) = egui::TextEdit::load_state(ctx, field_id)
+        {
+            state.clear_undoer();
+            state.store(ctx, field_id);
+        }
+        super::save_as::show(app, ctx, just_opened.is_some());
+    } else if let Some(kind) = app.files.dialog {
         let title = file_dialog_title(kind);
         let field_id = file_dialog_field_id(kind);
         if just_opened.is_some()
@@ -709,12 +724,10 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                         }
                     });
                 }
-                FileDialog::Open | FileDialog::SaveAs => {
-                    ui.label(if kind == FileDialog::Open {
-                        "Project folder (…/Song.rawdawg) or its project.json:"
-                    } else {
-                        "New folder for the project (…/Song.rawdawg); assets are copied, the current folder is left as is:"
-                    });
+                // drawn in a window of its own (save_as.rs)
+                FileDialog::SaveAs => {}
+                FileDialog::Open => {
+                    ui.label("Project folder (…/Song.rawdawg) or its project.json:");
                     let field = ui.add(egui::TextEdit::singleline(&mut app.files.path_input).id(field_id).hint_text("/path/to/Song.rawdawg").desired_width(f32::INFINITY));
                     if std::mem::take(&mut app.files.focus_field) {
                         field.request_focus();
@@ -722,32 +735,14 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     // Enter in the field confirms (not on the frame the dialog opened); Escape cancels
                     let enter = just_opened.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && (field.lost_focus() || field.has_focus());
                     ui.horizontal(|ui| {
-                        if (ui.button(if kind == FileDialog::Open { "Open" } else { "Save as" }).clicked() || enter) && !app.files.path_input.trim().is_empty() {
-                            let p = PathBuf::from(app.files.path_input.trim());
-                            match kind {
-                                FileDialog::Open => app.request_open(p),
-                                _ => {
-                                    app.save_project_as(p);
-                                    if app.files.close_after_save && !app.history.is_dirty() {
-                                        app.files.close_after_save = false;
-                                        app.files.closing = true;
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    } else if !app.history.is_dirty()
-                                        && let Some(next) = app.files.open_after_save.take()
-                                    {
-                                        app.open_project_checked(next);
-                                    }
-                                }
-                            }
+                        if (ui.button("Open").clicked() || enter) && !app.files.path_input.trim().is_empty() {
+                            app.request_open(PathBuf::from(app.files.path_input.trim()));
                         }
                         if ui.button("Cancel").clicked() {
                             app.files.dialog = None;
-                            // the save was cancelled: rawDAWg stays open, nothing else opens
-                            app.files.close_after_save = false;
-                            app.files.open_after_save = None;
                         }
                     });
-                    if kind == FileDialog::Open && !app.prefs.recent_projects.is_empty() {
+                    if !app.prefs.recent_projects.is_empty() {
                         ui.separator();
                         ui.label(egui::RichText::new("Recent").strong());
                         let recent = app.prefs.recent_projects.clone();
