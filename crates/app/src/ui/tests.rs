@@ -2879,6 +2879,81 @@ fn mixer_rename_dialog_keeps_ime_composition_out_of_the_confirmed_name() {
     assert_eq!(confirm_rename(&mut h), "Vocals");
 }
 
+/// One keystroke as the OS sends it: the key (which the typing keyboard plays) and its text.
+fn type_key(h: &mut Harness, key: egui::Key, text: &str) {
+    h.frame(vec![key_down(key, egui::Modifiers::NONE), egui::Event::Text(text.into())]);
+    h.frame(vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+}
+
+#[test]
+fn mixer_rename_dialog_keeps_the_keyboard_after_a_refused_submission() {
+    let mut h = Harness::new(None);
+    h.app.typing_enabled = true;
+
+    // 1. Enter on a blank name is refused; the correction is typed into the field, not played.
+    rename_draft(&mut h, "   ");
+    h.app.live_log.clear();
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_some(), "a blank name is refused");
+    type_key(&mut h, egui::Key::Z, "z");
+    assert!(h.app.live_log.is_empty(), "the correction plays no notes: {:?}", h.app.live_log);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_none(), "the corrected name is confirmed by Enter");
+    assert_eq!(h.app.project.mixer.channels[1].name, "z");
+    assert!(h.app.live_log.is_empty(), "{:?}", h.app.live_log);
+
+    // 2. A rename the project refuses (an edit gesture is open) keeps the keyboard in the field too.
+    open_mixer_rename_dialog(&mut h, "z", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Lea".into())]);
+    h.app.history.begin_gesture().unwrap();
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.app.status_line.contains("Edit rejected"), "{}", h.app.status_line);
+    h.app.history.commit_gesture().unwrap();
+    type_key(&mut h, egui::Key::D, "d");
+    assert!(h.app.live_log.is_empty(), "{:?}", h.app.live_log);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Lead");
+    assert!(h.app.live_log.is_empty(), "{:?}", h.app.live_log);
+}
+
+#[test]
+fn mixer_rename_dialog_shows_the_whole_ime_composition_inside_the_field() {
+    // Where the composition is painted and what of it is visible (its rect clipped to the clip rect).
+    fn composition(h: &mut Harness, text: &str) -> (egui::Rect, egui::Rect) {
+        h.shapes()
+            .into_iter()
+            .find_map(|c| match c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some((egui::Rect::from_min_size(t.pos, t.galley.size()), c.clip_rect)),
+                _ => None,
+            })
+            .expect("the composition is painted")
+    }
+    let long = "A channel name far too long for the field";
+    let mut h = Harness::new(None);
+    rename_draft(&mut h, long);
+    let field = h.node(long).expect("rename field");
+
+    // A composition that fits the field is drawn in full, inside it, even with the caret at the
+    // right edge of a scrolled name.
+    h.frame(vec![preedit("composition preview")]);
+    let (painted, clip) = composition(&mut h, "composition preview");
+    assert!(painted.width() < field.width(), "the sample fits the field: {painted:?} in {field:?}");
+    assert!(field.contains_rect(painted), "inside the field: {painted:?} in {field:?}");
+    assert!(clip.contains_rect(painted), "not clipped: {painted:?} clipped to {clip:?}");
+
+    // One wider than the field shows its end, where the input method is typing.
+    let wide = "a composition much wider than the whole name field";
+    h.frame(vec![preedit(wide)]);
+    let (painted, clip) = composition(&mut h, wide);
+    assert!(painted.width() > field.width());
+    assert!(
+        painted.right() <= field.right() && clip.max.x >= painted.right() && clip.max.x <= field.right() + 1.0,
+        "its end is visible inside the field: {painted:?} clipped to {clip:?} in {field:?}"
+    );
+    assert_eq!(confirm_rename(&mut h), long, "the composition never became part of the name");
+}
+
 #[test]
 fn mixer_rename_dialog_escape_closes_settings_brought_to_front_over_the_rename() {
     let mut h = Harness::new(None);

@@ -266,17 +266,24 @@ fn take_ime_composition(ctx: &egui::Context, preedit: &mut String) {
     });
 }
 
-/// Draw the composition at the caret (over the text after it), underlined like a native
-/// pre-edit, so the user sees what the input method is composing.
+/// Draw the composition at the caret, over the text after it, underlined like a native pre-edit,
+/// so the user sees what the input method is composing. It is kept inside the field's text area:
+/// when it would run past the right edge (a caret at the end of a scrolled name) it moves left,
+/// and one wider than the field shows its end, where the input method is typing.
 fn paint_composition(ui: &egui::Ui, out: &egui::text_edit::TextEditOutput, preedit: &str) {
     let caret = out.cursor_range.map_or(out.galley.end(), |r| r.sorted_cursors()[0]);
     let color = ui.visuals().strong_text_color();
     let galley = ui.painter().layout_no_wrap(preedit.to_owned(), egui::TextStyle::Body.resolve(ui.style()), color);
-    let at = out.galley_pos + out.galley.pos_from_cursor(caret).min.to_vec2();
+    let area = out.text_clip_rect;
+    let caret_at = out.galley_pos + out.galley.pos_from_cursor(caret).min.to_vec2();
+    let width = galley.size().x;
+    let x = if width <= area.width() { caret_at.x.clamp(area.left(), area.right() - width) } else { area.right() - width };
+    let at = egui::pos2(x, caret_at.y);
     let rect = egui::Rect::from_min_size(at, galley.size());
-    ui.painter().rect_filled(rect.expand(1.0), 0.0, ui.visuals().extreme_bg_color);
-    ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, color));
-    ui.painter().galley(at, galley, color);
+    let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    painter.rect_filled(rect.expand(1.0), 0.0, ui.visuals().extreme_bg_color);
+    painter.hline(rect.x_range(), rect.bottom() - 1.0, egui::Stroke::new(1.0, color));
+    painter.galley(at, galley, color);
 }
 
 /// When the Rename channel text field has focus and this frame contains both `Enter` and a later
@@ -331,6 +338,7 @@ pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut commit = false;
     let mut cancel = false;
+    let mut enter_refused = false;
     let center = ctx.content_rect().center();
     let mut window = egui::Window::new("Rename channel")
         .id(rename_window_layer_id().id)
@@ -360,6 +368,7 @@ pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
         }
         let valid = !rename.name.trim().is_empty();
         let enter = !just_opened && out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        enter_refused = enter && !valid;
         ui.horizontal(|ui| {
             if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() || (enter && valid) {
                 commit = true;
@@ -369,6 +378,9 @@ pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
             }
         });
     });
+    // A refused Enter (empty name) has already taken the keyboard from the field; give it back
+    // in this frame, so the user's correction is typed into the name and plays no notes.
+    let mut refocus = enter_refused;
     let closing = cancel || !open || commit;
     if closing && !std::mem::take(&mut rename.preedit).is_empty() {
         ctx.memory_mut(|m| m.interrupt_ime());
@@ -378,9 +390,13 @@ pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
         let applied = !trimmed.is_empty() && (trimmed == current_name || app.try_apply(Command::RenameMixerChannel { id: rename.id, name: trimmed.to_owned() }));
         if !applied {
             app.mixer.rename = Some(rename);
+            refocus = true;
         }
     } else if !closing {
         app.mixer.rename = Some(rename);
+    }
+    if refocus {
+        ctx.memory_mut(|m| m.request_focus(field_id));
     }
 }
 
