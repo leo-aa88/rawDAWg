@@ -219,6 +219,8 @@ pub(crate) struct App {
     screenshot_requested: bool,
     /// Set when a same-frame `Ctrl+S` follows `Enter` in the mixer rename dialog and must run after it commits.
     deferred_save: bool,
+    /// Layer of the widget that held keyboard focus at the end of the previous pass (for Escape dialog routing).
+    focused_layer: Option<egui::LayerId>,
 }
 
 impl App {
@@ -340,6 +342,7 @@ impl App {
             started: std::time::Instant::now(),
             screenshot_requested: false,
             deferred_save: false,
+            focused_layer: None,
             prefs,
             piano_roll: Default::default(),
             playlist: Default::default(),
@@ -2132,6 +2135,16 @@ impl App {
             synth_panel::finish_abandoned(self);
             waveform::finish_abandoned(self);
         }
+        // Record which window layer owns keyboard focus at the end of the pass (before Escape
+        // clears focus in the next frame's begin_pass).
+        let focused_id = ui.ctx().memory(|m| m.focused());
+        self.focused_layer = focused_id.and_then(|id| {
+            let prev = ui.ctx().options(|o| o.input_options.surrender_focus_on);
+            ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never);
+            let layer = ui.ctx().read_response(id).map(|r| r.layer_id);
+            ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = prev);
+            layer
+        });
     }
 
     fn editor_contents(&mut self, ui: &mut egui::Ui) {

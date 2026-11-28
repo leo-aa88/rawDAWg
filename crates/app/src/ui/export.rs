@@ -364,7 +364,7 @@ pub(crate) fn poll(app: &mut App) {
 
 pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     let mut open = app.export.open;
-    egui::Window::new("Export").open(&mut open).default_size([520.0, 360.0]).resizable(true).collapsible(false).show(ctx, |ui| {
+    egui::Window::new("Export").id(egui::Id::unique("Export")).open(&mut open).default_size([520.0, 360.0]).resizable(true).collapsible(false).show(ctx, |ui| {
         let running = app.export.running();
         // nothing can change what an open Replace prompt is about
         let confirming = app.export.confirm.is_some();

@@ -49,6 +49,16 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exited 0 (544 passed, 0 failed, 5 ignored). `ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite headless` exited 0 (HL-01..12, E2E-02/04/05/06 PASS).
 - `umask 022 && rm -rf target/package && env -u WAYLAND_DISPLAY ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite plugins` exited 0: PL-01/02, E2E-07/08 (deb lintian 0 errors / 0 warnings, 12 info tags) and QA-01 PASS; GUI-02 BLOCKED in this sandbox (`DISPLAY` unset, `xvfb-run` not installed); PL-03/04/05 and clean-machine install remain BLOCKED. Native desktop GUI-01 remains open.
 
+### Mixer rename dialog review follow-up (2026-11-28, CORE-05, PR #35)
+
+- Replaced frame-wide IME heuristics with exact event-order composition tracking (`sync_rename_ime_state` + `MixerRename::confirmed_text()`): tracks the live `preedit_range` and replaced selection across same-frame transitions (stopping at the first `Enter`), so `[Preedit(""), Commit(...), Preedit(...)]` preserves the committed text while dropping the new preedit, `[Text("s"), Preedit("ka")]` preserves `"s"`, and `[Preedit("ka"), Enter]` discards `"ka"` rather than promoting it.
+- Routed Escape in `close_top_dialog` by the dialog window layer owning keyboard focus (`App::focused_layer`, covering buttons as well as text fields, with explicit `.id(...)` on dialog windows) and egui's front-to-back `layer_ids()` window z-order among open file/rename dialogs before falling back.
+- Scoped file-dialog `TextEdit` IDs per dialog kind (`("file-dialog-path", file_dialog_title(kind))`) and cleared `TextEditState` undo history when a fresh file dialog or rename dialog session opens so `Open` and `Save As` (and cancelled sessions) never share undo history.
+- Regression tests (+3, 11 total for dialog + file undo): `mixer_rename_dialog_tracks_same_frame_ime_transitions_and_enter_during_preedit`, `mixer_rename_dialog_escape_closes_rename_when_its_button_has_focus_over_save_as`, and `file_dialogs_open_and_save_as_do_not_share_text_undo_history`. Mutation-checked all three (each failed with exit 101).
+- `cargo fmt --all -- --check`, `git diff --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` each exited 0.
+- `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exited 0 (547 passed, 0 failed, 5 ignored). `ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite headless` exited 0 (HL-01..12, E2E-02/04/05/06 PASS).
+- `umask 022 && rm -rf target/package && env -u WAYLAND_DISPLAY ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite plugins` exited 0: PL-01/02, E2E-07/08 (deb lintian 0 errors / 0 warnings, 12 info tags) and QA-01 PASS; GUI-02 BLOCKED in this sandbox (`DISPLAY` unset, `xvfb-run` not installed); PL-03/04/05 and clean-machine install remain BLOCKED. Native desktop GUI-01 remains open.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

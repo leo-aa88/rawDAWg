@@ -2758,6 +2758,118 @@ fn mixer_rename_dialog_enter_and_ctrl_s_order_controls_what_is_saved() {
 }
 
 #[test]
+fn mixer_rename_dialog_tracks_same_frame_ime_transitions_and_enter_during_preedit() {
+    let mut h = Harness::new(None);
+
+    // 1. Preedit("") + Commit("Song") + next Preedit("na") in one frame preserves "Song" and drops "na".
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Vocal".into())]);
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ka".into(), active_range_chars: None })]);
+    h.frame(vec![
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }),
+        egui::Event::Ime(egui::ImeEvent::Commit("Song".into())),
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: "na".into(), active_range_chars: None }),
+    ]);
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "VocalSong");
+    assert!(h.node("Rename channel").is_none());
+
+    // 2. Ordinary Text("s") followed by Preedit("ka") in one frame preserves "s" and drops "ka".
+    open_mixer_rename_dialog(&mut h, "VocalSong", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Vocal".into())]);
+    h.frame(vec![egui::Event::Text("s".into()), egui::Event::Ime(egui::ImeEvent::Preedit { text: "ka".into(), active_range_chars: None })]);
+    let btn = h.node("Rename").expect("Rename confirm button");
+    h.click_at(btn.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
+    assert!(h.node("Rename channel").is_none());
+
+    // 3. Preedit("ka") followed by Enter in one frame discards "ka" instead of committing "Vocalska".
+    open_mixer_rename_dialog(&mut h, "Vocals", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Drums".into())]);
+    h.frame(vec![
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: "ka".into(), active_range_chars: None }),
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Drums");
+    assert!(h.node("Rename channel").is_none());
+}
+
+#[test]
+fn mixer_rename_dialog_escape_closes_rename_when_its_button_has_focus_over_save_as() {
+    let mut h = Harness::new(None);
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Draft".into())]);
+
+    // Open Save As above Rename channel via Ctrl+S.
+    h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+
+    // Click back into the Rename channel field, then Tab to its Rename button.
+    let field = h.node("Draft").expect("Rename channel field");
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    let field_focus = h.ctx.memory(|m| m.focused()).expect("field focused");
+    h.key(egui::Key::Tab, egui::Modifiers::NONE);
+    let button_focus = h.ctx.memory(|m| m.focused()).expect("Rename button focused");
+    assert_ne!(button_focus, field_focus, "Tab moved focus from the text field to a dialog button");
+
+    // Escape must close the focused Rename channel dialog and leave Save As open.
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_none(), "Escape closed Rename channel");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As remained open");
+    assert_eq!(h.app.project.mixer.channels[1].name, "Insert 1");
+
+    // A second Escape closes Save As.
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "second Escape closed Save As");
+}
+
+#[test]
+fn file_dialogs_open_and_save_as_do_not_share_text_undo_history() {
+    let mut h = Harness::new(None);
+
+    // Type into Save As, let the TextEdit undoer settle an undo point, then cancel.
+    h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    h.frame(vec![egui::Event::Text("PreviousSavePath".into())]);
+    assert_eq!(h.app.files.path_input, "PreviousSavePath");
+    for _ in 0..75 {
+        h.frame(vec![]);
+    }
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+
+    // Open File › Open… (starts empty): Ctrl+Z must not restore the cancelled Save As path.
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let open = h.node("Open…").expect("Open menu item");
+    h.click_at(open.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    assert_eq!(h.app.files.path_input, "");
+    h.key(egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(h.app.files.path_input, "", "Open dialog must not undo into Save As history");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+
+    // Reopening Save As also starts with a fresh undo history.
+    h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    assert_eq!(h.app.files.path_input, "");
+    h.key(egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(h.app.files.path_input, "", "reopened Save As must not undo into a cancelled session");
+}
+
+#[test]
 fn mixer_strips_are_deleted_from_their_menu_and_a_deleted_channel_takes_its_own_strip() {
     let mut h = Harness::new(None);
     h.app.editor_view = EditorView::Mixer;
