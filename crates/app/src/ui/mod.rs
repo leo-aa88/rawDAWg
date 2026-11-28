@@ -401,6 +401,7 @@ impl App {
                     app.status_line = format!("Unknown effect {type_id}");
                 }
             }
+            Some("save-as") => app.open_save_as(),
             Some("open-dialog") => {
                 app.files.path_input = app.project_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                 app.files.dialog = Some(project_files::FileDialog::Open);

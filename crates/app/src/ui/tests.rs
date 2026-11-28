@@ -263,6 +263,18 @@ impl Harness {
         self.in_window(id, vec![egui::Event::Text(text.to_owned())]);
     }
 
+    /// Another application takes the keyboard (neither of rawDAWg's windows has it).
+    fn other_app_takes_focus(&mut self) {
+        {
+            let mut w = self.windows.borrow_mut();
+            if let Some(other) = w.focus.take() {
+                w.pending.entry(other).or_default().push(egui::Event::WindowFocused(false));
+            }
+        }
+        self.frame_unfocused();
+        self.frame_unfocused();
+    }
+
     /// The main window's close button.
     fn close_main_window(&mut self) {
         let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
@@ -5344,6 +5356,15 @@ fn save_as_opens_a_window_of_its_own_and_saves_where_the_user_browsed() {
     assert_eq!(builder.min_inner_size, Some(egui::vec2(520.0, 340.0)));
     assert_eq!((builder.taskbar, builder.window_type), (Some(false), Some(egui::X11WindowType::Dialog)));
     assert_eq!(builder.position, Some(MAIN_WINDOW_AT + egui::vec2(W, H) / 2.0 - super::save_as::SIZE / 2.0));
+    // above rawDAWg's windows while rawDAWg is in use (the system may stack the main window over
+    // a window it does not know belongs to it), an ordinary window while another app is
+    assert_eq!(builder.window_level, Some(egui::WindowLevel::AlwaysOnTop));
+    h.window_click(id, "Music");
+    assert_eq!(h.window(id).unwrap().0.window_level, Some(egui::WindowLevel::AlwaysOnTop), "also while Save As has the keyboard");
+    h.other_app_takes_focus();
+    assert_eq!(h.window(id).unwrap().0.window_level, Some(egui::WindowLevel::Normal));
+    h.move_to(egui::pos2(500.0, 300.0));
+    assert_eq!(h.window(id).unwrap().0.window_level, Some(egui::WindowLevel::AlwaysOnTop), "back above when rawDAWg is used again");
     assert!(h.windows.borrow().commands.get(&id).is_some_and(|c| c.contains(&egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark))), "its title bar is asked to be dark");
     // it starts in the open project's folder, named after the project, and lists what is there
     assert_eq!(h.app.files.save_as.dir, music);
@@ -5721,5 +5742,94 @@ fn inside_the_main_window_a_replace_question_ends_when_another_file_dialog_takes
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::New));
     assert!(h.app.files.save_as.confirm.is_none() && !lock_file(&old).exists(), "the question let go of the project");
     assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn save_as_makes_new_folders_moves_with_the_keys_and_remembers_where_it_saved() {
+    let music = save_as_fixture("keys");
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    open_save_as_from_the_menu(&mut h);
+    // while the name has the keyboard, the arrow keys stay in it
+    h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert!(h.app.files.save_as.selected.is_none(), "the list did not take the key");
+    // New folder: a name Windows refuses is explained, an existing one too, then it is made
+    h.window_click(id, "New folder");
+    assert!(h.app.files.save_as.new_folder.as_deref() == Some("New folder"));
+    h.window_type(id, "Mixes?");
+    assert_eq!(h.app.files.save_as.new_folder.as_deref(), Some("Mixes?"), "typing replaced the proposed name");
+    h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.window_texts(id).iter().any(|t| t.starts_with("A name cannot contain “?”")));
+    h.app.files.save_as.new_folder = Some("Drafts".into());
+    h.window_click(id, "Create");
+    assert!(h.window_texts(id).iter().any(|t| t == "“Drafts” is already here"));
+    h.app.files.save_as.new_folder = Some("Mixes".into());
+    h.window_click(id, "Create");
+    h.settle_save_as();
+    assert!(music.join("Mixes").is_dir());
+    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Mixes").as_path()), "the new folder is selected");
+    assert!(h.app.files.save_as.new_folder.is_none());
+    // Escape gives up naming a folder before it closes the window
+    h.window_click(id, "New folder");
+    h.window_key(id, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.save_as.new_folder.is_none() && h.app.files.dialog.is_some());
+    assert!(!music.join("New folder").exists());
+    // the keys: Down and Up walk folders and projects (files are skipped), a project gives its name
+    h.window_click(id, "Drafts");
+    h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Mixes").as_path()));
+    h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Old.rawdawg").as_path()));
+    assert_eq!(h.app.files.save_as.name, "Old");
+    h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Old.rawdawg").as_path()), "notes.txt is not picked");
+    h.window_key(id, egui::Key::ArrowUp, egui::Modifiers::NONE);
+    h.window_key(id, egui::Key::ArrowUp, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Mixes").as_path()));
+    // Enter opens the selected folder, Backspace goes back up
+    h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle_save_as();
+    assert_eq!(h.app.files.save_as.dir, music.join("Mixes"));
+    h.window_key(id, egui::Key::Backspace, egui::Modifiers::NONE);
+    h.settle_save_as();
+    assert_eq!(h.app.files.save_as.dir, music);
+    // with nothing selected, Enter saves the typed name there
+    h.app.files.save_as.name = "Keyed".into();
+    h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(music.join("Keyed.rawdawg/project.json").is_file());
+    assert_eq!(h.app.prefs.last_save_folder.as_deref(), Some(music.as_path()));
+    // a new project starts where the last Save As went
+    h.app.new_project();
+    open_save_as_from_the_menu(&mut h);
+    assert_eq!(h.app.files.save_as.dir, music, "the remembered folder");
+    h.window_key(id, egui::Key::Escape, egui::Modifiers::NONE);
+    // a remembered folder that is gone: the listing finds out, Save As goes to the documents folder
+    h.app.prefs.last_save_folder = Some(music.join("gone"));
+    open_save_as_from_the_menu(&mut h);
+    assert_ne!(h.app.files.save_as.dir, music.join("gone"));
+    assert!(h.app.files.save_as.listing.as_ref().is_some_and(|l| l.error.is_none()), "{:?}", h.app.files.save_as.listing);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn the_save_as_list_keeps_the_selected_row_in_view() {
+    let music = save_as_fixture("scroll");
+    for i in 0..60 {
+        std::fs::create_dir_all(music.join(format!("Folder {i:02}"))).unwrap();
+    }
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Drafts");
+    for _ in 0..50 {
+        h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    }
+    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Folder 49").as_path()));
+    assert!(h.window_node(id, "Folder 49").is_some(), "the selected row was scrolled into view");
+    assert!(h.window_node(id, "Drafts").is_none(), "the top of the list scrolled away");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

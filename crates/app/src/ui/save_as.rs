@@ -50,6 +50,20 @@ pub(crate) struct SaveAsState {
     pub refusal: Option<(PathBuf, String)>,
     /// Replacing a project: the question, holding that project's lock while it is asked.
     pub confirm: Option<Confirm>,
+    /// A new folder being named in the shown folder, and why the last name was refused.
+    pub new_folder: Option<String>,
+    pub new_folder_error: Option<String>,
+    focus_new_folder: bool,
+    /// Where to go instead when the folder Save As started in cannot be read (a remembered
+    /// folder that is gone).
+    fallback: Option<PathBuf>,
+    /// Bring the selected row into view (after moving the selection with the keys).
+    scroll_to_selected: bool,
+    /// The list's scroll position and visible height last frame.
+    list_offset: f32,
+    list_height: f32,
+    /// The Save As window had the keyboard last frame.
+    pub has_focus: bool,
 }
 
 pub(crate) struct Confirm {
@@ -76,6 +90,14 @@ impl Default for SaveAsState {
             open_project: None,
             refusal: None,
             confirm: None,
+            new_folder: None,
+            new_folder_error: None,
+            focus_new_folder: false,
+            fallback: None,
+            scroll_to_selected: false,
+            list_offset: 0.0,
+            list_height: 0.0,
+            has_focus: false,
         }
     }
 }
@@ -85,6 +107,9 @@ impl SaveAsState {
     pub fn go(&mut self, dir: PathBuf) {
         self.dir = dir.clone();
         self.selected = None;
+        self.new_folder = None;
+        self.new_folder_error = None;
+        self.list_offset = 0.0;
         self.listing = None;
         self.target = None;
         self.lister.request(dir);
@@ -100,8 +125,13 @@ impl SaveAsState {
 
     fn poll(&mut self) {
         if let Some(l) = self.lister.poll() {
+            let unreadable = l.error.is_some();
             self.listing = Some(l);
             self.target = None;
+            match self.fallback.take() {
+                Some(f) if unreadable => self.go(f),
+                _ => {}
+            }
         }
         if let Some(rx) = &self.places_rx
             && let Ok(p) = rx.try_recv()
@@ -138,6 +168,51 @@ impl SaveAsState {
         self.lister.pending || self.places_rx.is_some()
     }
 
+    /// Create the folder being named, select it, and read the folder again.
+    pub fn create_folder(&mut self) {
+        let Some(name) = self.new_folder.clone() else { return };
+        let name = name.trim().to_owned();
+        let problem = if name.is_empty() { Some("Type a name for the folder".to_owned()) } else { file_browser::name_problem(&name) };
+        if let Some(p) = problem {
+            self.new_folder_error = Some(p);
+            return;
+        }
+        let path = self.dir.join(&name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                self.refresh();
+                self.selected = Some(path);
+                self.scroll_to_selected = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.new_folder_error = Some(format!("“{name}” is already here")),
+            Err(e) => self.new_folder_error = Some(format!("Could not create “{name}”: {e}")),
+        }
+    }
+
+    /// Move the selection by `step` rows (folders and projects; files are not picked).
+    fn move_selection(&mut self, step: i32) {
+        let rows: Vec<Entry> = self.visible().into_iter().filter(|e| e.kind != EntryKind::File).collect();
+        if rows.is_empty() {
+            return;
+        }
+        let at = self.selected.as_ref().and_then(|s| rows.iter().position(|e| &e.path == s));
+        let next = match at {
+            None if step > 0 => 0,
+            None => rows.len() - 1,
+            Some(i) => (i as i32 + step).clamp(0, rows.len() as i32 - 1) as usize,
+        };
+        self.pick(&rows[next]);
+        self.scroll_to_selected = true;
+    }
+
+    /// Select an entry (a project gives its name).
+    fn pick(&mut self, e: &Entry) {
+        self.selected = Some(e.path.clone());
+        if e.kind == EntryKind::Project {
+            self.name = e.name.strip_suffix(".rawdawg").unwrap_or(&e.name).to_owned();
+        }
+    }
+
     /// The entries the list shows.
     pub fn visible(&self) -> Vec<Entry> {
         self.listing.iter().flat_map(|l| l.entries.iter()).filter(|e| self.show_hidden || !e.hidden).cloned().collect()
@@ -155,14 +230,16 @@ impl App {
     /// Open File › Save As: in the open project's folder (never the hidden one of a project that
     /// was never saved), named after the project.
     pub(crate) fn open_save_as(&mut self) {
-        let dir = self.save_as_start_folder();
+        let (dir, fallback) = self.save_as_start_folder();
         let name = super::export::safe_file_name(&self.project.name);
         let recent = self.prefs.recent_projects.clone();
         let parent = self.project_path.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.parent()).map(Path::to_path_buf);
         let st = &mut self.files.save_as;
         st.name = name;
         st.show_hidden = false;
+        st.fallback = fallback;
         st.position = None;
+        st.has_focus = false;
         st.refusal = None;
         st.confirm = None;
         st.open_project = parent.as_ref().and(self.project_path.clone());
@@ -177,14 +254,21 @@ impl App {
         self.files.focus_field = true;
     }
 
-    fn save_as_start_folder(&self) -> PathBuf {
+    /// Where Save As starts: the open project's folder; for a new project the folder of the
+    /// last Save As (the user's documents folder if that one cannot be read), else documents.
+    fn save_as_start_folder(&self) -> (PathBuf, Option<PathBuf>) {
         if let Some(parent) = self.project_path.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.parent()) {
-            return parent.to_path_buf();
+            return (parent.to_path_buf(), None);
         }
-        directories::UserDirs::new()
+        let documents = directories::UserDirs::new()
             .and_then(|u| u.document_dir().map(Path::to_path_buf).or_else(|| Some(u.home_dir().to_path_buf())))
             .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(|| PathBuf::from("."));
+        match &self.prefs.last_save_folder {
+            // not checked here (a stat of a gone network folder can take seconds): the listing finds out
+            Some(last) => (last.clone(), Some(documents)),
+            None => (documents, None),
+        }
     }
 }
 
@@ -215,6 +299,11 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
     if let Some(p) = app.files.save_as.position {
         builder = builder.with_position(p);
     }
+    // egui cannot make the main window its owner, and window managers may stack the main window
+    // over it (and refuse the app's request to raise it): while rawDAWg is the active app, Save
+    // As stays above its windows; while another app is used, it is an ordinary window
+    let active = ctx.input(|i| i.focused) || app.files.save_as.has_focus;
+    builder = builder.with_window_level(if active { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
     let action = ctx.show_viewport_immediate(viewport_id(), builder, |ui, class| contents(app, ui, class, just_opened));
     let saved = match action {
         None => false,
@@ -297,6 +386,7 @@ fn fresh_escape(ui: &egui::Ui) -> bool {
 
 fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_opened: bool) -> Option<Action> {
     app.files.save_as.poll();
+    app.files.save_as.has_focus = class != egui::ViewportClass::EmbeddedWindow && ui.input(|i| i.focused);
     let own_window = class != egui::ViewportClass::EmbeddedWindow;
     // the window's close button and Escape cancel (embedded, the main window routes Escape)
     if own_window && ui.input(|i| i.viewport().close_requested()) {
@@ -305,6 +395,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     if own_window && fresh_escape(ui) {
         // Escape answers the replace question (no) before it closes the window
         if app.files.save_as.confirm.take().is_some() {
+            return None;
+        }
+        // and the folder being named
+        if app.files.save_as.new_folder.take().is_some() {
             return None;
         }
         return Some(Action::Cancel);
@@ -321,7 +415,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     });
     egui::Panel::left("save-as-places").resizable(true).default_size(180.0).show(ui, |ui| ui.add_enabled_ui(browsing, |ui| places(app, ui)));
     egui::CentralPanel::default().show(ui, |ui| {
-        if let Some(a) = ui.add_enabled_ui(browsing, |ui| list(app, ui)).inner {
+        if let Some(a) = ui.add_enabled_ui(browsing, |ui| list(app, ui, just_opened)).inner {
             action = Some(a);
         }
     });
@@ -343,7 +437,7 @@ fn path_bar(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.separator();
         let mut go = None;
-        egui::ScrollArea::horizontal().id_salt("save-as-crumbs").max_width(ui.available_width() - 110.0).stick_to_right(true).show(ui, |ui| {
+        egui::ScrollArea::horizontal().id_salt("save-as-crumbs").max_width(ui.available_width() - 210.0).stick_to_right(true).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let crumbs: Vec<PathBuf> = st.dir.ancestors().map(Path::to_path_buf).collect();
                 for (i, c) in crumbs.iter().rev().enumerate() {
@@ -361,6 +455,11 @@ fn path_bar(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.checkbox(&mut st.show_hidden, "Show hidden");
+            if ui.add_enabled(st.listing.as_ref().is_some_and(|l| l.error.is_none()), egui::Button::new("New folder")).on_hover_text("A folder in this one").clicked() {
+                st.new_folder = Some("New folder".into());
+                st.new_folder_error = None;
+                st.focus_new_folder = true;
+            }
         });
     });
     ui.add_space(2.0);
@@ -408,28 +507,116 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-fn list(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
+pub(crate) fn new_folder_field_id() -> egui::Id {
+    egui::Id::unique("save-as-new-folder")
+}
+
+/// Naming a new folder, above the list.
+fn new_folder_row(st: &mut SaveAsState, ui: &mut egui::Ui) {
+    let Some(mut name) = st.new_folder.clone() else { return };
+    let mut create = false;
+    ui.horizontal(|ui| {
+        ui.label("New folder:");
+        let field = ui.add(egui::TextEdit::singleline(&mut name).id(new_folder_field_id()).desired_width(260.0));
+        if std::mem::take(&mut st.focus_new_folder) {
+            field.request_focus();
+            // the proposed name selected, so typing replaces it
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
+                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
+                state.cursor.set_char_range(Some(all));
+                state.store(ui.ctx(), field.id);
+            }
+        }
+        if field.changed() {
+            st.new_folder_error = None;
+        }
+        create = ui.input(|i| i.key_pressed(egui::Key::Enter)) && (field.lost_focus() || field.has_focus());
+        if ui.button("Create").clicked() {
+            create = true;
+        }
+        if ui.button("Cancel").clicked() {
+            st.new_folder = None;
+        }
+    });
+    if st.new_folder.is_some() {
+        st.new_folder = Some(name);
+    }
+    if create {
+        st.create_folder();
+    }
+    if let Some(e) = &st.new_folder_error {
+        ui.colored_label(theme::WARNING, e);
+    }
+    ui.separator();
+}
+
+/// Up and Down move through the list, Enter opens a folder (or saves onto a project),
+/// Backspace goes up a folder: while no text field has the keyboard.
+fn list_keys(st: &mut SaveAsState, ui: &egui::Ui) -> Option<Action> {
+    if ui.memory(|m| m.focused().is_some()) || st.new_folder.is_some() || st.listing.is_none() {
+        return None;
+    }
+    let (down, up, enter, back) =
+        ui.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Backspace)));
+    if down {
+        st.move_selection(1);
+    }
+    if up {
+        st.move_selection(-1);
+    }
+    if back && let Some(p) = st.dir.parent().map(Path::to_path_buf) {
+        st.go(p);
+        return None;
+    }
+    if enter {
+        let selected = st.selected.clone().and_then(|s| st.visible().into_iter().find(|e| e.path == s));
+        return match selected {
+            Some(e) if e.kind == EntryKind::Folder => {
+                st.go(e.path);
+                None
+            }
+            _ => save_action(st),
+        };
+    }
+    None
+}
+
+fn list(app: &mut App, ui: &mut egui::Ui, just_opened: bool) -> Option<Action> {
     let entries = app.files.save_as.visible();
     let st = &mut app.files.save_as;
+    new_folder_row(st, ui);
+    let mut action = if just_opened { None } else { list_keys(st, ui) };
     if let Some(err) = st.listing.as_ref().and_then(|l| l.error.clone()) {
         ui.colored_label(theme::WARNING, err);
-        return None;
+        return action;
     }
     if st.listing.is_none() {
         ui.label(egui::RichText::new("Reading folder…").color(theme::TEXT_SECONDARY));
-        return None;
+        return action;
     }
     if entries.is_empty() {
         ui.label(egui::RichText::new("This folder is empty").color(theme::TEXT_SECONDARY));
     }
-    let mut action = None;
     let mut go = None;
     let row_h = ui.spacing().interact_size.y;
     let width = ui.available_width();
     let kind_w = 70.0;
     let date_w = 130.0;
     let name_w = (width - kind_w - date_w - 16.0).max(120.0);
-    egui::ScrollArea::vertical().id_salt("save-as-list").auto_shrink([false, false]).show_rows(ui, row_h, entries.len(), |ui, rows| {
+    let mut area = egui::ScrollArea::vertical().id_salt("save-as-list").auto_shrink([false, false]);
+    if std::mem::take(&mut st.scroll_to_selected)
+        && let Some(i) = st.selected.as_ref().and_then(|s| entries.iter().position(|e| &e.path == s))
+    {
+        // keep the selected row in view
+        let pitch = row_h + ui.spacing().item_spacing.y;
+        let (top, bottom) = (i as f32 * pitch, (i + 1) as f32 * pitch);
+        if top < st.list_offset {
+            area = area.vertical_scroll_offset(top);
+        } else if bottom > st.list_offset + st.list_height {
+            area = area.vertical_scroll_offset(bottom - st.list_height);
+        }
+    }
+    let out = area.show_rows(ui, row_h, entries.len(), |ui, rows| {
         for e in &entries[rows] {
             ui.horizontal(|ui| {
                 let selected = st.selected.as_ref() == Some(&e.path);
@@ -444,10 +631,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
                 ui.add_sized([kind_w, row_h], egui::Label::new(egui::RichText::new(kind).color(theme::TEXT_SECONDARY)));
                 ui.add_sized([date_w, row_h], egui::Label::new(egui::RichText::new(modified_label(e.modified)).color(theme::TEXT_SECONDARY))).on_hover_text("Last changed (UTC)");
                 if r.clicked() {
-                    st.selected = Some(e.path.clone());
-                    if e.kind == EntryKind::Project {
-                        st.name = e.name.strip_suffix(".rawdawg").unwrap_or(&e.name).to_owned();
-                    }
+                    st.pick(e);
                 }
                 if r.double_clicked() {
                     match e.kind {
@@ -462,6 +646,8 @@ fn list(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
             });
         }
     });
+    st.list_offset = out.state.clamped_offset().y;
+    st.list_height = out.inner_rect.height();
     if let Some(p) = go {
         st.go(p);
     }

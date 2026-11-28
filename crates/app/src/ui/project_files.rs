@@ -509,6 +509,7 @@ impl App {
                 self.project_path = Some(dst.clone());
                 self.history.mark_saved_at(revision);
                 self.prefs.remember_project(dst.clone());
+                self.prefs.last_save_folder = dst.parent().map(Path::to_path_buf);
                 self.save_prefs();
                 self.assets.sync(self.project_path.clone(), &self.project);
                 self.files.error = None;
