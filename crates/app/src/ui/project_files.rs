@@ -495,7 +495,7 @@ impl App {
         // both hand over the new project's lock, taken before anyone could open it
         let saved = match replacing {
             None => rawdawg_project::save_as_locked(src.as_deref(), &dst, &self.project).map(|lock| (None, lock)),
-            Some(check) => rawdawg_project::replace::replace_with(src.as_deref(), check, &self.project).map(|r| (Some(r.old), r.lock)),
+            Some(check) => rawdawg_project::replace::replace_with(src.as_deref(), check, &self.project).map(|r| (Some((r.old, r.active)), r.lock)),
         };
         match saved {
             Ok((old, lock)) => {
@@ -535,17 +535,20 @@ impl App {
 
     /// After a save: the replaced project to the trash, and leftovers of an interrupted replace
     /// beside it tidied, on a thread of their own (a trash on another drive copies).
-    fn tidy_in_background(&mut self, saved: PathBuf, old: Option<PathBuf>) {
+    /// `old`: the replaced project, with the mark that keeps other tidy-ups away from it until
+    /// this one has put it in the trash.
+    fn tidy_in_background(&mut self, saved: PathBuf, old: Option<(PathBuf, rawdawg_project::replace::ActiveTx)>) {
         let Some(parent) = saved.parent().map(Path::to_path_buf) else { return };
         let trash = self.files.trash.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let started = std::thread::Builder::new().name("rawdawg-trash".into()).spawn(move || {
-            let old = old.map(|o| {
+            let old = old.map(|(o, active)| {
                 let moved = rawdawg_project::replace::trash_replaced(&*trash.0, &o);
-                (o, moved)
+                (o, moved, active)
             });
-            let tried = old.as_ref().map(|(o, _)| o.as_path());
-            let leftovers = rawdawg_project::replace::clean_leftovers(&parent, &*trash.0, tried);
+            // the one just tried stays marked meanwhile (a refused one is reported once)
+            let leftovers = rawdawg_project::replace::clean_leftovers(&parent, &*trash.0);
+            let old = old.map(|(o, moved, _active)| (o, moved));
             let _ = tx.send(TrashOutcome { saved, old, leftovers });
         });
         match started {

@@ -46,7 +46,9 @@ pub(crate) struct SaveAsState {
     target_job: Option<((PathBuf, String), mpsc::Receiver<TargetInfo>)>,
     /// Save was asked for while the name was still being checked: done once it is, if the name
     /// and folder are still these.
-    save_when_checked: Option<(PathBuf, String)>,
+    save_when_checked: bool,
+    /// What checks a name (`file_browser::target_info`; tests hold it on a gate).
+    pub check_name: CheckName,
     /// Checking whether a project may be replaced (it is read: on a worker thread).
     replace_job: Option<(PathBuf, bool, mpsc::Receiver<ReplaceAnswer>)>,
     /// Where the window opens (centered on the main window; none where the system places it).
@@ -72,6 +74,8 @@ pub(crate) struct SaveAsState {
     /// The Save As window had the keyboard last frame.
     pub has_focus: bool,
 }
+
+pub(crate) type CheckName = std::sync::Arc<dyn Fn(&Path, &str, Option<&Path>) -> TargetInfo + Send + Sync>;
 
 /// The replace check's answer: the question's facts and a free name, or why it cannot be.
 type ReplaceAnswer = Result<(ReplaceCheck, String), String>;
@@ -99,7 +103,8 @@ impl Default for SaveAsState {
             show_hidden: false,
             target: None,
             target_job: None,
-            save_when_checked: None,
+            save_when_checked: false,
+            check_name: std::sync::Arc::new(file_browser::target_info),
             replace_job: None,
             position: None,
             open_project: None,
@@ -120,6 +125,8 @@ impl Default for SaveAsState {
 impl SaveAsState {
     /// Show `dir` (its contents arrive from a worker thread).
     pub fn go(&mut self, dir: PathBuf) {
+        // a Save waiting for its name check was for the folder being left
+        self.save_when_checked = false;
         self.dir = dir.clone();
         self.selected = None;
         self.new_folder = None;
@@ -182,8 +189,9 @@ impl SaveAsState {
             let (tx, rx) = mpsc::channel();
             let open = self.open_project.clone();
             let (dir, name) = key.clone();
+            let check = self.check_name.clone();
             let started = std::thread::Builder::new().name("rawdawg-save-target".into()).spawn(move || {
-                let _ = tx.send(file_browser::target_info(&dir, &name, open.as_deref()));
+                let _ = tx.send(check(&dir, &name, open.as_deref()));
             });
             match started {
                 Ok(_) => self.target_job = Some((key, rx)),
@@ -203,7 +211,7 @@ impl SaveAsState {
         self.confirm = None;
         self.target_job = None;
         self.replace_job = None;
-        self.save_when_checked = None;
+        self.save_when_checked = false;
     }
 
     /// Still reading the folder or the sidebar, or checking the name or a project to replace.
@@ -250,6 +258,7 @@ impl SaveAsState {
 
     /// Select an entry (a project gives its name).
     fn pick(&mut self, e: &Entry) {
+        self.save_when_checked = false;
         self.selected = Some(e.path.clone());
         if e.kind == EntryKind::Project {
             self.name = e.name.strip_suffix(".rawdawg").unwrap_or(&e.name).to_owned();
@@ -279,7 +288,7 @@ impl App {
         st.refusal = None;
         st.confirm = None;
         st.replace_job = None;
-        st.save_when_checked = None;
+        st.save_when_checked = false;
         st.open_project = parent.as_ref().and(self.project_path.clone());
         st.go(dir);
         let (tx, rx) = mpsc::channel();
@@ -485,16 +494,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     if app.files.save_as.busy() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
-    // Save asked for while the name was being checked, now that it is
     let st = &mut app.files.save_as;
     let mut action = None;
-    if st.save_when_checked.as_ref().is_some_and(|k| *k != st.key()) {
-        st.save_when_checked = None;
-    }
-    if st.save_when_checked.is_some() && st.target().is_some() {
-        st.save_when_checked = None;
-        action = save_action(st);
-    }
     // while the replace question is open (or being prepared), the folder and name stay as they
     // are, and only the question takes input
     let browsing = st.confirm.is_none() && st.replace_job.is_none();
@@ -510,6 +511,17 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
             action = Some(a);
         }
     });
+    // a Save asked for while the name was being checked, now that it is: after this frame's input,
+    // and only for the name and folder it was asked for (every edit of either drops it where it
+    // happens: the name field, a pick in the list, "Use …", a move to another folder)
+    let st = &mut app.files.save_as;
+    if !browsing {
+        st.save_when_checked = false;
+    }
+    if action.is_none() && st.save_when_checked && st.target().is_some() {
+        st.save_when_checked = false;
+        action = save_action(st);
+    }
     action
 }
 
@@ -751,7 +763,7 @@ fn save_action(st: &mut SaveAsState) -> Option<Action> {
     match st.target().map(|i| i.state) {
         // still being checked: save once it is
         None => {
-            st.save_when_checked = Some(st.key());
+            st.save_when_checked = true;
             None
         }
         Some(TargetState::New(t)) => Some(Action::Save(t)),
@@ -770,6 +782,10 @@ fn name_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool) -> Option<Actio
         ui.label(egui::RichText::new(".rawdawg").color(theme::TEXT_SECONDARY));
         if std::mem::take(&mut app.files.focus_field) {
             field.request_focus();
+        }
+        // an edit drops a Save still waiting for the old name's check (Enter below may ask again)
+        if field.changed() {
+            app.files.save_as.save_when_checked = false;
         }
         // Enter in the field saves (not on the frame the window opened)
         if !just_opened && ui.input(|i| i.key_pressed(egui::Key::Enter)) && (field.lost_focus() || field.has_focus()) {
@@ -800,6 +816,7 @@ fn name_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool) -> Option<Actio
                 && ui.button(format!("Use “{free}”")).clicked()
             {
                 app.files.save_as.name = free.clone();
+                app.files.save_as.save_when_checked = false;
             }
         }
         (Some(TargetInfo { state: TargetState::Problem(p), .. }), None) => {
@@ -859,6 +876,7 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
         if ui.button(format!("Use “{free}”")).clicked() {
             st.confirm = None;
             st.name = free;
+            st.save_when_checked = false;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // a click replaces; Enter answers Cancel, which has the keyboard

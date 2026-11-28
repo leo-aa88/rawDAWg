@@ -12,7 +12,7 @@
 
 use crate::lock::{LockInfo, ProjectLock};
 use crate::model::Project;
-use crate::persist::{PROJECT_FILE, PersistError, SaveTarget, classify_save_target, load_project_dir, recovery_candidates, save_as_locked};
+use crate::persist::{PROJECT_FILE, PersistError, SaveTarget, candidates_against, classify_save_target, load_project_dir, parse_project, save_as_locked};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -55,15 +55,35 @@ pub struct ReplaceCheck {
 /// What may change on disk while the question is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Fingerprint {
-    manifest: Option<(u64, Option<std::time::SystemTime>)>,
-    autosaves: Vec<PathBuf>,
+    /// SHA-256 of the manifest's bytes (an edit that keeps its length and time still differs).
+    manifest: Option<[u8; 32]>,
+    /// The autosaves by name, each with the SHA-256 of its bytes.
+    autosaves: Vec<(PathBuf, Option<[u8; 32]>)>,
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// The fingerprint of `dir`, its manifest given as already read (`None`: unreadable).
+fn fingerprint_with(dir: &Path, manifest: Option<&[u8]>) -> Fingerprint {
+    let mut autosaves: Vec<(PathBuf, Option<[u8; 32]>)> = fs::read_dir(dir.join(crate::persist::AUTOSAVE_DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            let hash = fs::read(e.path()).ok().map(|b| sha256(&b));
+            (e.path(), hash)
+        })
+        .collect();
+    autosaves.sort();
+    Fingerprint { manifest: manifest.map(sha256), autosaves }
 }
 
 fn fingerprint(dir: &Path) -> Fingerprint {
-    let manifest = fs::metadata(dir.join(PROJECT_FILE)).ok().map(|m| (m.len(), m.modified().ok()));
-    let mut autosaves: Vec<PathBuf> = fs::read_dir(dir.join(crate::persist::AUTOSAVE_DIR)).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    autosaves.sort();
-    Fingerprint { manifest, autosaves }
+    let manifest = fs::read(dir.join(PROJECT_FILE)).ok();
+    fingerprint_with(dir, manifest.as_deref())
 }
 
 fn same_place(a: &Path, b: &Path) -> bool {
@@ -92,27 +112,36 @@ pub fn check_replace(src: Option<&Path>, dst: &Path) -> Result<ReplaceCheck, Rep
             return Err(ReplaceRefusal::Nested);
         }
     }
-    let project = load_project_dir(dst).map_err(|e| ReplaceRefusal::Unreadable(dst.to_path_buf(), e.to_string()))?;
     volume_has_trash(dst).map_err(ReplaceRefusal::NoTrash)?;
+    // the lock first, then one read of the manifest: what the question shows and what the swap
+    // later checks against are the same bytes
     let lock = ProjectLock::acquire(dst, false).map_err(|e| match e {
         crate::lock::LockError::Held(info) => ReplaceRefusal::OpenElsewhere(info),
         crate::lock::LockError::Io(e) => ReplaceRefusal::LockFailed(e),
     })?;
-    let saved_unix_ms =
-        fs::metadata(dst.join(PROJECT_FILE)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    let unreadable = |e: String| ReplaceRefusal::Unreadable(dst.to_path_buf(), e);
+    let manifest = dst.join(PROJECT_FILE);
+    let meta = fs::metadata(&manifest).map_err(|e| unreadable(e.to_string()))?;
+    if meta.len() > crate::MAX_PROJECT_JSON_BYTES as u64 {
+        return Err(unreadable(format!("project.json is too large ({} bytes)", meta.len())));
+    }
+    let bytes = fs::read(&manifest).map_err(|e| unreadable(e.to_string()))?;
+    let mut project = parse_project(&bytes).map_err(|e| unreadable(e.to_string()))?;
+    let _ = crate::plugin_state::inline(dst, &mut project);
+    let saved_unix_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    let fingerprint = fingerprint_with(dst, Some(&bytes));
     Ok(ReplaceCheck {
         target: dst.to_path_buf(),
         name: project.name.clone(),
         saved_unix_ms,
         samples: project.assets.len(),
-        unsaved_autosaves: recovery_candidates(dst).len(),
-        fingerprint: fingerprint(dst),
+        unsaved_autosaves: candidates_against(dst, Some(&project), saved_unix_ms).len(),
+        fingerprint,
         lock,
     })
 }
 
 impl ReplaceCheck {
-    /// Whether the project is still as it was when the question was asked.
     /// Whether the project is still as it was when the question was asked, and still ours (no
     /// other rawDAWg took its lock over).
     pub fn still_current(&self) -> bool {
@@ -184,6 +213,31 @@ const REPLACED: &str = ".replaced-";
 const JOURNAL: &str = ".replace-";
 const JOURNAL_SUFFIX: &str = ".json";
 
+/// Replaces running in this process (by transaction id), and old projects of finished ones not
+/// yet in the trash: recovery leaves them alone (it cannot tell them from a crash by the process
+/// id, which is ours).
+static ACTIVE: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Marks a transaction as running in this process until dropped.
+pub struct ActiveTx(String);
+
+impl ActiveTx {
+    fn new(tx: String) -> Self {
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(tx.clone());
+        Self(tx)
+    }
+}
+
+impl Drop for ActiveTx {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+fn is_active(tx: &str) -> bool {
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(tx)
+}
+
 /// One replace's siblings of `dst`, sharing a transaction id `<pid>-<unix ms>-<id>`:
 /// `.<name>.saving-<tx>` (the new copy), `.<name>.replaced-<tx>` (the old project moved aside)
 /// and `.<name>.replace-<tx>.json` (the journal). Recovery groups them by that id.
@@ -191,6 +245,8 @@ struct Tx {
     saving: PathBuf,
     replaced: PathBuf,
     journal: PathBuf,
+    /// Running here: recovery keeps out of it.
+    active: ActiveTx,
 }
 
 impl Tx {
@@ -199,7 +255,7 @@ impl Tx {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let tx = format!("{}-{}-{}", std::process::id(), crate::lock::now_ms(), &id[..8]);
         let at = |kind: &str, suffix: &str| dst.with_file_name(format!(".{name}{kind}{tx}{suffix}"));
-        Self { saving: at(SAVING, ""), replaced: at(REPLACED, ""), journal: at(JOURNAL, JOURNAL_SUFFIX) }
+        Self { saving: at(SAVING, ""), replaced: at(REPLACED, ""), journal: at(JOURNAL, JOURNAL_SUFFIX), active: ActiveTx::new(tx.clone()) }
     }
 }
 
@@ -208,13 +264,16 @@ impl Tx {
 pub struct Replaced {
     pub old: PathBuf,
     pub lock: ProjectLock,
+    /// Keeps recovery away from the old project until it is in the trash: drop it after
+    /// `trash_replaced`.
+    pub active: ActiveTx,
 }
 
 /// Replace the project at `check.target` with `p` (open from `src`). On any error the old
 /// project is where it was; `PersistError::ReplaceTargetChanged` means the project changed (or
 /// its lock was taken) after the question: ask again.
 pub fn replace_with(src: Option<&Path>, check: ReplaceCheck, p: &Project) -> Result<Replaced, PersistError> {
-    replace_with_failing(src, check, p, None)
+    replace_with_hooks(src, check, p, None, &|| {})
 }
 
 fn injected(step: Step, fail: Option<Step>) -> std::io::Result<()> {
@@ -236,7 +295,14 @@ fn write_journal(path: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn replace_with_failing(src: Option<&Path>, mut check: ReplaceCheck, p: &Project, fail: Option<Step>) -> Result<Replaced, PersistError> {
+#[cfg(test)]
+pub(crate) fn replace_with_failing(src: Option<&Path>, check: ReplaceCheck, p: &Project, fail: Option<Step>) -> Result<Replaced, PersistError> {
+    replace_with_hooks(src, check, p, fail, &|| {})
+}
+
+/// `replace_with` with test hooks: a step that fails, and something run just before the swap
+/// (with the journal written).
+pub(crate) fn replace_with_hooks(src: Option<&Path>, mut check: ReplaceCheck, p: &Project, fail: Option<Step>, before_swap: &dyn Fn()) -> Result<Replaced, PersistError> {
     let dst = check.target.clone();
     let io = |path: &Path| {
         let path = path.to_path_buf();
@@ -274,6 +340,7 @@ pub(crate) fn replace_with_failing(src: Option<&Path>, mut check: ReplaceCheck, 
         give_up(&tx);
         return Err(PersistError::Io { path: tx.journal.clone(), source: e });
     }
+    before_swap();
     // 3. the old project aside (same parent folder: a rename, never a copy), its lock with it
     if let Err(e) = injected(Step::MoveOldAside, fail).and_then(|()| fs::rename(&dst, &tx.replaced)) {
         drop(new_lock);
@@ -303,7 +370,7 @@ pub(crate) fn replace_with_failing(src: Option<&Path>, mut check: ReplaceCheck, 
     let _ = fs::remove_file(&tx.journal);
     // the old project's lock goes with it (released in the folder moved aside)
     drop(check);
-    Ok(Replaced { old: tx.replaced, lock: new_lock })
+    Ok(Replaced { old: tx.replaced, lock: new_lock, active: tx.active })
 }
 
 /// Whether `path` is a folder `replace_with` moved aside (`trash_replaced` touches nothing else).
@@ -359,9 +426,10 @@ type Transaction = (LockInfo, Vec<(&'static str, PathBuf)>);
 ///   trash (it may hold work: it is not deleted);
 /// - anything else (the project in place *and* both siblings) is left alone and reported.
 ///
-/// Transactions of a rawDAWg still running are left alone, and so is the one holding `skip` (the
-/// caller just tried it). Returns what could not be tidied.
-pub fn clean_leftovers(parent: &Path, trash: &dyn Trash, skip: Option<&Path>) -> Vec<String> {
+/// Transactions of another rawDAWg still running are left alone, and so are this process's
+/// running ones (and old projects of its finished ones not yet in the trash). Returns what could
+/// not be tidied.
+pub fn clean_leftovers(parent: &Path, trash: &dyn Trash) -> Vec<String> {
     let mut groups: std::collections::BTreeMap<(String, String), Transaction> = std::collections::BTreeMap::new();
     for e in fs::read_dir(parent).into_iter().flatten().flatten() {
         let path = e.path();
@@ -370,11 +438,8 @@ pub fn clean_leftovers(parent: &Path, trash: &dyn Trash, skip: Option<&Path>) ->
         }
     }
     let mut problems = Vec::new();
-    for ((target, _), (made_by, members)) in groups {
-        if crate::lock::is_live(&made_by) && made_by.pid != std::process::id() {
-            continue;
-        }
-        if members.iter().any(|(_, p)| Some(p.as_path()) == skip) {
+    for ((target, tx), (made_by, members)) in groups {
+        if is_active(&tx) || crate::lock::is_live(&made_by) && made_by.pid != std::process::id() {
             continue;
         }
         let find = |kind: &str| members.iter().find(|(k, p)| *k == kind && (kind == JOURNAL || p.is_dir())).map(|(_, p)| p.clone());
@@ -526,7 +591,8 @@ mod tests {
         let current = project("Current");
         save_project_dir(&src, &current).unwrap();
         let check = check_replace(Some(&src), &song).unwrap();
-        let Replaced { old, lock } = replace_with(Some(&src), check, &current).unwrap();
+        let Replaced { old, lock, active } = replace_with(Some(&src), check, &current).unwrap();
+        drop(active);
         assert_eq!(load_project_dir(&song).unwrap().name, "Current", "the new project is in place");
         assert!(!song.join("notes.txt").exists());
         assert!(is_replaced_folder(&old) && old.parent() == song.parent());
@@ -640,7 +706,7 @@ mod tests {
         let root = tmp("recover-forward");
         let (song, ..) = interrupted(&root, dead, false, true, true, true);
         let t = trash(&root);
-        assert!(clean_leftovers(&root, &t, None).is_empty());
+        assert!(clean_leftovers(&root, &t).is_empty());
         assert_eq!(load_project_dir(&song).unwrap().name, "New work", "the verified copy, with the newest work, is in place");
         assert_eq!(names(&root), vec!["Song.rawdawg"]);
         assert_eq!(t.got.lock().unwrap().len(), 1, "the old project went to the trash");
@@ -648,42 +714,42 @@ mod tests {
         let root = tmp("recover-back");
         let (song, ..) = interrupted(&root, dead, false, true, true, false);
         let t = trash(&root);
-        assert!(clean_leftovers(&root, &t, None).is_empty());
+        assert!(clean_leftovers(&root, &t).is_empty());
         assert_eq!(load_project_dir(&song).unwrap().name, "Old", "the old project is back");
         assert_eq!(names(&root), vec!["Song.rawdawg"]);
         assert_eq!(load_project_dir(&t.got.lock().unwrap()[0]).unwrap().name, "New work", "the copy is in the trash, not deleted");
         // only the old project aside, the folder missing: put back
         let root = tmp("recover-only-old");
         let (song, ..) = interrupted(&root, dead, false, false, true, true);
-        assert!(clean_leftovers(&root, &trash(&root), None).is_empty());
+        assert!(clean_leftovers(&root, &trash(&root)).is_empty());
         assert_eq!(load_project_dir(&song).unwrap().name, "Old");
         assert_eq!(names(&root), vec!["Song.rawdawg"]);
         // the swap was done (no copy left): the old project goes
         let root = tmp("recover-done");
         let (song, ..) = interrupted(&root, dead, true, false, true, false);
         let t = trash(&root);
-        assert!(clean_leftovers(&root, &t, None).is_empty());
+        assert!(clean_leftovers(&root, &t).is_empty());
         assert_eq!(load_project_dir(&song).unwrap().name, "In place");
         assert_eq!((names(&root), t.got.lock().unwrap().len()), (vec!["Song.rawdawg".to_owned()], 1));
         // never swapped: the copy goes to the trash, the project stays
         let root = tmp("recover-never");
         let (song, ..) = interrupted(&root, dead, true, true, false, true);
         let t = trash(&root);
-        assert!(clean_leftovers(&root, &t, None).is_empty());
+        assert!(clean_leftovers(&root, &t).is_empty());
         assert_eq!(load_project_dir(&song).unwrap().name, "In place");
         assert_eq!(load_project_dir(&t.got.lock().unwrap()[0]).unwrap().name, "New work", "not deleted");
         assert_eq!(names(&root), vec!["Song.rawdawg"]);
         // the project in place and both siblings: nothing is decided for the user
         let root = tmp("recover-ambiguous");
         let (song, s, r, _) = interrupted(&root, dead, true, true, true, true);
-        let problems = clean_leftovers(&root, &trash(&root), None);
+        let problems = clean_leftovers(&root, &trash(&root));
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(song.is_dir() && s.is_dir() && r.is_dir());
         // a refusing trash: the project is restored anyway and the copy stays where it is
         let root = tmp("recover-refusing");
         let (song, s, ..) = interrupted(&root, dead, false, true, true, false);
         let refusing = TestTrash { bin: root.join("bin"), refuse: true, got: Mutex::new(vec![]) };
-        assert_eq!(clean_leftovers(&root, &refusing, None).len(), 1);
+        assert_eq!(clean_leftovers(&root, &refusing).len(), 1);
         assert_eq!(load_project_dir(&song).unwrap().name, "Old");
         assert!(s.join(PROJECT_FILE).is_file(), "kept");
     }
@@ -705,7 +771,7 @@ mod tests {
             fs::create_dir_all(f).unwrap();
         }
         let trash = TestTrash { bin: root.join("bin"), refuse: false, got: Mutex::new(vec![]) };
-        let problems = clean_leftovers(&root, &trash, None);
+        let problems = clean_leftovers(&root, &trash);
         let _ = child.kill();
         let _ = child.wait();
         assert!(problems.is_empty(), "{problems:?}");
@@ -713,5 +779,56 @@ mod tests {
         assert!(foreign.iter().all(|f| f.exists()), "look-alikes are not touched");
         assert!(trash.got.lock().unwrap().is_empty());
         assert!(song.join(PROJECT_FILE).is_file());
+    }
+
+    #[test]
+    fn an_edit_that_keeps_the_manifests_size_and_time_still_stops_the_replace() {
+        let root = tmp("same-size");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Song A")).unwrap();
+        let check = check_replace(None, &song).unwrap();
+        assert_eq!(check.name, "Song A");
+        // "Song A" becomes "Song B": same length, and the old modification time put back
+        let path = song.join(PROJECT_FILE);
+        let when = fs::metadata(&path).unwrap().modified().unwrap();
+        let before = fs::read(&path).unwrap();
+        let after = String::from_utf8(before.clone()).unwrap().replace("\"Song A\"", "\"Song B\"");
+        assert_eq!(after.len(), before.len());
+        fs::write(&path, &after).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), before.len() as u64);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), when);
+        assert!(!check.still_current());
+        assert!(matches!(replace_with(None, check, &project("New")), Err(PersistError::ReplaceTargetChanged(_))));
+        assert_eq!(load_project_dir(&song).unwrap().name, "Song B", "the version nobody confirmed stays");
+    }
+
+    #[test]
+    fn recovery_keeps_out_of_a_replace_running_in_this_process() {
+        let root = tmp("live-here");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let trash = TestTrash { bin: root.join("bin"), refuse: false, got: Mutex::new(vec![]) };
+        // a tidy-up (another save's, in this process) runs while this replace waits before its swap
+        let check = check_replace(None, &song).unwrap();
+        let seen = Mutex::new(Vec::new());
+        let r = replace_with_hooks(None, check, &project("New"), None, &|| {
+            let staging: Vec<PathBuf> = fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains(".saving-")).collect();
+            assert_eq!(staging.len(), 1, "the new copy is there");
+            assert!(clean_leftovers(&root, &trash).is_empty());
+            seen.lock().unwrap().push(staging[0].is_dir());
+        })
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![true], "the running replace's copy was left alone");
+        assert!(trash.got.lock().unwrap().is_empty(), "nothing went to the trash meanwhile");
+        assert_eq!(load_project_dir(&song).unwrap().name, "New");
+        // its old project, not yet in the trash, is left alone too until it is let go
+        assert!(clean_leftovers(&root, &trash).is_empty());
+        assert!(r.old.is_dir(), "kept for its own trash step");
+        let old = r.old.clone();
+        drop(r);
+        assert!(clean_leftovers(&root, &trash).is_empty());
+        assert!(!old.exists(), "a later tidy-up takes it once let go");
+        assert_eq!(trash.got.lock().unwrap().len(), 1);
     }
 }

@@ -251,6 +251,8 @@ impl Harness {
             self.in_window(id, vec![b(false)]);
         }
         self.in_window(id, vec![]);
+        // and what the click started (checks on worker threads) has answered
+        self.settle_workers();
     }
 
     /// Click the widget with this text in an OS window.
@@ -268,6 +270,7 @@ impl Harness {
         self.in_window(id, vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
         self.in_window(id, vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
         self.in_window(id, vec![]);
+        self.settle_workers();
     }
 
     fn window_type(&mut self, id: egui::ViewportId, text: &str) {
@@ -319,6 +322,9 @@ impl Harness {
 
     /// Frames until the Save As window's worker threads answered (a few milliseconds).
     fn settle_workers(&mut self) {
+        // one frame first: a change made outside the window (a test setting the name) starts its
+        // check only when the window draws
+        self.frame(vec![]);
         for _ in 0..1000 {
             if !self.app.files.save_as.busy() {
                 return;
@@ -5760,6 +5766,8 @@ fn inside_the_main_window_a_replace_question_ends_when_another_file_dialog_takes
     open_save_as_from_the_menu(&mut h);
     click(&mut h, "Old.rawdawg");
     click(&mut h, "Save");
+    h.settle_workers();
+    h.frame(vec![]);
     assert!(h.app.files.save_as.confirm.is_some() && lock_file(&old).is_file());
     // the main window is not held up here: File › New takes the dialog's place (Save As moved
     // off the menu bar first)
@@ -5915,5 +5923,72 @@ fn the_name_is_checked_off_the_ui_thread_and_a_quick_enter_still_saves() {
     h.frame(vec![]);
     assert!(music.join("Fast.rawdawg/project.json").is_file(), "saved once it did");
     assert!(h.app.files.dialog.is_none());
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+/// Name checks that wait until the test lets each one through (a slow network folder).
+fn gated_name_checks(h: &mut Harness) -> std::sync::mpsc::Sender<()> {
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    h.app.files.save_as.check_name = std::sync::Arc::new(move |dir: &std::path::Path, name: &str, open: Option<&std::path::Path>| {
+        let _ = gate.lock().unwrap().recv();
+        super::file_browser::target_info(dir, name, open)
+    });
+    open
+}
+
+#[test]
+fn a_save_waiting_for_its_name_check_is_dropped_by_an_edit_in_the_frame_the_check_answers() {
+    let music = save_as_fixture("stale-save");
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_name_checks(&mut h);
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let click = |h: &mut Harness, at: egui::Pos2| {
+        for e in [
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ] {
+            h.in_window_now(id, vec![e]);
+        }
+    };
+    let field = h.window_nodes(id).into_iter().find(|(t, _)| t == "Current").map(|(_, r)| r).expect("the name field");
+    // "Draft" and Enter: Save waits for the (slow) check of "Draft"; Enter took the field's focus
+    h.in_window_now(id, vec![key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Text("Draft".into()), key(egui::Key::Enter, egui::Modifiers::NONE)]);
+    // the user clicks back into the name while the check still runs
+    click(&mut h, field.center());
+    assert!(h.app.files.save_as.busy() && !music.join("Draft.rawdawg").exists());
+    // the check answers (not seen yet), and the frame that sees it also brings an edit
+    release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    h.in_window_now(id, vec![key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Text("Corrected".into())]);
+    assert_eq!(h.app.files.save_as.name, "Corrected", "the edit reached the field");
+    for _ in 0..20 {
+        let _ = release.send(());
+    }
+    h.settle_workers();
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert!(!music.join("Draft.rawdawg").exists(), "the name edited away was not written");
+    assert!(!music.join("Corrected.rawdawg").exists(), "nor the new one: nobody asked to save it");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "the window stays open");
+    // moving to another folder drops a waiting Save too
+    let release = gated_name_checks(&mut h);
+    h.app.files.save_as.name = "Moved".into();
+    click(&mut h, field.center());
+    h.in_window_now(id, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+    h.app.files.save_as.go(music.join("Drafts"));
+    for _ in 0..20 {
+        let _ = release.send(());
+    }
+    h.settle_workers();
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert!(!music.join("Moved.rawdawg").exists() && !music.join("Drafts/Moved.rawdawg").exists(), "the Save was for the folder left");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

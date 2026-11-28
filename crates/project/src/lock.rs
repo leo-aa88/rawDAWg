@@ -172,6 +172,28 @@ impl ProjectLock {
 }
 
 impl ProjectLock {
+    /// Take the lock of a folder nobody holds, atomically: the lock file is created only if none
+    /// is there (a fresh Save As target has none; a writer that got there first does). Unlike
+    /// `acquire`, a stale lock is not taken over.
+    pub fn reserve(dir: &Path) -> Result<Self, LockError> {
+        use std::io::Write;
+        let path = dir.join(LOCK_FILE);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| LockError::Io(e.to_string()))?;
+        }
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(LockError::Held(Self::read(dir).unwrap_or(LockInfo { pid: 0, host: "another rawDAWg".into(), acquired_unix_ms: 0 })));
+            }
+            Err(e) => return Err(LockError::Io(e.to_string())),
+        };
+        let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
+        let lock = Self { path, info };
+        f.write_all(&serde_json::to_vec_pretty(&lock.info).map_err(|e| LockError::Io(e.to_string()))?).and_then(|()| f.sync_all()).map_err(|e| LockError::Io(e.to_string()))?;
+        Ok(lock)
+    }
+
     /// The locked folder was renamed to `dir` (with the lock file in it): this lock now guards it.
     pub(crate) fn moved_to(&mut self, dir: &Path) {
         self.path = dir.join(LOCK_FILE);

@@ -43,22 +43,33 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   and (Windows) on a fixed drive. Cancel has the keyboard; Enter and Escape answer no; only a click
   on Replace replaces; while the question is open it owns the window's input (the browser's keys
   and any other save are ignored). The target's lock is held from the question to the swap. The
-  new project is written beside it (`.<name>.saving-<tx>`, `tx` = pid, time, id) with its own
-  lock taken before its manifest exists (`persist::save_as_locked`, also used by a plain Save As),
-  and read back. **Commit point:** the target is checked again (manifest, autosaves, our lock
-  still the one in its folder); if it changed or was taken, nothing is replaced and the question
-  is asked again. A journal `.<name>.replace-<tx>.json` is written and synced, then two renames
+  new project is written beside it (`.<name>.saving-<tx>`, `tx` = pid, time, id) and read back.
+  **Reservation:** every Save As target (also a plain one, `persist::save_as_locked`) is reserved
+  before anything is written: the folder is made with `create_dir` (atomic) or was an empty one,
+  and the reservation is a lock file created with `create_new` (atomic, never taking a stale one
+  over); the folder must then hold nothing but that lock. Without the reservation nothing is
+  removed (the folder may be another writer's); with it, a failed write removes only what it
+  wrote. **The question** takes the target's lock first, then reads `project.json` once: its
+  facts and the fingerprint (SHA-256 of the manifest's bytes and of each autosave) come from the
+  same bytes. **Commit point:** the target is checked again by content (an edit that keeps size
+  and time is seen) and our lock must still be the one in its folder; if not, nothing is replaced
+  and the question is asked again. A journal `.<name>.replace-<tx>.json` is written and synced, then two renames
   in the same folder swap the folders (`.<name>.replaced-<tx>` for the old one), rolled back if the
   second fails; the locks move with their folders, and the new project's lock is handed to the app.
   The old folder goes to the OS trash on a worker thread; it is never deleted outright.
-- **Recovery.** A later save into that folder groups leftovers by transaction (ended processes
-  only): folder missing + old aside + verified copy (journal) → the swap is finished; folder
+- **Recovery.** A later save into that folder groups leftovers by transaction. It keeps out of
+  another live rawDAWg's transactions and of this process's running ones (a registry of active
+  transaction ids; a replaced project stays registered until its trash step is done, so another
+  save's tidy-up never takes it or a live staging copy). For the rest: folder missing + old aside + verified copy (journal) → the swap is finished; folder
   missing without the journal → the old project is moved back; folder in place + old aside + no
   copy → the old one goes to the trash; folder in place + only a copy → the copy goes to the trash
   (it may hold unsaved work, so it is not deleted); folder in place + both → left alone, reported.
 - **Checks off the UI thread.** What Save would do with the typed name (the target's kind, a file
   in the path, the open project, the free "Song 2" name, at most 200 tries, checked arithmetic) is
-  worked out on a worker thread per name and folder; Save pressed meanwhile saves once it is known.
+  worked out on a worker thread per name and folder; Save pressed meanwhile saves once it is known,
+  dispatched after that frame's input and dropped by any edit of the name or folder (the name
+  field, a pick in the list, "Use …", a move), so a check that answers late never writes a name
+  the user has edited away.
 - **Dependency.** `trash` 5.4.0 (MIT), default features off except `freedesktop` and
   `coinit_apartmentthreaded` (no `jiff` dates, no D-Bus portal); new crates: `trash`,
   `urlencoding` 2.1.3 (MIT). Windows uses `IFileOperation` with allow-undo and no UI, which may

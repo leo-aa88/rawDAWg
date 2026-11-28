@@ -36,6 +36,8 @@ pub enum PersistError {
     Replace(String),
     #[error("{0} changed or was taken by another rawDAWg after you agreed to replace it")]
     ReplaceTargetChanged(PathBuf),
+    #[error("another rawDAWg is saving into {0}")]
+    Reserved(PathBuf),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> PersistError + '_ {
@@ -256,8 +258,13 @@ pub fn load_candidate(c: &RecoveryCandidate) -> Result<Project, PersistError> {
 /// autosave counts. Unparseable files are skipped.
 pub fn recovery_candidates(dir: &Path) -> Vec<RecoveryCandidate> {
     let saved = load_project_dir(dir).ok();
-    let saved_rev = saved.as_ref().map_or(0, |p| p.revision);
     let saved_ms = fs::metadata(dir.join(PROJECT_FILE)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    candidates_against(dir, saved.as_ref(), saved_ms)
+}
+
+/// `recovery_candidates` against a saved version already read (its plugin states inlined).
+pub(crate) fn candidates_against(dir: &Path, saved: Option<&Project>, saved_ms: Option<u64>) -> Vec<RecoveryCandidate> {
+    let saved_rev = saved.map_or(0, |p| p.revision);
     let mut out = Vec::new();
     for (path, ts, rev) in autosave_files(dir) {
         // by time with a second's margin: file times come from a coarse clock that can lag
@@ -267,7 +274,7 @@ pub fn recovery_candidates(dir: &Path) -> Vec<RecoveryCandidate> {
         }
         let c = RecoveryCandidate { path, dir: dir.to_path_buf(), revision: rev, saved_unix_ms: ts, autosave: true };
         let Ok(p) = load_candidate(&c) else { continue };
-        if saved.as_ref().is_none_or(|s| !same_work(s, &p)) {
+        if saved.is_none_or(|s| !same_work(s, &p)) {
             out.push(RecoveryCandidate { revision: p.revision, ..c });
         }
     }
@@ -344,20 +351,57 @@ pub fn save_as(src: Option<&Path>, dst: &Path, p: &Project) -> Result<(), Persis
 /// (a folder made for it is removed again).
 pub fn save_as_locked(src: Option<&Path>, dst: &Path, p: &Project) -> Result<crate::lock::ProjectLock, PersistError> {
     check_save_as_target(src, dst)?;
-    let made = !dst.exists();
-    let recovery = dst.join(RECOVERY_DIR);
-    fs::create_dir_all(&recovery).map_err(io(&recovery))?;
-    let lock = match crate::lock::ProjectLock::acquire(dst, false) {
-        Ok(l) => l,
-        Err(e) => {
-            if made {
-                let _ = fs::remove_dir_all(dst);
-            }
-            return Err(PersistError::Replace(format!("could not lock {}: {e}", dst.display())));
-        }
+    reserve_and_write(src, dst, p)
+}
+
+/// The reservation and the write of `save_as_locked` (after its target check; tests run another
+/// writer in between). The folder is made atomically here, or was an empty one already there;
+/// the reservation is our lock file, created only if none is there. Without it nothing is
+/// removed (the folder may be another writer's); with it, a failed write removes what this save
+/// wrote, and the folder if it made it.
+pub(crate) fn reserve_and_write(src: Option<&Path>, dst: &Path, p: &Project) -> Result<crate::lock::ProjectLock, PersistError> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(io(parent))?;
+    }
+    let made = match fs::create_dir(dst) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(PersistError::Io { path: dst.to_path_buf(), source: e }),
     };
-    write_copy(src, dst, p)?;
+    let lock = crate::lock::ProjectLock::reserve(dst).map_err(|_| PersistError::Reserved(dst.to_path_buf()))?;
+    // reserved: the folder holds our lock and nothing else (no writer wrote before reserving)
+    if !holds_only_lock(dst) {
+        drop(lock);
+        return Err(PersistError::Collision(dst.to_path_buf()));
+    }
+    if let Err(e) = write_copy(src, dst, p) {
+        if made {
+            let _ = fs::remove_dir_all(dst);
+        } else {
+            // the folder was there, empty: empty again
+            for e in fs::read_dir(dst).into_iter().flatten().flatten() {
+                if e.file_name() != RECOVERY_DIR {
+                    let _ = fs::remove_dir_all(e.path()).or_else(|_| fs::remove_file(e.path()));
+                }
+            }
+            let recovery = dst.join(RECOVERY_DIR);
+            for e in fs::read_dir(&recovery).into_iter().flatten().flatten() {
+                if e.path() != dst.join(crate::lock::LOCK_FILE) {
+                    let _ = fs::remove_dir_all(e.path()).or_else(|_| fs::remove_file(e.path()));
+                }
+            }
+            drop(lock);
+            let _ = fs::remove_dir(&recovery);
+        }
+        return Err(e);
+    }
     Ok(lock)
+}
+
+/// Whether `dir` holds nothing but its lock file.
+fn holds_only_lock(dir: &Path) -> bool {
+    let names = |d: &Path| fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>()).unwrap_or_default();
+    names(dir) == [std::ffi::OsString::from(RECOVERY_DIR)] && names(&dir.join(RECOVERY_DIR)) == [std::ffi::OsString::from("lock.json")]
 }
 
 fn check_save_as_target(src: Option<&Path>, dst: &Path) -> Result<(), PersistError> {
@@ -447,6 +491,48 @@ mod tests {
         assert!(crate::lock::ProjectLock::read(&dst).is_none());
         // the same collision rules as save_as
         assert!(matches!(save_as_locked(None, &dst, &Project::new_default("x", serde_json::json!({}))), Err(PersistError::Collision(_))));
+    }
+
+    #[test]
+    fn two_saves_to_the_same_new_name_never_lose_the_first_ones_project() {
+        let root = tmpdir("competing");
+        let dst = root.join("Song.rawdawg");
+        let a = Project::new_default("A", serde_json::json!({}));
+        let b = Project::new_default("B", serde_json::json!({}));
+        // B checks the name (free), then A saves there completely, then B goes on
+        check_save_as_target(None, &dst).unwrap();
+        let a_lock = save_as_locked(None, &dst, &a).unwrap();
+        assert!(matches!(reserve_and_write(None, &dst, &b), Err(PersistError::Reserved(_))));
+        assert_eq!(load_project_dir(&dst).unwrap().name, "A", "A's project is whole");
+        assert_eq!(crate::lock::ProjectLock::read(&dst).as_ref(), Some(&a_lock.info), "and still A's");
+        drop(a_lock);
+        // A reserved the folder but has not written yet: B is refused and removes nothing
+        let dst2 = root.join("Other.rawdawg");
+        fs::create_dir_all(&dst2).unwrap();
+        let reserved = crate::lock::ProjectLock::reserve(&dst2).unwrap();
+        assert!(matches!(reserve_and_write(None, &dst2, &b), Err(PersistError::Reserved(_))));
+        assert!(dst2.join(crate::lock::LOCK_FILE).is_file() && crate::lock::ProjectLock::read(&dst2).as_ref() == Some(&reserved.info));
+        drop(reserved);
+        // something written into an empty target before the reservation (by a program that does not
+        // lock): refused, and left as it is
+        let shared = root.join("Shared.rawdawg");
+        fs::create_dir_all(&shared).unwrap();
+        check_save_as_target(None, &shared).unwrap();
+        fs::write(shared.join("theirs.txt"), "keep").unwrap();
+        assert!(matches!(reserve_and_write(None, &shared, &b), Err(PersistError::Collision(_))));
+        assert_eq!(fs::read_to_string(shared.join("theirs.txt")).unwrap(), "keep");
+        assert!(crate::lock::ProjectLock::read(&shared).is_none() && !shared.join(PROJECT_FILE).exists(), "our reservation let go, nothing written");
+        // a failed write removes only what it made: its own new folder, or the contents of an empty
+        // one that was there
+        let mut bad = Project::new_default("bad", serde_json::json!({}));
+        bad.schema_version = crate::SCHEMA_VERSION + 1;
+        let made = root.join("Made.rawdawg");
+        assert!(save_as_locked(None, &made, &bad).is_err());
+        assert!(!made.exists(), "the folder it made is gone");
+        let empty = root.join("Empty.rawdawg");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(save_as_locked(None, &empty, &bad).is_err());
+        assert!(empty.is_dir() && fs::read_dir(&empty).unwrap().next().is_none(), "the empty folder is empty again");
     }
 
     #[test]
