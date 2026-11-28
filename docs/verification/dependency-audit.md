@@ -5,6 +5,17 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
+## Run of 2026-11-28 (branch `feat/save-as-window`)
+
+`cargo deny --offline check` exited 0: **advisories ok, bans ok, licenses ok, sources ok** (same
+cargo-deny 0.20.2 and local advisory database as the run below). New crates: `trash` 5.4.0 (MIT;
+`default-features = false`, features `freedesktop` and `coinit_apartmentthreaded`, so neither
+`jiff` dates nor the zbus portal are pulled) and `urlencoding` 2.1.3 (MIT, Linux only). Its
+Windows dependencies (`windows`/`windows-core` 0.62) were already in the lock file. Use: a
+project replaced by Save As goes to the system trash (ADR 0009). Finding from its source: on
+Windows it deletes through `IFileOperation` with allow-undo and no UI, which may delete for good
+on a drive without a Recycle Bin, so rawDAWg replaces only on fixed drives (`GetDriveTypeW`).
+
 ## Run of 2026-11-25
 
 ```sh

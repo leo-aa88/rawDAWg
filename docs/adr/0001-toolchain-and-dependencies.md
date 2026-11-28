@@ -26,6 +26,7 @@ Status: accepted · Date: 2026-11-24
 | clap | 4.6.10 | MIT OR Apache-2.0 | CLI | |
 | proptest | 1.12.0 | MIT OR Apache-2.0 | property tests | dev |
 | libloading | 0.9.1 | ISC | module loading (tests, host) | |
+| trash | 5.4.0 | MIT | a project Save As replaced goes to the OS trash | features `freedesktop` + `coinit_apartmentthreaded` only; adds `urlencoding` 2.1.3 (MIT); ADR 0009 |
 | audio_thread_priority (via cpal `realtime` feature, not enabled) | — | MPL-2.0 | — | not used at M0 |
 
 `assert_no_alloc` (BSD-1-Clause) was considered and **not** used; `rawdawg-rt` ships its own instrumented global allocator with a thread-local RT flag (T-RT), avoiding the extra license and giving counting semantics.
