@@ -539,8 +539,9 @@ impl App {
         }
     }
 
-    /// Close the dialog belonging to `layer`, if any.
-    fn close_dialog_layer(&mut self, layer: egui::LayerId, include_utility: bool) -> bool {
+    /// Close the dialog window drawn on `layer`, if it is one Escape closes. The focus route and
+    /// the window-order route of `close_top_dialog` both use this one set.
+    fn close_dialog_layer(&mut self, layer: egui::LayerId) -> bool {
         if let Some(kind) = self.files.dialog
             && layer == file_dialog_layer_id(kind)
         {
@@ -557,22 +558,20 @@ impl App {
             self.mixer.close_rename();
             return true;
         }
-        if include_utility {
-            if self.show_settings && layer == egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Settings")) {
-                self.show_settings = false;
-                return true;
-            }
-            if self.export.open && !self.export.running() && layer == egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Export")) {
-                self.export.open = false;
-                return true;
-            }
+        if self.show_settings && layer == egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Settings")) {
+            self.show_settings = false;
+            return true;
+        }
+        if self.export.open && !self.export.running() && layer == egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Export")) {
+            self.export.open = false;
+            return true;
         }
         false
     }
 
     /// Close the frontmost dialog (Escape): modal prompts first, then the dialog owning keyboard
-    /// focus (any widget: text field or button), then front-to-back window order among file/rename
-    /// dialogs, then Settings, the add-effect search and Export.
+    /// focus (any widget: text field or button), then the topmost open dialog window in egui's
+    /// window order (file dialogs, renames, Settings, Export), then the add-effect search.
     pub(crate) fn close_top_dialog(&mut self, ctx: &egui::Context) -> bool {
         if self.files.open_prompt.take().is_some() {
             return true;
@@ -584,15 +583,15 @@ impl App {
         // Check whichever dialog window owns keyboard focus (recorded before Escape cleared focus
         // in begin_pass, covering text fields, buttons, and any other focusable control).
         if let Some(layer) = self.focused_layer
-            && self.close_dialog_layer(layer, true)
+            && self.close_dialog_layer(layer)
         {
             self.focused_layer = None;
             return true;
         }
-        // Next, check egui's front-to-back window z-order among open file/rename dialogs.
+        // Next, egui's window order, front to back.
         let layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
         for layer in layers.into_iter().rev() {
-            if self.close_dialog_layer(layer, false) {
+            if self.close_dialog_layer(layer) {
                 return true;
             }
         }

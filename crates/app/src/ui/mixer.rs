@@ -20,46 +20,18 @@ const FADER_H: f32 = 150.0;
 
 struct MixerRename {
     id: MixerChannelId,
-    /// Live TextEdit buffer (may hold provisional IME preedit while composing).
+    /// The edit buffer. It only ever holds confirmed text: IME composition is kept out of it.
     name: String,
-    /// Whether `name` currently contains an active provisional IME preedit at `preedit_range`.
-    composing: bool,
-    /// Text replaced when the current IME composition began (non-empty only if a selection was active).
-    ime_replaced: String,
-    /// Exact character range of the active provisional IME preedit inside `name`, if composing.
-    preedit_range: Option<egui::text::CCursorRange>,
+    /// The input method's provisional composition (pre-edit), drawn at the caret; empty when
+    /// nothing is being composed. It reaches `name` only when the input method commits it.
+    preedit: String,
     focus: bool,
     shown: bool,
 }
 
 impl MixerRename {
     fn new(id: MixerChannelId, name: String) -> Self {
-        Self { id, name, composing: false, ime_replaced: String::new(), preedit_range: None, focus: true, shown: false }
-    }
-
-    /// The confirmed text with any active provisional IME preedit stripped (and any selection
-    /// that preedit replaced restored).
-    fn confirmed_text(&self) -> String {
-        let Some(range) = self.composing.then_some(self.preedit_range).flatten() else {
-            return self.name.clone();
-        };
-        let lo = usize::from(range.primary.index.min(range.secondary.index));
-        let hi = usize::from(range.primary.index.max(range.secondary.index));
-        let mut out = String::with_capacity(self.name.len() + self.ime_replaced.len());
-        let mut inserted = false;
-        for (idx, ch) in self.name.chars().enumerate() {
-            if idx == lo {
-                out.push_str(&self.ime_replaced);
-                inserted = true;
-            }
-            if idx < lo || idx >= hi {
-                out.push(ch);
-            }
-        }
-        if !inserted {
-            out.push_str(&self.ime_replaced);
-        }
-        out
+        Self { id, name, preedit: String::new(), focus: true, shown: false }
     }
 }
 
@@ -261,160 +233,50 @@ fn is_enter_event(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.matches_logically(egui::Modifiers::NONE))
 }
 
-fn is_text_mutating_event(event: &egui::Event, field_id: egui::Id) -> bool {
-    match event {
-        egui::Event::Text(text) => !text.is_empty() && text != "\n" && text != "\r",
-        egui::Event::Paste(text) => !text.is_empty(),
-        egui::Event::Cut => true,
-        egui::Event::AccessKitActionRequest(req) => {
-            req.target_node == field_id.accesskit_id()
-                && req.target_tree == egui::accesskit::TreeId::ROOT
-                && matches!(req.action, egui::accesskit::Action::ReplaceSelectedText | egui::accesskit::Action::SetValue)
-        }
-        egui::Event::Key { key, pressed: true, modifiers, .. } => {
-            matches!(key, egui::Key::Backspace | egui::Key::Delete)
-                || (modifiers.matches_logically(egui::Modifiers::COMMAND) && matches!(key, egui::Key::Z | egui::Key::Y))
-                || (modifiers.matches_logically(egui::Modifiers::SHIFT | egui::Modifiers::COMMAND) && *key == egui::Key::Z)
-        }
-        _ => false,
-    }
-}
-
-fn is_cursor_navigation_key(event: &egui::Event) -> bool {
-    matches!(
-        event,
-        egui::Event::Key { key: egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::Home | egui::Key::End, pressed: true, .. }
-    )
-}
-
-/// Update `rename`'s IME composition tracking from the exact sequence of events `TextEdit` just
-/// processed (stopping at the first `Enter`, matching `TextEdit::singleline`).
-#[allow(clippy::too_many_arguments)]
-fn sync_rename_ime_state(
-    rename: &mut MixerRename,
-    ctx: &egui::Context,
-    field_id: egui::Id,
-    had_focus: bool,
-    prev_name: &str,
-    prev_selected: &str,
-    events: &[egui::Event],
-    out: &egui::text_edit::TextEditOutput,
-) {
-    let mut composing = rename.composing;
-    let mut ime_replaced = rename.ime_replaced.clone();
-    let mut ended_by_cancel = false;
-    let mut ime_updated_range = false;
-    let mut selection_changed_before_preedit = false;
-    let mut selected_all_before_preedit = false;
-
-    // AccessKit SetValue runs before keyboard/IME events in egui::TextEdit.
-    let had_accesskit_set = events.iter().any(|e| {
-        matches!(
-            e,
-            egui::Event::AccessKitActionRequest(req)
-                if req.target_node == field_id.accesskit_id()
-                    && req.target_tree == egui::accesskit::TreeId::ROOT
-                    && req.action == egui::accesskit::Action::SetValue
-        )
+/// Keep IME composition out of the rename buffer. egui's `TextEdit` writes pre-edit text into
+/// the buffer and, at the moment the composition starts, deletes the selection it replaces; its
+/// public API exposes neither the composition range nor the replaced text, so confirmed text
+/// cannot be recovered from the buffer afterwards. Instead the field's IME events are taken here,
+/// before `TextEdit` sees them: pre-edit goes to `preedit`, and a commit becomes ordinary typed
+/// text, which `TextEdit` inserts in place of the selection exactly as it would insert the commit.
+/// Everything else (caret movement, selection, paste, deletion, undo) stays with `TextEdit`.
+fn take_ime_composition(ctx: &egui::Context, preedit: &mut String) {
+    ctx.input_mut(|i| {
+        i.events.retain_mut(|event| {
+            let egui::Event::Ime(ime) = event else { return true };
+            let commit = match ime {
+                // a line break belongs to the Enter key, as in `TextEdit`
+                egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text) if text == "\n" || text == "\r" => return false,
+                egui::ImeEvent::Preedit { text, .. } => {
+                    *preedit = std::mem::take(text);
+                    return false;
+                }
+                egui::ImeEvent::Commit(text) => std::mem::take(text),
+                // `DeleteSurrounding` edits the confirmed text around the caret, which is what
+                // the buffer holds; `TextEdit` applies it.
+                _ => return true,
+            };
+            preedit.clear();
+            if commit.is_empty() {
+                return false;
+            }
+            *event = egui::Event::Text(commit);
+            true
+        });
     });
-    if had_accesskit_set {
-        composing = false;
-        ime_replaced.clear();
-        selection_changed_before_preedit = true;
-    }
+}
 
-    if had_focus {
-        for event in events {
-            if is_enter_event(event) {
-                break;
-            }
-            match event {
-                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) if !text.is_empty() && text != "\n" && text != "\r" => {
-                    if !composing {
-                        ime_replaced = if selected_all_before_preedit {
-                            prev_name.to_owned()
-                        } else if !selection_changed_before_preedit {
-                            prev_selected.to_owned()
-                        } else {
-                            String::new()
-                        };
-                        composing = true;
-                    }
-                    ended_by_cancel = false;
-                    ime_updated_range = true;
-                }
-                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text)) if text.is_empty() => {
-                    if composing {
-                        composing = false;
-                        ended_by_cancel = true;
-                    }
-                }
-                egui::Event::Ime(egui::ImeEvent::Commit(text)) if text != "\n" && text != "\r" => {
-                    composing = false;
-                    ime_replaced.clear();
-                    ended_by_cancel = false;
-                    selection_changed_before_preedit = true;
-                    selected_all_before_preedit = false;
-                }
-                egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => {
-                    if composing {
-                        ime_updated_range = true;
-                    }
-                }
-                egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift => {
-                    if !composing && !selection_changed_before_preedit {
-                        selected_all_before_preedit = true;
-                    }
-                }
-                e if is_text_mutating_event(e, field_id) => {
-                    composing = false;
-                    ime_replaced.clear();
-                    ended_by_cancel = false;
-                    selection_changed_before_preedit = true;
-                    selected_all_before_preedit = false;
-                }
-                e if is_cursor_navigation_key(e) => {
-                    selection_changed_before_preedit = true;
-                    selected_all_before_preedit = false;
-                }
-                _ => {}
-            }
-        }
-    } else if out.response.changed() {
-        composing = false;
-        ime_replaced.clear();
-        ended_by_cancel = false;
-    }
-
-    // MiddleClickPaste runs after keyboard/IME events in egui::TextEdit.
-    let had_middle_paste = events.iter().any(|e| matches!(e, egui::Event::MiddleClickPaste { pos, .. } if out.response.rect.contains(*pos)));
-    if had_middle_paste {
-        composing = false;
-        ime_replaced.clear();
-        ended_by_cancel = false;
-    }
-
-    if composing {
-        rename.composing = true;
-        rename.ime_replaced = ime_replaced;
-        if ime_updated_range || rename.preedit_range.is_none() {
-            rename.preedit_range = out.state.cursor.char_range();
-        }
-    } else {
-        if ended_by_cancel && !ime_replaced.is_empty() {
-            use egui::TextBuffer as _;
-            let start = out.state.cursor.char_range().map_or_else(|| egui::text::CCursor::end_of_str(&rename.name), |r| r.primary);
-            let mut end = start;
-            rename.name.insert_text_at(&mut end, &ime_replaced, usize::MAX);
-            let mut state = out.state.clone();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(start, end)));
-            state.store(ctx, field_id);
-            ctx.request_repaint();
-        }
-        rename.composing = false;
-        rename.ime_replaced.clear();
-        rename.preedit_range = None;
-    }
+/// Draw the composition at the caret (over the text after it), underlined like a native
+/// pre-edit, so the user sees what the input method is composing.
+fn paint_composition(ui: &egui::Ui, out: &egui::text_edit::TextEditOutput, preedit: &str) {
+    let caret = out.cursor_range.map_or(out.galley.end(), |r| r.sorted_cursors()[0]);
+    let color = ui.visuals().strong_text_color();
+    let galley = ui.painter().layout_no_wrap(preedit.to_owned(), egui::TextStyle::Body.resolve(ui.style()), color);
+    let at = out.galley_pos + out.galley.pos_from_cursor(caret).min.to_vec2();
+    let rect = egui::Rect::from_min_size(at, galley.size());
+    ui.painter().rect_filled(rect.expand(1.0), 0.0, ui.visuals().extreme_bg_color);
+    ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, color));
+    ui.painter().galley(at, galley, color);
 }
 
 /// When the Rename channel text field has focus and this frame contains both `Enter` and a later
@@ -451,8 +313,8 @@ pub(super) fn split_save_around_rename_enter(app: &mut App, ctx: &egui::Context)
 }
 
 /// Dedicated dialog for renaming a mixer channel (explicit Enter / Rename confirmation,
-/// Cancel / Escape to discard), leaving text editing and IME composition to egui while
-/// keeping confirmed text separate from provisional IME preedit.
+/// Cancel / Escape to discard). `TextEdit` does the editing; IME composition is held apart from
+/// the buffer (`take_ime_composition`), so confirming always uses the buffer as it stands.
 pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
     let Some(current_name) = app.mixer.rename.as_ref().and_then(|r| app.project.mixer_channel(r.id).map(|c| c.name.clone())) else {
         app.mixer.rename = None;
@@ -481,21 +343,22 @@ pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
         window = window.current_pos(center);
     }
     window.show(ctx, |ui| {
-        let had_focus = ui.memory(|m| m.has_focus(field_id));
-        let prev_name = rename.name.clone();
-        let prev_selected = if !rename.composing {
-            egui::TextEdit::load_state(ui.ctx(), field_id).and_then(|s| s.cursor.char_range()).map(|r| r.slice_str(&rename.name).to_owned()).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let events: Vec<egui::Event> = ui.input(|i| i.events.clone());
+        if ui.memory(|m| m.has_focus(field_id)) {
+            take_ime_composition(ui.ctx(), &mut rename.preedit);
+        }
         let out = egui::TextEdit::singleline(&mut rename.name).id(field_id).desired_width(260.0).show(ui);
-        sync_rename_ime_state(&mut rename, ui.ctx(), field_id, had_focus, &prev_name, &prev_selected, &events, &out);
         if std::mem::take(&mut rename.focus) {
             out.response.request_focus();
         }
-        let confirmed = rename.confirmed_text();
-        let valid = !confirmed.trim().is_empty();
+        if !rename.preedit.is_empty() {
+            if ui.memory(|m| m.has_focus(field_id)) {
+                paint_composition(ui, &out, &rename.preedit);
+            } else {
+                // without a focused field egui turns the input method off, which ends the composition
+                rename.preedit.clear();
+            }
+        }
+        let valid = !rename.name.trim().is_empty();
         let enter = !just_opened && out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
             if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() || (enter && valid) {
@@ -506,24 +369,18 @@ pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
             }
         });
     });
+    let closing = cancel || !open || commit;
+    if closing && !std::mem::take(&mut rename.preedit).is_empty() {
+        ctx.memory_mut(|m| m.interrupt_ime());
+    }
     if commit {
-        let confirmed = rename.confirmed_text();
-        if rename.composing {
-            ctx.memory_mut(|m| m.interrupt_ime());
-            rename.name = confirmed.clone();
-            rename.composing = false;
-            rename.ime_replaced.clear();
-            rename.preedit_range = None;
-        }
-        let trimmed = confirmed.trim();
+        let trimmed = rename.name.trim();
         let applied = !trimmed.is_empty() && (trimmed == current_name || app.try_apply(Command::RenameMixerChannel { id: rename.id, name: trimmed.to_owned() }));
         if !applied {
             app.mixer.rename = Some(rename);
         }
-    } else if !cancel && open {
+    } else if !closing {
         app.mixer.rename = Some(rename);
-    } else if rename.composing {
-        ctx.memory_mut(|m| m.interrupt_ime());
     }
 }
 
