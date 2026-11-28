@@ -176,12 +176,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
     let action = ctx.show_viewport_immediate(viewport_id(), builder, |ui, class| contents(app, ui, class, just_opened));
     match action {
         None => {}
-        Some(Action::Cancel) => {
-            app.files.dialog = None;
-            // the save was cancelled: rawDAWg stays open, nothing else opens
-            app.files.close_after_save = false;
-            app.files.open_after_save = None;
-        }
+        Some(Action::Cancel) => app.cancel_save_as(),
         Some(Action::Save(target)) => {
             app.save_project_as(target);
             if app.files.close_after_save && !app.history.is_dirty() {
@@ -194,6 +189,29 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
                 app.open_project_checked(next);
             }
         }
+    }
+}
+
+/// The main window while Save As is open in its own: dimmed, its controls out of reach, a
+/// click on it (or **Show it**) brings Save As to the front.
+pub(crate) fn main_window_waits(app: &mut App, ctx: &egui::Context) {
+    let mut show = false;
+    let mut cancel = false;
+    // near the top: Save As opens centred, in front of the middle of the main window
+    let id = egui::Id::unique("save-as-open");
+    let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0));
+    let modal = egui::Modal::new(id).area(area).show(ctx, |ui| {
+        ui.label("Save As is open in its own window.");
+        ui.horizontal(|ui| {
+            show = ui.button("Show it").clicked();
+            cancel = ui.button("Cancel Save As").clicked();
+        });
+    });
+    if show || modal.backdrop_response.clicked() {
+        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
+    }
+    if cancel {
+        app.cancel_save_as();
     }
 }
 

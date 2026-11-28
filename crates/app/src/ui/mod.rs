@@ -932,7 +932,7 @@ impl App {
     fn handle_typing(&mut self, ctx: &egui::Context) {
         let text_focused = ctx.memory(|m| m.focused().is_some());
         let modifiers = ctx.input(|i| i.modifiers);
-        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none();
+        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || self.save_as_blocks_main_window(ctx);
         let mut to_send: Vec<TimedEvent> = Vec::new();
         if release_all {
             for (_, (id, pitch)) in self.held.drain() {
@@ -980,6 +980,10 @@ impl App {
         let gesture = self.piano_roll.gesture_active() || self.playlist.gesture_active() || self.automation.gesture_active();
         if fresh_escape && !gesture && !egui::Popup::is_any_open(ctx) && self.close_top_dialog(ctx) {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            return;
+        }
+        // Save As in its own window: no shortcuts here meanwhile (Escape above closed it)
+        if self.save_as_blocks_main_window(ctx) {
             return;
         }
         let text_focused = ctx.memory(|m| m.focused().is_some());
@@ -1985,8 +1989,14 @@ impl App {
     pub(crate) fn step(&mut self, ctx: &egui::Context) {
         theme::apply(ctx);
         self.deferred_save = mixer::split_save_around_rename_enter(self, ctx);
-        if !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
+        // while Save As is open in its own window, the main window waits for it
+        let waiting = self.save_as_blocks_main_window(ctx);
+        if !waiting && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
+        }
+        if waiting && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+            // the main window came to the front: Save As goes in front of it again
+            ctx.send_viewport_cmd_to(save_as::viewport_id(), egui::ViewportCommand::Focus);
         }
         self.poll_project_files(ctx);
         self.poll_plugins();
@@ -2103,7 +2113,10 @@ impl App {
         }
         project_files::show(self, ui.ctx());
         mixer::rename_window(self, ui.ctx());
-        if std::mem::take(&mut self.deferred_save) && ui.ctx().input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
+        if std::mem::take(&mut self.deferred_save)
+            && !self.save_as_blocks_main_window(ui.ctx())
+            && ui.ctx().input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S)))
+        {
             self.save_project_checked();
         }
         recording::latency_window(self, ui.ctx());

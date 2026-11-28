@@ -494,10 +494,29 @@ impl App {
         {
             self.autosave_now(&dir);
         }
-        if ctx.input(|i| i.viewport().close_requested()) && self.history.is_dirty() && !self.files.close_prompt {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        // closing the main window gives up a Save As in progress first (also one "Save and
+        // close" opened: asking again is the answer to a second close)
+        if close_requested && self.files.dialog == Some(FileDialog::SaveAs) {
+            self.cancel_save_as();
+        }
+        if close_requested && self.history.is_dirty() && !self.files.close_prompt {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.files.close_prompt = true;
         }
+    }
+
+    /// Close the Save As window without saving: rawDAWg stays open, nothing else opens.
+    pub(crate) fn cancel_save_as(&mut self) {
+        self.files.dialog = None;
+        self.files.close_after_save = false;
+        self.files.open_after_save = None;
+    }
+
+    /// The Save As window is open in a window of its own: the main window waits for it (its
+    /// editors take no input, typing plays nothing) as it does for a system dialog.
+    pub(crate) fn save_as_blocks_main_window(&self, ctx: &egui::Context) -> bool {
+        self.files.dialog == Some(FileDialog::SaveAs) && !ctx.embed_viewports()
     }
 
     pub(crate) fn autosave_now(&mut self, dir: &Path) {
@@ -566,6 +585,11 @@ impl App {
     /// focus (any widget: text field or button), then the topmost open dialog window in egui's
     /// window order (file dialogs, renames, Settings, Export), then the add-effect search.
     pub(crate) fn close_top_dialog(&mut self, ctx: &egui::Context) -> bool {
+        // the Save As window is in front of everything in the main window
+        if self.save_as_blocks_main_window(ctx) {
+            self.cancel_save_as();
+            return true;
+        }
         if self.files.open_prompt.take().is_some() {
             return true;
         }
@@ -699,6 +723,9 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             state.store(ctx, field_id);
         }
         super::save_as::show(app, ctx, just_opened.is_some());
+        if app.save_as_blocks_main_window(ctx) {
+            super::save_as::main_window_waits(app, ctx);
+        }
     } else if let Some(kind) = app.files.dialog {
         let title = file_dialog_title(kind);
         let field_id = file_dialog_field_id(kind);

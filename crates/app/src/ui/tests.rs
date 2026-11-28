@@ -237,6 +237,19 @@ impl Harness {
         self.in_window(id, vec![egui::Event::Text(text.to_owned())]);
     }
 
+    /// The main window's close button.
+    fn close_main_window(&mut self) {
+        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        self.run(input);
+        self.frame(vec![]);
+    }
+
+    /// Commands the app sent to a window since the last call.
+    fn take_commands(&mut self, id: egui::ViewportId) -> Vec<egui::ViewportCommand> {
+        self.windows.borrow_mut().commands.remove(&id).unwrap_or_default()
+    }
+
     /// The window's own close button (the system's title bar).
     fn window_close(&mut self, id: egui::ViewportId) {
         self.windows.borrow_mut().close.insert(id);
@@ -3141,6 +3154,9 @@ fn mixer_rename_dialog_escape_closes_settings_brought_to_front_over_the_rename()
 #[test]
 fn mixer_rename_dialog_escape_closes_rename_when_its_button_has_focus_over_save_as() {
     let mut h = Harness::new(None);
+    // dialogs side by side in the main window: Save As drawn there (no window of its own, so
+    // it does not hold the main window up)
+    h.ctx.set_embed_viewports(true);
     open_mixer_rename_dialog(&mut h, "Insert 1", false);
     h.key(egui::Key::A, egui::Modifiers::COMMAND);
     h.frame(vec![egui::Event::Text("Draft".into())]);
@@ -3150,6 +3166,11 @@ fn mixer_rename_dialog_escape_closes_rename_when_its_button_has_focus_over_save_
     h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
     h.frame(vec![]);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    // move Save As aside (by its title bar) so the rename can be clicked
+    h.size = egui::vec2(2400.0, 1200.0);
+    h.frame(vec![]);
+    let window = h.node("Save project as").expect("Save As inside the main window");
+    h.drag(egui::pos2(window.center().x, window.top() + 10.0), egui::pos2(2000.0, 30.0), egui::PointerButton::Primary);
 
     // Click back into the Rename channel field, then Tab to its Rename button.
     let field = h.node("Draft").expect("Rename channel field");
@@ -5394,5 +5415,107 @@ fn without_os_windows_save_as_is_drawn_inside_the_main_window() {
     click(&mut h, "Save");
     assert!(music.join("Embedded.rawdawg/project.json").is_file());
     assert!(h.app.files.dialog.is_none());
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn while_save_as_is_open_the_main_window_waits_for_it() {
+    let music = save_as_fixture("modal");
+    let mut h = Harness::new(Some("../../fixtures/demo-song.rawdawg"));
+    // a copy to work on (the fixture stays as it is)
+    h.app.save_project_as(music.join("Song"));
+    add_note(&mut h, 0);
+    let clips = h.app.project.clips.len();
+    let view = h.app.editor_view;
+    let id = super::save_as::viewport_id();
+    open_save_as_from_the_menu(&mut h);
+    // the main window says so and dims (a modal layer over everything)
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Save As is open in its own window."), "{texts:?}");
+    // typing plays nothing, shortcuts do nothing, Ctrl+S saves nothing
+    h.key_event(egui::Key::Z, true, false, egui::Modifiers::NONE);
+    assert!(h.app.held.is_empty(), "no note from the typing keyboard");
+    h.key_event(egui::Key::Z, false, false, egui::Modifiers::NONE);
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_eq!(h.app.editor_view, view, "F7 did not switch the editor");
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert!(h.app.history.is_dirty(), "Ctrl+S in the main window did not save");
+    // a click on the playlist does not paint a clip: it brings Save As to the front
+    h.take_commands(id);
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    let p = super::playlist::lane_point(&h.app.playlist, surface, 3840 * 5 + 200, 0);
+    h.click_at(p, egui::PointerButton::Primary);
+    assert_eq!(h.app.project.clips.len(), clips, "the playlist took no click");
+    assert!(h.take_commands(id).contains(&egui::ViewportCommand::Focus), "Save As was brought to the front");
+    // the main window coming to the front (after the user used Save As) does the same
+    h.window_click(id, "Drafts");
+    h.take_commands(id);
+    h.move_to(egui::pos2(500.0, 300.0));
+    assert!(h.take_commands(id).contains(&egui::ViewportCommand::Focus), "focus went back to Save As");
+    click(&mut h, "Show it");
+    assert!(h.take_commands(id).contains(&egui::ViewportCommand::Focus));
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    // Escape in the main window closes Save As (not a panic, not the dialog under it)
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Escape in the main window cancelled Save As");
+    assert!(h.app.show_settings, "Settings, under Save As, stays open");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!h.app.show_settings, "the next Escape closes Settings");
+    assert!(!h.drawn_texts().iter().any(|t| t == "Save As is open in its own window."));
+    // and the main window works again
+    h.key_event(egui::Key::Z, true, false, egui::Modifiers::NONE);
+    assert!(!h.app.held.is_empty(), "typing plays again");
+    h.key_event(egui::Key::Z, false, false, egui::Modifiers::NONE);
+    // Cancel Save As from the main window
+    open_save_as_from_the_menu(&mut h);
+    click(&mut h, "Cancel Save As");
+    assert!(h.app.files.dialog.is_none());
+    h.frame(vec![]);
+    assert!(h.window(id).is_none());
+    // where Save As is drawn inside the main window, nothing is held up
+    h.ctx.set_embed_viewports(true);
+    open_save_as_from_the_menu(&mut h);
+    assert!(!h.drawn_texts().iter().any(|t| t == "Save As is open in its own window."));
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn closing_the_main_window_gives_up_save_as_first() {
+    let music = save_as_fixture("close-main");
+    let id = super::save_as::viewport_id();
+    // nothing unsaved: the main window closes, Save As with it
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Clean"));
+    open_save_as_from_the_menu(&mut h);
+    h.take_commands(egui::ViewportId::ROOT);
+    h.close_main_window();
+    assert!(h.app.files.dialog.is_none() && !h.app.files.close_prompt);
+    assert!(!h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "rawDAWg closes");
+    // unsaved changes: Save As goes, the usual question comes
+    add_note(&mut h, 0);
+    open_save_as_from_the_menu(&mut h);
+    h.close_main_window();
+    assert!(h.app.files.dialog.is_none(), "Save As was given up");
+    assert!(h.app.files.close_prompt, "unsaved changes: asked first");
+    assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose));
+    // a never-saved project: Save and close opens Save As; closing again asks again, and does not
+    // quit when a later Save As succeeds
+    let mut h = Harness::new(None);
+    add_note(&mut h, 0);
+    h.app.files.close_prompt = true;
+    click(&mut h, "Save and close");
+    assert!(h.app.files.close_after_save && h.app.files.dialog == Some(super::project_files::FileDialog::SaveAs));
+    h.close_main_window();
+    assert!(h.app.files.dialog.is_none() && !h.app.files.close_after_save, "the Save As for the close was given up");
+    assert!(h.app.files.close_prompt, "the question again");
+    click(&mut h, "Cancel");
+    h.app.save_project_checked();
+    h.settle_save_as();
+    h.app.files.save_as.name = music.join("Later").display().to_string();
+    h.window_click(id, "Save");
+    assert!(music.join("Later.rawdawg/project.json").is_file());
+    assert!(!h.app.files.closing, "an ordinary Save As does not quit");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
