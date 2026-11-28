@@ -264,11 +264,15 @@ pub fn trash_replaced(trash: &dyn Trash, old: &Path) -> Result<(), String> {
 
 /// Tidy what an interrupted replace left in `parent` (a crash between its steps): unfinished
 /// new copies are removed, old projects moved aside go to the trash. Leftovers of a rawDAWg
-/// still running are left alone. Returns what could not be tidied.
-pub fn clean_leftovers(parent: &Path, trash: &dyn Trash) -> Vec<String> {
+/// still running are left alone, and so is `skip` (one the caller just tried). Returns what
+/// could not be tidied.
+pub fn clean_leftovers(parent: &Path, trash: &dyn Trash, skip: Option<&Path>) -> Vec<String> {
     let mut problems = Vec::new();
     for e in fs::read_dir(parent).into_iter().flatten().flatten() {
         let path = e.path();
+        if skip == Some(path.as_path()) {
+            continue;
+        }
         let Some((kind, made_by)) = leftover(&path) else { continue };
         if !path.is_dir() || crate::lock::is_live(&made_by) && made_by.pid != std::process::id() {
             continue;
@@ -460,7 +464,7 @@ mod tests {
             fs::create_dir_all(f).unwrap();
         }
         let trash = TestTrash { bin: root.join("bin"), refuse: false, got: Mutex::new(vec![]) };
-        let problems = clean_leftovers(&root, &trash);
+        let problems = clean_leftovers(&root, &trash, None);
         let _ = child.kill();
         let _ = child.wait();
         assert!(problems.is_empty(), "{problems:?}");

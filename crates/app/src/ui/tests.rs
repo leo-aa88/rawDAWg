@@ -13,6 +13,30 @@ struct Harness {
     size: egui::Vec2,
     /// The app's other OS windows (Save As): the harness plays their backend.
     windows: std::rc::Rc<std::cell::RefCell<Windows>>,
+    /// The trash this app uses (a folder of the test's own, never the user's).
+    trash: std::sync::Arc<TestTrash>,
+}
+
+/// A trash folder of the test's own, or one that refuses.
+struct TestTrash {
+    bin: PathBuf,
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl rawdawg_project::replace::Trash for TestTrash {
+    fn trash(&self, path: &std::path::Path) -> Result<(), String> {
+        if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("this test's trash refuses".into());
+        }
+        std::fs::create_dir_all(&self.bin).map_err(|e| e.to_string())?;
+        std::fs::rename(path, self.bin.join(path.file_name().unwrap())).map_err(|e| e.to_string())
+    }
+}
+
+impl TestTrash {
+    fn contents(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(&self.bin).into_iter().flatten().flatten().map(|e| e.path()).collect()
+    }
 }
 
 /// What the harness knows of the app's other OS windows (egui immediate viewports). Each one
@@ -73,12 +97,14 @@ impl Harness {
             screenshot: None,
             ui_preset: ui_preset.map(str::to_owned),
             catalog: None,
-            recovery_dir: Some(recovery),
+            recovery_dir: Some(recovery.clone()),
         };
         let app = App::build(&ctx, opts, Preferences::default(), false);
         // a backend with OS windows: the harness renders them (Harness::render_window)
         ctx.set_embed_viewports(false);
-        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), windows: Default::default() };
+        let trash = std::sync::Arc::new(TestTrash { bin: PathBuf::from(format!("{}-trash", recovery.display())), refuse: Default::default() });
+        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), windows: Default::default(), trash: trash.clone() };
+        h.app.files.trash = super::project_files::TrashHandle(trash);
         // fixed randomize seeds, so a test that randomizes can be reproduced (the app draws
         // them from launch entropy; `randomize_starts_from_a_different_seed_every_launch` checks that)
         h.app.synth_panel.evolve.seed_counter = 0x5EED_1234;
@@ -254,6 +280,18 @@ impl Harness {
     fn window_close(&mut self, id: egui::ViewportId) {
         self.windows.borrow_mut().close.insert(id);
         self.in_window(id, vec![]);
+    }
+
+    /// Frames until the trash worker answered (after a save).
+    fn settle_trash(&mut self) {
+        for _ in 0..1000 {
+            self.frame(vec![]);
+            if self.app.files.trash_job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the trash worker never answered");
     }
 
     /// Frames until the Save As window read its folder and the sidebar.
@@ -5315,8 +5353,8 @@ fn save_as_opens_a_window_of_its_own_and_saves_where_the_user_browsed() {
         assert!(texts.iter().any(|x| x == t), "{t:?} in {texts:?}");
     }
     assert!(!texts.iter().any(|t| t == ".hidden-stuff"), "hidden entries are left out");
-    // the open project's own name: Save is refused and a free name offered
-    assert!(texts.iter().any(|t| t.contains("A project named “Current.rawdawg” is already here")), "{texts:?}");
+    // the open project's own name: Save As does not replace it (Save does)
+    assert!(texts.iter().any(|t| t == "This is the project you have open: Save (Ctrl+S) saves it in place"), "{texts:?}");
     h.window_click(id, "Save");
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "nothing saved over a project");
     // into a folder and back up
@@ -5517,5 +5555,171 @@ fn closing_the_main_window_gives_up_save_as_first() {
     h.window_click(id, "Save");
     assert!(music.join("Later.rawdawg/project.json").is_file());
     assert!(!h.app.files.closing, "an ordinary Save As does not quit");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_trash() {
+    let music = save_as_fixture("replace");
+    let old = music.join("Old.rawdawg");
+    // the old project has an autosave with work never saved into it
+    let mut unsaved = rawdawg_project::load_project_dir(&old).unwrap();
+    unsaved.name = "Old, edited".into();
+    unsaved.revision = 9;
+    rawdawg_project::autosave(&old, &unsaved).unwrap();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    add_note(&mut h, 240);
+    let id = super::save_as::viewport_id();
+    open_save_as_from_the_menu(&mut h);
+    // a project in the list: Save replaces it, after asking
+    h.window_click(id, "Old.rawdawg");
+    assert!(h.window_texts(id).iter().any(|t| t == "A project named “Old.rawdawg” is already here: Save replaces it (you are asked first)."));
+    let ask = |h: &mut Harness| {
+        h.window_click(id, "Save");
+        assert!(h.app.files.save_as.confirm.is_some(), "the question is asked");
+    };
+    ask(&mut h);
+    let texts = h.window_texts(id);
+    assert!(texts.iter().any(|t| t == "Replace “Old.rawdawg”?"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("The project “Old” · last saved ") && t.ends_with(" · 0 samples")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "1 autosave with work never saved into it go with it."), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "It goes to the trash; your project is saved in its place."), "{texts:?}");
+    assert!(lock_file(&old).is_file(), "nobody else opens it while the question is open");
+    // Enter with nothing focused does not replace (only a click does)
+    let away = h.window_node(id, "Replace “Old.rawdawg”?").unwrap();
+    h.window_click_at(id, away.center(), 1);
+    h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.app.files.save_as.confirm.is_some() && h.app.files.dialog.is_some());
+    assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old", "not replaced by Enter");
+    h.window_key(id, egui::Key::Escape, egui::Modifiers::NONE);
+    // Enter answers Cancel (it has the keyboard when the question appears): nothing replaced,
+    // the lock let go
+    ask(&mut h);
+    h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.app.files.save_as.confirm.is_none());
+    assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old");
+    assert!(!lock_file(&old).exists());
+    // closing the window during the question lets go of the project too
+    ask(&mut h);
+    h.window_close(id);
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none() && !lock_file(&old).exists(), "the question ended with its window");
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Old.rawdawg");
+    // Escape answers no as well, and leaves the window open
+    ask(&mut h);
+    h.window_key(id, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.save_as.confirm.is_none());
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    // the project changes on disk while the question is open: asked again, not replaced
+    ask(&mut h);
+    unsaved.revision = 10;
+    rawdawg_project::autosave(&old, &unsaved).unwrap();
+    h.window_click(id, "Replace");
+    assert!(h.app.files.save_as.confirm.as_ref().is_some_and(|c| c.changed));
+    assert!(h.window_texts(id).iter().any(|t| t == "It changed while you were deciding: check again."));
+    assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old");
+    // a click on Replace replaces it
+    h.window_click(id, "Replace");
+    assert!(h.app.files.dialog.is_none());
+    assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
+    assert!(!h.app.history.is_dirty());
+    let saved = rawdawg_project::load_project_dir(&old).unwrap();
+    assert_eq!(saved.patterns[0].lanes[0].notes.len(), 2, "our project is in its place");
+    assert!(lock_file(&old).is_file(), "and ours, locked");
+    assert!(!old.join(rawdawg_project::persist::AUTOSAVE_DIR).read_dir().is_ok_and(|mut d| d.next().is_some()), "the old autosaves went with it");
+    h.settle_trash();
+    assert!(h.app.status_line.ends_with("the project it replaced is in the trash"), "{}", h.app.status_line);
+    let binned = h.trash.contents();
+    assert_eq!(binned.len(), 1, "{binned:?}");
+    assert!(binned[0].file_name().unwrap().to_string_lossy().starts_with(".Old.rawdawg.replaced-"));
+    assert_eq!(rawdawg_project::load_project_dir(&binned[0]).unwrap().name, "Old", "the old project is in the trash, whole");
+    let beside: Vec<String> = std::fs::read_dir(&music).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("Old")).collect();
+    assert_eq!(beside, vec!["Old.rawdawg".to_owned()], "nothing left beside it");
+    assert!(music.join("Current.rawdawg/project.json").is_file(), "the folder it came from is left as it was");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
+    let music = save_as_fixture("refuse");
+    let old = music.join("Old.rawdawg");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    let id = super::save_as::viewport_id();
+    // open in another running rawDAWg
+    let mut child = std::process::Command::new("sleep").arg("60").stdout(std::process::Stdio::null()).spawn().unwrap();
+    let info = format!(
+        r#"{{"pid":{},"host":"{}","acquired_unix_ms":{}}}"#,
+        child.id(),
+        live_host(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+    );
+    std::fs::create_dir_all(old.join("recovery")).unwrap();
+    std::fs::write(lock_file(&old), info).unwrap();
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(h.app.files.save_as.confirm.is_none(), "not asked: it cannot be replaced");
+    let texts = h.window_texts(id);
+    assert!(texts.iter().any(|t| t.starts_with("A project named “Old.rawdawg” is already here. It cannot be replaced: it is open in another rawDAWg")), "{texts:?}");
+    h.window_click(id, "Save");
+    assert!(h.app.files.save_as.confirm.is_none() && h.app.files.dialog.is_some(), "Save stays refused for it");
+    h.window_double_click(id, "Old.rawdawg");
+    assert!(h.app.files.save_as.confirm.is_none(), "so does a double click on it");
+    // another name is fine
+    h.window_click(id, "Use “Old 2”");
+    assert_eq!(h.app.files.save_as.name, "Old 2");
+    h.window_click(id, "Cancel");
+    // the lock is gone (that rawDAWg ended); the trash refuses: the old project stays, and we are told
+    std::fs::remove_file(lock_file(&old)).unwrap();
+    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click(id, "Replace");
+    h.settle_trash();
+    assert!(h.app.status_line.contains("could not go to the trash (this test's trash refuses): it is still in "), "{}", h.app.status_line);
+    let kept: Vec<PathBuf> =
+        std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".Old.rawdawg.replaced-")).collect();
+    assert_eq!(kept.len(), 1, "never deleted outright");
+    assert_eq!(rawdawg_project::load_project_dir(&kept[0]).unwrap().name, "Old");
+    assert!(h.app.status_line.ends_with(&kept[0].display().to_string()), "it says where: {}", h.app.status_line);
+    // the next save into that folder, with the trash working again, tidies it
+    h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+    h.app.save_project_as(music.join("Another"));
+    h.settle_trash();
+    assert!(!kept[0].exists(), "the leftover went to the trash");
+    assert_eq!(h.trash.contents().len(), 1);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn inside_the_main_window_a_replace_question_ends_when_another_file_dialog_takes_over() {
+    let music = save_as_fixture("embedded-replace");
+    let old = music.join("Old.rawdawg");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    h.ctx.set_embed_viewports(true);
+    open_save_as_from_the_menu(&mut h);
+    click(&mut h, "Old.rawdawg");
+    click(&mut h, "Save");
+    assert!(h.app.files.save_as.confirm.is_some() && lock_file(&old).is_file());
+    // the main window is not held up here: File › New takes the dialog's place (Save As moved
+    // off the menu bar first)
+    let window = h.node("Save project as").unwrap();
+    h.drag(egui::pos2(window.center().x, window.top() + 10.0), egui::pos2(window.center().x + 300.0, 300.0), egui::PointerButton::Primary);
+    let file = h.node("File").unwrap();
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let new = h.node("New…").unwrap();
+    h.click_at(new.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::New));
+    assert!(h.app.files.save_as.confirm.is_none() && !lock_file(&old).exists(), "the question let go of the project");
+    assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

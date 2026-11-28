@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 pub const AUTOSAVE_EVERY: Duration = Duration::from_secs(120);
 
+/// What the system calls its trash.
+pub(crate) const TRASH_NAME: &str = if cfg!(windows) { "Recycle Bin" } else { "trash" };
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileDialog {
     Open,
@@ -74,6 +77,29 @@ pub(crate) struct ProjectFilesState {
     pub compare: Option<RecoveryCompare>,
     /// The Save As window's folder browser and name.
     pub save_as: super::save_as::SaveAsState,
+    /// Where a replaced project goes (the system trash; tests use a folder of their own).
+    pub trash: TrashHandle,
+    /// The trash being emptied into after a save: the old project of a replace, and leftovers
+    /// of an interrupted one beside it.
+    pub trash_job: Option<std::sync::mpsc::Receiver<TrashOutcome>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TrashHandle(pub std::sync::Arc<dyn rawdawg_project::replace::Trash>);
+
+impl Default for TrashHandle {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(rawdawg_project::replace::SystemTrash))
+    }
+}
+
+/// What the trash worker did after a save.
+pub(crate) struct TrashOutcome {
+    pub saved: PathBuf,
+    /// The replaced project and whether it reached the trash.
+    pub old: Option<(PathBuf, Result<(), String>)>,
+    /// Leftovers that could not be tidied.
+    pub leftovers: Vec<String>,
 }
 
 pub(crate) struct RecoveryCompare {
@@ -234,7 +260,7 @@ impl App {
         self.files.last_autosave = Some(Instant::now());
         self.files.last_autosave_note = None;
         self.files.error = None;
-        self.files.dialog = None;
+        self.close_file_dialog();
         true
     }
 
@@ -438,6 +464,16 @@ impl App {
 
     /// Save As into a new folder (assets copied); the new folder becomes the project path.
     pub(crate) fn save_project_as(&mut self, dst: PathBuf) {
+        self.save_project_to(dst, None);
+    }
+
+    /// Save As over a project the user agreed to replace (`replace::check_replace`): the old
+    /// one goes to the trash once the new one is in its place.
+    pub(crate) fn replace_project_with(&mut self, check: rawdawg_project::replace::ReplaceCheck) {
+        self.save_project_to(check.target.clone(), Some(check));
+    }
+
+    fn save_project_to(&mut self, dst: PathBuf, replacing: Option<rawdawg_project::replace::ReplaceCheck>) {
         // an absolute path, so the project (and its recent entry) opens from any folder later
         let dst = crate::prefs::absolute(&dst);
         // "Song v1.2" becomes "Song v1.2.rawdawg" (not "Song v1.rawdawg")
@@ -455,8 +491,12 @@ impl App {
         {
             self.project.name = stem;
         }
-        match rawdawg_project::save_as(src.as_deref(), &dst, &self.project) {
-            Ok(()) => {
+        let saved = match replacing {
+            None => rawdawg_project::save_as(src.as_deref(), &dst, &self.project).map(|()| None),
+            Some(check) => rawdawg_project::replace::replace_with(src.as_deref(), check, &self.project).map(Some),
+        };
+        match saved {
+            Ok(old) => {
                 // saved for real now: this session's autosaves (in the old folder) are not a crash
                 self.forget_session_autosaves();
                 self.files.lock = ProjectLock::acquire(&dst, false).ok();
@@ -473,7 +513,11 @@ impl App {
                 self.assets.sync(self.project_path.clone(), &self.project);
                 self.files.error = None;
                 self.files.dialog = None;
-                self.status_line = format!("Saved as {}", dst.display());
+                self.status_line = match &old {
+                    Some(_) => format!("Saved as {} (replaced the project there; moving the old one to the {})…", dst.display(), TRASH_NAME),
+                    None => format!("Saved as {}", dst.display()),
+                };
+                self.tidy_in_background(dst, old);
             }
             Err(e) => {
                 self.project.name = old_name;
@@ -482,8 +526,55 @@ impl App {
         }
     }
 
+    /// After a save: the replaced project to the trash, and leftovers of an interrupted replace
+    /// beside it tidied, on a thread of their own (a trash on another drive copies).
+    fn tidy_in_background(&mut self, saved: PathBuf, old: Option<PathBuf>) {
+        let Some(parent) = saved.parent().map(Path::to_path_buf) else { return };
+        let trash = self.files.trash.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new().name("rawdawg-trash".into()).spawn(move || {
+            let old = old.map(|o| {
+                let moved = rawdawg_project::replace::trash_replaced(&*trash.0, &o);
+                (o, moved)
+            });
+            let tried = old.as_ref().map(|(o, _)| o.as_path());
+            let leftovers = rawdawg_project::replace::clean_leftovers(&parent, &*trash.0, tried);
+            let _ = tx.send(TrashOutcome { saved, old, leftovers });
+        });
+        match started {
+            Ok(_) => self.files.trash_job = Some(rx),
+            Err(e) => self.status_line = format!("{} — could not start tidying up: {e}", self.status_line),
+        }
+    }
+
+    /// The trash worker's answer, once there: say where the old project went.
+    fn poll_trash(&mut self) {
+        let Some(rx) = &self.files.trash_job else { return };
+        let outcome = match rx.try_recv() {
+            Ok(o) => o,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.files.trash_job = None;
+                return;
+            }
+        };
+        self.files.trash_job = None;
+        match &outcome.old {
+            Some((_, Ok(()))) => self.status_line = format!("Saved as {}; the project it replaced is in the {}", outcome.saved.display(), TRASH_NAME),
+            Some((old, Err(e))) => {
+                self.status_line =
+                    format!("Saved as {}, but the project it replaced could not go to the {} ({e}): it is still in {}", outcome.saved.display(), TRASH_NAME, old.display())
+            }
+            None => {}
+        }
+        if !outcome.leftovers.is_empty() {
+            self.status_line = format!("{} — not tidied: {}", self.status_line, outcome.leftovers.join("; "));
+        }
+    }
+
     /// Every frame: autosave when dirty and due; handle a close request while dirty.
     pub(crate) fn poll_project_files(&mut self, ctx: &egui::Context) {
+        self.poll_trash();
         // a never-saved project autosaves too (into its per-user folder); a copy open read-only
         // beside a running one does not write into that one's folder
         if self.autosave_enabled
@@ -498,7 +589,7 @@ impl App {
         // closing the main window gives up a Save As in progress first (also one "Save and
         // close" opened: asking again is the answer to a second close)
         if close_requested && self.files.dialog == Some(FileDialog::SaveAs) {
-            self.cancel_save_as();
+            self.close_file_dialog();
         }
         if close_requested && self.history.is_dirty() && !self.files.close_prompt {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -506,8 +597,9 @@ impl App {
         }
     }
 
-    /// Close the Save As window without saving: rawDAWg stays open, nothing else opens.
-    pub(crate) fn cancel_save_as(&mut self) {
+    /// Close the file dialog (Save As without saving: rawDAWg stays open, nothing else opens).
+    pub(crate) fn close_file_dialog(&mut self) {
+        // (a replace question ends with it: `show` lets go of the project it held)
         self.files.dialog = None;
         self.files.close_after_save = false;
         self.files.open_after_save = None;
@@ -557,9 +649,7 @@ impl App {
         if let Some(kind) = self.files.dialog
             && layer == file_dialog_layer_id(kind)
         {
-            self.files.dialog = None;
-            self.files.close_after_save = false;
-            self.files.open_after_save = None;
+            self.close_file_dialog();
             return true;
         }
         if self.files.rename.is_some() && layer == project_rename_layer_id() {
@@ -587,7 +677,7 @@ impl App {
     pub(crate) fn close_top_dialog(&mut self, ctx: &egui::Context) -> bool {
         // the Save As window is in front of everything in the main window
         if self.save_as_blocks_main_window(ctx) {
-            self.cancel_save_as();
+            self.close_file_dialog();
             return true;
         }
         if self.files.open_prompt.take().is_some() {
@@ -612,9 +702,8 @@ impl App {
                 return true;
             }
         }
-        if self.files.dialog.take().is_some() {
-            self.files.close_after_save = false;
-            self.files.open_after_save = None;
+        if self.files.dialog.is_some() {
+            self.close_file_dialog();
             return true;
         }
         if self.files.rename.take().is_some() {
@@ -708,6 +797,8 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     if !matches!(app.files.dialog, Some(FileDialog::SaveAs)) {
         app.files.close_after_save = false;
         app.files.open_after_save = None;
+        // a replace question ends with its window (and lets go of the project it held)
+        app.files.save_as.confirm = None;
     }
     // ---- file dialog (dark, in-app: a path field plus the recent list)
     let just_opened = (app.files.dialog != app.files.shown_dialog).then_some(());
