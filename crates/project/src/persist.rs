@@ -32,6 +32,8 @@ pub enum PersistError {
     Invalid(#[from] ValidationError),
     #[error("{0} is not a project directory (missing project.json)")]
     NotAProject(PathBuf),
+    #[error("{0}")]
+    Replace(String),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> PersistError + '_ {
@@ -293,15 +295,46 @@ pub fn clear_autosaves(dir: &Path) {
     }
 }
 
+/// What a Save As target holds (a few file-system reads; nothing is parsed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveTarget {
+    /// Missing, or an empty folder: Save As can write there.
+    Free,
+    /// A folder with a `project.json`: a project Save As may replace only after confirmation
+    /// (`replace::check_replace` reads it before anything is done).
+    Project,
+    /// A folder with other things in it: never written into, never replaced.
+    Occupied,
+    /// A file (or something unreadable) where the folder would go.
+    NotAFolder,
+}
+
+/// Classify a Save As target folder.
+pub fn classify_save_target(dst: &Path) -> SaveTarget {
+    match fs::symlink_metadata(dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SaveTarget::Free,
+        Err(_) => SaveTarget::NotAFolder,
+        Ok(m) if !m.is_dir() => SaveTarget::NotAFolder,
+        Ok(_) => match fs::read_dir(dst).map(|mut d| d.next().is_none()) {
+            Err(_) => SaveTarget::NotAFolder,
+            Ok(true) => SaveTarget::Free,
+            Ok(false) if dst.join(PROJECT_FILE).is_file() => SaveTarget::Project,
+            Ok(false) => SaveTarget::Occupied,
+        },
+    }
+}
+
+/// Whether Save As can write a new project at `dst` without touching anything there.
+pub fn save_as_target_is_free(dst: &Path) -> bool {
+    classify_save_target(dst) == SaveTarget::Free
+}
+
 /// Save As: an independent project folder at `dst` (must not exist or be empty) with the
 /// manifest and every referenced asset and plugin-state file copied from `src`. The source
 /// is never modified. Returns the project as saved (same ids; the name is kept).
 pub fn save_as(src: Option<&Path>, dst: &Path, p: &Project) -> Result<(), PersistError> {
-    if dst.exists() {
-        let non_empty = fs::read_dir(dst).map(|mut d| d.next().is_some()).unwrap_or(true);
-        if non_empty {
-            return Err(PersistError::Collision(dst.to_path_buf()));
-        }
+    if !save_as_target_is_free(dst) {
+        return Err(PersistError::Collision(dst.to_path_buf()));
     }
     if let Some(s) = src
         && fs::canonicalize(s).ok() == fs::canonicalize(dst).ok()
@@ -368,6 +401,27 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn save_targets_are_told_apart_without_parsing_anything() {
+        let root = tmpdir("classify");
+        assert_eq!(classify_save_target(&root.join("missing.rawdawg")), SaveTarget::Free);
+        let empty = root.join("Empty.rawdawg");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(classify_save_target(&empty), SaveTarget::Free);
+        let docs = root.join("Docs.rawdawg");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("letter.txt"), "x").unwrap();
+        assert_eq!(classify_save_target(&docs), SaveTarget::Occupied);
+        let file = root.join("File.rawdawg");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(classify_save_target(&file), SaveTarget::NotAFolder);
+        let song = root.join("Song.rawdawg");
+        fs::create_dir_all(&song).unwrap();
+        fs::write(song.join(PROJECT_FILE), "not even json").unwrap();
+        assert_eq!(classify_save_target(&song), SaveTarget::Project, "classified by its project.json, read only when replacing");
+        assert!(save_as_target_is_free(&empty) && !save_as_target_is_free(&song) && !save_as_target_is_free(&docs) && !save_as_target_is_free(&file));
     }
 
     #[test]

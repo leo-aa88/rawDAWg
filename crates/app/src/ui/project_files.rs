@@ -442,13 +442,7 @@ impl App {
         // an absolute path, so the project (and its recent entry) opens from any folder later
         let dst = crate::prefs::absolute(&dst);
         // "Song v1.2" becomes "Song v1.2.rawdawg" (not "Song v1.rawdawg")
-        let dst = if dst.extension().is_some_and(|e| e == "rawdawg") {
-            dst
-        } else {
-            let mut name = dst.clone().into_os_string();
-            name.push(".rawdawg");
-            PathBuf::from(name)
-        };
+        let dst = super::file_browser::with_project_suffix(dst);
         let revision = self.history.revision();
         self.project.revision = revision;
         let src = self.project_path.clone();

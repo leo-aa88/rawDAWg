@@ -6,6 +6,9 @@ mod channels;
 mod effect_panel;
 mod evolve;
 mod export;
+// the Save As window draws it (next slice)
+#[allow(dead_code)]
+mod file_browser;
 mod graph_editor;
 mod held;
 mod instrument_panel;

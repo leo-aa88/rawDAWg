@@ -1,0 +1,445 @@
+//! The Save As window's folder browser (DATA-01, CORE-06; ADR 0009): what a folder holds, read
+//! on a thread of its own so a slow or network folder never stalls the window, the places in
+//! the sidebar, and the rules a project name and its target folder follow on both systems.
+//! No egui here: `project_files` draws it.
+
+use rawdawg_project::persist::{SaveTarget, classify_save_target};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::SystemTime;
+
+/// Characters Windows refuses in file names (Ubuntu refuses only `/`; projects travel between
+/// both, so both follow Windows).
+pub(crate) const FORBIDDEN_IN_NAMES: &str = "<>:\"/\\|?*";
+
+/// The project folder suffix.
+pub(crate) const SUFFIX: &str = "rawdawg";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Folder,
+    /// A folder with a `project.json`.
+    Project,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: EntryKind,
+    pub modified: Option<SystemTime>,
+    pub hidden: bool,
+}
+
+/// One folder's contents, or why they could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Listing {
+    pub dir: PathBuf,
+    pub entries: Vec<Entry>,
+    pub error: Option<String>,
+}
+
+fn is_hidden(name: &str, _meta: Option<&std::fs::Metadata>) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_HIDDEN
+        if _meta.is_some_and(|m| m.file_attributes() & 0x2 != 0) {
+            return true;
+        }
+    }
+    name.starts_with('.')
+}
+
+/// Read a folder: folders first, then projects, then other files, each by name (ignoring case).
+pub(crate) fn list_dir(dir: &Path) -> Listing {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            let error = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => format!("You do not have permission to open {}", dir.display()),
+                std::io::ErrorKind::NotFound => format!("{} does not exist", dir.display()),
+                _ => format!("Could not read {}: {e}", dir.display()),
+            };
+            return Listing { dir: dir.to_path_buf(), entries: vec![], error: Some(error) };
+        }
+    };
+    let mut entries: Vec<Entry> = rd
+        .flatten()
+        .map(|e| {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            // follows links: a linked folder opens like a folder
+            let meta = std::fs::metadata(&path).ok();
+            let kind = match &meta {
+                Some(m) if m.is_dir() && path.join(rawdawg_project::persist::PROJECT_FILE).is_file() => EntryKind::Project,
+                Some(m) if m.is_dir() => EntryKind::Folder,
+                _ => EntryKind::File,
+            };
+            Entry { hidden: is_hidden(&name, meta.as_ref()), modified: meta.and_then(|m| m.modified().ok()), name, path, kind }
+        })
+        .collect();
+    let rank = |k: EntryKind| match k {
+        EntryKind::Folder => 0,
+        EntryKind::Project => 1,
+        EntryKind::File => 2,
+    };
+    entries.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.name.cmp(&b.name)));
+    Listing { dir: dir.to_path_buf(), entries, error: None }
+}
+
+pub(crate) type ListFn = Arc<dyn Fn(&Path) -> Listing + Send + Sync>;
+
+/// Lists folders on worker threads; only the answer to the latest request is kept.
+pub(crate) struct Lister {
+    list: ListFn,
+    tx: mpsc::Sender<(u64, Listing)>,
+    rx: mpsc::Receiver<(u64, Listing)>,
+    generation: u64,
+    pub pending: bool,
+}
+
+impl Lister {
+    pub fn new(list: ListFn) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self { list, tx, rx, generation: 0, pending: false }
+    }
+
+    /// Start reading `dir` (an earlier request still running is forgotten).
+    pub fn request(&mut self, dir: PathBuf) {
+        self.generation += 1;
+        self.pending = true;
+        let (generation, tx, list) = (self.generation, self.tx.clone(), self.list.clone());
+        let started = std::thread::Builder::new().name("rawdawg-list-folder".into()).spawn(move || {
+            let _ = tx.send((generation, list(&dir)));
+        });
+        if let Err(e) = started {
+            let _ = self.tx.send((self.generation, Listing { dir: PathBuf::new(), entries: vec![], error: Some(format!("Could not read the folder: {e}")) }));
+        }
+    }
+
+    /// The latest request's listing, once it arrived.
+    pub fn poll(&mut self) -> Option<Listing> {
+        let mut latest = None;
+        while let Ok((generation, listing)) = self.rx.try_recv() {
+            if generation == self.generation {
+                latest = Some(listing);
+            }
+        }
+        if latest.is_some() {
+            self.pending = false;
+        }
+        latest
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+/// The sidebar: the user's own folders, the open project's folder, the folders of recent
+/// projects and (Windows) the drives. Reads the disk (a drive letter may be a slow network
+/// drive): call it off the UI thread.
+pub(crate) fn places(recent: &[PathBuf], project_parent: Option<&Path>) -> Vec<Place> {
+    let mut out: Vec<Place> = Vec::new();
+    let push = |label: String, path: PathBuf, out: &mut Vec<Place>| {
+        if path.is_dir() && !out.iter().any(|p| p.path == path) {
+            out.push(Place { label, path });
+        }
+    };
+    if let Some(u) = directories::UserDirs::new() {
+        push("Home".into(), u.home_dir().to_path_buf(), &mut out);
+        for (label, dir) in [("Desktop", u.desktop_dir()), ("Documents", u.document_dir()), ("Music", u.audio_dir())] {
+            if let Some(d) = dir {
+                push(label.into(), d.to_path_buf(), &mut out);
+            }
+        }
+    } else if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        push("Home".into(), PathBuf::from(home), &mut out);
+    }
+    if let Some(p) = project_parent {
+        push(format!("Project folder ({})", folder_label(p)), p.to_path_buf(), &mut out);
+    }
+    for r in recent.iter().filter_map(|r| r.parent()).take(8) {
+        push(folder_label(r), r.to_path_buf(), &mut out);
+    }
+    #[cfg(windows)]
+    for letter in b'A'..=b'Z' {
+        let root = PathBuf::from(format!("{}:\\", letter as char));
+        push(format!("{}:", letter as char), root, &mut out);
+    }
+    #[cfg(not(windows))]
+    push("Computer (/)".into(), PathBuf::from("/"), &mut out);
+    out
+}
+
+/// A folder's last part ("Projects"), or the whole path for a root.
+pub(crate) fn folder_label(p: &Path) -> String {
+    p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// `Song` → `Song.rawdawg`; `Song v1.2` → `Song v1.2.rawdawg` (not `Song v1.rawdawg`).
+pub(crate) fn with_project_suffix(path: PathBuf) -> PathBuf {
+    if path.extension().is_some_and(|e| e == SUFFIX) {
+        path
+    } else {
+        let mut name = path.into_os_string();
+        name.push(".");
+        name.push(SUFFIX);
+        PathBuf::from(name)
+    }
+}
+
+/// Why a project folder name cannot be used on Windows or Ubuntu, if it cannot.
+pub(crate) fn name_problem(name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".rawdawg").unwrap_or(name);
+    if stem.trim().is_empty() {
+        return Some("Type a name for the project".into());
+    }
+    if let Some(c) = name.chars().find(|c| c.is_control() || FORBIDDEN_IN_NAMES.contains(*c)) {
+        let shown = if c.is_control() { "a control character".to_owned() } else { format!("“{c}”") };
+        return Some(format!("A name cannot contain {shown} (not allowed on Windows: < > : \" / \\ | ? *)"));
+    }
+    if name.ends_with(['.', ' ']) || stem.ends_with(['.', ' ']) {
+        return Some("A name cannot end with a dot or a space".into());
+    }
+    let base = stem.split('.').next().unwrap_or(stem).trim_end().to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit() && base.as_bytes()[3] != b'0');
+    if reserved {
+        return Some(format!("“{stem}” is a reserved name on Windows"));
+    }
+    if stem.len() + ".rawdawg".len() > 255 {
+        return Some("That name is too long".into());
+    }
+    None
+}
+
+/// The project folder a typed name means in `dir`. A name with a folder in it (`mixes/Song`,
+/// `/home/me/Song`, `~/Song`) is a path: relative ones are in `dir`.
+pub(crate) fn resolve_target(dir: &Path, typed: &str) -> Result<PathBuf, String> {
+    let typed = typed.trim();
+    let is_path = typed.contains('/') || (cfg!(windows) && typed.contains('\\')) || Path::new(typed).is_absolute();
+    if !is_path {
+        if let Some(p) = name_problem(typed) {
+            return Err(p);
+        }
+        return Ok(with_project_suffix(dir.join(typed)));
+    }
+    let path = if let Some(rest) = typed.strip_prefix("~/").or_else(|| typed.strip_prefix("~\\")) {
+        directories::UserDirs::new().map(|u| u.home_dir().join(rest)).ok_or("No home folder to start from")?
+    } else if Path::new(typed).is_absolute() {
+        PathBuf::from(typed)
+    } else {
+        dir.join(typed)
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(p) = name_problem(&name) {
+        return Err(p);
+    }
+    Ok(with_project_suffix(path))
+}
+
+/// What Save As would do with a target folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TargetState {
+    /// Nothing there: a new folder.
+    New(PathBuf),
+    /// A project is there: Replace asks first.
+    Project(PathBuf),
+    /// Cannot be used, and why.
+    Problem(String),
+}
+
+pub(crate) fn target_state(dir: &Path, typed: &str) -> TargetState {
+    let target = match resolve_target(dir, typed) {
+        Ok(t) => t,
+        Err(e) => return TargetState::Problem(e),
+    };
+    let name = folder_label(&target);
+    match classify_save_target(&target) {
+        SaveTarget::Free => TargetState::New(target),
+        SaveTarget::Project => TargetState::Project(target),
+        SaveTarget::Occupied => TargetState::Problem(format!("A folder named “{name}” is already here and is not a rawDAWg project: choose another name")),
+        SaveTarget::NotAFolder => TargetState::Problem(format!("A file named “{name}” is already here: choose another name")),
+    }
+}
+
+/// The first free "Song 2", "Song 3", … in `dir` ("Song 2" goes on with "Song 3").
+pub(crate) fn free_name(dir: &Path, stem: &str) -> String {
+    let stem = stem.strip_suffix(".rawdawg").unwrap_or(stem).trim();
+    let (base, from) = match stem.rsplit_once(' ') {
+        Some((b, n)) if !b.trim().is_empty() && n.parse::<u32>().is_ok_and(|n| n >= 2) => (b.trim(), n.parse::<u32>().unwrap_or(1) + 1),
+        _ => (stem, 2),
+    };
+    (from..from + 10_000)
+        .map(|n| format!("{base} {n}"))
+        .find(|n| classify_save_target(&with_project_suffix(dir.join(n))) == SaveTarget::Free)
+        .unwrap_or_else(|| format!("{base} copy"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rawdawg-browser-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn song(dir: &Path, name: &str) {
+        rawdawg_project::save_project_dir(&dir.join(name), &rawdawg_project::Project::new_default(name, serde_json::json!({}))).unwrap();
+    }
+
+    #[test]
+    fn folders_come_first_then_projects_then_files_and_hidden_ones_are_marked() {
+        let root = tmp("list");
+        for d in ["beta", "Alpha", ".cache"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        song(&root, "Zed.rawdawg");
+        song(&root, "apple.rawdawg");
+        std::fs::write(root.join("notes.txt"), "x").unwrap();
+        let l = list_dir(&root);
+        assert!(l.error.is_none());
+        let names: Vec<(&str, EntryKind, bool)> = l.entries.iter().map(|e| (e.name.as_str(), e.kind, e.hidden)).collect();
+        assert_eq!(
+            names,
+            vec![
+                (".cache", EntryKind::Folder, true),
+                ("Alpha", EntryKind::Folder, false),
+                ("beta", EntryKind::Folder, false),
+                ("apple.rawdawg", EntryKind::Project, false),
+                ("Zed.rawdawg", EntryKind::Project, false),
+                ("notes.txt", EntryKind::File, false),
+            ]
+        );
+        let missing = list_dir(&root.join("gone"));
+        assert!(missing.entries.is_empty() && missing.error.as_deref().is_some_and(|e| e.contains("does not exist")), "{missing:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_permission_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("perm");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = std::fs::read_dir(&locked).is_ok(); // root ignores permissions
+        let l = list_dir(&locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable_anyway {
+            assert!(l.error.as_deref().is_some_and(|e| e.contains("permission")), "{l:?}");
+        }
+    }
+
+    #[test]
+    fn listing_never_waits_for_a_slow_folder_and_keeps_only_the_latest_answer() {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let slow = PathBuf::from("/slow");
+        let list: ListFn = Arc::new(move |dir: &Path| {
+            if dir == Path::new("/slow") {
+                // a network folder that answers when the test says so
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            Listing { dir: dir.to_path_buf(), entries: vec![], error: None }
+        });
+        let mut lister = Lister::new(list);
+        let t = std::time::Instant::now();
+        lister.request(slow.clone());
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "request returns at once");
+        assert!(lister.poll().is_none() && lister.pending, "still reading");
+        // the user moves on before the slow folder answered
+        lister.request(PathBuf::from("/fast"));
+        let got = (0..500).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            lister.poll()
+        });
+        assert_eq!(got.map(|l| l.dir), Some(PathBuf::from("/fast")));
+        release_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(lister.poll().is_none(), "the forgotten slow answer is dropped");
+        assert!(!lister.pending);
+    }
+
+    #[test]
+    fn names_follow_the_rules_of_both_systems() {
+        assert_eq!(name_problem("Song"), None);
+        assert_eq!(name_problem("Song v1.2"), None);
+        assert_eq!(name_problem("Señor Ñandú ♪"), None);
+        assert!(name_problem("   ").unwrap().contains("Type a name"));
+        assert!(name_problem(".rawdawg").unwrap().contains("Type a name"));
+        for bad in ["a<b", "a>b", "a:b", "a\"b", "a|b", "a?b", "a*b", "a\\b", "a/b", "tab\there"] {
+            assert!(name_problem(bad).is_some_and(|p| p.contains("cannot contain")), "{bad}");
+        }
+        assert!(name_problem("Song.").unwrap().contains("dot or a space"));
+        assert!(name_problem("Song ").unwrap().contains("dot or a space"));
+        for reserved in ["CON", "nul", "Aux.mix", "COM1", "lpt9", "com3.rawdawg"] {
+            assert!(name_problem(reserved).is_some_and(|p| p.contains("reserved")), "{reserved}");
+        }
+        for fine in ["CONCERT", "COM0", "COM10", "nullify", "Lpt"] {
+            assert_eq!(name_problem(fine), None, "{fine}");
+        }
+        assert!(name_problem(&"x".repeat(250)).unwrap().contains("too long"));
+    }
+
+    #[test]
+    fn typed_names_and_paths_resolve_to_a_project_folder() {
+        let dir = Path::new("/music/projects");
+        assert_eq!(resolve_target(dir, "Song").unwrap(), PathBuf::from("/music/projects/Song.rawdawg"));
+        assert_eq!(resolve_target(dir, " Song v1.2 ").unwrap(), PathBuf::from("/music/projects/Song v1.2.rawdawg"));
+        assert_eq!(resolve_target(dir, "Song.rawdawg").unwrap(), PathBuf::from("/music/projects/Song.rawdawg"));
+        assert_eq!(resolve_target(dir, "mixes/Song").unwrap(), PathBuf::from("/music/projects/mixes/Song.rawdawg"));
+        #[cfg(unix)]
+        assert_eq!(resolve_target(dir, "/tmp/Other").unwrap(), PathBuf::from("/tmp/Other.rawdawg"));
+        assert!(resolve_target(dir, "mixes/CON").is_err());
+        assert!(resolve_target(dir, "").is_err());
+        if let Some(u) = directories::UserDirs::new() {
+            assert_eq!(resolve_target(dir, "~/Song").unwrap(), u.home_dir().join("Song.rawdawg"));
+        }
+    }
+
+    #[test]
+    fn targets_tell_new_folders_projects_and_obstacles_apart_and_free_names_count_on() {
+        let root = tmp("targets");
+        assert_eq!(target_state(&root, "Fresh"), TargetState::New(root.join("Fresh.rawdawg")));
+        song(&root, "Song.rawdawg");
+        assert_eq!(target_state(&root, "Song"), TargetState::Project(root.join("Song.rawdawg")));
+        std::fs::create_dir_all(root.join("Docs.rawdawg")).unwrap();
+        std::fs::write(root.join("Docs.rawdawg/letter.txt"), "x").unwrap();
+        assert!(matches!(target_state(&root, "Docs"), TargetState::Problem(p) if p.contains("not a rawDAWg project")));
+        std::fs::write(root.join("File.rawdawg"), "x").unwrap();
+        assert!(matches!(target_state(&root, "File"), TargetState::Problem(p) if p.contains("A file named")));
+        assert!(matches!(target_state(&root, "a?b"), TargetState::Problem(_)));
+        assert_eq!(free_name(&root, "Song"), "Song 2");
+        song(&root, "Song 2.rawdawg");
+        assert_eq!(free_name(&root, "Song"), "Song 3");
+        assert_eq!(free_name(&root, "Song 2"), "Song 3");
+        assert_eq!(free_name(&root, "Song 2.rawdawg"), "Song 3");
+        assert_eq!(free_name(&root, "Docs"), "Docs 2");
+    }
+
+    #[test]
+    fn the_sidebar_lists_existing_folders_once() {
+        let root = tmp("places");
+        let a = root.join("A");
+        let b = root.join("B");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let recent = vec![a.join("One.rawdawg"), a.join("Two.rawdawg"), b.join("Three.rawdawg"), root.join("gone/Four.rawdawg")];
+        let p = places(&recent, Some(&b));
+        let paths: Vec<&PathBuf> = p.iter().map(|p| &p.path).collect();
+        assert!(paths.contains(&&a) && paths.contains(&&b));
+        assert_eq!(paths.iter().filter(|p| ***p == a).count(), 1, "one entry per folder");
+        assert!(!paths.contains(&&root.join("gone")), "missing folders are not offered");
+        assert!(p.iter().any(|p| p.label.starts_with("Project folder")));
+    }
+}
