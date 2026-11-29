@@ -37,14 +37,18 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   folders, the project's folder, recent projects' folders, Windows drives) are probed on a thread
   too. Names follow Windows' rules on both systems (forbidden characters, reserved names,
   trailing dot/space, length); the name field also takes a path.
-- **Staging (every Save As).** The new project is written into a private folder beside the
-  target (`.<name>.saving-<tx>`, `tx` = pid, time, id) that the save makes atomically
-  (`create_dir`), locks (`ProjectLock::reserve`, a `create_new` lock file), reads back and syncs
-  to disk; a failure removes only that folder. A plain Save As (`persist::save_as_locked`) then
-  publishes it with one rename onto the missing name or an empty folder (on Windows an empty
-  folder is removed first, only while empty), never over a folder with anything in it: nothing at
-  the target is overwritten or removed, also when a sync client or file manager adds files there
-  meanwhile. The new project's lock moves with it and is handed to the app.
+- **Helpers beside the target** are named by the transaction alone, never by the project:
+  `.rawdawg-tx-<pid>-<unix ms>-<id>` + `.saving` (the new copy), `.replaced` (the old project
+  moved aside) or `.json` (the journal, which names the target). The names stay short and parse
+  unambiguously for any valid project name (up to 255 bytes, also ones containing `.saving-`).
+- **Staging (every Save As).** The new project is written into a `.saving` folder beside the
+  target that the save makes atomically (`create_dir`), locks (`ProjectLock::reserve`, a
+  `create_new` lock file), reads back and syncs to disk (on Windows through a writable handle); a
+  failure removes only that folder. A plain Save As (`persist::save_as_locked`) then publishes it
+  with one rename onto the missing name or an empty folder (on Windows an empty folder is removed
+  first, only while empty), never over a folder with anything in it: nothing at the target is
+  overwritten or removed, also when a sync client or file manager adds files there meanwhile.
+  The new project's lock moves with it and is handed to the app.
 - **Replacing.** A target with a `project.json` may be replaced only after a question in the
   window, and only if `replace::check_replace` (run on a worker thread) finds a readable rawDAWg
   project that is not the open one, not nested with it either way, not locked by a live rawDAWg,
@@ -53,24 +57,28 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   takes the target's lock first, then reads `project.json` once: its facts and the fingerprint
   (SHA-256 of the manifest's bytes and of each autosave) come from the same bytes; the lock is held
   from then to the swap (a copy open in another rawDAWg is read-only and neither saves nor
-  autosaves). After staging, a **journal** `.<name>.replace-<tx>.json` is written and synced: the
-  transaction id, the target and the SHA-256 of the staged manifest. **Commit point**, after the
-  journal: the target is checked again by content and our lock must still be the one in its
-  folder; then the old folder is renamed to `.<name>.replaced-<tx>` and **the folder actually
-  moved** is checked against the same fingerprint and lock, so a write that landed in between
-  (another program) puts it back and nothing is replaced (the question is asked again). Then the
-  staged copy is renamed into place, rolled back if that fails. The old folder goes to the OS trash
-  on a worker thread; it is never deleted outright.
-- **Recovery.** A later save into that folder groups leftovers by transaction. It keeps out of
+  autosaves). **The journal** (rewritten atomically by a rename, synced) records the transaction,
+  the target, a state and the **inventory** of the staged copy: every file but its lock, with size
+  and SHA-256 (the manifest, media, plugin states). Its states are separate durable steps:
+  *staged* (written after staging), *authorized* (written only after the folder actually moved
+  aside passed the check against the confirmed fingerprint and lock), *installed* (after the copy
+  is in place). The sequence: staged → the target checked again → the old folder renamed aside →
+  the folder moved checked (a write that landed in between puts it back; nothing is replaced and
+  the question is asked again) → authorized → the copy renamed into place (if that fails the
+  journal goes back to staged and the old folder back in place) → installed. The journal stays
+  until the old folder is in the OS trash (on a worker thread; never deleted outright).
+- **Recovery.** A later save into that folder groups helpers by transaction. It keeps out of
   another live rawDAWg's transactions and of this process's running ones (a registry of active
   transaction ids; a replaced project stays registered until its trash step is done). For the
-  rest: folder missing + old aside + a copy matching a journal of the same transaction and target
-  → the swap is finished; the same with a journal but a copy that does not match (damaged or
-  changed) → the old project is moved back, the copy left in place and reported; folder missing
-  without a journal → the old project is moved back; folder missing + only a copy (a Save As
-  stopped before publishing) → the copy goes to the trash; folder in place + old aside + no copy →
-  the old one goes to the trash; folder in place + only a copy → the copy goes to the trash (it
-  may hold unsaved work, so it is not deleted); folder in place + both → left alone, reported.
+  rest: no journal → nothing was moved, a copy goes to the trash; target missing + old aside →
+  the swap is finished only if authorized and the copy holds every listed file as listed,
+  otherwise the old project is moved back (the copy goes to the trash if never authorized, or is
+  kept and reported if authorized but incomplete or changed); target in place + old aside →
+  trashed once installed (or once the folder in place holds the listed copy); target in place +
+  only a staged copy → the copy goes to the trash; anything else (both helpers beside a folder in
+  place, a journal of another transaction or naming a path, an old project without its journal) is
+  left alone and reported. Files that were already missing from the source are not in the
+  inventory, so their placeholders behave as before.
 - **Checks off the UI thread.** What Save would do with the typed name (the target's kind, a file
   in the path, the open project, the free "Song 2" name, at most 200 tries, checked arithmetic) is
   worked out on a worker thread per name and folder; Save pressed meanwhile saves once it is known,

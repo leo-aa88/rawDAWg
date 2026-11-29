@@ -449,7 +449,7 @@ mod tests {
         let dst = root.join("Song.rawdawg");
         let a = Project::new_default("A", serde_json::json!({}));
         let b = Project::new_default("B", serde_json::json!({}));
-        let nothing_beside = |root: &Path| fs::read_dir(root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".saving-"));
+        let nothing_beside = |root: &Path| fs::read_dir(root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".rawdawg-tx-"));
         // B checks the name (free), then A saves there completely, then B goes on
         check_save_as_target(None, &dst).unwrap();
         let a_lock = save_as_locked(None, &dst, &a).unwrap();

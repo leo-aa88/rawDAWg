@@ -5689,10 +5689,11 @@ fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_tra
     assert!(h.app.status_line.ends_with(&format!("the project it replaced is in the {}", super::project_files::TRASH_NAME)), "{}", h.app.status_line);
     let binned = h.trash.contents();
     assert_eq!(binned.len(), 1, "{binned:?}");
-    assert!(binned[0].file_name().unwrap().to_string_lossy().starts_with(".Old.rawdawg.replaced-"));
+    assert!(rawdawg_project::replace::is_replaced_folder(&binned[0]), "{binned:?}");
     assert_eq!(rawdawg_project::load_project_dir(&binned[0]).unwrap().name, "Old", "the old project is in the trash, whole");
-    let beside: Vec<String> = std::fs::read_dir(&music).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("Old")).collect();
-    assert_eq!(beside, vec!["Old.rawdawg".to_owned()], "nothing left beside it");
+    let beside: Vec<String> =
+        std::fs::read_dir(&music).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("Old") || n.starts_with(".rawdawg-tx-")).collect();
+    assert_eq!(beside, vec!["Old.rawdawg".to_owned()], "nothing left beside it (no copy, no journal)");
     assert!(music.join("Current.rawdawg/project.json").is_file(), "the folder it came from is left as it was");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
@@ -5746,8 +5747,7 @@ fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
     h.window_click(id, "Replace");
     h.settle_trash();
     assert!(h.app.status_line.contains(&format!("could not go to the {} (this test's trash refuses): it is still in ", super::project_files::TRASH_NAME)), "{}", h.app.status_line);
-    let kept: Vec<PathBuf> =
-        std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".Old.rawdawg.replaced-")).collect();
+    let kept: Vec<PathBuf> = std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| rawdawg_project::replace::is_replaced_folder(p)).collect();
     assert_eq!(kept.len(), 1, "never deleted outright");
     assert_eq!(rawdawg_project::load_project_dir(&kept[0]).unwrap().name, "Old");
     assert!(h.app.status_line.ends_with(&kept[0].display().to_string()), "it says where: {}", h.app.status_line);
