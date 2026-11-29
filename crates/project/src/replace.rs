@@ -324,11 +324,42 @@ fn sync_tree(dir: &Path) -> std::io::Result<()> {
         if e.file_type()?.is_dir() {
             sync_tree(&e.path())?;
         } else {
-            fs::File::open(e.path())?.sync_all()?;
+            sync_file(&e.path())?;
         }
     }
     sync_dir(Some(dir));
     Ok(())
+}
+
+/// One file on disk. Windows flushes only through a handle that may write, so a read-only file
+/// (a copied sample can be one) has that attribute lifted on our copy for the flush, then put back.
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        let writable = || fs::OpenOptions::new().write(true).open(path);
+        match writable() {
+            Ok(f) => f.sync_all(),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let mut perm = fs::metadata(path)?.permissions();
+                if !perm.readonly() {
+                    return Err(e);
+                }
+                // our own staged copy: only the read-only attribute, and only for the flush
+                #[allow(clippy::permissions_set_readonly_false)]
+                perm.set_readonly(false);
+                fs::set_permissions(path, perm.clone())?;
+                let flushed = writable().and_then(|f| f.sync_all());
+                perm.set_readonly(true);
+                fs::set_permissions(path, perm)?;
+                flushed
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// A staged copy's manifest hash, if the copy reads back as a project.
@@ -1038,5 +1069,25 @@ mod tests {
         assert_eq!(load_project_dir(&song).unwrap().name, "Saved late", "put back, not swapped out");
         assert_eq!(names(&root), vec!["Song.rawdawg"]);
         assert!(ProjectLock::read(&song).is_none(), "our lock let go");
+    }
+
+    #[test]
+    fn staged_files_reach_the_disk_also_when_one_is_read_only() {
+        let root = tmp("sync-readonly");
+        let dir = root.join("staged");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("project.json"), "{}").unwrap();
+        let sample = dir.join("assets/sample.wav");
+        fs::write(&sample, "RIFF").unwrap();
+        let mut perm = fs::metadata(&sample).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&sample, perm).unwrap();
+        sync_tree(&dir).unwrap();
+        assert!(fs::metadata(&sample).unwrap().permissions().readonly(), "still read-only afterwards");
+        assert_eq!(fs::read(&sample).unwrap(), b"RIFF");
+        let mut perm = fs::metadata(&sample).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        fs::set_permissions(&sample, perm).unwrap();
     }
 }
