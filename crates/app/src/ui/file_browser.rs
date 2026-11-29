@@ -294,11 +294,27 @@ pub(crate) fn free_name(dir: &Path, stem: &str) -> String {
     (0..FREE_NAME_TRIES).filter_map(|i| from.checked_add(i)).map(|n| format!("{base} {n}")).find(free).unwrap_or_else(|| format!("{base} copy"))
 }
 
+/// A free name beside a project, as shown ("Old 2") and as it goes into the name field (the
+/// folder the user typed kept: "Drafts/Old 2").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Alternative {
+    pub label: String,
+    pub typed: String,
+}
+
+/// The free name beside the project at `target` that `typed` resolved to. Reads the disk.
+pub(crate) fn alternative(typed: &str, target: &Path) -> Alternative {
+    let label = free_name(target.parent().unwrap_or(target), &folder_label(target));
+    let typed = typed.trim();
+    let cut = typed.rfind(|c| c == '/' || (cfg!(windows) && c == '\\')).map_or(0, |i| i + 1);
+    Alternative { typed: format!("{}{label}", &typed[..cut]), label }
+}
+
 /// What Save does with a name in a folder, and a free name to offer beside a project there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TargetInfo {
     pub state: TargetState,
-    pub free: Option<String>,
+    pub free: Option<Alternative>,
 }
 
 /// `target_state`, the open project (saved with Save, never replaced by Save As) told apart, and
@@ -311,7 +327,7 @@ pub(crate) fn target_info(dir: &Path, typed: &str, open_project: Option<&Path>) 
         state => state,
     };
     let free = match &state {
-        TargetState::Project(p) => Some(free_name(p.parent().unwrap_or(dir), &folder_label(p))),
+        TargetState::Project(p) => Some(alternative(typed, p)),
         _ => None,
     };
     TargetInfo { state, free }
@@ -483,7 +499,14 @@ mod tests {
         let info = target_info(&root, "Song", Some(&root.join("Song.rawdawg")));
         assert!(matches!(info.state, TargetState::Problem(p) if p.starts_with("This is the project you have open")));
         let info = target_info(&root, "Song", None);
-        assert_eq!(info, TargetInfo { state: TargetState::Project(root.join("Song.rawdawg")), free: Some("Song 3".into()) });
+        assert_eq!(info, TargetInfo { state: TargetState::Project(root.join("Song.rawdawg")), free: Some(Alternative { label: "Song 3".into(), typed: "Song 3".into() }) });
+        // a typed folder stays in the alternative (relative or absolute), checked in that folder
+        std::fs::create_dir_all(root.join("Drafts")).unwrap();
+        song(&root.join("Drafts"), "Song.rawdawg");
+        let info = target_info(Path::new("/elsewhere"), &format!("{}/Drafts/Song", root.display()), None);
+        assert_eq!(info.free, Some(Alternative { label: "Song 2".into(), typed: format!("{}/Drafts/Song 2", root.display()) }), "Drafts has no Song 2");
+        let info = target_info(&root, "Drafts/Song.rawdawg", None);
+        assert_eq!(info.free, Some(Alternative { label: "Song 2".into(), typed: "Drafts/Song 2".into() }));
     }
 
     #[test]

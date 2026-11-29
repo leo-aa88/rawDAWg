@@ -78,12 +78,12 @@ pub(crate) struct SaveAsState {
 pub(crate) type CheckName = std::sync::Arc<dyn Fn(&Path, &str, Option<&Path>) -> TargetInfo + Send + Sync>;
 
 /// The replace check's answer: the question's facts and a free name, or why it cannot be.
-type ReplaceAnswer = Result<(ReplaceCheck, String), String>;
+type ReplaceAnswer = Result<(ReplaceCheck, file_browser::Alternative), String>;
 
 pub(crate) struct Confirm {
     pub check: ReplaceCheck,
     /// A free name to offer instead.
-    pub free: String,
+    pub free: file_browser::Alternative,
     /// The project changed on disk while the question was open (asked again).
     pub changed: bool,
     /// Give Cancel the keyboard once, when the question appears.
@@ -413,7 +413,7 @@ fn ask_replace(app: &mut App, target: PathBuf, changed: bool) {
     let started = std::thread::Builder::new().name("rawdawg-replace-check".into()).spawn(move || {
         let answer = check_replace(src.as_deref(), &t)
             .map(|check| {
-                let free = file_browser::free_name(t.parent().unwrap_or(&t), &stem);
+                let free = file_browser::alternative(&stem, &t);
                 (check, free)
             })
             .map_err(|r| format!("It cannot be replaced: {r}"));
@@ -813,9 +813,10 @@ fn name_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool) -> Option<Actio
             // its own line (wrapped), so the button below always fits
             ui.colored_label(theme::WARNING, line);
             if let Some(free) = free
-                && ui.button(format!("Use “{free}”")).clicked()
+                && ui.button(format!("Use “{}”", free.label)).clicked()
             {
-                app.files.save_as.name = free.clone();
+                // the folder that was typed stays
+                app.files.save_as.name = free.typed.clone();
                 app.files.save_as.save_when_checked = false;
             }
         }
@@ -873,9 +874,9 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
     let focus = std::mem::take(&mut c.focus);
     let free = c.free.clone();
     ui.horizontal(|ui| {
-        if ui.button(format!("Use “{free}”")).clicked() {
+        if ui.button(format!("Use “{}”", free.label)).clicked() {
             st.confirm = None;
-            st.name = free;
+            st.name = free.typed;
             st.save_when_checked = false;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

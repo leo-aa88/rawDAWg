@@ -37,33 +37,40 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   folders, the project's folder, recent projects' folders, Windows drives) are probed on a thread
   too. Names follow Windows' rules on both systems (forbidden characters, reserved names,
   trailing dot/space, length); the name field also takes a path.
+- **Staging (every Save As).** The new project is written into a private folder beside the
+  target (`.<name>.saving-<tx>`, `tx` = pid, time, id) that the save makes atomically
+  (`create_dir`), locks (`ProjectLock::reserve`, a `create_new` lock file), reads back and syncs
+  to disk; a failure removes only that folder. A plain Save As (`persist::save_as_locked`) then
+  publishes it with one rename onto the missing name or an empty folder (on Windows an empty
+  folder is removed first, only while empty), never over a folder with anything in it: nothing at
+  the target is overwritten or removed, also when a sync client or file manager adds files there
+  meanwhile. The new project's lock moves with it and is handed to the app.
 - **Replacing.** A target with a `project.json` may be replaced only after a question in the
   window, and only if `replace::check_replace` (run on a worker thread) finds a readable rawDAWg
   project that is not the open one, not nested with it either way, not locked by a live rawDAWg,
   and (Windows) on a fixed drive. Cancel has the keyboard; Enter and Escape answer no; only a click
-  on Replace replaces; while the question is open it owns the window's input (the browser's keys
-  and any other save are ignored). The target's lock is held from the question to the swap. The
-  new project is written beside it (`.<name>.saving-<tx>`, `tx` = pid, time, id) and read back.
-  **Reservation:** every Save As target (also a plain one, `persist::save_as_locked`) is reserved
-  before anything is written: the folder is made with `create_dir` (atomic) or was an empty one,
-  and the reservation is a lock file created with `create_new` (atomic, never taking a stale one
-  over); the folder must then hold nothing but that lock. Without the reservation nothing is
-  removed (the folder may be another writer's); with it, a failed write removes only what it
-  wrote. **The question** takes the target's lock first, then reads `project.json` once: its
-  facts and the fingerprint (SHA-256 of the manifest's bytes and of each autosave) come from the
-  same bytes. **Commit point:** the target is checked again by content (an edit that keeps size
-  and time is seen) and our lock must still be the one in its folder; if not, nothing is replaced
-  and the question is asked again. A journal `.<name>.replace-<tx>.json` is written and synced, then two renames
-  in the same folder swap the folders (`.<name>.replaced-<tx>` for the old one), rolled back if the
-  second fails; the locks move with their folders, and the new project's lock is handed to the app.
-  The old folder goes to the OS trash on a worker thread; it is never deleted outright.
+  on Replace replaces; while the question is open it owns the window's input. **The question**
+  takes the target's lock first, then reads `project.json` once: its facts and the fingerprint
+  (SHA-256 of the manifest's bytes and of each autosave) come from the same bytes; the lock is held
+  from then to the swap (a copy open in another rawDAWg is read-only and neither saves nor
+  autosaves). After staging, a **journal** `.<name>.replace-<tx>.json` is written and synced: the
+  transaction id, the target and the SHA-256 of the staged manifest. **Commit point**, after the
+  journal: the target is checked again by content and our lock must still be the one in its
+  folder; then the old folder is renamed to `.<name>.replaced-<tx>` and **the folder actually
+  moved** is checked against the same fingerprint and lock, so a write that landed in between
+  (another program) puts it back and nothing is replaced (the question is asked again). Then the
+  staged copy is renamed into place, rolled back if that fails. The old folder goes to the OS trash
+  on a worker thread; it is never deleted outright.
 - **Recovery.** A later save into that folder groups leftovers by transaction. It keeps out of
   another live rawDAWg's transactions and of this process's running ones (a registry of active
-  transaction ids; a replaced project stays registered until its trash step is done, so another
-  save's tidy-up never takes it or a live staging copy). For the rest: folder missing + old aside + verified copy (journal) → the swap is finished; folder
-  missing without the journal → the old project is moved back; folder in place + old aside + no
-  copy → the old one goes to the trash; folder in place + only a copy → the copy goes to the trash
-  (it may hold unsaved work, so it is not deleted); folder in place + both → left alone, reported.
+  transaction ids; a replaced project stays registered until its trash step is done). For the
+  rest: folder missing + old aside + a copy matching a journal of the same transaction and target
+  → the swap is finished; the same with a journal but a copy that does not match (damaged or
+  changed) → the old project is moved back, the copy left in place and reported; folder missing
+  without a journal → the old project is moved back; folder missing + only a copy (a Save As
+  stopped before publishing) → the copy goes to the trash; folder in place + old aside + no copy →
+  the old one goes to the trash; folder in place + only a copy → the copy goes to the trash (it
+  may hold unsaved work, so it is not deleted); folder in place + both → left alone, reported.
 - **Checks off the UI thread.** What Save would do with the typed name (the target's kind, a file
   in the path, the open project, the free "Song 2" name, at most 200 tries, checked arithmetic) is
   worked out on a worker thread per name and folder; Save pressed meanwhile saves once it is known,

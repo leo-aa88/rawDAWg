@@ -6008,3 +6008,33 @@ fn a_save_waiting_for_its_name_check_is_dropped_by_an_edit_in_the_frame_the_chec
     assert!(!music.join("Moved.rawdawg").exists() && !music.join("Drafts/Moved.rawdawg").exists(), "the Save was for the folder left");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
+
+#[test]
+fn use_a_free_name_keeps_the_folder_that_was_typed() {
+    let music = save_as_fixture("typed-folder");
+    let drafts = music.join("Drafts");
+    rawdawg_project::save_project_dir(&drafts.join("Old.rawdawg"), &rawdawg_project::Project::new_default("Old draft", serde_json::json!({}))).unwrap();
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    open_save_as_from_the_menu(&mut h);
+    assert_eq!(h.app.files.save_as.dir, music);
+    // a relative path into a folder below: the free name is the one in that folder, kept there
+    h.app.files.save_as.name = "Drafts/Old".into();
+    h.window_click(id, "Use “Old 2”");
+    assert_eq!(h.app.files.save_as.name, "Drafts/Old 2");
+    h.window_click(id, "Save");
+    assert!(drafts.join("Old 2.rawdawg/project.json").is_file(), "saved where the collision was");
+    assert!(!music.join("Old 2.rawdawg").exists(), "not in the folder shown");
+    // an absolute path while another folder is shown, through the replace question's button
+    open_save_as_from_the_menu(&mut h);
+    h.app.files.save_as.go(music.clone());
+    h.settle_save_as();
+    let typed = format!("{}/Old", drafts.display());
+    h.app.files.save_as.name = typed.clone();
+    h.window_click(id, "Save");
+    assert!(h.app.files.save_as.confirm.is_some(), "asked about Drafts/Old.rawdawg");
+    h.window_click(id, "Use “Old 3”");
+    assert_eq!(h.app.files.save_as.name, format!("{}/Old 3", drafts.display()), "the typed folder kept, the next free name there");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
