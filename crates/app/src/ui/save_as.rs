@@ -352,60 +352,36 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
     let active = ctx.input(|i| i.focused) || app.files.save_as.has_focus;
     builder = builder.with_window_level(if active { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
     let action = ctx.show_viewport_immediate(viewport_id(), builder, |ui, class| contents(app, ui, class, just_opened));
-    // while the replace question is open it is the only thing that can save
+    // while the replace question is open it is the only thing that can save, and while a save
+    // runs nothing else happens here
     let action = match action {
+        _ if app.files.save_job.is_some() => None,
         Some(Action::Save(_) | Action::AskReplace(_)) if app.files.save_as.confirm.is_some() || app.files.save_as.replace_job.is_some() => None,
         a => a,
     };
-    let saved = match action {
-        None => false,
-        Some(Action::Cancel) => {
-            app.close_file_dialog();
-            false
-        }
-        Some(Action::AskReplace(target)) => {
-            ask_replace(app, target, false);
-            false
-        }
+    // (the save runs on a worker thread; `App::poll_save` finishes it, and "Save and close" /
+    // "Save and open" go on from there)
+    match action {
+        None => {}
+        Some(Action::Cancel) => app.close_file_dialog(),
+        Some(Action::AskReplace(target)) => ask_replace(app, target, false),
         Some(Action::Replace) => match app.files.save_as.confirm.take() {
             // the project changed on disk while the question was open: ask again
             Some(c) if !c.check.still_current() => {
                 let target = c.check.target.clone();
                 drop(c);
                 ask_replace(app, target, true);
-                false
             }
-            Some(c) => match app.replace_project_with(c.check) {
-                // changed or taken at the swap itself: nothing was replaced, ask again
-                Err(rawdawg_project::PersistError::ReplaceTargetChanged(target)) => {
-                    app.files.error = None;
-                    ask_replace(app, target, true);
-                    false
-                }
-                r => r.is_ok(),
-            },
-            None => false,
+            Some(c) => app.start_save(c.check.target.clone(), Some(c.check)),
+            None => {}
         },
-        Some(Action::Save(target)) => {
-            app.save_project_as(target);
-            true
-        }
-    };
-    // "Save and close" / "Save and open" go on once the save succeeded
-    if saved && !app.history.is_dirty() {
-        if app.files.close_after_save {
-            app.files.close_after_save = false;
-            app.files.closing = true;
-            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-        } else if let Some(next) = app.files.open_after_save.take() {
-            app.open_project_checked(next);
-        }
+        Some(Action::Save(target)) => app.start_save(target, None),
     }
 }
 
 /// Check (on a worker thread: the project is read) whether the project at `target` may be
 /// replaced; `poll_replace_check` asks once the answer is there.
-fn ask_replace(app: &mut App, target: PathBuf, changed: bool) {
+pub(crate) fn ask_replace(app: &mut App, target: PathBuf, changed: bool) {
     let src = app.project_path.clone();
     let stem = app.files.save_as.name.clone();
     let (tx, rx) = mpsc::channel();
@@ -477,6 +453,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     app.files.save_as.has_focus = class != egui::ViewportClass::EmbeddedWindow && ui.input(|i| i.focused);
     let own_window = class != egui::ViewportClass::EmbeddedWindow;
     // the window's close button and Escape cancel (embedded, the main window routes Escape)
+    // (while a save runs, `show` drops whatever is asked here)
+    let saving = app.files.save_job.is_some();
     if own_window && ui.input(|i| i.viewport().close_requested()) {
         return Some(Action::Cancel);
     }
@@ -498,10 +476,15 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     let mut action = None;
     // while the replace question is open (or being prepared), the folder and name stay as they
     // are, and only the question takes input
-    let browsing = st.confirm.is_none() && st.replace_job.is_none();
+    let browsing = !saving && st.confirm.is_none() && st.replace_job.is_none();
     egui::Panel::top("save-as-path").show(ui, |ui| ui.add_enabled_ui(browsing, |ui| path_bar(app, ui)));
     egui::Panel::bottom("save-as-name").show(ui, |ui| {
-        if let Some(a) = if browsing { name_row(app, ui, just_opened) } else { confirm_row(app, ui) } {
+        if saving {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format!("Saving to {}…", app.files.save_job.as_ref().map(|j| j.target().display().to_string()).unwrap_or_default())).strong());
+            ui.label(egui::RichText::new("Copying the project and checking it. This window closes when it is done.").color(theme::TEXT_SECONDARY));
+            ui.add_space(6.0);
+        } else if let Some(a) = if browsing { name_row(app, ui, just_opened) } else { confirm_row(app, ui) } {
             action = Some(a);
         }
     });

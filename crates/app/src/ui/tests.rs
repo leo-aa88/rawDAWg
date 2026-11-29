@@ -326,7 +326,7 @@ impl Harness {
         // check only when the window draws
         self.frame(vec![]);
         for _ in 0..1000 {
-            if !self.app.files.save_as.busy() {
+            if !self.app.files.save_as.busy() && self.app.files.save_job.is_none() {
                 return;
             }
             self.frame(vec![]);
@@ -6036,5 +6036,71 @@ fn use_a_free_name_keeps_the_folder_that_was_typed() {
     assert!(h.app.files.save_as.confirm.is_some(), "asked about Drafts/Old.rawdawg");
     h.window_click(id, "Use “Old 3”");
     assert_eq!(h.app.files.save_as.name, format!("{}/Old 3", drafts.display()), "the typed folder kept, the next free name there");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_save_as_writes_on_a_worker_thread_and_nothing_cuts_it_short() {
+    let music = save_as_fixture("background-save");
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    open_save_as_from_the_menu(&mut h);
+    h.app.files.save_as.name = "Slow".into();
+    let save = h.window_node(id, "Save").unwrap();
+    // a save that takes until the test lets it finish (a large project on a slow drive)
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check| {
+        let _ = gate.lock().unwrap().recv();
+        super::project_files::run_save(src, dst, snapshot, check)
+    }));
+    for pressed in [true, false] {
+        h.in_window_now(
+            id,
+            vec![
+                egui::Event::PointerMoved(save.center()),
+                egui::Event::PointerButton { pos: save.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+    }
+    h.in_window_now(id, vec![]);
+    assert!(h.app.files.save_job.is_some(), "saving");
+    let texts = h
+        .windows
+        .borrow()
+        .nodes
+        .get(&id)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|n| n.label().into_iter().chain(n.value()).map(str::to_owned).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    assert!(texts.iter().any(|t| t.starts_with("Saving to ")), "{texts:?}");
+    // the main window keeps working meanwhile (its frames are not held up) ...
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    // ... and neither Escape, the window's close button nor closing rawDAWg cut the save short
+    h.in_window_now(id, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    h.windows.borrow_mut().close.insert(id);
+    h.in_window_now(id, vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "still open while it writes");
+    h.take_commands(egui::ViewportId::ROOT);
+    let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), ..Default::default() };
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    h.run(input);
+    assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "rawDAWg waits for the save");
+    assert!(h.app.files.close_after_save && !h.app.files.closing);
+    assert!(!music.join("Slow.rawdawg").exists());
+    // the save finishes: the window closes, and so does rawDAWg, as asked
+    release.send(()).unwrap();
+    h.settle_workers();
+    h.frame(vec![]);
+    assert!(music.join("Slow.rawdawg/project.json").is_file());
+    assert!(h.app.files.dialog.is_none() && !h.app.history.is_dirty());
+    assert!(h.app.files.closing, "closed once saved");
+    assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close));
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

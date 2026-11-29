@@ -62,10 +62,14 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   and SHA-256 (the manifest, media, plugin states). Its states are separate durable steps:
   *staged* (written after staging), *authorized* (written only after the folder actually moved
   aside passed the check against the confirmed fingerprint and lock), *installed* (after the copy
-  is in place). The sequence: staged → the target checked again → the old folder renamed aside →
+  is in place). The copy also carries a mark naming its transaction (`recovery/replaced-in-<tx>`,
+  kept by later saves), the evidence that a folder in place is that copy. The sequence: staged → the target checked again → the old folder renamed aside →
   the folder moved checked (a write that landed in between puts it back; nothing is replaced and
-  the question is asked again) → authorized → the copy renamed into place (if that fails the
-  journal goes back to staged and the old folder back in place) → installed. The journal stays
+  the question is asked again) → authorized → the copy renamed into place → installed. If that rename fails, the journal
+  is first set back to staged (the abort, recorded) and only then the old folder moved back; the
+  returned outcome always matches the journal: if the abort cannot be recorded nothing is undone
+  and the error says the next tidy-up finishes the replace (`PersistError::ReplacePending`); if
+  the old folder cannot be moved back the error says the next tidy-up puts it back. The journal stays
   until the old folder is in the OS trash (on a worker thread; never deleted outright).
 - **Recovery.** A later save into that folder groups helpers by transaction. It keeps out of
   another live rawDAWg's transactions and of this process's running ones (a registry of active
@@ -74,11 +78,17 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   the swap is finished only if authorized and the copy holds every listed file as listed,
   otherwise the old project is moved back (the copy goes to the trash if never authorized, or is
   kept and reported if authorized but incomplete or changed); target in place + old aside →
-  trashed once installed (or once the folder in place holds the listed copy); target in place +
+  the old one goes to the trash only once authorized and the folder in place is the copy (its
+  mark), reads as a project and holds the listed media (manifest and plugin states may have
+  changed by later saves), otherwise both are kept and reported; target in place +
   only a staged copy → the copy goes to the trash; anything else (both helpers beside a folder in
   place, a journal of another transaction or naming a path, an old project without its journal) is
   left alone and reported. Files that were already missing from the source are not in the
   inventory, so their placeholders behave as before.
+- **Off the UI thread.** The Save As window's save (staging, checking, swapping) runs on a worker
+  thread on a snapshot of the project (edits meanwhile stay unsaved); the window shows "Saving to
+  …" and takes no input until it is done; closing rawDAWg waits for it. Files are hashed in 64 KiB
+  chunks (media can be gigabytes); a plain Save As lists no inventory.
 - **Checks off the UI thread.** What Save would do with the typed name (the target's kind, a file
   in the path, the open project, the free "Song 2" name, at most 200 tries, checked arithmetic) is
   worked out on a worker thread per name and folder; Save pressed meanwhile saves once it is known,

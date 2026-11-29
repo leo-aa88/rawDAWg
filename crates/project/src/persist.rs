@@ -38,6 +38,10 @@ pub enum PersistError {
     ReplaceTargetChanged(PathBuf),
     #[error("another rawDAWg is saving into {0}")]
     Reserved(PathBuf),
+    /// The replace stopped halfway and could not be settled now: what happens next is recorded
+    /// and done by the next tidy-up (both projects are kept meanwhile).
+    #[error("{0}")]
+    ReplacePending(String),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> PersistError + '_ {
@@ -351,7 +355,7 @@ pub fn save_as(src: Option<&Path>, dst: &Path, p: &Project) -> Result<(), Persis
 /// (a folder made for it is removed again).
 pub fn save_as_locked(src: Option<&Path>, dst: &Path, p: &Project) -> Result<crate::lock::ProjectLock, PersistError> {
     check_save_as_target(src, dst)?;
-    crate::replace::save_as_new(src, dst, p, None)
+    crate::replace::save_as_new(src, dst, p, &[])
 }
 
 pub(crate) fn check_save_as_target(src: Option<&Path>, dst: &Path) -> Result<(), PersistError> {
@@ -453,7 +457,7 @@ mod tests {
         // B checks the name (free), then A saves there completely, then B goes on
         check_save_as_target(None, &dst).unwrap();
         let a_lock = save_as_locked(None, &dst, &a).unwrap();
-        assert!(matches!(crate::replace::save_as_new(None, &dst, &b, None), Err(PersistError::Collision(_))));
+        assert!(matches!(crate::replace::save_as_new(None, &dst, &b, &[]), Err(PersistError::Collision(_))));
         assert_eq!(load_project_dir(&dst).unwrap().name, "A", "A's project is whole");
         assert_eq!(crate::lock::ProjectLock::read(&dst).as_ref(), Some(&a_lock.info), "and still A's");
         assert!(nothing_beside(&root), "B's staging copy is gone");
@@ -463,13 +467,13 @@ mod tests {
         fs::create_dir_all(&shared).unwrap();
         check_save_as_target(None, &shared).unwrap();
         fs::write(shared.join("notes.txt"), "keep").unwrap();
-        assert!(matches!(crate::replace::save_as_new(None, &shared, &b, None), Err(PersistError::Collision(_))));
+        assert!(matches!(crate::replace::save_as_new(None, &shared, &b, &[]), Err(PersistError::Collision(_))));
         assert_eq!(fs::read_to_string(shared.join("notes.txt")).unwrap(), "keep");
         assert_eq!(fs::read_dir(&shared).unwrap().count(), 1, "nothing of ours in it");
         // ... or while the save fails: nothing at the target is touched either
         let mut bad = Project::new_default("bad", serde_json::json!({}));
         bad.schema_version = crate::SCHEMA_VERSION + 1;
-        assert!(crate::replace::save_as_new(None, &shared, &bad, None).is_err());
+        assert!(crate::replace::save_as_new(None, &shared, &bad, &[]).is_err());
         assert_eq!(fs::read_to_string(shared.join("notes.txt")).unwrap(), "keep");
         let missing = root.join("Missing.rawdawg");
         assert!(save_as_locked(None, &missing, &bad).is_err());
@@ -477,7 +481,7 @@ mod tests {
         // failing at the publish: the empty folder there stays as it was
         let empty = root.join("Empty.rawdawg");
         fs::create_dir_all(&empty).unwrap();
-        assert!(crate::replace::save_as_new(None, &empty, &a, Some(crate::replace::Step::Publish)).is_err());
+        assert!(crate::replace::save_as_new(None, &empty, &a, &[crate::replace::Step::Publish]).is_err());
         assert!(empty.is_dir() && fs::read_dir(&empty).unwrap().next().is_none());
         assert!(nothing_beside(&root));
         // an empty folder there is taken

@@ -82,6 +82,22 @@ pub(crate) struct ProjectFilesState {
     /// The trash being emptied into after a save: the old project of a replace, and leftovers
     /// of an interrupted one beside it.
     pub trash_job: Option<std::sync::mpsc::Receiver<TrashOutcome>>,
+    /// A Save As running on a worker thread.
+    pub save_job: Option<SaveJob>,
+    /// What writes a Save As (`run_save`; tests hold it on a gate).
+    pub save_runner: SaveRunner,
+}
+
+#[derive(Clone)]
+pub(crate) struct SaveRunner(pub std::sync::Arc<SaveFn>);
+
+/// `run_save`'s shape: source folder, target, the project snapshot, a replace's check.
+pub(crate) type SaveFn = dyn Fn(Option<PathBuf>, PathBuf, Project, Option<rawdawg_project::replace::ReplaceCheck>) -> SaveOutcome + Send + Sync;
+
+impl Default for SaveRunner {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(run_save))
+    }
 }
 
 #[derive(Clone)]
@@ -90,6 +106,41 @@ pub(crate) struct TrashHandle(pub std::sync::Arc<dyn rawdawg_project::replace::T
 impl Default for TrashHandle {
     fn default() -> Self {
         Self(std::sync::Arc::new(rawdawg_project::replace::SystemTrash))
+    }
+}
+
+/// A Save As running on a worker thread, and what the app does once it is done.
+pub(crate) struct SaveJob {
+    rx: std::sync::mpsc::Receiver<SaveOutcome>,
+    plan: SavePlan,
+}
+
+impl SaveJob {
+    pub(crate) fn target(&self) -> &Path {
+        &self.plan.dst
+    }
+}
+
+pub(crate) struct SavePlan {
+    dst: PathBuf,
+    revision: u64,
+    src: Option<PathBuf>,
+    unsaved_before: Option<PathBuf>,
+    old_name: String,
+    /// The folder's name for a project still called "Untitled" (or after its old folder).
+    new_name: Option<String>,
+}
+
+/// A finished Save As: the replaced project (with the mark keeping tidy-ups away until it is in
+/// the trash) and the new project's lock.
+pub(crate) type SaveOutcome = Result<(Option<(PathBuf, rawdawg_project::replace::ActiveTx)>, ProjectLock), rawdawg_project::PersistError>;
+
+/// The writing part of a Save As (no app state: it runs on a worker thread). Both kinds hand over
+/// the new project's lock, taken before anyone could open it.
+pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, replacing: Option<rawdawg_project::replace::ReplaceCheck>) -> SaveOutcome {
+    match replacing {
+        None => rawdawg_project::save_as_locked(src.as_deref(), &dst, &snapshot).map(|lock| (None, lock)),
+        Some(check) => rawdawg_project::replace::replace_with(src.as_deref(), check, &snapshot).map(|r| (Some((r.old, r.active)), r.lock)),
     }
 }
 
@@ -462,19 +513,34 @@ impl App {
         }
     }
 
-    /// Save As into a new folder (assets copied); the new folder becomes the project path.
+    /// Save As into a new folder (assets copied); the new folder becomes the project path. Runs
+    /// here and now (tests; the Save As window uses `start_save`, which runs on a worker thread).
+    #[cfg(test)]
     pub(crate) fn save_project_as(&mut self, dst: PathBuf) {
-        let _ = self.save_project_to(dst, None);
+        let (plan, snapshot) = self.plan_save(dst);
+        let outcome = run_save(plan.src.clone(), plan.dst.clone(), snapshot, None);
+        let _ = self.finish_save(plan, outcome);
     }
 
-    /// Save As over a project the user agreed to replace (`replace::check_replace`): the old
-    /// one goes to the trash once the new one is in its place.
-    /// `Err(ReplaceTargetChanged)`: the project changed or was taken after the question (ask again).
-    pub(crate) fn replace_project_with(&mut self, check: rawdawg_project::replace::ReplaceCheck) -> Result<(), rawdawg_project::PersistError> {
-        self.save_project_to(check.target.clone(), Some(check))
+    /// Save As (onto a new folder, or over a project the user agreed to replace) on a worker
+    /// thread: copying media and checking them can take long. `poll_save` finishes it.
+    pub(crate) fn start_save(&mut self, dst: PathBuf, replacing: Option<rawdawg_project::replace::ReplaceCheck>) {
+        let (plan, snapshot) = self.plan_save(replacing.as_ref().map_or(dst, |c| c.target.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (src, target) = (plan.src.clone(), plan.dst.clone());
+        let runner = self.files.save_runner.clone();
+        let started = std::thread::Builder::new().name("rawdawg-save-as".into()).spawn(move || {
+            let _ = tx.send((runner.0)(src, target, snapshot, replacing));
+        });
+        match started {
+            Ok(_) => self.files.save_job = Some(SaveJob { rx, plan }),
+            Err(e) => self.files.error = Some(format!("Could not start saving: {e}")),
+        }
     }
 
-    fn save_project_to(&mut self, dst: PathBuf, replacing: Option<rawdawg_project::replace::ReplaceCheck>) -> Result<(), rawdawg_project::PersistError> {
+    /// What a Save As to `dst` writes, and the project as it is now (the snapshot saved; edits
+    /// made meanwhile stay unsaved).
+    fn plan_save(&mut self, dst: PathBuf) -> (SavePlan, Project) {
         // an absolute path, so the project (and its recent entry) opens from any folder later
         let dst = crate::prefs::absolute(&dst);
         // "Song v1.2" becomes "Song v1.2.rawdawg" (not "Song v1.rawdawg")
@@ -482,23 +548,32 @@ impl App {
         let revision = self.history.revision();
         self.project.revision = revision;
         let src = self.project_path.clone();
-        let unsaved_before = self.unsaved_folder();
         // a project still called "Untitled" (or after its old folder) takes the new folder's name
         let old_name = self.project.name.clone();
         let old_folder = src.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned());
-        if let Some(stem) = dst.file_stem().map(|s| s.to_string_lossy().into_owned())
-            && (old_name == "Untitled" || old_folder.as_deref() == Some(old_name.as_str()))
-            && !stem.trim().is_empty()
-        {
-            self.project.name = stem;
+        let new_name = dst
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|stem| (old_name == "Untitled" || old_folder.as_deref() == Some(old_name.as_str())) && !stem.trim().is_empty());
+        let mut snapshot = self.project.clone();
+        if let Some(n) = &new_name {
+            snapshot.name = n.clone();
         }
-        // both hand over the new project's lock, taken before anyone could open it
-        let saved = match replacing {
-            None => rawdawg_project::save_as_locked(src.as_deref(), &dst, &self.project).map(|lock| (None, lock)),
-            Some(check) => rawdawg_project::replace::replace_with(src.as_deref(), check, &self.project).map(|r| (Some((r.old, r.active)), r.lock)),
-        };
-        match saved {
+        let plan = SavePlan { dst, revision, src, unsaved_before: self.unsaved_folder(), old_name, new_name };
+        (plan, snapshot)
+    }
+
+    /// The app's side of a finished Save As.
+    fn finish_save(&mut self, plan: SavePlan, outcome: SaveOutcome) -> Result<(), rawdawg_project::PersistError> {
+        let SavePlan { dst, revision, unsaved_before, old_name, new_name, .. } = plan;
+        match outcome {
             Ok((old, lock)) => {
+                // the saved name, unless the user renamed the project meanwhile
+                if let Some(n) = new_name
+                    && self.project.name == old_name
+                {
+                    self.project.name = n;
+                }
                 // saved for real now: this session's autosaves (in the old folder) are not a crash
                 self.forget_session_autosaves();
                 // the new folder was ours from before its manifest existed (no other rawDAWg could
@@ -526,10 +601,41 @@ impl App {
                 Ok(())
             }
             Err(e) => {
-                self.project.name = old_name;
                 self.files.error = Some(e.to_string());
                 Err(e)
             }
+        }
+    }
+
+    /// A Save As on its worker thread, once it is done: finish it, then what was waiting for it
+    /// ("Save and close", "Save and open", the replace question asked again).
+    fn poll_save(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.files.save_job else { return };
+        let outcome = match job.rx.try_recv() {
+            Ok(o) => o,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(rawdawg_project::PersistError::Replace("the save stopped unexpectedly".into())),
+        };
+        let Some(job) = self.files.save_job.take() else { return };
+        match self.finish_save(job.plan, outcome) {
+            Ok(()) if !self.history.is_dirty() => {
+                if self.files.close_after_save {
+                    self.files.close_after_save = false;
+                    self.files.closing = true;
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                } else if let Some(next) = self.files.open_after_save.take() {
+                    self.open_project_checked(next);
+                }
+            }
+            // changed or taken at the swap itself: nothing was replaced, ask again
+            Err(rawdawg_project::PersistError::ReplaceTargetChanged(target)) if self.files.dialog == Some(FileDialog::SaveAs) => {
+                self.files.error = None;
+                super::save_as::ask_replace(self, target, true);
+            }
+            _ => {}
         }
     }
 
@@ -584,6 +690,7 @@ impl App {
 
     /// Every frame: autosave when dirty and due; handle a close request while dirty.
     pub(crate) fn poll_project_files(&mut self, ctx: &egui::Context) {
+        self.poll_save(ctx);
         self.poll_trash();
         // a never-saved project autosaves too (into its per-user folder); a copy open read-only
         // beside a running one does not write into that one's folder
@@ -596,6 +703,14 @@ impl App {
             self.autosave_now(&dir);
         }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
+        // a Save As that is writing finishes first (stopping it halfway would leave helpers for
+        // the next tidy-up); rawDAWg closes once it is done
+        if close_requested && self.files.save_job.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.files.close_after_save = true;
+            self.status_line = "Saving… rawDAWg closes when the save is done".into();
+            return;
+        }
         // closing the main window gives up a Save As in progress first (also one "Save and
         // close" opened: asking again is the answer to a second close)
         if close_requested && self.files.dialog == Some(FileDialog::SaveAs) {
