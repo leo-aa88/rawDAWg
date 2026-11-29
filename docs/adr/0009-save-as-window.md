@@ -80,14 +80,23 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   kept and reported if authorized but incomplete or changed); target in place + old aside →
   the old one goes to the trash only once authorized and the folder in place is the copy (its
   mark), reads as a project and holds the listed media (manifest and plugin states may have
-  changed by later saves), otherwise both are kept and reported; target in place +
+  changed by later saves), otherwise both are kept and reported (`dispose_replaced`, the one
+  disposal path: the trash step right after a live save goes through it too); target in place +
   only a staged copy → the copy goes to the trash; anything else (both helpers beside a folder in
   place, a journal of another transaction or naming a path, an old project without its journal) is
   left alone and reported. Files that were already missing from the source are not in the
   inventory, so their placeholders behave as before.
 - **Off the UI thread.** The Save As window's save (staging, checking, swapping) runs on a worker
   thread on a snapshot of the project (edits meanwhile stay unsaved); the window shows "Saving to
-  …" and takes no input until it is done; closing rawDAWg waits for it. Files are hashed in 64 KiB
+  …" and takes no input until it is done; nothing dismisses it from either window, opening another
+  project or starting a new one waits for it, and closing rawDAWg waits and then closes. The save
+  belongs to the project session it started in (`App::session`, counted up by every project
+  switch): a completion in another session leaves the open project's path, lock and history as
+  they are and reports the copy. **The project is held** while it writes (`History::hold`): every
+  edit, gesture, undo and redo is refused (`CommandError::Held`), imports, drops and recording
+  starts wait, MIDI controller changes keep sounding and are committed afterwards; Save As does
+  not start during an edit gesture or a recording. So the snapshot written is the open project,
+  and nothing has to be carried over afterwards. Playback goes on. Files are hashed in 64 KiB
   chunks (media can be gigabytes); a plain Save As lists no inventory.
 - **Checks off the UI thread.** What Save would do with the typed name (the target's kind, a file
   in the path, the open project, the free "Song 2" name, at most 200 tries, checked arithmetic) is

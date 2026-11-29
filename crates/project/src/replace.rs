@@ -676,12 +676,26 @@ pub fn trash_replaced(trash: &dyn Trash, old: &Path) -> Result<(), String> {
     let Some(l) = leftover(old).filter(|l| l.kind == REPLACED) else {
         return Err(format!("{} is not a replaced project", old.display()));
     };
-    trash.trash(old)?;
     let journal = tx_path(old, &l.tx, JOURNAL);
-    if let (Some(j), Some(parent)) = (read_journal(&journal).filter(|j| plain_target(&j.target)), old.parent()) {
-        let _ = fs::remove_file(install_mark(&parent.join(&j.target), &l.tx));
+    let parent = old.parent().ok_or_else(|| format!("{} has no folder", old.display()))?;
+    let j = read_journal(&journal).filter(|j| j.tx == l.tx && plain_target(&j.target)).ok_or_else(|| format!("{}: its journal cannot be read", old.display()))?;
+    dispose_replaced(trash, old, &journal, &j, &parent.join(&j.target))
+}
+
+/// The one way a project set aside by a replace is thrown away, live or in recovery: only when
+/// the journal (of this transaction) says the swap went ahead and the folder in place is the
+/// copy it installed, still a readable project with its media. Otherwise the old project, the
+/// journal and the folder in place are all kept, and the reason returned.
+fn dispose_replaced(trash: &dyn Trash, old: &Path, journal_path: &Path, journal: &Journal, dst: &Path) -> Result<(), String> {
+    if !matches!(journal.state, TxState::Authorized | TxState::Installed) {
+        return Err(format!("{}: the replace was not agreed to go ahead; the old project is kept", old.display()));
     }
-    let _ = fs::remove_file(journal);
+    if !installed_here(dst, journal) {
+        return Err(format!("{} is not the project the replace put there, or no longer reads with its media; the old project is kept in {}", dst.display(), old.display()));
+    }
+    trash.trash(old)?;
+    let _ = fs::remove_file(install_mark(dst, &journal.tx));
+    let _ = fs::remove_file(journal_path);
     Ok(())
 }
 
@@ -777,8 +791,10 @@ pub fn clean_leftovers(parent: &Path, trash: &dyn Trash) -> Vec<String> {
                     None => back,
                 }
             }
-            // done (or done before the journal said so): the old project is left to throw away
-            (true, None, Some(r)) if authorized && installed_here(&dst, &journal) => step(trash.trash(r), r, &mut problems),
+            // done: the old project is left to throw away (only as the live path does it)
+            (true, None, Some(r)) if authorized && installed_here(&dst, &journal) => {
+                step(dispose_replaced(trash, r, journal_path.as_deref().unwrap_or(r), &journal, &dst), r, &mut problems)
+            }
             // never swapped: a copy (maybe of work saved nowhere else) to the trash
             (true, Some(s), None) if journal.state == TxState::Staged => step(trash.trash(s), s, &mut problems),
             (true, None, None) => true,
@@ -1389,5 +1405,33 @@ mod tests {
         let r = replace_with_failing(None, check, &project("New"), &[Step::MoveNewIn]);
         assert!(matches!(r, Err(PersistError::Io { .. })));
         assert_eq!((load_project_dir(&song).unwrap().name, names(&root)), ("Old".to_owned(), vec!["Song.rawdawg".to_owned()]));
+    }
+
+    #[test]
+    fn the_first_trash_step_after_a_replace_checks_the_installed_copy_too() {
+        let root = tmp("first-disposal");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let check = check_replace(None, &song).unwrap();
+        let r = replace_with(None, check, &project("New")).unwrap();
+        // the installed project stops reading before its old one is thrown away
+        let manifest = fs::read(song.join(PROJECT_FILE)).unwrap();
+        fs::write(song.join(PROJECT_FILE), "{ broken").unwrap();
+        let t = bin(&root);
+        let refused = trash_replaced(&t, &r.old);
+        assert!(refused.as_ref().is_err_and(|e| e.contains("no longer reads")), "{refused:?}");
+        assert!(r.old.join(PROJECT_FILE).is_file() && t.got.lock().unwrap().is_empty(), "the only readable project is kept");
+        let journal = fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(JOURNAL));
+        assert!(journal.is_some(), "and its journal");
+        // once it reads again, the same call disposes of the old project
+        fs::write(song.join(PROJECT_FILE), manifest).unwrap();
+        trash_replaced(&t, &r.old).unwrap();
+        assert!(!r.old.exists() && t.got.lock().unwrap().len() == 1);
+        // a journal that never got past "staged" never lets it go
+        let root = tmp("first-disposal-staged");
+        let (song, s, r, j) = interrupted(&root, DEAD, false, true, true, Some(TxState::Staged));
+        fs::rename(&s, &song).unwrap();
+        assert!(trash_replaced(&bin(&root), &r).is_err());
+        assert!(r.is_dir() && j.is_file());
     }
 }

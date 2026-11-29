@@ -6104,3 +6104,176 @@ fn a_save_as_writes_on_a_worker_thread_and_nothing_cuts_it_short() {
     assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close));
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
+
+/// Saves that wait until the test lets each one through (a large project on a slow drive).
+fn gated_saves(h: &mut Harness) -> std::sync::mpsc::Sender<()> {
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check| {
+        let _ = gate.lock().unwrap().recv();
+        super::project_files::run_save(src, dst, snapshot, check)
+    }));
+    release
+}
+
+/// Click Save in the Save As window without waiting for what it starts.
+fn start_saving(h: &mut Harness, name: &str) {
+    let id = super::save_as::viewport_id();
+    h.app.files.save_as.name = name.into();
+    let save = h.window_node(id, "Save").unwrap();
+    for pressed in [true, false] {
+        h.in_window_now(
+            id,
+            vec![
+                egui::Event::PointerMoved(save.center()),
+                egui::Event::PointerButton { pos: save.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+    }
+    h.in_window_now(id, vec![]);
+    assert!(h.app.files.save_job.is_some(), "saving");
+}
+
+/// A file dropped onto the window, as the backend hands it over.
+#[derive(Debug)]
+struct TestDrop(PathBuf);
+
+impl egui::DroppedFile for TestDrop {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+fn a_wav(path: &std::path::Path) {
+    let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for i in 0..4800 {
+        w.write_sample(((i % 100) as i16) * 100).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+#[test]
+fn while_a_save_as_writes_nothing_dismisses_it_or_switches_projects() {
+    let music = save_as_fixture("hold-while-saving");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Held");
+    // Escape in the main window, its Cancel Save As, opening another project, a new one: all wait
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Escape in the main window waits");
+    let cancel = h.node("Cancel Save As").expect("the main window's box");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "so does Cancel Save As");
+    h.app.request_open(music.join("Old.rawdawg"));
+    assert!(h.app.files.open_prompt.is_none(), "not even asked about");
+    // (and where answering "Discard and open" or "Save and open" leads): no lock of it touched
+    std::fs::write(music.join("Old.rawdawg/recovery/lock.json"), "foreign").unwrap();
+    assert!(!h.app.open_project_checked(music.join("Old.rawdawg")));
+    assert_eq!(std::fs::read_to_string(music.join("Old.rawdawg/recovery/lock.json")).unwrap(), "foreign");
+    std::fs::remove_file(music.join("Old.rawdawg/recovery/lock.json")).unwrap();
+    h.app.new_project();
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Current.rawdawg").as_path()), "no project switch meanwhile");
+    assert!(h.app.status_line.contains("wait until the save is done"), "{}", h.app.status_line);
+    release.send(()).unwrap();
+    h.settle_workers();
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Held.rawdawg").as_path()));
+    assert!(h.app.files.dialog.is_none() && !h.app.history.is_dirty());
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_save_as_that_finishes_in_another_project_session_leaves_that_project_alone() {
+    let music = save_as_fixture("stale-session");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    let lock = h.app.files.lock.as_ref().map(|l| l.info.clone());
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Copy");
+    // another project session begins (by a way that does not wait for the save)
+    h.app.session += 1;
+    release.send(()).unwrap();
+    h.settle_workers();
+    assert!(music.join("Copy.rawdawg/project.json").is_file(), "the copy is on disk");
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Current.rawdawg").as_path()), "the open project keeps its path");
+    assert_eq!(h.app.files.lock.as_ref().map(|l| l.info.clone()), lock, "and its lock");
+    assert!(h.app.history.is_dirty(), "and its unsaved changes");
+    assert!(rawdawg_project::lock::ProjectLock::read(&music.join("Copy.rawdawg")).is_none(), "the copy is not held");
+    assert!(h.app.status_line.starts_with("Saved a copy as "), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn while_a_save_as_writes_the_project_is_held_as_it_is() {
+    let music = save_as_fixture("held-project");
+    let wav = music.parent().unwrap().join("late.wav");
+    a_wav(&wav);
+    let drop_file = |h: &mut Harness, path: &std::path::Path| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+            dropped_files: vec![std::sync::Arc::new(TestDrop(path.to_path_buf()))],
+            ..Default::default()
+        };
+        h.run(input);
+    };
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    add_note(&mut h, 240);
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Held");
+    let (project, revision, assets) = (h.app.project.clone(), h.app.history.revision(), h.app.project.assets.len());
+    // a dropped sample, an import, an edit, undo: all wait (and say so); nothing changes
+    drop_file(&mut h, &wav);
+    assert!(h.app.status_line.contains("once the save is done"), "{}", h.app.status_line);
+    assert!(h.app.import_asset_only(&wav).is_err());
+    h.app.import_file_as_channel(&wav);
+    h.app.import_midi_file(&wav);
+    add_note(&mut h, 480);
+    h.app.undo();
+    assert_eq!(h.app.project, project, "the project is as it is being saved");
+    assert_eq!((h.app.history.revision(), h.app.project.assets.len()), (revision, assets));
+    // a MIDI controller's change keeps sounding and is committed once the save is done
+    let synth = *h.app.synth_mirrors.keys().next().expect("the synth channel");
+    h.app.midi_dirty.insert(synth, std::time::Instant::now() - std::time::Duration::from_secs(5));
+    h.frame(vec![]);
+    assert!(h.app.midi_dirty.contains_key(&synth), "pending while held");
+    release.send(()).unwrap();
+    h.settle_workers();
+    h.frame(vec![]);
+    assert!(!h.app.midi_dirty.contains_key(&synth), "committed after");
+    let held = music.join("Held.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(held.as_path()));
+    assert_eq!(rawdawg_project::load_project_dir(&held).unwrap().patterns[0].lanes[0].notes.len(), 2, "the project as it was when Save started");
+    // and changes are taken again
+    drop_file(&mut h, &wav);
+    assert_eq!(h.app.project.assets.len(), assets + 1, "the drop is taken now");
+    // Save As does not start while an edit gesture is open
+    open_save_as_from_the_menu(&mut h);
+    h.app.history.begin_gesture().unwrap();
+    h.app.files.save_as.name = "Mid-gesture".into();
+    h.window_click(super::save_as::viewport_id(), "Save");
+    assert!(h.app.files.save_job.is_none() && h.app.files.error.as_deref().is_some_and(|e| e.starts_with("Finish the edit first")));
+    h.app.history.commit_gesture().unwrap();
+    // ... nor while a recording runs (it would change the project halfway)
+    let (pid, cid) = (h.app.project.patterns[0].id, h.app.project.channels[0].id);
+    let tempo = h.app.project.tempo_map().unwrap();
+    h.app.record.take = Some(rawdawg_audio_engine::record::Take::new(pid, cid, 3840, 0, false, tempo, h.app.project.sample_rate_hz, 0.0));
+    h.app.files.error = None;
+    // (straight to the start: with no engine playing, the next frame would end the take)
+    h.app.start_save(music.join("While recording"), None);
+    assert!(h.app.files.save_job.is_none() && h.app.files.error.as_deref().is_some_and(|e| e.starts_with("Stop recording first")));
+    assert!(!h.app.history.is_held());
+    h.app.record.take = None;
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}

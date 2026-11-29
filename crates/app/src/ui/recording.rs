@@ -102,6 +102,9 @@ impl App {
     }
 
     fn start_take(&mut self, frame: i64) {
+        if self.held_for_saving() {
+            return;
+        }
         let Some(channel) = self.selected_channel else { return };
         let Some(sr) = (match &self.audio {
             AudioState::Running(s) => Some(s.sample_rate),
@@ -248,6 +251,9 @@ impl App {
     }
 
     fn start_audio_take(&mut self, frame: i64, out_latency: i64, in_latency_s: f64, sample_rate: u32, track: TrackId) {
+        if self.held_for_saving() {
+            return;
+        }
         let Some(dir) = self.working_dir() else {
             self.status_line = "No writable folder for the recording".into();
             return;
@@ -296,6 +302,11 @@ impl App {
     /// Import a finished take as an asset and place it as a clip (one undo step).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn place_take(&mut self, wav_path: &std::path::Path, journal_path: &std::path::Path, track: TrackId, start_frame: i64, frames: u64, lost: u64, sample_rate: u32) {
+        // (a take never finishes during a save: Save As waits for recording to stop; the files
+        // stay in recovery/takes if it ever did)
+        if self.held_for_saving() {
+            return;
+        }
         let Some(dir) = self.working_dir() else { return };
         let asset = match rawdawg_project::assets::import_asset(&dir, wav_path) {
             Ok(a) => a,
@@ -432,6 +443,11 @@ impl App {
 
     /// Commit MIDI-driven parameter changes once the controller has rested (one undo entry per burst).
     pub(crate) fn commit_quiet_midi_changes(&mut self) {
+        // held while a Save As writes the project: the controller's changes keep sounding and are
+        // committed once it is done
+        if self.history.is_held() {
+            return;
+        }
         let now = Instant::now();
         let due: Vec<InstanceId> = self.midi_dirty.iter().filter(|(_, t)| now.duration_since(**t) >= MIDI_COMMIT_QUIET).map(|(id, _)| *id).collect();
         for id in due {

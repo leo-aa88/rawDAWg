@@ -432,7 +432,8 @@ pub(crate) fn main_window_waits(app: &mut App, ctx: &egui::Context) {
         ui.label("Save As is open in its own window.");
         ui.horizontal(|ui| {
             show = ui.button("Show it").clicked();
-            cancel = ui.button("Cancel Save As").clicked();
+            // (not while it is writing: it finishes first)
+            cancel = ui.add_enabled(app.files.save_job.is_none(), egui::Button::new("Cancel Save As")).clicked();
         });
     });
     if show || modal.backdrop_response.clicked() {

@@ -126,6 +126,8 @@ pub(crate) struct SavePlan {
     revision: u64,
     src: Option<PathBuf>,
     unsaved_before: Option<PathBuf>,
+    /// The project session it was started in (`App::session`).
+    session: u64,
     old_name: String,
     /// The folder's name for a project still called "Untitled" (or after its old folder).
     new_name: Option<String>,
@@ -164,6 +166,9 @@ impl App {
     /// Open the project the user picked (Projects list, File › Open, Recent): with unsaved
     /// changes, ask first (Save / Discard / Cancel) instead of dropping them.
     pub(crate) fn request_open(&mut self, path: PathBuf) {
+        if self.saving_blocks() {
+            return;
+        }
         if self.history.is_dirty() {
             self.files.open_prompt = Some(path);
         } else {
@@ -264,6 +269,10 @@ impl App {
 
     /// Open a project folder: lock it, load, then look for newer autosaves. Whether it opened.
     pub(crate) fn open_project_checked(&mut self, path: PathBuf) -> bool {
+        // (before any lock is touched)
+        if self.saving_blocks() {
+            return false;
+        }
         let dir = match rawdawg_project::persist::resolve_project_dir(&path) {
             Ok(d) => crate::prefs::absolute(&d),
             Err(e) => {
@@ -374,6 +383,9 @@ impl App {
 
     /// Use a recovery candidate as the working project (dirty; the saved manifest stays until Save).
     pub(crate) fn recover_from(&mut self, candidate: &RecoveryCandidate) {
+        if self.saving_blocks() {
+            return;
+        }
         let unsaved = self.files.recovery_unsaved;
         // a never-saved project's folder is taken with its lock or not at all: two windows
         // offered the same crash, and the other one recovered it first
@@ -410,6 +422,7 @@ impl App {
                 let floor = self.project.revision.max(p.revision).max(rawdawg_project::persist::highest_autosave_revision(&candidate.dir));
                 self.history = History::continuing_from(floor);
                 self.history.mark_dirty();
+                self.session += 1;
                 self.project = p;
                 self.mixer.close_rename();
                 self.selected_channel = self.project.channels.first().map(|c| c.id);
@@ -468,6 +481,10 @@ impl App {
 
     /// New empty project (unsaved working folder); the current one must be clean or confirmed.
     pub(crate) fn new_project(&mut self) {
+        if self.saving_blocks() {
+            return;
+        }
+        self.session += 1;
         self.send(EngineCommand::Panic { source: None });
         self.end_compare();
         // the user chose to lose the unsaved work: no crash offer for it later
@@ -525,6 +542,15 @@ impl App {
     /// Save As (onto a new folder, or over a project the user agreed to replace) on a worker
     /// thread: copying media and checking them can take long. `poll_save` finishes it.
     pub(crate) fn start_save(&mut self, dst: PathBuf, replacing: Option<rawdawg_project::replace::ReplaceCheck>) {
+        // the project is held as it is until the save is done: what is written is what is open
+        if self.record.take.is_some() || self.record.audio.is_some() {
+            self.files.error = Some("Stop recording first: Save As writes the project as it is".into());
+            return;
+        }
+        if let Err(e) = self.history.hold() {
+            self.files.error = Some(format!("Finish the edit first ({e})"));
+            return;
+        }
         let (plan, snapshot) = self.plan_save(replacing.as_ref().map_or(dst, |c| c.target.clone()));
         let (tx, rx) = std::sync::mpsc::channel();
         let (src, target) = (plan.src.clone(), plan.dst.clone());
@@ -534,12 +560,15 @@ impl App {
         });
         match started {
             Ok(_) => self.files.save_job = Some(SaveJob { rx, plan }),
-            Err(e) => self.files.error = Some(format!("Could not start saving: {e}")),
+            Err(e) => {
+                self.history.release();
+                self.files.error = Some(format!("Could not start saving: {e}"));
+            }
         }
     }
 
-    /// What a Save As to `dst` writes, and the project as it is now (the snapshot saved; edits
-    /// made meanwhile stay unsaved).
+    /// What a Save As to `dst` writes, and the project as it is now (held unchanged while a Save
+    /// As writes it, see `start_save`).
     fn plan_save(&mut self, dst: PathBuf) -> (SavePlan, Project) {
         // an absolute path, so the project (and its recent entry) opens from any folder later
         let dst = crate::prefs::absolute(&dst);
@@ -559,13 +588,29 @@ impl App {
         if let Some(n) = &new_name {
             snapshot.name = n.clone();
         }
-        let plan = SavePlan { dst, revision, src, unsaved_before: self.unsaved_folder(), old_name, new_name };
+        let plan = SavePlan { dst, revision, src, unsaved_before: self.unsaved_folder(), session: self.session, old_name, new_name };
         (plan, snapshot)
     }
 
     /// The app's side of a finished Save As.
     fn finish_save(&mut self, plan: SavePlan, outcome: SaveOutcome) -> Result<(), rawdawg_project::PersistError> {
-        let SavePlan { dst, revision, unsaved_before, old_name, new_name, .. } = plan;
+        let SavePlan { dst, revision, unsaved_before, session, old_name, new_name, .. } = plan;
+        // another project was opened meanwhile: the copy is on disk, but the open project is
+        // not that one (its path, lock and history stay as they are)
+        if session != self.session {
+            return match outcome {
+                Ok((old, lock)) => {
+                    drop(lock);
+                    self.status_line = format!("Saved a copy as {} (another project was opened meanwhile)", dst.display());
+                    self.tidy_in_background(dst, old);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.status_line = format!("Save As to {} failed: {e}", dst.display());
+                    Err(e)
+                }
+            };
+        }
         match outcome {
             Ok((old, lock)) => {
                 // the saved name, unless the user renamed the project meanwhile
@@ -581,7 +626,8 @@ impl App {
                 self.files.lock = Some(lock);
                 self.files.read_only = None;
                 self.files.last_autosave_note = None;
-                // a never-saved project's per-user folder is done with (its media were copied)
+                // a never-saved project's per-user folder is done with (its media were copied; the
+                // project was held while they were)
                 if let Some(old) = unsaved_before {
                     self.remove_unsaved_folder(&old);
                 }
@@ -620,6 +666,8 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(rawdawg_project::PersistError::Replace("the save stopped unexpectedly".into())),
         };
         let Some(job) = self.files.save_job.take() else { return };
+        // the project can change again
+        self.history.release();
         match self.finish_save(job.plan, outcome) {
             Ok(()) if !self.history.is_dirty() => {
                 if self.files.close_after_save {
@@ -724,10 +772,36 @@ impl App {
 
     /// Close the file dialog (Save As without saving: rawDAWg stays open, nothing else opens).
     pub(crate) fn close_file_dialog(&mut self) {
+        // a Save As that is writing is not given up halfway (from either window)
+        if self.saving_blocks() {
+            return;
+        }
         // (a replace question ends with it: `show` lets go of the project it held)
         self.files.dialog = None;
         self.files.close_after_save = false;
         self.files.open_after_save = None;
+    }
+
+    /// A Save As is writing: closing it or switching projects waits until it is done (it copies
+    /// from the open project's folder, and its result belongs to this project).
+    pub(crate) fn saving_blocks(&mut self) -> bool {
+        if self.files.save_job.is_some() {
+            self.status_line = "Saving… wait until the save is done".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The project is held (a Save As writes it): media imports, recordings and other changes
+    /// wait until the save is done. Says so when they do.
+    pub(crate) fn held_for_saving(&mut self) -> bool {
+        if self.history.is_held() {
+            self.status_line = "Saving… the project changes again once the save is done".into();
+            true
+        } else {
+            false
+        }
     }
 
     /// The Save As window is open in a window of its own: the main window waits for it (its

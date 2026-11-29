@@ -223,6 +223,9 @@ pub(crate) struct App {
     deferred_save: bool,
     /// Layer of the widget that held keyboard focus at the end of the previous pass (for Escape dialog routing).
     focused_layer: Option<egui::LayerId>,
+    /// Which project session this is: counted up whenever another project becomes the open one
+    /// (a Save As that finishes belongs to the session it started in).
+    pub(crate) session: u64,
 }
 
 impl App {
@@ -345,6 +348,7 @@ impl App {
             screenshot_requested: false,
             deferred_save: false,
             focused_layer: None,
+            session: 0,
             prefs,
             piano_roll: Default::default(),
             playlist: Default::default(),
@@ -659,6 +663,9 @@ impl App {
     /// the pattern as a clip, and — when the project has no notes yet — its tempo and
     /// meter maps. One undo step. Warnings go to the status line.
     pub(crate) fn import_midi_file(&mut self, path: &std::path::Path) {
+        if self.held_for_saving() {
+            return;
+        }
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) => {
@@ -757,6 +764,9 @@ impl App {
 
     /// Import a file into the project's managed assets (no channel). Returns the asset id.
     pub(crate) fn import_asset_only(&mut self, path: &std::path::Path) -> Result<String, String> {
+        if self.held_for_saving() {
+            return Err(self.status_line.clone());
+        }
         let dir = self.working_dir().ok_or("No writable folder for assets")?;
         let asset = rawdawg_project::assets::import_asset(&dir, path).map_err(|e| format!("Import failed: {e}"))?;
         let id = asset.id.to_string();
@@ -767,6 +777,9 @@ impl App {
     }
 
     pub(crate) fn import_file_as_channel(&mut self, path: &std::path::Path) {
+        if self.held_for_saving() {
+            return;
+        }
         let Some(dir) = self.working_dir() else {
             self.status_line = "No writable folder for assets".into();
             return;
@@ -1447,9 +1460,13 @@ impl App {
     /// Load the project folder at `path` (no lock, no recovery check: see `open_project_checked`).
     /// Returns whether it opened.
     pub(crate) fn open_project(&mut self, path: PathBuf) -> bool {
+        if self.saving_blocks() {
+            return false;
+        }
         let path = crate::prefs::absolute(&path);
         match rawdawg_project::load_project_dir(&path) {
             Ok(p) => {
+                self.session += 1;
                 self.send(EngineCommand::Panic { source: None });
                 // numbered after the saved revision and every autosave left in the folder
                 self.history = History::continuing_from(p.revision.max(rawdawg_project::persist::highest_autosave_revision(&path)));
@@ -2010,6 +2027,7 @@ impl App {
         self.sample_input_meter();
         self.commit_quiet_midi_changes();
         automation::poll_capture(self);
+        // (each import waits while a Save As writes the project)
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let drop_target = self.playlist.drop_target.take();
         for p in dropped {
