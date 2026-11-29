@@ -4644,10 +4644,14 @@ fn a_crash_in_a_never_saved_project_is_offered_at_the_next_start() {
 
 /// Draw two frames, then click the widget labelled `label`.
 fn click(h: &mut Harness, label: &str) {
+    // a Save As drawn in this window may still be checking: let it answer, so the layout (and the
+    // widget's place) has settled before the click, and what the click starts answers after it
+    h.settle_workers();
     h.frame(vec![]);
     h.frame(vec![]);
     let r = h.drawn_nodes().into_iter().find(|(t, _)| t == label).map(|(_, r)| r).unwrap_or_else(|| panic!("{label:?} not drawn"));
     h.click_at(r.center(), egui::PointerButton::Primary);
+    h.settle_workers();
 }
 
 /// This machine's name as the lock records it.
@@ -5764,11 +5768,23 @@ fn inside_the_main_window_a_replace_question_ends_when_another_file_dialog_takes
     h.app.save_project_as(music.join("Current"));
     h.ctx.set_embed_viewports(true);
     open_save_as_from_the_menu(&mut h);
+    // name checks as slow as on a busy machine (each answer reshapes the window's lower panel)
+    h.app.files.save_as.check_name = std::sync::Arc::new(|dir: &std::path::Path, name: &str, open: Option<&std::path::Path>| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        super::file_browser::target_info(dir, name, open)
+    });
     click(&mut h, "Old.rawdawg");
     click(&mut h, "Save");
-    h.settle_workers();
     h.frame(vec![]);
-    assert!(h.app.files.save_as.confirm.is_some() && lock_file(&old).is_file());
+    let st = &h.app.files.save_as;
+    assert!(
+        st.confirm.is_some() && lock_file(&old).is_file(),
+        "no question: dialog {:?}, name {:?}, refusal {:?}, error {:?}",
+        h.app.files.dialog,
+        st.name,
+        st.refusal,
+        h.app.files.error
+    );
     // the main window is not held up here: File › New takes the dialog's place (Save As moved
     // off the menu bar first)
     let window = h.node("Save project as").unwrap();
