@@ -119,10 +119,6 @@ impl HeldNotes {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Note-offs for everything still held (which is then held no more).
     fn release_all(&mut self, source: EventSource) -> Vec<TimedEvent> {
         std::mem::take(&mut self.0).into_iter().map(|(ch, pitch, note_id)| TimedEvent::new(0, source, ch, EventKind::NoteOff { note_id, pitch })).collect()
@@ -130,10 +126,13 @@ impl HeldNotes {
 }
 
 struct Connection {
-    _conn: MidiInputConnection<DeviceThread>,
+    /// The open port; `None` while the device is unplugged (its thread stopped).
+    conn: Option<MidiInputConnection<DeviceThread>>,
     consumer: QueueConsumer<MidiEvent>,
     held: HeldNotes,
     info: MidiDeviceInfo,
+    /// Unplugged and stopped, its end not reported yet (by the next `poll`).
+    ended: bool,
 }
 
 /// Owns midir connections. All methods run on the coordinator/UI thread.
@@ -195,7 +194,9 @@ impl MidiInputManager {
         self.last_error.as_deref()
     }
 
-    /// Enumerate ports; detects disconnects (connected flag cleared, notes released by `poll`).
+    /// Enumerate ports. An enabled device that is gone is stopped (its connection closed, so
+    /// nothing of it can follow) and its end is reported by the next [`Self::poll`]; one that
+    /// is back is connected again.
     pub fn rescan(&mut self) {
         match Self::client() {
             Ok(input) => {
@@ -210,9 +211,37 @@ impl MidiInputManager {
             }
         }
         let present_ids: Vec<String> = self.present.iter().map(|(id, _)| id.clone()).collect();
-        for (id, c) in self.connections.iter_mut() {
-            c.info.connected = present_ids.contains(id);
+        for id in self.apply_presence(&present_ids) {
+            if let Ok((conn, consumer, name)) = self.open_port(&id)
+                && let Some(c) = self.connections.get_mut(&id)
+            {
+                c.conn = Some(conn);
+                c.consumer = consumer;
+                c.info.name = name;
+                c.info.connected = true;
+            }
         }
+    }
+
+    /// The connection-lifetime transitions for the ports present now: an enabled device that
+    /// went away is stopped and marked ended (the same end as disabling it, whether or not
+    /// keys are down: a note held by the sustain pedal has no key down). Returns the enabled
+    /// devices that are back and can be connected again.
+    fn apply_presence(&mut self, present_ids: &[String]) -> Vec<String> {
+        let mut back = Vec::new();
+        for (id, c) in self.connections.iter_mut() {
+            let present = present_ids.contains(id);
+            if c.info.connected && !present {
+                if let Some(conn) = c.conn.take() {
+                    let _ = conn.close();
+                }
+                c.info.connected = false;
+                c.ended = true;
+            } else if !c.info.connected && present && !c.ended {
+                back.push(id.clone());
+            }
+        }
+        back
     }
 
     fn source_for(&mut self, id: &str) -> u16 {
@@ -252,11 +281,8 @@ impl MidiInputManager {
         out
     }
 
-    /// Enable (connect) a device by id.
-    pub fn enable(&mut self, id: &str) -> Result<(), String> {
-        if self.connections.contains_key(id) {
-            return Ok(());
-        }
+    /// Open a port with a fresh device thread (and tap) and its queue.
+    fn open_port(&mut self, id: &str) -> Result<(MidiInputConnection<DeviceThread>, QueueConsumer<MidiEvent>, String), String> {
         let input = Self::client()?;
         let port: MidiInputPort = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
         let name = input.port_name(&port).unwrap_or_else(|_| id.to_owned());
@@ -267,13 +293,24 @@ impl MidiInputManager {
         // Device thread: long messages (SysEx) are skipped by the parser.
         let conn =
             input.connect(&port, "rawDAWg input", move |timestamp_us, bytes, thread: &mut DeviceThread| thread.receive(timestamp_us, bytes), thread).map_err(|e| e.to_string())?;
+        Ok((conn, consumer, name))
+    }
+
+    /// Enable (connect) a device by id.
+    pub fn enable(&mut self, id: &str) -> Result<(), String> {
+        if self.connections.contains_key(id) {
+            return Ok(());
+        }
+        let (conn, consumer, name) = self.open_port(id)?;
+        let source_index = self.source_for(id);
         self.connections.insert(
             id.to_owned(),
             Connection {
-                _conn: conn,
+                conn: Some(conn),
                 consumer,
                 held: HeldNotes::default(),
                 info: MidiDeviceInfo { id: id.to_owned(), name, connected: true, enabled: true, source_index, messages: 0, dropped: 0 },
+                ended: false,
             },
         );
         Ok(())
@@ -285,8 +322,10 @@ impl MidiInputManager {
     /// cancellation after all of them). Also returns note-offs for the notes it still held, for
     /// the display. `None` for a device that was not enabled.
     pub fn disable(&mut self, id: &str) -> Option<(EventSource, Vec<TimedEvent>)> {
-        let Connection { _conn, mut consumer, mut held, info } = self.connections.remove(id)?;
-        let _ = _conn.close();
+        let Connection { conn, mut consumer, mut held, info, .. } = self.connections.remove(id)?;
+        if let Some(conn) = conn {
+            let _ = conn.close();
+        }
         // what its thread queued before it stopped still counts as held
         while let Some(m) = consumer.pop() {
             held.track(&m.event);
@@ -297,8 +336,10 @@ impl MidiInputManager {
 
     /// Drain all queues and return the events with their source and their time: the device's
     /// own timestamp and the arrival on the process clock. An event marked `routed` already
-    /// reached the engine from the device's thread. Disconnected devices release their notes
-    /// (those releases are never routed: the coordinator plays them).
+    /// reached the engine from the device's thread. A device that was unplugged ends here, once,
+    /// after the last of its events: note-offs for the keys it held (for the display) and an
+    /// all-notes-off of its source, untimed and never routed (the coordinator cancels the
+    /// source in the engine, as for a disabled device).
     pub fn poll(&mut self) -> Vec<MidiEvent> {
         let mut out = Vec::new();
         for c in self.connections.values_mut() {
@@ -308,10 +349,10 @@ impl MidiInputManager {
                 out.push(m);
             }
             c.info.dropped = c.consumer.stats().overflowed();
-            if !c.info.connected && !c.held.is_empty() {
+            if c.ended {
+                c.ended = false;
                 let src = EventSource::MidiDevice(c.info.source_index);
                 out.extend(c.held.release_all(src).into_iter().map(|event| MidiEvent { event, time: MidiTime::UNTIMED, routed: false }));
-                // also emit a source-scoped all-notes-off as a safety net
                 out.push(MidiEvent { event: TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }), time: MidiTime::UNTIMED, routed: false });
             }
         }
@@ -378,6 +419,32 @@ mod tests {
         let mut plain = DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), tap: None };
         plain.receive(1_000, &[0x90, 60, 100]);
         assert!(!consumer.pop().unwrap().routed);
+    }
+
+    #[test]
+    fn an_unplugged_device_ends_once_even_with_no_key_down() {
+        let mut m = MidiInputManager { available: true, ..MidiInputManager::new() };
+        // an enabled device, as `enable` leaves it, without a MIDI backend: no open port
+        let (mut producer, consumer) = ControlQueue::create::<MidiEvent>(16);
+        let src = EventSource::MidiDevice(4);
+        let info = MidiDeviceInfo { id: "keys".into(), name: "keys".into(), connected: true, enabled: true, source_index: 4, messages: 0, dropped: 0 };
+        m.connections.insert("keys".into(), Connection { conn: None, consumer, held: HeldNotes::default(), info, ended: false });
+        // a note played and its key released while the pedal holds it: no key is down
+        let t = MidiTime { device_us: 1, arrival_us: 1 };
+        for event in [TimedEvent::note_on(0, src, 0, 1, 60, 0.8), TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 }), TimedEvent::note_off(0, src, 0, 1, 60)] {
+            producer.push(MidiEvent { event, time: t, routed: true }).unwrap();
+        }
+        assert_eq!(m.poll().len(), 3);
+        // unplugged: stopped, and its end reported once, after its last events, held keys or not
+        assert!(m.apply_presence(&[]).is_empty());
+        assert!(!m.devices().iter().any(|d| d.connected), "shown as disconnected");
+        let end = m.poll();
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(end[0].event.kind, EventKind::AllNotesOff { source: Some(src) });
+        assert!(end[0].time.is_untimed() && !end[0].routed);
+        assert!(m.poll().is_empty(), "once");
+        // back: reported for reconnection (the port is opened by `rescan`)
+        assert_eq!(m.apply_presence(&["keys".to_owned()]), vec!["keys".to_owned()]);
     }
 
     #[test]

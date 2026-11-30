@@ -55,26 +55,48 @@ The rest of the audit (no change needed):
   found room a moment later could overtake its note, which then sounded for good.
   - The queue keeps `LIVE_CANCEL_RESERVE` (32) slots that only cancellations may use. An event
     that finds only the reserve is dropped and counted (`live_input_overflows`), and the route
-    queues `LiveInput::Cancel` for that source at once: everything it sent before is released,
-    and it resumes after. If even the reserve is full, the source sends nothing until its
-    cancellation is queued.
-  - Ending a device (disable, unplug) closes its midir connection first (`close` returns only
+    cancels that source once per overflow (further drops of it add no cancellation, so a noisy
+    device cannot use up the reserve): everything it sent before is released, and it resumes
+    with its next event that fits.
+  - A cancellation is never lost (revised after review 6107470861). When not even the reserve
+    has room, it becomes a bit in `EngineStatus::live_cancel_requests` (one per source,
+    wait-free, coalesced). The engine carries such requests out after its drains, every block,
+    until the live queue is empty, so everything the source had queued is cancelled, with
+    nothing more needed from the stopped device. A live event or `Panic` lost to a full command
+    queue becomes the same kind of request on the command queue's side
+    (`command_cancel_requests`), as ARCHITECTURE §3 asks ("reserved atomic flag").
+  - Ending a device closes its midir connection first (`close` returns only
     once no callback can run: ALSA joins the thread, WinMM holds the callback's lock through
     `midiInStop`/`midiInReset`), then queues the cancellation on the same queue, after every
     event it sent. Without an engine on the route the app sends `Panic` for the source instead.
+    Disabling and unplugging are the same transition: an unplugged device is stopped by
+    `rescan` and ends at the next `poll` with its all-notes-off whether or not keys are down (a
+    note held by the sustain pedal has none); it is connected again when it comes back.
   - A cancellation, a `Panic` and a device's all-notes-off also drop the source's events
     already staged in the current block. Before, a note drained into the block at frame 100
     started after the release that sorts to frame 0.
   - A source's stream frames only move forward (`SourceTiming`): an event never lands on or
     before its predecessor's frame. Events of one frame sort releases first, so a note-on and
     its note-off with one timestamp (two messages of one USB packet) would have left the note
-    stuck; the second moves one frame (21 µs at 48 kHz) later.
+    stuck; the second moves one frame (21 µs at 48 kHz) later. That timing belongs to one
+    engine's stream clock: the route counts engines, and a device's timing starts over when
+    audio restarts (a new engine starts at frame 0).
+  - **The engine keeps that order too.** Within a block each source's live events take
+    strictly increasing offsets (`ordered_offset`, up to 32 sources tracked apart, the rest as
+    one): two late events no longer share frame 0, and an event placed on time after a late one
+    of its source comes after it. One past the block's end is held for the next block. Held
+    events are drained in arrival order (a preallocated list, not `swap_remove`). A full hold
+    no longer plays an event at once (its release could pass the note the hold still has): the
+    event is dropped, counted, and its source cancelled. One source gets at most one event per
+    frame, which no MIDI device approaches (64 events in 1.3 ms at a 64-frame block).
 - **Bounded work per block.** The engine takes at most what each queue held when the block
   began, and never more than `MAX_INPUTS_PER_BLOCK` (1024), from the live queue and from the
   UI's command queue: a producer refilling the slots it frees cannot keep the callback busy.
   What is left waits a block (and counts as late if its frame passed). Staged events are sorted
-  in place (`sort_unstable_by` over a total order of every field, which orders exactly like the
-  stable sort did); the standard stable sort allocated once a block held more than a few events.
+  with `sort_events_with`, a stable merge sort through scratch space prepared with the stage:
+  no allocation, and events equal in schedule order keep their arrival order (of two writes of
+  one parameter at one frame the later wins). The first fix sorted unstably over value bits,
+  which reversed such writes (review 6107470861).
 - **Failure is visible.** Dropped live events are counted (`live_input_overflows`). A missing
   engine or channel leaves the event to the UI (where nothing would play it either).
 
@@ -105,11 +127,12 @@ real-time threads; they parse, lock briefly and push.
 - `rawdawg_midi`: `poll()` returns `Vec<MidiEvent>` (event, time, `routed`); `MidiMessage` is
   gone; `MidiInputManager::with_tap`.
 - `rawdawg_audio_engine`: `LiveInput` (`Event`, `Cancel`), `LiveInputSender` (`send_event`,
-  `send_cancel`), `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
+  `send_cancel`, which cannot fail), `EngineStatus::request_live_cancel` /
+  `request_command_cancel`, `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
   `live_input_overflows`. `EngineCommand::LiveAt` is unchanged; `Panic` now also drops the
   source's events staged in its block.
-- `rawdawg_types::events::sort_events` sorts in place; `schedule_cmp` breaks the remaining ties
-  on the kind and its values (the same order as before for every input).
+- `rawdawg_types::events::sort_events_with` (stable, allocation-free); `sort_events` and
+  `schedule_cmp` unchanged.
 - `rawdawg_midi::MidiInputManager::disable` returns the device's source with its releases.
 - Projects, presets and preferences: unchanged.
 

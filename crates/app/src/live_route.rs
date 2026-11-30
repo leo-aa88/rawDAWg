@@ -33,9 +33,13 @@ struct RouteState {
     /// Controller numbers the UI handles itself (one bit per CC number): those mapped to a
     /// parameter, or all of them while MIDI learn waits for a controller.
     ui_controls: u128,
-    /// Sources whose events were dropped and whose cancellation could not be queued yet: they
-    /// send nothing more until it is.
-    unresolved: Vec<EventSource>,
+    /// Sources that lost an event to a full queue and were cancelled for it: until one of
+    /// their events fits again, the rest are dropped without another cancellation (one per
+    /// overflow, so a noisy device cannot use up the reserve).
+    overflowed: Vec<EventSource>,
+    /// Counts the engines the route was connected to: a device's timing belongs to one
+    /// engine's stream clock and starts over with the next.
+    generation: u64,
 }
 
 /// What a device's thread keeps to place its events: its clock mapped onto the process clock,
@@ -44,6 +48,8 @@ struct RouteState {
 pub struct SourceTiming {
     clock: MidiClock,
     jitter: JitterBuffer,
+    /// The engine generation `jitter` and `last_frame` were measured on.
+    generation: u64,
     last_frame: Option<u64>,
 }
 
@@ -78,8 +84,10 @@ impl LiveRoute {
     pub fn connect(&self, sender: LiveInputSender, sample_rate: u32) {
         let mut st = self.lock();
         st.target = Some((sender, sample_rate));
-        // a new engine has nothing of the old one's to cancel
-        st.unresolved.clear();
+        // a new engine: a new stream clock (it starts at frame 0), and nothing of the old one's
+        // to cancel
+        st.generation += 1;
+        st.overflowed.clear();
     }
 
     /// End everything from `source` in the engine, ordered after every event the source sent
@@ -87,13 +95,12 @@ impl LiveRoute {
     /// has stopped). `false` when no engine is connected: the caller cancels another way.
     pub fn cancel(&self, source: EventSource) -> bool {
         let mut st = self.lock();
-        let RouteState { target, unresolved, .. } = &mut *st;
+        let RouteState { target, overflowed, .. } = &mut *st;
         let Some((sender, _)) = target.as_mut() else { return false };
-        unresolved.retain(|s| *s != source);
-        if !sender.send_cancel(source) {
-            // completely full: the next event of the source tries again first
-            unresolved.push(source);
-        }
+        overflowed.retain(|s| *s != source);
+        // on the queue, or (no room at all) as a request the engine keeps until the queue is
+        // empty: delivered either way, with nothing more needed from the stopped device
+        sender.send_cancel(source);
         true
     }
 
@@ -156,16 +163,14 @@ impl LiveRoute {
             return false;
         }
         let Some(channel) = st.channel else { return false };
-        let RouteState { target, unresolved, .. } = &mut *st;
+        let RouteState { target, overflowed, generation, .. } = &mut *st;
         let Some((sender, sample_rate)) = target.as_mut() else { return false };
         let source = event.source;
-        // a source that lost an event is cancelled before it sends again
-        if unresolved.contains(&source) {
-            if !sender.send_cancel(source) {
-                sender.status().live_input_overflows.incr();
-                return true;
-            }
-            unresolved.retain(|s| *s != source);
+        if timing.generation != *generation {
+            // this device last played into another engine: its frames meant that stream
+            timing.generation = *generation;
+            timing.jitter = JitterBuffer::default();
+            timing.last_frame = None;
         }
         // no stamp (the engine has not rendered yet, or a reader kept meeting the writer): as
         // soon as possible, which the engine counts as late if its block has passed
@@ -174,8 +179,12 @@ impl LiveRoute {
             None => 0,
         };
         let stream_frame = timing.after_last(placed);
-        if !sender.send_event(channel, *event, stream_frame) && !sender.send_cancel(source) {
-            unresolved.push(source);
+        if sender.send_event(channel, *event, stream_frame) {
+            overflowed.retain(|s| *s != source);
+        } else if !overflowed.contains(&source) {
+            // dropped (counted): cancel the source after everything it sent, once per overflow
+            overflowed.push(source);
+            sender.send_cancel(source);
         }
         true
     }
@@ -329,28 +338,57 @@ mod tests {
     }
 
     #[test]
-    fn a_source_that_could_not_be_cancelled_sends_nothing_until_it_is() {
+    fn a_noisy_overflow_cancels_once_and_a_stopped_device_is_cancelled_without_room() {
         let (mut engine, handle, route, channel) = rig();
         render(&mut engine, 1);
         route.set_destination(Some(channel), 0);
+        let mut noisy = route.tap();
+        let quiet = EventSource::MidiDevice(0);
+        let mut quiet_tap = route.tap();
+        assert!(quiet_tap(&TimedEvent::note_on(0, quiet, 0, 1, 60, 0.9), now()));
+        stall(&route);
+        // a noisy device keeps sending into the full queue: one cancellation, not one per event
+        let free = || route.lock().target.as_ref().map_or(0, |(s, _)| s.free_slots());
+        let before = free();
+        for k in 0..100 {
+            assert!(noisy(&TimedEvent::new(0, EventSource::MidiDevice(9), 0, EventKind::PitchBend { value: k as f32 / 100.0 }), now()));
+        }
+        assert_eq!(before - free(), 1, "the reserve is not used up by repeated overflows");
+        // the reserve filled by other means: the quiet device is disabled with no room at all
+        while route.lock().target.as_mut().is_some_and(|(s, _)| s.free_slots() > 0) {
+            route.lock().target.as_mut().unwrap().0.send_cancel(EventSource::MidiDevice(7));
+        }
+        drop(quiet_tap);
+        assert!(route.cancel(quiet), "taken: delivered as a request");
+        // the queue drains with nothing more from the stopped device; its note ends anyway
+        render(&mut engine, 4000);
+        assert!(render(&mut engine, 20) < 1e-3, "the stopped device is still sounding");
+        assert!(handle.status.live_input_overflows.get() >= 100);
+    }
+
+    #[test]
+    fn a_device_left_enabled_plays_at_once_into_the_next_engine() {
+        // the reviewer's case: minutes into one engine, audio restarts (Settings › Apply) and
+        // the keyboard, still enabled, keeps its tap
+        let (mut engine, _handle, route, channel) = rig();
+        route.set_destination(Some(channel), 0);
         let mut tap = route.tap();
         let src = EventSource::MidiDevice(0);
+        render(&mut engine, 4000); // 5.3 s of the first engine
         assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
-        stall(&route);
-        // the reserve used up as well: the queue is completely full
-        while route.lock().target.as_mut().is_some_and(|(s, _)| s.send_cancel(EventSource::MidiDevice(9))) {}
+        assert!(tap(&TimedEvent::note_off(0, src, 0, 1, 60), now()));
+        let limits = EngineLimits::DEFAULT;
+        let rate = SampleRate::new(SR).unwrap();
+        let (mut fresh, mut handle) = Engine::new(rate, 8192, &limits);
+        let mut project = rawdawg_project::Project::new_default("route", serde_json::json!({}));
+        project.sample_rate_hz = rate;
+        fresh.install_plan(rawdawg_audio_engine::plan::compile(&project, 1, 8192, &limits, &std::collections::HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        route.connect(handle.take_live_input().unwrap(), SR);
+        route.set_destination(Some(project.channels[0].id), 0);
+        render(&mut fresh, 1);
         assert!(tap(&TimedEvent::note_on(0, src, 0, 2, 64, 0.9), now()));
-        assert_eq!(route.lock().unresolved, vec![src], "waiting to be cancelled");
-        let dropped = handle.status.live_input_overflows.get();
-        assert!(tap(&TimedEvent::note_off(0, src, 0, 1, 60), now()), "dropped too: no room for the cancel yet");
-        assert_eq!(handle.status.live_input_overflows.get(), dropped + 1);
-        // room again: the cancel goes first, then the source's events
-        render(&mut engine, 8);
-        assert!(tap(&TimedEvent::note_on(0, src, 0, 3, 67, 0.9), now()));
-        assert!(route.lock().unresolved.is_empty());
-        assert!(tap(&TimedEvent::note_off(0, src, 0, 3, 67), now()));
-        render(&mut engine, 4000);
-        assert!(render(&mut engine, 20) < 1e-3, "note 1 lost its release in the overflow; the cancel ended it");
+        assert!(render(&mut fresh, 40) > 0.01, "the first note into the new engine waited for the old one's frame count");
+        assert_eq!(handle.status.late_events.get(), 0);
     }
 
     #[test]
