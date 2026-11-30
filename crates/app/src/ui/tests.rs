@@ -1277,9 +1277,11 @@ fn a_save_refuses_when_the_folder_cannot_show_the_name_is_free() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     assert_eq!(save("Review Bass"), SaveOutcome::Saved(dir.join("Review Bass.rawdawgpreset")));
-    // a preset file that cannot be read could carry the name: refused, naming the file
+    // a preset file that cannot be read could carry the name: refused, naming the file (a
+    // readable preset with the name still settles that it is taken)
     std::fs::write(dir.join("Broken.rawdawgpreset"), b"not a zip").unwrap();
-    match save("Review Bass") {
+    assert_eq!(save("Review Bass"), SaveOutcome::Taken);
+    match save("Another Bass") {
         SaveOutcome::Failed(e) => assert!(e.contains("Broken.rawdawgpreset"), "{e}"),
         other => panic!("{other:?}"),
     }
@@ -1371,6 +1373,97 @@ fn closing_without_a_waiting_preset_save_cancels_it_before_it_writes() {
     assert!(ticket.is_cancelled() && h.app.synth_panel.presets.save.is_none());
     drop(other_window);
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Open the save row (unless open) and type `name`, without pressing Save.
+fn type_preset_name(h: &mut Harness, name: &str) {
+    if !h.app.synth_panel.presets.show_save {
+        let open = h.scroll_into_view("Save as preset…", |h| h.node("Save as preset…"));
+        h.click_at(open.center(), egui::PointerButton::Primary);
+    }
+    let field = h.scroll_into_view("the preset name field", |h| {
+        h.frame(vec![]);
+        h.ctx.read_response(super::presets::save_name_id()).map(|r| r.rect)
+    });
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text(name.into())]);
+}
+
+/// Press the save row's Save button and release it in the frame in which the window system
+/// asks the window to close.
+fn release_save_with_close_request(h: &mut Harness) {
+    let at = preset_save_button(h).center();
+    h.move_to(at);
+    h.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.commands.clear();
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+        events: vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+        ..Default::default()
+    };
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    h.run(input);
+}
+
+#[test]
+fn a_save_pressed_in_the_frame_of_a_close_request_still_holds_the_close() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    assert!(!h.app.history.is_dirty(), "a clean project: nothing else holds the close");
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    type_preset_name(&mut h, "Same Frame Pad");
+    release_save_with_close_request(&mut h);
+    assert!(h.app.synth_panel.presets.save.is_some(), "the save started in that frame");
+    assert!(h.commands.contains(&egui::ViewportCommand::CancelClose), "the close is held for it: {:?}", h.commands);
+    assert!(!h.commands.contains(&egui::ViewportCommand::Close));
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Same Frame Pad.rawdawgpreset").exists(), "the preset was written");
+    let held = h.commands.iter().position(|c| *c == egui::ViewportCommand::CancelClose).unwrap();
+    assert!(h.commands[held..].contains(&egui::ViewportCommand::Close), "then the window closes: {:?}", h.commands);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn with_unsaved_changes_the_project_question_still_decides_the_close() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    let instance = h.app.project.channels[0].instrument.id;
+    let mut louder = h.app.synth_mirrors[&instance].patch().clone();
+    louder.master_db -= 3.0;
+    super::synth_panel::commit_patch(&mut h.app, instance, louder);
+    assert!(h.app.history.is_dirty());
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    type_preset_name(&mut h, "Dirty Pad");
+    release_save_with_close_request(&mut h);
+    assert!(h.app.files.close_prompt, "the unsaved-project question is asked");
+    assert!(h.commands.contains(&egui::ViewportCommand::CancelClose) && !h.commands.contains(&egui::ViewportCommand::Close), "{:?}", h.commands);
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Dirty Pad.rawdawgpreset").exists(), "the preset was written");
+    assert!(!h.commands.contains(&egui::ViewportCommand::Close), "the preset save does not answer the project question: {:?}", h.commands);
+    assert!(h.app.files.close_prompt && h.app.history.is_dirty(), "the question is still open, the changes kept");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_readable_preset_settles_a_taken_name_despite_an_unreadable_one() {
+    use super::presets::{SaveOutcome, SaveTicket, save_unique};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-mixed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // listed first, cannot be read
+    std::fs::write(dir.join("A Broken.rawdawgpreset"), b"not a zip").unwrap();
+    let patch = rawdawg_synthesizer::Patch::default();
+    rawdawg_project::preset::write_preset(&dir.join("Z Recognized.rawdawgpreset"), &rawdawg_project::preset::PresetManifest::new_synth("Known Taken", &patch, &[]), &[]).unwrap();
+    let save = |name: &str| save_unique(&dir, &patch, name, "bass", &SaveTicket::default(), || {});
+    assert_eq!(save("known  taken"), SaveOutcome::Taken, "the readable preset shows the name is taken");
+    match save("Something Else") {
+        SaveOutcome::Failed(e) => assert!(e.contains("A Broken.rawdawgpreset"), "{e}"),
+        other => panic!("without a match the unreadable file still refuses the save: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

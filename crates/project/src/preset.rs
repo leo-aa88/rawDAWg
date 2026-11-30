@@ -195,7 +195,7 @@ pub fn write_preset(path: &Path, manifest: &PresetManifest, assets: &[(String, V
     manifest.validate()?;
     create_parent(path)?;
     let tmp = path.with_extension("rawdawgpreset.tmp");
-    write_archive(&tmp, manifest, assets)?;
+    write_archive(std::fs::File::create(&tmp)?, manifest, assets)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -207,19 +207,42 @@ pub fn write_preset(path: &Path, manifest: &PresetManifest, assets: &[(String, V
 /// a partial preset under `path`. A file system without hard links gets an error before
 /// anything exists at `path`; the temporary file is always removed.
 pub fn write_preset_new(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
-    write_preset_new_with(path, manifest, assets, |from, to| std::fs::hard_link(from, to))
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    // a hidden name with another extension: preset listings never pick it up
+    let staging = |attempt: u32| path.with_file_name(format!(".{file_name}.{}-{n}-{nanos:x}-{attempt}.tmp", std::process::id()));
+    write_preset_new_with(path, manifest, assets, staging, |from, to| std::fs::hard_link(from, to))
 }
 
-/// [`write_preset_new`] with the publishing step passed in (tests inject failures).
-fn write_preset_new_with(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)], link: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<(), PresetError> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [`write_preset_new`] with the staging names and the publishing step passed in (tests
+/// recreate leftovers and inject failures). The staging file is created exclusively, so a name
+/// left behind by an earlier run (which may still be a link to a published preset) is never
+/// written into: the next name is tried, and only a file this call created is removed.
+fn write_preset_new_with(
+    path: &Path,
+    manifest: &PresetManifest,
+    assets: &[(String, Vec<u8>)],
+    staging: impl Fn(u32) -> std::path::PathBuf,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), PresetError> {
     manifest.validate()?;
     create_parent(path)?;
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-    // a hidden name with another extension: preset listings never pick it up
-    let tmp = path.with_file_name(format!(".{file_name}.{}-{n}.tmp", std::process::id()));
-    let result = write_archive(&tmp, manifest, assets).and_then(|()| link(&tmp, path).map_err(PresetError::from));
+    let mut owned = None;
+    for attempt in 0..64 {
+        let tmp = staging(attempt);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => {
+                owned = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let Some((tmp, file)) = owned else { return Err(PresetError::Io(std::io::Error::other("no free staging file name"))) };
+    let result = write_archive(file, manifest, assets).and_then(|()| link(&tmp, path).map_err(PresetError::from));
     let _ = std::fs::remove_file(&tmp);
     result?;
     // make the new name durable too (POSIX: the directory entry is in the parent)
@@ -241,8 +264,7 @@ fn create_parent(path: &Path) -> Result<(), PresetError> {
     Ok(())
 }
 
-fn write_archive(tmp: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
-    let file = std::fs::File::create(tmp)?;
+fn write_archive(file: std::fs::File, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
     let mut zip = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     zip.start_file("manifest.json", opts).map_err(|e| PresetError::Zip(e.to_string()))?;
@@ -525,18 +547,46 @@ mod tests {
         let dir = path.parent().unwrap().to_owned();
         let files = || std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>();
         // a file system without hard links: refused before the name exists
-        let r = write_preset_new_with(&path, &manifest(), &[], |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)));
+        let staging = |a: u32| dir.join(format!(".fail-{a}.tmp"));
+        let r = write_preset_new_with(&path, &manifest(), &[], staging, |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)));
         assert!(matches!(r, Err(PresetError::Io(ref e)) if e.kind() == std::io::ErrorKind::Unsupported), "{r:?}");
         assert!(files().is_empty(), "no partial preset and no temporary file: {:?}", files());
         // the archive fails half-written (an asset entry it refuses after the manifest)
         let mut linked = false;
-        let r = write_preset_new_with(&path, &manifest(), &[("../x.bin".to_owned(), vec![1; 64])], |_, _| {
+        let r = write_preset_new_with(&path, &manifest(), &[("../x.bin".to_owned(), vec![1; 64])], staging, |_, _| {
             linked = true;
             Ok(())
         });
         assert!(matches!(r, Err(PresetError::UnsafeEntry(_))), "{r:?}");
         assert!(!linked, "an unfinished archive is never published");
         assert!(files().is_empty(), "no partial preset and no temporary file: {:?}", files());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_staging_name_is_never_written_into() {
+        let path = tmp("staging-leftover");
+        let dir = path.parent().unwrap().to_owned();
+        // "A/B" was published as A_B; the run that wrote it died before removing its staging
+        // name, which is still a second link to the published preset
+        let mut published = manifest();
+        published.name = "A/B".into();
+        write_preset_new(&path, &published, &[]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let leftover = dir.join(".leftover-0.tmp");
+        std::fs::hard_link(&path, &leftover).unwrap();
+        // a later save of "A_B" draws the same staging name first
+        let mut next = manifest();
+        next.name = "A_B".into();
+        let staging = |a: u32| dir.join(format!(".leftover-{a}.tmp"));
+        match write_preset_new_with(&path, &next, &[], staging, |from, to| std::fs::hard_link(from, to)) {
+            Err(PresetError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists),
+            other => panic!("the taken path is refused: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the published preset is untouched");
+        assert_eq!(read_preset(&path).unwrap().manifest.name, "A/B");
+        assert!(leftover.exists(), "a staging file this call did not create is left alone");
+        assert!(!dir.join(".leftover-1.tmp").exists(), "its own staging file is removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -172,14 +172,20 @@ fn read_library(dir: &Path) -> (Vec<UserPreset>, Option<String>) {
 /// Whether a synth preset in `dir` has the name `key` (`name_key`). Unlike the browser's list,
 /// this is the guard of a save: a folder or a preset file that cannot be read is an error,
 /// since its name could be the one being saved.
+/// A readable preset with the name settles it (`Ok(true)`) even when other files cannot be
+/// read; without one, the first read error is returned.
 fn name_in_folder(dir: &Path, key: &str) -> Result<bool, String> {
+    let mut unreadable = None;
     for path in preset_files(dir)? {
-        let m = rawdawg_project::preset::read_preset_manifest(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        if m.type_id == rawdawg_synthesizer::TYPE_ID && name_key(&m.name) == key {
-            return Ok(true);
+        match rawdawg_project::preset::read_preset_manifest(&path) {
+            Ok(m) if m.type_id == rawdawg_synthesizer::TYPE_ID && name_key(&m.name) == key => return Ok(true),
+            Ok(_) => {}
+            Err(e) => {
+                unreadable.get_or_insert_with(|| format!("cannot read {}: {e}", path.display()));
+            }
         }
     }
-    Ok(false)
+    unreadable.map_or(Ok(false), Err)
 }
 
 /// Reread the library on a thread of its own; `poll_library` takes the result.
@@ -255,11 +261,8 @@ pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
             Err(TryRecvError::Disconnected) => st.scan_rx = None,
         }
     }
-    if st.save.is_some() && ctx.input(|i| i.viewport().close_requested()) {
-        // the preset is not written yet: closing waits for it (or is cancelled explicitly)
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        st.close_after_save = true;
-    }
+    hold_close_for_save(app, ctx);
+    let st = &mut app.synth_panel.presets;
     let outcome = match &st.save {
         None => return,
         Some(pending) => match pending.rx.try_recv() {
@@ -279,7 +282,8 @@ pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
             st.show_save = false;
             st.save_error = None;
             scan_user_presets(st);
-            if close {
+            // with the unsaved-project question open, that question decides the close
+            if close && !app.files.close_prompt {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -297,12 +301,24 @@ pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Answer a close request with `CancelClose` while a preset save runs, and close once it is
+/// written. Called at the start of the frame and again after the UI (a Save pressed in the same
+/// frame as the close request starts its write only then; eframe decides the close after both).
+pub(crate) fn hold_close_for_save(app: &mut App, ctx: &egui::Context) {
+    let st = &mut app.synth_panel.presets;
+    if st.save.is_some() && !st.close_after_save && ctx.input(|i| i.viewport().close_requested()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        st.close_after_save = true;
+    }
+}
+
 /// While a close waits for a preset save: say so, and offer to close without it (only while
 /// nothing is being written) or not to close.
 pub(crate) fn close_wait_window(app: &mut App, ctx: &egui::Context) {
     let st = &mut app.synth_panel.presets;
     let Some(pending) = &st.save else { return };
-    if !st.close_after_save {
+    // the unsaved-project question is answered first (it is in front)
+    if !st.close_after_save || app.files.close_prompt {
         return;
     }
     let name = pending.name.clone();

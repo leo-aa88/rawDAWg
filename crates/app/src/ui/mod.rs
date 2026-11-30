@@ -2151,6 +2151,9 @@ impl App {
             ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = prev);
             layer
         });
+        // a Save pressed in this frame started its write after `step` looked at the close
+        // request: hold the close for it too
+        presets::hold_close_for_save(self, ui.ctx());
     }
 
     fn editor_contents(&mut self, ui: &mut egui::Ui) {
