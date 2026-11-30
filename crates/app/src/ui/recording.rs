@@ -443,9 +443,9 @@ impl App {
 
     /// Commit MIDI-driven parameter changes once the controller has rested (one undo entry per burst).
     pub(crate) fn commit_quiet_midi_changes(&mut self) {
-        // held while a Save As writes the project: the controller's changes keep sounding and are
-        // committed once it is done
-        if self.history.is_held() {
+        // held while a Save As writes the project, or while another edit's drag holds the history:
+        // the controller's changes keep sounding and are committed once that is done
+        if self.history.is_held() || self.history.gesture_active() {
             return;
         }
         let now = Instant::now();

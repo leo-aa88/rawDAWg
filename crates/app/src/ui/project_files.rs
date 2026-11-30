@@ -543,8 +543,17 @@ impl App {
     /// thread: copying media and checking them can take long. `poll_save` finishes it.
     pub(crate) fn start_save(&mut self, dst: PathBuf, replacing: Option<rawdawg_project::replace::ReplaceCheck>) {
         // the project is held as it is until the save is done: what is written is what is open
+        // and nothing is half-way into it: recording, writing automation, a drag on a control
         if self.record.take.is_some() || self.record.audio.is_some() {
             self.files.error = Some("Stop recording first: Save As writes the project as it is".into());
+            return;
+        }
+        if super::automation::capture_in_progress(self) {
+            self.files.error = Some("Stop writing automation first (stop playback): Save As writes the project as it is".into());
+            return;
+        }
+        if super::synth_panel::edit_in_progress(self) || super::waveform::edit_in_progress(self) {
+            self.files.error = Some("Finish the edit first: Save As writes the project as it is".into());
             return;
         }
         if let Err(e) = self.history.hold() {

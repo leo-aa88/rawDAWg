@@ -6277,3 +6277,83 @@ fn while_a_save_as_writes_the_project_is_held_as_it_is() {
     h.app.record.take = None;
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
+
+#[test]
+fn edits_still_in_flight_wait_for_a_save_as_instead_of_being_lost() {
+    use rawdawg_project::{AutomationMode, Command};
+    let music = save_as_fixture("in-flight");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    // an automation Write pass under way: Save As does not start
+    let instance = h.app.project.channels[0].instrument.id;
+    let param = rawdawg_synthesizer::params::MASTER_GAIN;
+    let plen = h.app.project.pattern(h.app.project.selected_pattern.unwrap()).unwrap().length_ticks.0;
+    super::automation::create_pattern_curve_for(&mut h.app, instance, param);
+    let curve = h.app.project.automation.last().unwrap().clone();
+    h.app.apply(Command::UpdateAutomationCurve { curve: rawdawg_project::AutomationCurve { mode: AutomationMode::Write, ..curve.clone() } });
+    h.app.transport_mode = TransportMode::Pattern;
+    h.app.automation.test_transport = Some((true, plen / 4));
+    super::automation::capture_edit(&mut h.app, instance, param, 0.9, true, false);
+    assert!(super::automation::capture_in_progress(&h.app));
+    h.app.start_save(music.join("Mid-pass"), None);
+    assert!(h.app.files.save_job.is_none() && h.app.files.error.as_deref().is_some_and(|e| e.starts_with("Stop writing automation first")));
+    // the pass ends (playback stops) while another edit's drag holds the history: kept, and
+    // written once the drag is done (only then reported)
+    h.app.automation.test_transport = Some((false, plen / 2));
+    h.app.history.begin_gesture().unwrap();
+    h.frame(vec![]);
+    assert!(super::automation::capture_in_progress(&h.app), "kept while it cannot be written");
+    assert!(!h.app.status_line.starts_with("Automation written"));
+    h.app.history.commit_gesture().unwrap();
+    h.frame(vec![]);
+    assert!(!super::automation::capture_in_progress(&h.app));
+    assert!(h.app.status_line.starts_with("Automation written"), "{}", h.app.status_line);
+    assert!(h.app.project.automation.iter().find(|c| c.id == curve.id).unwrap().points.iter().any(|p| p.value == 0.9), "the pass is in the curve");
+    // a plugin window (outside the held main window) edits during a save
+    let hosted = hosted_reverb_on_master(&mut h);
+    let stored = h.app.project.instance(hosted).unwrap().state.clone();
+    let depth = h.app.history.undo_len();
+    h.app.files.error = None;
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Held");
+    let first = *h.app.other_mirrors[&hosted].descriptors().iter().find(|d| !d.flags.is_bypass).unwrap();
+    assert!(h.app.other_mirrors.get_mut(&hosted).unwrap().set_param(first.id, 0.123));
+    h.app.plugin_editor_edits.insert(hosted, std::time::Instant::now() - crate::plugins::EDITOR_COMMIT_AFTER);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.instance(hosted).unwrap().state, stored, "not into the project while it is saved");
+    assert!(h.app.plugin_editor_edits.contains_key(&hosted), "kept in the queue");
+    // a commit asked for directly goes back to the queue too
+    h.app.plugin_editor_edits.clear();
+    h.app.commit_plugin_state(hosted, "plugin window edit");
+    assert!(h.app.plugin_editor_edits.contains_key(&hosted));
+    // nor does a touch on an armed parameter begin recording while the project is held
+    h.app.automation.test_transport = Some((true, plen / 4));
+    super::automation::capture_edit(&mut h.app, instance, param, 0.2, true, false);
+    assert!(!super::automation::capture_in_progress(&h.app));
+    h.app.automation.test_transport = None;
+    // the save done: the plugin window's edit is committed, as one undo step (not while another
+    // edit's drag holds the history: it waits for that too)
+    release.send(()).unwrap();
+    h.settle_workers();
+    h.frame(vec![]);
+    assert_ne!(h.app.project.instance(hosted).unwrap().state, stored);
+    assert!(h.app.plugin_editor_edits.is_empty());
+    assert_eq!(h.app.history.undo_len(), depth + 1);
+    // another plugin window edit and a controller's change while a drag holds the history: both
+    // wait for it, then go in
+    let stored = h.app.project.instance(hosted).unwrap().state.clone();
+    assert!(h.app.other_mirrors.get_mut(&hosted).unwrap().set_param(first.id, 0.789));
+    h.app.plugin_editor_edits.insert(hosted, std::time::Instant::now() - crate::plugins::EDITOR_COMMIT_AFTER);
+    let synth = *h.app.synth_mirrors.keys().next().unwrap();
+    h.app.midi_dirty.insert(synth, std::time::Instant::now() - std::time::Duration::from_secs(5));
+    h.app.history.begin_gesture().unwrap();
+    h.frame(vec![]);
+    assert!(h.app.plugin_editor_edits.contains_key(&hosted) && h.app.project.instance(hosted).unwrap().state == stored, "the plugin edit waits for the drag");
+    assert!(h.app.midi_dirty.contains_key(&synth), "so does the controller's change");
+    h.app.history.commit_gesture().unwrap();
+    h.frame(vec![]);
+    assert!(h.app.plugin_editor_edits.is_empty() && !h.app.midi_dirty.contains_key(&synth));
+    assert_ne!(h.app.project.instance(hosted).unwrap().state, stored);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}

@@ -400,6 +400,8 @@ impl crate::ui::App {
             // plugin timers run from this loop
             ctx.request_repaint_after(std::time::Duration::from_millis(15));
         }
+        // (while a Save As holds the project, `commit_plugin_state` puts each one back in the
+        // queue: plugin windows are outside the modal main window)
         let due: Vec<InstanceId> = self.plugin_editor_edits.iter().filter(|(_, t)| now.duration_since(**t) >= EDITOR_COMMIT_AFTER).map(|(id, _)| *id).collect();
         for id in due {
             self.plugin_editor_edits.remove(&id);
@@ -409,6 +411,12 @@ impl crate::ui::App {
 
     /// Store a hosted plugin's current state in the project as one undo step.
     pub(crate) fn commit_plugin_state(&mut self, id: InstanceId, what: &str) {
+        // held (a Save As writes the project) or another edit's drag holds the history: the edit
+        // goes back in the queue, not lost
+        if self.history.is_held() || self.history.gesture_active() {
+            self.plugin_editor_edits.insert(id, std::time::Instant::now() - EDITOR_COMMIT_AFTER);
+            return;
+        }
         let (Some(m), Some(inst)) = (self.other_mirrors.get(&id), self.project.instance(id)) else { return };
         let state: serde_json::Value = serde_json::from_slice(&m.save_state()).unwrap_or(serde_json::Value::Null);
         if state.is_null() || state == inst.state {
