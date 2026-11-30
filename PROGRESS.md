@@ -285,6 +285,17 @@ Mutation checks (9, each alone, restored after): stale live input not dropped, n
 
 Commands on the final code (this machine, 2026-11-30, load average 3–5): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (664 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0 (GUI-02 PASS; PL-03/04/05 BLOCKED as before).
 
+### Review 6121081952 on PR #43 (2026-11-30, IO-01, ADR 0011 revised)
+
+1. **A ninth owed release became a release of every source.** The list of owed releases held 8 sources and turned the ninth into `None`, which cut an unrelated held note (the review's 16-event-stage probe with cancels of devices 1–9). It now holds `OWED_RELEASES` (64) sources, each kept as itself; while it is full the engine takes no more input in the block (live queue, command queue and due held events wait), and one input owes at most one release, so it cannot overflow. Test: `a_source_cancellation_under_pressure_never_becomes_a_release_of_every_source` (72 cancels past a full stage: device 0's note plays on, the last cancelled device's note ends, nothing dropped). The test leaves out devices the synth puts in device 0's voice-source slot: `rawdawg_synthesizer::registry::source_slot` folds MIDI devices into 27 slots, so devices 27, 54, … share device 0's slot and its all-notes-off by design of the synth (unchanged here).
+2. **A panic that did not fit was kept and also returned for retry.** The retried copy applied its number twice and erased a note sent after the panic. `send` now keeps a panic that does not fit and returns `Ok`; `GlobalPanic` carries a `PanicEpoch` only the handle can make; the engine applies each number once. Tests: `a_panic_that_did_not_fit_is_kept_not_handed_back` (the review's probe), `engine::tests::a_numbered_panic_applies_once` (a duplicate of a number on the queue leaves the later note playing).
+
+Mutation checks (each alone, restored after): input taken while the owed list is full, a number applied twice, a kept panic also returned: each failed its test. Widening the ninth release to every source survived alone, because input now stops before the list is full and that branch cannot run; with input also taken while full (the reviewed design) the test fails with "a device nobody cancelled was released".
+
+Merged `feat/save-as-window` (Save As follow-up 12); the `PROGRESS.md` conflict was resolved by keeping both sections.
+
+Commands on the merged code (this machine, 2026-11-30, load average 15–24 from other sessions): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (670 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0 (GUI-02 PASS; PL-03/04/05 and the clean-machine install BLOCKED as before).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
