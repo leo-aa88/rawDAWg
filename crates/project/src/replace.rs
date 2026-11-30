@@ -330,6 +330,10 @@ struct Journal {
     state: TxState,
     /// Every file of the staged copy (all but its lock).
     files: Vec<StagedFile>,
+    /// The references (path, content hash) the staged manifest already could not resolve: the
+    /// source played stand-ins for them. Only these may stay missing in the installed copy.
+    #[serde(default)]
+    missing: Vec<(String, String)>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -396,10 +400,39 @@ fn holds_files<'a>(dir: &Path, mut files: impl Iterator<Item = &'a StagedFile>) 
 }
 
 /// Whether the folder at the target is the copy this transaction put there and still a whole
-/// project: it carries the transaction's mark, reads, and holds the listed media (the manifest
-/// and plugin states may have changed since, by later saves; media are never rewritten).
+/// project: it carries the transaction's mark, its manifest reads, and every file that manifest
+/// needs now (its samples and its out-of-line plugin states, each named by its content hash) is
+/// there with that content. Later saves may change what it refers to; a file already missing
+/// when the copy was staged (not on the list: the source used a stand-in for it too) may stay
+/// missing, but one the copy was staged with may not.
 fn installed_here(dst: &Path, journal: &Journal) -> bool {
-    install_mark(dst, &journal.tx).is_file() && load_project_dir(dst).is_ok() && holds_files(dst, journal.files.iter().filter(|f| f.path.starts_with("assets/")))
+    if !install_mark(dst, &journal.tx).is_file() {
+        return false;
+    }
+    let Some(needed) = references(dst) else { return false };
+    needed.into_iter().all(|(rel, hash)| {
+        let path = rel.split('/').fold(dst.to_path_buf(), |p, c| p.join(c));
+        match hash_file(&path) {
+            Ok((_, h)) => h == hash,
+            // missing only if it already was, as the same reference, when the copy was staged
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => journal.missing.iter().any(|(p, h)| *p == rel && *h == hash),
+            Err(_) => false,
+        }
+    })
+}
+
+/// Every file a project folder's manifest refers to (its samples and out-of-line plugin
+/// states), with the content hash each is named by; `None` if the manifest does not read.
+fn references(dir: &Path) -> Option<Vec<(String, String)>> {
+    let bytes = fs::read(dir.join(PROJECT_FILE)).ok()?;
+    let project = parse_project(&bytes).ok()?;
+    let raw = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    Some(project.assets.iter().map(|a| (a.path.clone(), a.id.to_string())).chain(crate::plugin_state::referenced_files(&raw)).collect())
+}
+
+/// The references a staged copy cannot resolve (files its source did not have either).
+fn unresolved(dir: &Path) -> Vec<(String, String)> {
+    references(dir).unwrap_or_default().into_iter().filter(|(rel, _)| !rel.split('/').fold(dir.to_path_buf(), |p, c| p.join(c)).is_file()).collect()
 }
 
 /// Write the journal durably and atomically (a new version replaces the old one by a rename).
@@ -574,7 +607,8 @@ pub(crate) fn replace_with_hooks(
     }
     // the journal: the copy is staged (recovery would only throw it away)
     let target = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut journal = Journal { tx: tx.id.clone(), target, state: TxState::Staged, files };
+    let missing = unresolved(&tx.saving);
+    let mut journal = Journal { tx: tx.id.clone(), target, state: TxState::Staged, files, missing };
     if let Err(e) = injected(Step::Journal, fail).and_then(|()| write_journal(&tx.journal, &journal)) {
         drop(new_lock);
         give_up(&tx);
@@ -1023,9 +1057,14 @@ mod tests {
         if target {
             save_project_dir(&song, &project("In place")).unwrap();
         }
-        // the copy as staged: with a sample, so the list holds media too
-        save_project_dir(&s, &project("New work")).unwrap();
-        fs::write(s.join("assets/sha256/sample.wav"), "RIFF and some samples").unwrap();
+        // the copy as staged: with a sample its manifest uses, so the list holds media too
+        let mut new_work = project("New work");
+        save_project_dir(&s, &new_work).unwrap();
+        let source = root.join(format!("source-{tx}.wav"));
+        fs::write(&source, SAMPLE).unwrap();
+        new_work.assets.push(crate::assets::import_asset(&s, &source).unwrap());
+        fs::remove_file(&source).unwrap();
+        save_project_dir(&s, &new_work).unwrap();
         let files = inventory(&s).unwrap();
         fs::write(install_mark(&s, tx), "").unwrap();
         if !saving {
@@ -1035,9 +1074,16 @@ mod tests {
             save_project_dir(&r, &project("Old")).unwrap();
         }
         if let Some(state) = journal {
-            write_journal(&j, &Journal { tx: tx.into(), target: "Song.rawdawg".into(), state, files }).unwrap();
+            write_journal(&j, &Journal { tx: tx.into(), target: "Song.rawdawg".into(), state, files, missing: Vec::new() }).unwrap();
         }
         (song, s, r, j)
+    }
+
+    /// The fixture's sample and where its project keeps it.
+    const SAMPLE: &[u8] = b"RIFF and some samples";
+
+    fn sample_rel() -> String {
+        format!("assets/sha256/{}.wav", hex(&sha256(SAMPLE)))
     }
 
     fn names(root: &Path) -> Vec<String> {
@@ -1079,7 +1125,7 @@ mod tests {
         // kept and reported
         let root = tmp("recover-incomplete");
         let (song, s, _, j) = interrupted(&root, DEAD, false, true, true, Some(Authorized));
-        fs::remove_file(s.join("assets/sha256/sample.wav")).unwrap();
+        fs::remove_file(s.join(sample_rel())).unwrap();
         let t = bin(&root);
         let problems = clean_leftovers(&root, &t);
         assert_eq!(problems.len(), 1, "{problems:?}");
@@ -1121,14 +1167,14 @@ mod tests {
         let root = tmp("recover-installed-lost-sample");
         let (song, s, r, j) = interrupted(&root, DEAD, false, true, true, Some(Installed));
         fs::rename(&s, &song).unwrap();
-        fs::remove_file(song.join("assets/sha256/sample.wav")).unwrap();
+        fs::remove_file(song.join(sample_rel())).unwrap();
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert!(r.is_dir() && j.is_file(), "the old project and the journal kept");
         // "installed", but the folder in place is not that copy (another project, no mark): kept
         let root = tmp("recover-installed-other");
         let (song, _, r, j) = interrupted(&root, DEAD, true, false, true, Some(Installed));
         // (even holding the same sample: only the mark tells the copy apart)
-        fs::write(song.join("assets/sha256/sample.wav"), "RIFF and some samples").unwrap();
+        fs::write(song.join(sample_rel()), "RIFF and some samples").unwrap();
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert!(song.is_dir() && r.is_dir() && j.is_file(), "both projects and the journal kept");
         // authorized, and the folder in place is the listed copy (it moved in before "installed"
@@ -1155,12 +1201,12 @@ mod tests {
         let root = tmp("recover-foreign");
         let (song, s, r, j) = interrupted(&root, DEAD, false, true, true, None);
         let files = inventory(&s).unwrap();
-        write_journal(&j, &Journal { tx: "1-1-00000000".into(), target: "Song.rawdawg".into(), state: Authorized, files: files.clone() }).unwrap();
+        write_journal(&j, &Journal { tx: "1-1-00000000".into(), target: "Song.rawdawg".into(), state: Authorized, files: files.clone(), missing: Vec::new() }).unwrap();
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert!(!song.exists() && s.is_dir() && r.is_dir(), "nothing moved");
         let escape = format!("rawdawg-escape-{}.rawdawg", std::process::id());
         let _ = fs::remove_dir_all(root.parent().unwrap().join(&escape));
-        write_journal(&j, &Journal { tx: DEAD.into(), target: format!("../{escape}"), state: Authorized, files }).unwrap();
+        write_journal(&j, &Journal { tx: DEAD.into(), target: format!("../{escape}"), state: Authorized, files, missing: Vec::new() }).unwrap();
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert!(!song.exists() && !root.parent().unwrap().join(&escape).exists(), "never outside the folder");
         let root = tmp("recover-no-journal-old");
@@ -1433,5 +1479,88 @@ mod tests {
         fs::rename(&s, &song).unwrap();
         assert!(trash_replaced(&bin(&root), &r).is_err());
         assert!(r.is_dir() && j.is_file());
+    }
+
+    #[test]
+    fn the_old_project_stays_while_the_installed_copy_misses_plugin_state_it_was_written_with() {
+        use rawdawg_types::b64;
+        let root = tmp("plugin-state-disposal");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        // the replacing project holds a hosted plugin whose state is too large to stay inline
+        let blob: Vec<u8> = (0..64 * 1024).map(|i| (i as u8).wrapping_mul(31)).collect();
+        let mut new = project("New");
+        let mut inst = crate::model::Instance::external(crate::model::PluginFormat::Vst3, "ABCD", "Big Synth", "Vendor", "1.0", None);
+        inst.state = serde_json::json!({ "format": "vst3", "plugin_id": "ABCD", "vst3_component_b64": b64::encode(&blob) });
+        new.channels[0].instrument = inst;
+        let check = check_replace(None, &song).unwrap();
+        let r = replace_with(None, check, &new).unwrap();
+        let state_files: Vec<PathBuf> = fs::read_dir(song.join("plugin-state")).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(state_files.len(), 1, "the state went out of line");
+        assert!(load_project_dir(&song).is_ok());
+        // the state file goes missing (the project still loads, with a stand-in)
+        let kept = fs::read(&state_files[0]).unwrap();
+        fs::remove_file(&state_files[0]).unwrap();
+        assert!(load_project_dir(&song).is_ok(), "loading allows the stand-in");
+        let t = bin(&root);
+        assert!(trash_replaced(&t, &r.old).is_err(), "but the old project is not thrown away for it");
+        assert!(r.old.is_dir() && t.got.lock().unwrap().is_empty());
+        // damaged instead of missing: the same
+        fs::write(&state_files[0], b"not the state").unwrap();
+        assert!(trash_replaced(&t, &r.old).is_err());
+        // whole again: it goes
+        fs::write(&state_files[0], &kept).unwrap();
+        trash_replaced(&t, &r.old).unwrap();
+        assert!(!r.old.exists());
+        // a reference that was already broken when the copy was staged (the source used a stand-in
+        // too) does not hold the old project back
+        let root = tmp("plugin-state-already-missing");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let src = root.join("Source.rawdawg");
+        save_project_dir(&src, &new).unwrap();
+        for f in fs::read_dir(src.join("plugin-state")).unwrap().flatten() {
+            fs::remove_file(f.path()).unwrap();
+        }
+        // (opened with the state file gone: the reference stays, a stand-in plays)
+        let from_src = load_project_dir(&src).unwrap();
+        let check = check_replace(Some(&src), &song).unwrap();
+        let r = replace_with(Some(&src), check, &from_src).unwrap();
+        assert!(fs::read_dir(song.join("plugin-state")).unwrap().next().is_none(), "nothing to copy");
+        trash_replaced(&bin(&root), &r.old).unwrap();
+        assert!(!r.old.exists());
+    }
+
+    #[test]
+    fn a_reference_a_later_save_added_and_then_lost_keeps_the_old_project() {
+        use rawdawg_types::b64;
+        let root = tmp("later-reference");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let check = check_replace(None, &song).unwrap();
+        let r = replace_with(None, check, &project("New")).unwrap();
+        // the first trash attempt fails; then the installed project is saved again with a plugin
+        // whose large state goes out of line, and that new file is lost
+        let refusing = TestTrash { bin: root.join("bin"), refuse: true, got: Mutex::new(vec![]) };
+        assert!(trash_replaced(&refusing, &r.old).is_err());
+        let mut later = load_project_dir(&song).unwrap();
+        let mut inst = crate::model::Instance::external(crate::model::PluginFormat::Vst3, "ABCD", "Big Synth", "Vendor", "1.0", None);
+        let blob: Vec<u8> = (0..64 * 1024).map(|i| (i as u8).wrapping_mul(7)).collect();
+        inst.state = serde_json::json!({ "format": "vst3", "plugin_id": "ABCD", "vst3_component_b64": b64::encode(&blob) });
+        later.channels[0].instrument = inst;
+        save_project_dir(&song, &later).unwrap();
+        let state = fs::read_dir(song.join("plugin-state")).unwrap().flatten().map(|e| e.path()).next().unwrap();
+        fs::remove_file(&state).unwrap();
+        let t = bin(&root);
+        assert!(trash_replaced(&t, &r.old).is_err(), "not on the list of what was missing at staging");
+        assert!(r.old.is_dir() && t.got.lock().unwrap().is_empty());
+        // ... unreadable rather than missing: kept as well
+        fs::create_dir(&state).unwrap();
+        assert!(trash_replaced(&t, &r.old).is_err());
+        fs::remove_dir(&state).unwrap();
+        // back: it goes
+        fs::write(&state, &blob).unwrap();
+        trash_replaced(&t, &r.old).unwrap();
+        assert!(!r.old.exists());
     }
 }

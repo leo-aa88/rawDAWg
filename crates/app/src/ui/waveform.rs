@@ -284,6 +284,11 @@ fn commit(app: &mut App, instance: InstanceId, before: &[u8]) {
 
 /// A brush stroke or harmonic press whose release this editor did not see (it was hidden
 /// mid-drag) is committed once no pointer button is down.
+/// A waveform stroke or harmonics drag is under way (committed when it ends).
+pub(crate) fn edit_in_progress(app: &App) -> bool {
+    app.synth_panel.waveform.stroke.is_some() || app.synth_panel.waveform.harmonics.before.is_some()
+}
+
 pub(crate) fn finish_abandoned(app: &mut App) {
     if let Some(stroke) = app.synth_panel.waveform.stroke.take()
         && stroke.dirty

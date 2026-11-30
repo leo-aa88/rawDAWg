@@ -150,6 +150,16 @@ pub fn inline(dir: &Path, p: &mut Project) -> Vec<String> {
     problems
 }
 
+/// The plugin-state files a manifest (as JSON) refers to, with the content hash each is named
+/// by. Malformed names are left out (they never resolve to a file).
+pub(crate) fn referenced_files(manifest: &Value) -> Vec<(String, String)> {
+    let mut refs = Vec::new();
+    collect_refs(manifest, &mut refs);
+    refs.sort();
+    refs.dedup();
+    refs.into_iter().filter_map(|r| hash_of_ref(&r).map(|h| (r.clone(), h.to_owned()))).collect()
+}
+
 /// Every `plugin-state/…` path a manifest refers to (blob references and the older
 /// `opaque_state_path` field alike: any string starting with `plugin-state/`).
 fn collect_refs(v: &Value, out: &mut Vec<String>) {

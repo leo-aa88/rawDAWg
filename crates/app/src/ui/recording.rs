@@ -443,13 +443,18 @@ impl App {
 
     /// Commit MIDI-driven parameter changes once the controller has rested (one undo entry per burst).
     pub(crate) fn commit_quiet_midi_changes(&mut self) {
-        // held while a Save As writes the project: the controller's changes keep sounding and are
-        // committed once it is done
-        if self.history.is_held() {
+        self.commit_midi_changes(false);
+    }
+
+    /// Commit MIDI-driven changes: once the controller rested, or (`now`) all of them at once.
+    pub(crate) fn commit_midi_changes(&mut self, all: bool) {
+        // held while a Save As writes the project, or while another edit's drag holds the history:
+        // the controller's changes keep sounding and are committed once that is done
+        if self.history.is_held() || self.history.gesture_active() {
             return;
         }
         let now = Instant::now();
-        let due: Vec<InstanceId> = self.midi_dirty.iter().filter(|(_, t)| now.duration_since(**t) >= MIDI_COMMIT_QUIET).map(|(id, _)| *id).collect();
+        let due: Vec<InstanceId> = self.midi_dirty.iter().filter(|(_, t)| all || now.duration_since(**t) >= MIDI_COMMIT_QUIET).map(|(id, _)| *id).collect();
         for id in due {
             self.midi_dirty.remove(&id);
             // the controller rested: a touch capture ends here

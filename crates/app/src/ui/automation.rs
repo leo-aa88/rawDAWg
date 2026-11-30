@@ -229,7 +229,8 @@ pub(crate) fn capture_at(app: &mut App, playing: bool, tick: i64, instance_id: I
         .filter(|c| !c.disabled && c.target.instance_id == instance_id && c.target.param_id == param_id && matches!(c.mode, AutomationMode::Touch | AutomationMode::Write))
         .cloned()
         .collect();
-    if armed.is_empty() || !playing {
+    // nothing is recorded into the project while a Save As holds it (the parameter still moves)
+    if armed.is_empty() || !playing || app.history.is_held() {
         return;
     }
     // the armed curve that is playing under the playhead decides the curve-relative tick
@@ -325,7 +326,18 @@ pub(crate) fn poll_capture_at(app: &mut App, playing: bool, tick: Option<i64>) {
     }
 }
 
+/// Automation is being written (a Write latch or a Touch gesture holds points not yet in the
+/// project).
+pub(crate) fn capture_in_progress(app: &App) -> bool {
+    app.automation.capture.is_some()
+}
+
 fn finish_capture(app: &mut App) {
+    // the pass keeps its points until they can go into the project: while a Save As holds it, or
+    // another edit's drag holds the history, they are written once that is done
+    if app.history.is_held() || app.history.gesture_active() {
+        return;
+    }
     let Some(c) = app.automation.capture.take() else { return };
     let Some(mut curve) = app.project.automation.iter().find(|x| x.id == c.curve).cloned() else { return };
     if c.points.is_empty() {
@@ -351,8 +363,10 @@ fn finish_capture(app: &mut App) {
         added += 1;
     }
     curve.points.sort_by_key(|p| p.tick.0);
-    app.apply(Command::UpdateAutomationCurve { curve });
-    app.status_line = format!("Automation written: {added} point(s)");
+    // reported as written only once it is in the project
+    if app.try_apply(Command::UpdateAutomationCurve { curve }) {
+        app.status_line = format!("Automation written: {added} point(s)");
+    }
 }
 
 /// Bake a recorded morph gesture (x, y, seconds) into curves for every parameter it changed.
