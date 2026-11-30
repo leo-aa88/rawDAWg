@@ -5761,6 +5761,47 @@ fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
 }
 
 #[test]
+fn replacing_a_name_an_unfinished_replace_still_holds_keeps_its_old_project_visible_and_says_so() {
+    let music = save_as_fixture("replace-again");
+    let old = music.join("Old.rawdawg");
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    // a first replace of Old.rawdawg whose old project the trash refuses
+    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click(id, "Replace");
+    h.settle_trash();
+    assert!(h.app.status_line.contains("could not go to the"), "{}", h.app.status_line);
+    // the project moves on elsewhere; the folder at Old.rawdawg can no longer be shown to be the
+    // copy that replace put there (its mark is gone), so its old project cannot be let go
+    h.app.save_project_as(music.join("Elsewhere"));
+    h.settle_trash();
+    for e in std::fs::read_dir(old.join("recovery")).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with("replaced-in-") {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+    // replacing Old.rawdawg again: that earlier replace ends with its old project kept, visible
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click(id, "Replace");
+    h.settle_trash();
+    let kept = music.join("Old (kept by an unfinished replace).rawdawg");
+    assert_eq!(rawdawg_project::load_project_dir(&kept).unwrap().name, "Old", "the first old project");
+    assert!(h.app.status_line.contains(&kept.display().to_string()), "it says where: {}", h.app.status_line);
+    assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
+    let helpers: Vec<String> =
+        std::fs::read_dir(&music).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".rawdawg-tx-")).collect();
+    assert!(helpers.is_empty(), "no transaction left: {helpers:?}");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
 fn inside_the_main_window_a_replace_question_ends_when_another_file_dialog_takes_over() {
     let music = save_as_fixture("embedded-replace");
     let old = music.join("Old.rawdawg");

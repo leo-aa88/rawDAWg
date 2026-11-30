@@ -379,23 +379,35 @@ pub(crate) fn write_copy(src: Option<&Path>, dst: &Path, p: &Project) -> Result<
         fs::create_dir_all(&d).map_err(io(&d))?;
     }
     if let Some(src) = src {
+        // a file the source does not have (no file there at all) is left out: the project plays a
+        // stand-in for it; any other failure to read it fails the copy (never a silent gap)
         for a in &p.assets {
-            if let Some(from) = crate::assets::asset_path(src, a)
-                && from.is_file()
-            {
-                let to = dst.join(&a.path);
-                if let Some(parent) = to.parent() {
-                    fs::create_dir_all(parent).map_err(io(parent))?;
+            let Some(from) = crate::assets::asset_path(src, a) else { continue };
+            match fs::metadata(&from) {
+                Ok(m) if m.is_file() => {
+                    let to = dst.join(&a.path);
+                    if let Some(parent) = to.parent() {
+                        fs::create_dir_all(parent).map_err(io(parent))?;
+                    }
+                    fs::copy(&from, &to).map_err(io(&from))?;
                 }
-                fs::copy(&from, &to).map_err(io(&to))?;
+                // (not a file: nothing to copy, the copy does not resolve it either)
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(PersistError::Io { path: from, source: e }),
             }
         }
         let ps = src.join(PLUGIN_STATE_DIR);
-        if let Ok(rd) = fs::read_dir(&ps) {
-            for e in rd.flatten() {
-                let to = dst.join(PLUGIN_STATE_DIR).join(e.file_name());
-                fs::copy(e.path(), &to).map_err(io(&to))?;
+        match fs::read_dir(&ps) {
+            Ok(rd) => {
+                for e in rd {
+                    let e = e.map_err(io(&ps))?;
+                    let to = dst.join(PLUGIN_STATE_DIR).join(e.file_name());
+                    fs::copy(e.path(), &to).map_err(io(&e.path()))?;
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(PersistError::Io { path: ps, source: e }),
         }
     }
     save_project_dir(dst, p)
