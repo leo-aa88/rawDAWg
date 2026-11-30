@@ -68,6 +68,17 @@ pub enum EngineCommand {
     },
 }
 
+/// What became of a command that changes a parameter (`Param`, or `Live`/`LiveAt` carrying a
+/// parameter event), by its number in the command stream ([`crate::engine::EngineHandle::send_numbered`]).
+/// `applied` is false when the engine dropped it: its processor is not in the playing plan, its
+/// block's event stage was full, it was superseded by a processor built after it, or a panic
+/// cancelled it while it waited for its frame. Every such command gets exactly one report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamReport {
+    pub seq: u64,
+    pub applied: bool,
+}
+
 /// A live event as the engine applied it, with the absolute project frame it landed on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecordedEvent {

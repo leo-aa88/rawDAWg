@@ -5322,5 +5322,102 @@ fn a_master_move_the_engine_refused_is_redelivered_without_cutting_the_note() {
     assert!((now / want - 1.0).abs() < 0.05, "the sounding note plays at the final Master: {now} against {want} ({then} before)");
     let (heard, exported) = heard_and_exported(&mut h);
     assert_level("Master after the queue drained", heard, exported);
-    assert!(h.app.undelivered.is_empty(), "nothing left to redeliver");
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Issue 38, third review: a Master change for a synth whose plan is still queued behind older
+/// plans reaches that synth once it plays (the engine reports the change dropped while the synth
+/// is absent, and the app sends it again), instead of being lost while the export has it.
+#[test]
+fn a_master_change_for_a_synth_whose_plan_is_still_queued_is_heard_once_it_plays() {
+    use rawdawg_project::Command;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    h.audio_held = true;
+    // two plans ahead of the new synth's
+    h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(-1.0) });
+    h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(-2.0) });
+    h.app.add_synth_channel();
+    let ch = h.app.selected_channel.unwrap();
+    let instance = h.app.project.channel(ch).unwrap().instrument.id;
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-30.0), true, true)]);
+    let pid = h.app.project.selected_pattern.unwrap();
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 60, velocity: 0.9, channel: 0 };
+    h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
+    assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+    h.audio_held = false;
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("the new synth's Master", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Issue 38, third review: when held timed events and a burst of parameter changes overfill a
+/// channel's event stage for one block, the engine reports the changes it dropped and the app
+/// sends the final value again.
+#[test]
+fn a_final_master_value_dropped_by_a_full_event_stage_is_sent_again() {
+    let mut h = playing_note();
+    let ch = h.app.project.channels[0].id;
+    let instance = h.app.project.channels[0].instrument.id;
+    // two timed note events, held by the engine for a later block
+    let AudioState::Running(sys) = &h.app.audio else { unreachable!() };
+    // due in the block after the next: the next one holds them, the one after plays them with the burst
+    let due = sys.handle.status.block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 2 * BLOCK as u64;
+    for (ev, at) in [(TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 77, 72, 0.5), due), (TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, 77, 72), due + 1)] {
+        h.app.send(EngineCommand::LiveAt { channel: ch, event: ev, stream_frame: at });
+    }
+    h.play_blocks(1);
+    // a full queue of Master changes, due with them: the stage overflows on the last two
+    h.audio_held = true;
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    let n = h.app.limits.max_control_messages_per_queue as usize;
+    let mut edits: Vec<_> = (0..n).map(|k| (d.id, d.to_normalized(if k + 2 < n { -6.0 } else { -30.0 }), k == 0, false)).collect();
+    edits.last_mut().unwrap().3 = true;
+    super::synth_panel::apply_edits(&mut h.app, instance, edits);
+    let dropped = h.engine.as_ref().unwrap().status().dropped_events.get();
+    h.audio_held = false;
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    assert!(h.engine.as_ref().unwrap().status().dropped_events.get() > dropped, "the stage overflowed");
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("Master after the stage overflowed", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Issue 38, third review: the engine's send budget is not a file format rule. A saved project
+/// with more sends opens and edits; it plays nothing (rather than the previous mix) and says
+/// why; adding another send is refused; once a send is removed it plays as exported.
+#[test]
+fn a_project_over_the_send_budget_opens_silent_and_plays_once_a_send_is_removed() {
+    use rawdawg_project::{Command, Send, SendTap};
+    let mut h = playing_note();
+    let mut p = h.app.project.clone();
+    let (strip, master) = (p.channels[0].mixer_id, p.mixer.master_id);
+    let send = Send { target_id: master, level_db: rawdawg_types::units::Db(-40.0), tap: SendTap::PreFader, sidechain: false };
+    p.mixer.channels.iter_mut().find(|m| m.id == strip).unwrap().sends = vec![send.clone(); 513];
+    let dir = std::env::temp_dir().join(format!("rawdawg-send-budget-{}.rawdawg", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    rawdawg_project::save_project_dir(&dir, &p).unwrap();
+    assert!(h.app.open_project(dir.clone()), "{}", h.app.status_line);
+    assert_eq!(h.app.project.mixer.channels.iter().map(|m| m.sends.len()).sum::<usize>(), 513, "opened as saved");
+    assert!(h.app.plan_error.as_deref().is_some_and(|e| e.contains("513 sends")), "{:?}", h.app.plan_error);
+    if !h.app.is_playing() {
+        h.key(egui::Key::Space, egui::Modifiers::NONE);
+    }
+    assert_eq!(rawdawg_dsp::math::rms(&h.listen_loop()), 0.0, "nothing plays, not even the previous project");
+    // one more is refused; one less plays
+    let sends = |n: usize| Command::SetMixerSends { id: strip, sends: vec![send.clone(); n] };
+    assert!(!h.app.try_apply(sends(514)));
+    assert!(h.app.status_line.contains("at most 512 sends"), "{}", h.app.status_line);
+    assert!(h.app.try_apply(sends(512)));
+    assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert!(heard > 0.01);
+    assert_level("within the send budget", heard, exported);
+    let _ = std::fs::remove_dir_all(&dir);
 }

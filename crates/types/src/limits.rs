@@ -19,6 +19,14 @@ pub struct EngineLimits {
     pub max_compensated_latency_seconds: f32,
     /// Internal feedback processing quantum in frames.
     pub feedback_quantum_frames: u32,
+    /// Sends across the whole mixer the engine plays: the audio thread runs each one per block
+    /// and matches them on every recompile. A project over it opens and edits, but does not play.
+    #[serde(default = "default_max_sends")]
+    pub max_sends: u32,
+}
+
+fn default_max_sends() -> u32 {
+    EngineLimits::DEFAULT.max_sends
 }
 
 impl EngineLimits {
@@ -35,6 +43,7 @@ impl EngineLimits {
         max_block_frames: 8192,
         max_compensated_latency_seconds: 2.0,
         feedback_quantum_frames: 64,
+        max_sends: 512,
     };
 
     /// Supported host block sizes (devices may negotiate other actual values;
@@ -58,6 +67,7 @@ impl EngineLimits {
             && self.max_compensated_latency_seconds > 0.0
             && self.feedback_quantum_frames >= 1
             && self.feedback_quantum_frames.is_power_of_two()
+            && self.max_sends >= 1
     }
 }
 

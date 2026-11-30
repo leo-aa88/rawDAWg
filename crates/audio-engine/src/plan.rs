@@ -40,10 +40,11 @@ pub struct ChannelNode {
     pub fingerprint: u64,
     /// The live instance with this id matches `fingerprint`: migrate its state on swap.
     pub carry_over: bool,
-    /// Set on swap: the processor continues the one that was playing (see [`Plan::migrate_from`]).
-    /// Otherwise it was built from the project, and parameter events sent before this plan was
-    /// published are superseded by that state.
-    pub carried: bool,
+    /// Where in the app's command stream this processor was built from the project: parameter
+    /// events sent before it are superseded by that state. Set when the plan is published
+    /// ([`crate::engine::EngineHandle::publish_plan`]) and kept from the previous plan when the
+    /// processor carries over ([`Plan::migrate_from`]).
+    pub built_at: u64,
     pub gain: Smoother,
     pub pan_l: f32,
     pub pan_r: f32,
@@ -96,8 +97,8 @@ pub struct InsertNode {
     pub processor: Box<dyn Processor>,
     pub fingerprint: u64,
     pub carry_over: bool,
-    /// As [`ChannelNode::carried`].
-    pub carried: bool,
+    /// As [`ChannelNode::built_at`].
+    pub built_at: u64,
     pub bypass: bool,
     pub has_mix: bool,
     pub mix: Smoother,
@@ -506,6 +507,10 @@ pub fn compile_with(
 ) -> Result<CompileOutput, CompileError> {
     let mut missing_plugins: Vec<String> = Vec::new();
     rawdawg_project::validate(project).map_err(|e| CompileError::Invalid(e.to_string()))?;
+    let sends: usize = project.mixer.channels.iter().map(|m| m.sends.len()).sum();
+    if sends > limits.max_sends as usize {
+        return Err(CompileError::Limit(format!("{sends} sends (at most {}); remove some to play the project", limits.max_sends)));
+    }
     if project.channels.len() + project.mixer.channels.len() > limits.max_processing_nodes as usize {
         return Err(CompileError::Limit(format!("{} processing nodes (max {})", project.channels.len() + project.mixer.channels.len(), limits.max_processing_nodes)));
     }
@@ -555,7 +560,7 @@ pub fn compile_with(
                 processor,
                 fingerprint,
                 carry_over,
-                carried: false,
+                built_at: 0,
                 bypass: inst.bypass,
                 has_mix,
                 mix: Smoother::new(if has_mix { inst.mix } else { 1.0 }, 0.01, sr as f32),
@@ -671,7 +676,7 @@ pub fn compile_with(
             processor,
             fingerprint,
             carry_over,
-            carried: false,
+            built_at: 0,
             gain: Smoother::new(c.gain_db.to_linear() as f32, 0.01, sr as f32),
             pan_l: pl,
             pan_r: pr,
@@ -867,6 +872,27 @@ impl Plan {
         }
     }
 
+    /// Mark every processor as built at `commands_before` in the app's command stream (non-RT,
+    /// before publishing; carried-over processors take their own boundary back on migration).
+    pub fn stamp_commands_before(&mut self, commands_before: u64) {
+        self.commands_before = commands_before;
+        for c in &mut self.channels {
+            c.built_at = commands_before;
+        }
+        for i in self.mixer.iter_mut().flat_map(|m| m.inserts.iter_mut()) {
+            i.built_at = commands_before;
+        }
+    }
+
+    /// Command-stream boundary of a slot's processor (0: none, nothing is superseded).
+    pub fn built_at(&self, slot: usize) -> u64 {
+        match self.slots.get(slot) {
+            Some(Slot::Channel(ci)) => self.channels.get(*ci).map_or(0, |c| c.built_at),
+            Some(Slot::Insert { mixer, insert }) => self.mixer.get(*mixer).and_then(|m| m.inserts.get(*insert)).map_or(0, |i| i.built_at),
+            None => 0,
+        }
+    }
+
     pub fn channel_index(&self, id: ChannelId) -> Option<usize> {
         self.channels.iter().position(|c| c.id == id)
     }
@@ -900,7 +926,7 @@ impl Plan {
             let Some(prev) = old.channels.iter_mut().find(|o| o.instance_id == node.instance_id) else { continue };
             if node.carry_over {
                 carry_processor(&mut node.processor, &mut prev.processor);
-                node.carried = true;
+                node.built_at = prev.built_at;
             }
             node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {
@@ -919,7 +945,7 @@ impl Plan {
                 let Some(p) = prev.inserts.iter_mut().find(|o| o.instance_id == ins.instance_id) else { continue };
                 if ins.carry_over {
                     carry_processor(&mut ins.processor, &mut p.processor);
-                    ins.carried = true;
+                    ins.built_at = p.built_at;
                 }
                 ins.mix.continue_from(&p.mix);
                 if ins.latency == p.latency {

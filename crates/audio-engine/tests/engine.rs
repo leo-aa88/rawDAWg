@@ -1595,6 +1595,49 @@ fn parameter_changes_sent_before_a_plan_apply_only_to_processors_it_carries_over
     assert!(rebuilt > 0.02, "the rebuilt synth plays its own patch, not the queued Master: {rebuilt}");
 }
 
+/// Issue 38, third review: a parameter change held for a later frame keeps its place in the
+/// command stream: when its synth is rebuilt from the project before it is due, it is dropped
+/// (and reported), not applied to the new synth.
+#[test]
+fn a_held_parameter_change_is_dropped_for_a_synth_rebuilt_before_it_is_due() {
+    use rawdawg_audio_engine::commands::ParamReport;
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[(960, 2400, 48)]);
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    let first = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+    let live = first.fingerprints.clone();
+    assert!(handle.publish_plan(first.plan).is_ok());
+    assert!(handle.send(EngineCommand::Play).is_ok());
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        l.clone()
+    };
+    for _ in 0..20 {
+        block(&mut engine);
+    }
+    // −60 dB, due ten blocks from now: the engine holds it
+    let due = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 10 * 256;
+    let ev = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Param { id: master, value: d.to_normalized(-60.0) });
+    let seq = handle.send_numbered(EngineCommand::LiveAt { channel: p.channels[0].id, event: ev, stream_frame: due }).unwrap();
+    block(&mut engine);
+    // the synth is rebuilt from a new patch before the change is due
+    let mut next = p.clone();
+    next.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { name: "rebuilt".into(), ..Default::default() }).unwrap();
+    let second = compile(&next, 2, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap();
+    assert!(!second.plan.channels[0].carry_over);
+    assert!(handle.publish_plan(second.plan).is_ok());
+    let out: Vec<f32> = (0..200).flat_map(|_| block(&mut engine)).collect();
+    assert!(rms(&out[100 * 256..]) > 0.02, "the rebuilt synth plays its own Master, not the held −60 dB: {}", rms(&out[100 * 256..]));
+    let reports: Vec<ParamReport> = std::iter::from_fn(|| handle.poll_param_report()).collect();
+    assert_eq!(reports, vec![ParamReport { seq, applied: false }], "reported once, as dropped");
+}
+
 fn strip(p: &mut Project, id: rawdawg_types::MixerChannelId) -> &mut rawdawg_project::MixerChannel {
     p.mixer.channels.iter_mut().find(|m| m.id == id).unwrap()
 }

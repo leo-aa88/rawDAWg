@@ -63,6 +63,16 @@ pub fn run_gui(opts: GuiOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A parameter change on its way to a processor ([`App::params_in_flight`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamInFlight {
+    pub instance: rawdawg_types::InstanceId,
+    pub id: rawdawg_types::ParamId,
+    pub value: f32,
+    /// Number of its last send in the command stream; `None` until it is (re)sent.
+    pub seq: Option<u64>,
+}
+
 pub(crate) enum AudioState {
     Disabled,
     Running(Box<AudioSystem>),
@@ -155,10 +165,11 @@ pub(crate) struct App {
     /// The engine does not play the project as edited yet (its plan handoff was full, or a
     /// processor missed a parameter change): rebuild from the project once a plan fits.
     pub recompile_pending: bool,
-    /// Parameters whose latest change the engine's command queue refused, in the order they were
-    /// refused, with that value: sent again as soon as there is room, after everything already
-    /// queued, so the running processor ends at what its control shows and keeps its notes.
-    pub undelivered: Vec<(rawdawg_types::InstanceId, rawdawg_types::ParamId, f32)>,
+    /// Parameter changes the engine has not confirmed yet, the latest per (instance, parameter),
+    /// in the order they were made: kept until a processor applied them, and sent again with the
+    /// value the control shows when the queue refused them or the engine dropped them (see
+    /// [`Self::settle_params`]). The running processor keeps its notes.
+    pub params_in_flight: Vec<ParamInFlight>,
     pub prefs: Preferences,
     pub typing_enabled: bool,
     /// Held typing notes: key → (note id, pitch) so release uses the original pitch.
@@ -307,7 +318,7 @@ impl App {
             plan_revision: 0,
             plan_error: None,
             recompile_pending: false,
-            undelivered: Vec::new(),
+            params_in_flight: Vec::new(),
             typing_enabled: true,
             held: HashMap::new(),
             next_note_id: 1,
@@ -570,7 +581,30 @@ impl App {
                     }
                 }
             }
-            Err(e) => self.plan_error = Some(e.to_string()),
+            Err(e) => {
+                if matches!(e, rawdawg_audio_engine::CompileError::Limit(_)) {
+                    // a project the engine cannot play must not go on sounding like the last one
+                    // that fitted: play nothing until it is edited back within the budget
+                    let empty = rawdawg_audio_engine::Plan::empty(sys.sample_rate, rawdawg_audio_io::stream::MAX_CHUNK_FRAMES);
+                    if sys.handle.publish_plan(empty).is_ok() {
+                        self.live_fingerprints.clear();
+                        self.table_senders.clear();
+                    } else {
+                        self.recompile_pending = true;
+                    }
+                }
+                self.plan_error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// How many sends `cmd` adds to the mixer (negative: removes).
+    fn sends_added(&self, cmd: &Command) -> isize {
+        match cmd {
+            Command::SetMixerSends { id, sends } => sends.len() as isize - self.project.mixer_channel(*id).map_or(0, |m| m.sends.len()) as isize,
+            Command::AddMixerChannel { channel, .. } => channel.sends.len() as isize,
+            Command::Batch { commands } => commands.iter().map(|c| self.sends_added(c)).sum(),
+            _ => 0,
         }
     }
 
@@ -606,12 +640,15 @@ impl App {
         }
         let param = self.param_of(&cmd);
         let AudioState::Running(sys) = &mut self.audio else { return };
-        let delivered = sys.handle.send(cmd).is_ok();
-        if let Some((instance, id, value)) = param {
-            // a delivered change supersedes a refused older one; a refused one waits for room
-            self.undelivered.retain(|(i, p, _)| (*i, *p) != (instance, id));
-            if !delivered {
-                self.undelivered.push((instance, id, value));
+        match param {
+            Some((instance, id, value)) => {
+                let seq = sys.handle.send_numbered(cmd).ok();
+                // the newest change of a parameter is the one that has to arrive
+                self.params_in_flight.retain(|p| (p.instance, p.id) != (instance, id));
+                self.params_in_flight.push(ParamInFlight { instance, id, value, seq });
+            }
+            None => {
+                let _ = sys.handle.send(cmd);
             }
         }
     }
@@ -628,24 +665,37 @@ impl App {
         }
     }
 
-    /// Send the refused parameter changes again, oldest first, with the value each control shows
-    /// now (once per UI frame; stops when the queue is full again).
-    fn redeliver(&mut self) {
-        if self.undelivered.is_empty() {
+    /// Settle parameter changes with the engine (once per UI frame): forget those a processor
+    /// applied, and send again, oldest first and with the value each control shows now, those the
+    /// queue refused or the engine dropped (stops when the queue is full again).
+    fn settle_params(&mut self) {
+        let AudioState::Running(sys) = &mut self.audio else {
+            self.params_in_flight.clear();
             return;
+        };
+        while let Some(r) = sys.handle.poll_param_report() {
+            // a report on an older send of a parameter changed since is not about the latest value
+            if let Some(k) = self.params_in_flight.iter().position(|p| p.seq == Some(r.seq)) {
+                if r.applied {
+                    self.params_in_flight.remove(k);
+                } else {
+                    self.params_in_flight[k].seq = None;
+                }
+            }
         }
         let project = &self.project;
-        self.undelivered.retain(|(i, _, _)| project.instance(*i).is_some());
-        while let Some(&(instance, id, sent)) = self.undelivered.first() {
-            let shown = self.synth_mirrors.get(&instance).and_then(|m| m.param(id)).or_else(|| self.other_mirrors.get(&instance).and_then(|m| m.param(id)));
-            let AudioState::Running(sys) = &mut self.audio else {
-                self.undelivered.clear();
-                return;
-            };
-            if sys.handle.send(EngineCommand::Param { instance, id, value: shown.unwrap_or(sent) }).is_err() {
-                return;
+        self.params_in_flight.retain(|p| project.instance(p.instance).is_some());
+        for k in 0..self.params_in_flight.len() {
+            let ParamInFlight { instance, id, value, seq } = self.params_in_flight[k];
+            if seq.is_some() {
+                continue;
             }
-            self.undelivered.remove(0);
+            let shown = self.synth_mirrors.get(&instance).and_then(|m| m.param(id)).or_else(|| self.other_mirrors.get(&instance).and_then(|m| m.param(id))).unwrap_or(value);
+            let AudioState::Running(sys) = &mut self.audio else { return };
+            match sys.handle.send_numbered(EngineCommand::Param { instance, id, value: shown }) {
+                Ok(n) => self.params_in_flight[k] = ParamInFlight { instance, id, value: shown, seq: Some(n) },
+                Err(_) => return,
+            }
         }
     }
 
@@ -656,6 +706,12 @@ impl App {
 
     /// Apply a persistent command as one undo entry and recompile; returns whether it was accepted.
     pub(crate) fn try_apply(&mut self, cmd: Command) -> bool {
+        let added = self.sends_added(&cmd);
+        let total: usize = self.project.mixer.channels.iter().map(|m| m.sends.len()).sum();
+        if added > 0 && total as isize + added > self.limits.max_sends as isize {
+            self.status_line = format!("Edit rejected: a project plays at most {} sends ({total} now); remove one first", self.limits.max_sends);
+            return false;
+        }
         match self.history.apply(&mut self.project, cmd) {
             Ok(()) => {
                 self.rebuild_mirrors_if_needed();
@@ -2064,7 +2120,7 @@ impl App {
         automation::poll_capture(self);
         // a waiting plan first: changes sent after it reach the processors it plays
         self.retry_recompile();
-        self.redeliver();
+        self.settle_params();
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let drop_target = self.playlist.drop_target.take();
         for p in dropped {
