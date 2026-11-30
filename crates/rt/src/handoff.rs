@@ -38,6 +38,11 @@ pub struct HandoffProducer<T> {
 }
 
 impl<T> HandoffProducer<T> {
+    /// Whether [`Self::publish`] has room for another plan now.
+    pub fn has_room(&self) -> bool {
+        self.publish.free_slots() > 0
+    }
+
     /// Offer a new plan to the audio thread. Only succeeds if there is room.
     pub fn publish(&mut self, plan: T) -> Result<u64, PublishError<T>> {
         match self.publish.push(plan) {

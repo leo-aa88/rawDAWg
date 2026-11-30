@@ -13,6 +13,8 @@ struct Harness {
     size: egui::Vec2,
     /// The engine the app plays through, rendered here as a device would ([`Harness::with_engine`]).
     engine: Option<rawdawg_audio_engine::engine::Engine>,
+    /// The device stopped calling back (UI frames go on): nothing reaches or leaves the engine.
+    audio_held: bool,
 }
 
 /// Frames per audio callback of the test engine, and callbacks per UI frame (about 60 fps).
@@ -57,7 +59,7 @@ impl Harness {
             recovery_dir: Some(recovery),
         };
         let app = App::build(&ctx, opts, Preferences::default(), false);
-        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), engine: None };
+        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), engine: None, audio_held: false };
         // fixed randomize seeds, so a test that randomizes can be reproduced (the app draws
         // them from launch entropy; `randomize_starts_from_a_different_seed_every_launch` checks that)
         h.app.synth_panel.evolve.seed_counter = 0x5EED_1234;
@@ -111,7 +113,9 @@ impl Harness {
 
     /// The audio callbacks that pass during one UI frame.
     fn play_frame(&mut self) {
-        self.play_blocks(BLOCKS_PER_FRAME);
+        if !self.audio_held {
+            self.play_blocks(BLOCKS_PER_FRAME);
+        }
     }
 
     /// Play on to the next start of the pattern loop, then return one whole loop (left then
@@ -5225,4 +5229,74 @@ fn volume_changes_made_while_playing_are_heard_at_once_and_exported_as_heard() {
     let level = rms(&h.listen_loop());
     assert_level("channel volume", level, before * 10f32.powf(volume_db / 20.0));
     assert_level("channel volume, against the export", level, exported(&h));
+}
+
+/// The level one loop plays now, against the export of the project as it stands.
+fn heard_and_exported(h: &mut Harness) -> (f32, f32) {
+    use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
+    let heard = rawdawg_dsp::math::rms(&h.listen_loop());
+    let (l, r, _) = render_project(&h.app.project, &OfflineOptions { tail_seconds: 0.0, ..Default::default() }).unwrap();
+    (heard, rawdawg_dsp::math::rms(&[l, r].concat()))
+}
+
+/// A playing test engine with a note held for most of the bar.
+fn playing_note() -> Harness {
+    let mut h = Harness::with_engine();
+    let pid = h.app.project.selected_pattern.unwrap();
+    let cid = h.app.project.channels[0].id;
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    h.listen_loop();
+    h
+}
+
+/// Issue 38 review: fader edits faster than the audio thread takes plans fill the plan handoff
+/// (four plans); the refused last one is rebuilt once there is room, with no later edit needed.
+#[test]
+fn the_last_of_a_burst_of_fader_edits_is_heard_after_the_engine_catches_up() {
+    use rawdawg_project::Command;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    h.audio_held = true;
+    for db in [-1.0, -2.0, -3.0, -4.0, -30.0] {
+        h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(db) });
+    }
+    assert!(h.app.plan_error.is_some(), "the fifth plan did not fit");
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.audio_held = false;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("after a burst of fader edits", heard, exported);
+}
+
+/// Issue 38 review: a Master gesture whose parameter events found the engine's command queue
+/// full is not recorded as played; the synth is rebuilt from the committed patch instead.
+#[test]
+fn a_master_move_the_engine_never_received_is_heard_once_the_queue_drains() {
+    let mut h = playing_note();
+    let (base, _) = heard_and_exported(&mut h);
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    h.scroll_into_view("Master", |h| slider_in_row(h, "Master").map(|s| s.0));
+    let slider = slider_in_row(&mut h, "Master").unwrap();
+    // the device stalls and the command queue fills up
+    h.audio_held = true;
+    let AudioState::Running(sys) = &mut h.app.audio else { unreachable!() };
+    while sys.handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    drag_slider_to(&mut h, slider, f64::from(d.to_normalized(-30.0)), false);
+    let master_db = serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap().master_db;
+    assert!(master_db < -20.0, "Master was committed ({master_db} dB)");
+    h.audio_held = false;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert!(heard < base * 0.5, "Master is heard ({heard} against {base})");
+    assert_level("Master after the queue drained", heard, exported);
 }

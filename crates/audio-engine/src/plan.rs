@@ -102,15 +102,16 @@ pub struct InsertNode {
 /// A send edge into another mixer channel (main input or sidechain).
 pub struct SendNode {
     pub target_index: usize,
+    /// The target's id: migration matches sends by it (indices may differ between plans).
+    pub target_id: MixerChannelId,
+    /// Migration scratch on the plan being replaced: this send already continues in the new plan.
+    pub handed_over: bool,
     pub gain: Smoother,
     pub pre_fader: bool,
     pub sidechain: bool,
     pub comp_frames: usize,
     pub comp: [DelayLine; 2],
 }
-
-/// Sends per mixer node whose state carries over a recompile (more keep working, fresh).
-const MAX_SENDS_MATCHED: usize = 32;
 
 /// Continue a running processor in the new plan (see [`Plan::migrate_from`]).
 fn carry_processor(new: &mut Box<dyn Processor>, old: &mut Box<dyn Processor>) {
@@ -549,6 +550,8 @@ pub fn compile_with(
                 let target_index = project.mixer.channels.iter().position(|c| c.id == snd.target_id)?;
                 Some(SendNode {
                     target_index,
+                    target_id: snd.target_id,
+                    handed_over: false,
                     gain: Smoother::new(snd.level_db.to_linear() as f32, 0.01, sr as f32),
                     pre_fader: snd.tap == rawdawg_project::SendTap::PreFader,
                     sidechain: snd.sidechain,
@@ -874,9 +877,6 @@ impl Plan {
         for mi in 0..self.mixer.len() {
             let id = self.mixer[mi].id;
             let Some(pi) = old.mixer.iter().position(|o| o.id == id) else { continue };
-            // send targets by id (mixer indices may differ between plans)
-            let targets: [Option<MixerChannelId>; MAX_SENDS_MATCHED] = std::array::from_fn(|k| self.mixer[mi].sends.get(k).map(|s| self.mixer[s.target_index].id));
-            let prev_targets: [Option<MixerChannelId>; MAX_SENDS_MATCHED] = std::array::from_fn(|k| old.mixer[pi].sends.get(k).map(|s| old.mixer[s.target_index].id));
             let (node, prev) = (&mut self.mixer[mi], &mut old.mixer[pi]);
             node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {
@@ -892,17 +892,19 @@ impl Plan {
                     std::mem::swap(&mut ins.dry, &mut p.dry);
                 }
             }
-            let mut used = [false; MAX_SENDS_MATCHED];
-            for (k, send) in node.sends.iter_mut().enumerate().take(MAX_SENDS_MATCHED) {
-                let found = (0..prev.sends.len().min(MAX_SENDS_MATCHED))
-                    .find(|&j| !used[j] && prev_targets[j] == targets[k] && prev.sends[j].sidechain == send.sidechain && prev.sends[j].pre_fader == send.pre_fader);
-                if let Some(j) = found {
-                    used[j] = true;
-                    let p = &mut prev.sends[j];
-                    send.gain.continue_from(&p.gain);
-                    if send.comp_frames == p.comp_frames {
-                        std::mem::swap(&mut send.comp, &mut p.comp);
-                    }
+            // every send, matched by target id and kind in order (bounded by the validated graph)
+            for p in prev.sends.iter_mut() {
+                p.handed_over = false;
+            }
+            for send in node.sends.iter_mut() {
+                let Some(p) = prev.sends.iter_mut().find(|p| !p.handed_over && p.target_id == send.target_id && p.sidechain == send.sidechain && p.pre_fader == send.pre_fader)
+                else {
+                    continue;
+                };
+                p.handed_over = true;
+                send.gain.continue_from(&p.gain);
+                if send.comp_frames == p.comp_frames {
+                    std::mem::swap(&mut send.comp, &mut p.comp);
                 }
             }
         }

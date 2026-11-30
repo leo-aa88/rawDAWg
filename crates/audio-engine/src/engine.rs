@@ -128,6 +128,10 @@ impl EngineHandle {
         }
         r
     }
+    /// Whether a plan published now would be accepted (the audio thread took the earlier ones).
+    pub fn can_publish_plan(&self) -> bool {
+        self.plans.has_room()
+    }
     /// Publish a new plan; returns it back (boxed) if the handoff is full (retry later).
     pub fn publish_plan(&mut self, plan: Plan) -> Result<u64, Box<Plan>> {
         self.plans.publish(plan).map_err(|rawdawg_rt::handoff::PublishError::Full(p)| Box::new(p))

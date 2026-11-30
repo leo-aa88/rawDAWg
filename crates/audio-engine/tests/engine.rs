@@ -1520,6 +1520,35 @@ fn assert_heard(what: &str, base: &Project, swaps: &[(&Project, usize)], result:
     assert!(moved <= 0.25 * whole, "{what}: the level jumps at the swap (moved {moved} of {whole} in 32 frames)");
 }
 
+#[test]
+fn every_send_of_a_strip_glides_to_its_new_level_not_only_the_first_32() {
+    use rawdawg_project::{MixerChannel, Send, SendTap};
+    use rawdawg_types::units::Db;
+    let mut p = project_with_notes(&[(0, 3600, 48)]);
+    let master = p.mixer.master_id;
+    let a = p.channels[0].mixer_id;
+    for n in 0..33 {
+        let bus = rawdawg_types::MixerChannelId::new();
+        p.mixer.channels.push(MixerChannel {
+            id: bus,
+            name: format!("Bus {n}"),
+            color: None,
+            gain_db: Db(0.0),
+            pan: rawdawg_types::units::Pan::CENTER,
+            mute: false,
+            solo: false,
+            inserts: vec![],
+            sends: vec![],
+            output_id: Some(master),
+        });
+        strip(&mut p, a).sends.push(Send { target_id: bus, level_db: Db(-40.0), tap: SendTap::PostFader, sidechain: false });
+    }
+    rawdawg_project::validate(&p).unwrap();
+    let mut edited = p.clone();
+    strip(&mut edited, a).sends[32].level_db = Db(-6.0);
+    assert_heard("the 33rd send", &p, &[(&edited, 100)], &edited);
+}
+
 fn strip(p: &mut Project, id: rawdawg_types::MixerChannelId) -> &mut rawdawg_project::MixerChannel {
     p.mixer.channels.iter_mut().find(|m| m.id == id).unwrap()
 }

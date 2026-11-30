@@ -152,6 +152,12 @@ pub(crate) struct App {
     pub limits: EngineLimits,
     pub plan_revision: u64,
     pub plan_error: Option<String>,
+    /// The engine does not play the project as edited yet (its plan handoff was full, or a
+    /// processor missed a parameter change): rebuild from the project once a plan fits.
+    pub recompile_pending: bool,
+    /// Instances that missed a parameter change because the engine's command queue was full:
+    /// their running processor no longer holds what the controls show.
+    pub undelivered: std::collections::HashSet<rawdawg_types::InstanceId>,
     pub prefs: Preferences,
     pub typing_enabled: bool,
     /// Held typing notes: key → (note id, pitch) so release uses the original pitch.
@@ -299,6 +305,8 @@ impl App {
             limits,
             plan_revision: 0,
             plan_error: None,
+            recompile_pending: false,
+            undelivered: std::collections::HashSet::new(),
             typing_enabled: true,
             held: HashMap::new(),
             next_note_id: 1,
@@ -501,6 +509,8 @@ impl App {
     }
 
     pub(crate) fn recompile(&mut self) {
+        // a rebuild from the project as it is now supersedes any that is waiting
+        self.recompile_pending = false;
         let mut project = self.engine_project();
         // the assets of the project the engine plays (an autosave being compared may have more)
         self.assets.sync(self.project_path.clone(), &project);
@@ -552,7 +562,11 @@ impl App {
                         }
                         self.table_senders.retain(|id, _| self.live_fingerprints.contains_key(id));
                     }
-                    Err(_) => self.plan_error = Some("engine busy; change not applied yet".to_owned()),
+                    Err(_) => {
+                        // rebuilt from the project once the audio thread has taken the earlier plans
+                        self.plan_error = Some("engine busy; change not applied yet".to_owned());
+                        self.recompile_pending = true;
+                    }
                 }
             }
             Err(e) => self.plan_error = Some(e.to_string()),
@@ -571,7 +585,20 @@ impl App {
     }
 
     pub(crate) fn mark_live_state(&mut self, instance_id: rawdawg_types::InstanceId, type_id: &str, state: &serde_json::Value) {
+        if self.undelivered.remove(&instance_id) {
+            // part of the edit never reached the running processor: build it from the state instead
+            self.live_fingerprints.remove(&instance_id);
+            self.recompile_pending = true;
+            return;
+        }
         self.live_fingerprints.insert(instance_id, rawdawg_audio_engine::fingerprint_state(type_id, state));
+    }
+
+    /// Rebuild the plan when one is waiting and the engine has room for it (once per UI frame).
+    fn retry_recompile(&mut self) {
+        if self.recompile_pending && matches!(&self.audio, AudioState::Running(sys) if sys.handle.can_publish_plan()) {
+            self.recompile();
+        }
     }
 
     pub(crate) fn send(&mut self, cmd: EngineCommand) {
@@ -582,8 +609,20 @@ impl App {
             EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } if event.source == EventSource::Mouse => self.held_notes.track(event),
             _ => {}
         }
-        if let AudioState::Running(sys) = &mut self.audio {
-            let _ = sys.handle.send(cmd);
+        if let AudioState::Running(sys) = &mut self.audio
+            && let Err(cmd) = sys.handle.send(cmd)
+        {
+            // a lost parameter change leaves the processor behind its controls (see `mark_live_state`)
+            let instance = match &cmd {
+                EngineCommand::Param { instance, .. } => Some(*instance),
+                EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } if matches!(event.kind, rawdawg_types::events::EventKind::Param { .. }) => {
+                    self.project.channel(*channel).map(|c| c.instrument.id)
+                }
+                _ => None,
+            };
+            if let Some(i) = instance {
+                self.undelivered.insert(i);
+            }
         }
     }
 
@@ -2000,6 +2039,7 @@ impl App {
         self.sample_input_meter();
         self.commit_quiet_midi_changes();
         automation::poll_capture(self);
+        self.retry_recompile();
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let drop_target = self.playlist.drop_target.take();
         for p in dropped {
