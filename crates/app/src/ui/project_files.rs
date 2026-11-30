@@ -79,8 +79,10 @@ pub(crate) struct ProjectFilesState {
     pub save_as: super::save_as::SaveAsState,
     /// Where a replaced project goes (the system trash; tests use a folder of their own).
     pub trash: TrashHandle,
-    /// The trash being emptied into after a save: the old project of a replace, and leftovers
-    /// of an interrupted one beside it.
+    /// Folders an interrupted Save As left beside the open or saved project, shown until answered.
+    pub leftovers: Vec<rawdawg_project::replace::Leftover>,
+    /// The tidy-up after a save: the old project of a replace to the trash, then what an
+    /// interrupted Save As left in that folder.
     pub trash_job: Option<std::sync::mpsc::Receiver<TrashOutcome>>,
     /// A Save As running on a worker thread.
     pub save_job: Option<SaveJob>,
@@ -92,7 +94,7 @@ pub(crate) struct ProjectFilesState {
 pub(crate) struct SaveRunner(pub std::sync::Arc<SaveFn>);
 
 /// `run_save`'s shape: source folder, target, the project snapshot, a replace's check.
-pub(crate) type SaveFn = dyn Fn(Option<PathBuf>, PathBuf, Project, Option<rawdawg_project::replace::ReplaceCheck>, TrashHandle) -> SaveOutcome + Send + Sync;
+pub(crate) type SaveFn = dyn Fn(Option<PathBuf>, PathBuf, Project, Option<rawdawg_project::replace::ReplaceCheck>) -> SaveOutcome + Send + Sync;
 
 impl Default for SaveRunner {
     fn default() -> Self {
@@ -133,15 +135,13 @@ pub(crate) struct SavePlan {
     new_name: Option<String>,
 }
 
-/// A finished Save As: the replaced project (with the mark keeping tidy-ups away until it is in
-/// the trash) and the new project's lock.
-pub(crate) type SaveOutcome = rawdawg_project::replace::SaveReport;
+/// A finished Save As: the new project's lock and the project it replaced (for the trash).
+pub(crate) type SaveOutcome = Result<rawdawg_project::replace::Saved, rawdawg_project::PersistError>;
 
 /// The writing part of a Save As (no app state: it runs on a worker thread). Both kinds hand over
 /// the new project's lock, taken before anyone could open it.
-pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, replacing: Option<rawdawg_project::replace::ReplaceCheck>, trash: TrashHandle) -> SaveOutcome {
-    // an interrupted replace into that folder is settled first, and no recovery runs meanwhile
-    rawdawg_project::replace::save_as_settled(src.as_deref(), &dst, &snapshot, replacing, &*trash.0)
+pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, replacing: Option<rawdawg_project::replace::ReplaceCheck>) -> SaveOutcome {
+    rawdawg_project::replace::save(src.as_deref(), &dst, &snapshot, replacing)
 }
 
 /// What the trash worker did after a save.
@@ -149,10 +149,8 @@ pub(crate) struct TrashOutcome {
     pub saved: PathBuf,
     /// The replaced project and whether it reached the trash.
     pub old: Option<(PathBuf, Result<(), String>)>,
-    /// Leftovers that could not be tidied.
-    pub leftovers: Vec<String>,
-    /// Folders an earlier, unfinished replace of the same name left, kept beside it.
-    pub kept: Vec<PathBuf>,
+    /// Folders an interrupted Save As left beside it (to tell the user about).
+    pub leftovers: Vec<rawdawg_project::replace::Leftover>,
 }
 
 pub(crate) struct RecoveryCompare {
@@ -323,6 +321,8 @@ impl App {
         self.files.last_autosave_note = None;
         self.files.error = None;
         self.close_file_dialog();
+        // what an interrupted Save As left beside it is told about, never acted on
+        self.notice_leftovers(&dir);
         true
     }
 
@@ -541,7 +541,7 @@ impl App {
     #[cfg(test)]
     pub(crate) fn save_project_as(&mut self, dst: PathBuf) {
         let (plan, snapshot) = self.plan_save(dst);
-        let outcome = run_save(plan.src.clone(), plan.dst.clone(), snapshot, None, self.files.trash.clone());
+        let outcome = run_save(plan.src.clone(), plan.dst.clone(), snapshot, None);
         let _ = self.finish_save(plan, outcome);
     }
 
@@ -571,9 +571,9 @@ impl App {
         let (plan, snapshot) = self.plan_save(replacing.as_ref().map_or(dst, |c| c.target.clone()));
         let (tx, rx) = std::sync::mpsc::channel();
         let (src, target) = (plan.src.clone(), plan.dst.clone());
-        let (runner, trash) = (self.files.save_runner.clone(), self.files.trash.clone());
+        let runner = self.files.save_runner.clone();
         let started = std::thread::Builder::new().name("rawdawg-save-as".into()).spawn(move || {
-            let _ = tx.send((runner.0)(src, target, snapshot, replacing, trash));
+            let _ = tx.send((runner.0)(src, target, snapshot, replacing));
         });
         match started {
             Ok(_) => self.files.save_job = Some(SaveJob { rx, plan }),
@@ -612,12 +612,6 @@ impl App {
     /// The app's side of a finished Save As.
     fn finish_save(&mut self, plan: SavePlan, outcome: SaveOutcome) -> Result<(), rawdawg_project::PersistError> {
         let SavePlan { dst, revision, unsaved_before, session, old_name, new_name, .. } = plan;
-        let rawdawg_project::replace::SaveReport { result: outcome, kept } = outcome;
-        // settling the name may have kept an earlier replace's folders: said whatever came of the save
-        let kept_note = (!kept.is_empty()).then(|| {
-            let at: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
-            format!("an earlier replace of it could not finish; its projects are kept as {}", at.join(", "))
-        });
         // another project was opened meanwhile: the copy is on disk, but the open project is
         // not that one (its path, lock and history stay as they are)
         if session != self.session {
@@ -625,20 +619,18 @@ impl App {
                 Ok(saved) => {
                     drop(saved.lock);
                     self.status_line = format!("Saved a copy as {} (another project was opened meanwhile)", dst.display());
-                    self.tidy_in_background(dst, saved.replaced, kept);
+                    self.tidy_in_background(dst, saved.old);
                     Ok(())
                 }
                 Err(e) => {
                     self.status_line = format!("Save As to {} failed: {e}", dst.display());
-                    if let Some(n) = &kept_note {
-                        self.status_line = format!("{} — {n}", self.status_line);
-                    }
+                    self.notice_leftovers(&dst);
                     Err(e)
                 }
             };
         }
         match outcome {
-            Ok(rawdawg_project::replace::Settled { replaced: old, lock }) => {
+            Ok(rawdawg_project::replace::Saved { lock, old }) => {
                 // the saved name, unless the user renamed the project meanwhile
                 if let Some(n) = new_name
                     && self.project.name == old_name
@@ -669,17 +661,13 @@ impl App {
                     Some(_) => format!("Saved as {} (replaced the project there; moving the old one to the {})…", dst.display(), TRASH_NAME),
                     None => format!("Saved as {}", dst.display()),
                 };
-                self.tidy_in_background(dst, old, kept);
+                self.tidy_in_background(dst, old);
                 Ok(())
             }
             Err(e) => {
-                self.files.error = Some(match &kept_note {
-                    Some(n) => format!("{e} — {n}"),
-                    None => e.to_string(),
-                });
-                if let Some(n) = kept_note {
-                    self.status_line = format!("Save As to {} failed — {n}", dst.display());
-                }
+                self.files.error = Some(e.to_string());
+                // a replace that could not put the old project back keeps both: shown with the rest
+                self.notice_leftovers(&dst);
                 Err(e)
             }
         }
@@ -695,9 +683,7 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(30));
                 return;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                rawdawg_project::replace::SaveReport { result: Err(rawdawg_project::PersistError::Replace("the save stopped unexpectedly".into())), kept: Vec::new() }
-            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(rawdawg_project::PersistError::Replace("the save stopped unexpectedly".into())),
         };
         let Some(job) = self.files.save_job.take() else { return };
         // the project can change again
@@ -738,27 +724,19 @@ impl App {
         }
     }
 
-    /// After a save: the replaced project to the trash, and leftovers of an interrupted replace
-    /// beside it tidied, on a thread of their own (a trash on another drive copies).
-    /// `old`: the replaced project, with the mark that keeps other tidy-ups away from it until
-    /// this one has put it in the trash.
-    /// `kept`: folders an earlier, unfinished replace of the same name left (reported).
-    fn tidy_in_background(&mut self, saved: PathBuf, old: Option<(PathBuf, rawdawg_project::replace::ActiveTx)>, kept: Vec<PathBuf>) {
+    /// After a save: the replaced project to the trash (on a thread of its own: a trash on another
+    /// drive copies), then what an interrupted Save As left in that folder, to tell the user.
+    fn tidy_in_background(&mut self, saved: PathBuf, old: Option<rawdawg_project::replace::OldProject>) {
         let Some(parent) = saved.parent().map(Path::to_path_buf) else { return };
         let trash = self.files.trash.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let started = std::thread::Builder::new().name("rawdawg-trash".into()).spawn(move || {
-            // no save publishes and no other tidy-up runs meanwhile (a save waits for this one)
-            let held = rawdawg_project::replace::settling();
-            let old = old.map(|(o, active)| {
-                let moved = rawdawg_project::replace::trash_replaced(&*trash.0, &o);
-                (o, moved, active)
+            let old = old.map(|o| {
+                let path = o.path().to_path_buf();
+                (path, o.trash(&*trash.0))
             });
-            // the one just tried stays marked meanwhile (a refused one is reported once)
-            let leftovers = rawdawg_project::replace::clean_leftovers_held(&held, &parent, &*trash.0);
-            let old = old.map(|(o, moved, _active)| (o, moved));
-            drop(held);
-            let _ = tx.send(TrashOutcome { saved, old, leftovers, kept });
+            let leftovers = rawdawg_project::replace::leftovers(&parent);
+            let _ = tx.send(TrashOutcome { saved, old, leftovers });
         });
         match started {
             Ok(_) => self.files.trash_job = Some(rx),
@@ -786,13 +764,33 @@ impl App {
             }
             None => {}
         }
-        if !outcome.kept.is_empty() {
-            let kept: Vec<String> = outcome.kept.iter().map(|p| p.display().to_string()).collect();
-            self.status_line = format!("{} — an earlier replace of it could not finish; its projects are kept as {}", self.status_line, kept.join(", "));
-        }
         if !outcome.leftovers.is_empty() {
-            self.status_line = format!("{} — not tidied: {}", self.status_line, outcome.leftovers.join("; "));
+            self.files.leftovers = outcome.leftovers;
         }
+    }
+
+    /// Folders an interrupted Save As left beside `project` (never moved or deleted on their own):
+    /// shown to the user, who decides.
+    pub(crate) fn notice_leftovers(&mut self, project: &Path) {
+        if let Some(parent) = project.parent() {
+            self.files.leftovers = rawdawg_project::replace::leftovers(parent);
+        }
+    }
+
+    /// The user's answer to the notice: each leftover becomes an ordinary project folder beside it.
+    pub(crate) fn keep_leftovers_visible(&mut self) {
+        let (mut kept, mut failed) = (Vec::new(), Vec::new());
+        for l in std::mem::take(&mut self.files.leftovers) {
+            match rawdawg_project::replace::keep_visible(&l) {
+                Ok(p) => kept.push(p.display().to_string()),
+                Err(e) => failed.push(e),
+            }
+        }
+        self.status_line = match (kept.is_empty(), failed.is_empty()) {
+            (false, true) => format!("Kept as project folders: {}", kept.join(", ")),
+            (true, _) => format!("Could not keep them: {}", failed.join("; ")),
+            (false, false) => format!("Kept as project folders: {}; not kept: {}", kept.join(", "), failed.join("; ")),
+        };
     }
 
     /// Every frame: autosave when dirty and due; handle a close request while dirty.
@@ -1278,6 +1276,30 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         if app.files.recovery.is_empty() {
             app.files.recovery_unsaved = false;
             app.files.recovery_labels.clear();
+        }
+    }
+    // ---- folders an interrupted Save As left (never moved or deleted on their own)
+    if !app.files.leftovers.is_empty() {
+        let (mut keep, mut later) = (false, false);
+        egui::Window::new("Left over from an interrupted Save As").collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label("A Save As in this folder did not finish. rawDAWg has not moved or deleted anything; these folders are still there:");
+            for l in &app.files.leftovers {
+                let what = match l.kind {
+                    rawdawg_project::replace::LeftoverKind::NewCopy => "a new copy that was never put in place",
+                    rawdawg_project::replace::LeftoverKind::MovedAside => "a project moved aside to be replaced",
+                };
+                ui.label(format!("“{}”, {what}: {}", l.name.as_deref().unwrap_or("a project that does not read"), l.path.display()));
+            }
+            ui.label("Keep them as ordinary project folders beside it, to open, compare or delete them yourself.");
+            ui.horizontal(|ui| {
+                keep = ui.button("Keep as project folders").clicked();
+                later = ui.button("Not now").clicked();
+            });
+        });
+        if keep {
+            app.keep_leftovers_visible();
+        } else if later {
+            app.files.leftovers.clear();
         }
     }
     // ---- read-only banner

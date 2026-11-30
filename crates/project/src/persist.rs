@@ -38,10 +38,10 @@ pub enum PersistError {
     ReplaceTargetChanged(PathBuf),
     #[error("another rawDAWg is saving into {0}")]
     Reserved(PathBuf),
-    /// The replace stopped halfway and could not be settled now: what happens next is recorded
-    /// and done by the next tidy-up (both projects are kept meanwhile).
+    /// A replace failed halfway and the old project could not be put back: both projects are
+    /// kept, and the message says where each one is. Nothing is moved or deleted later on its own.
     #[error("{0}")]
-    ReplacePending(String),
+    BothKept(String),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> PersistError + '_ {
@@ -370,7 +370,7 @@ pub fn save_as_target_is_free(dst: &Path) -> bool {
 /// manifest and every referenced asset and plugin-state file copied from `src`. The source
 /// is never modified. Returns the project as saved (same ids; the name is kept).
 pub fn save_as(src: Option<&Path>, dst: &Path, p: &Project) -> Result<(), PersistError> {
-    // the same staged, reservation-checked publication as every Save As (the lock is not needed)
+    // the same staged, checked publication as every Save As (the lock is not needed)
     save_as_locked(src, dst, p).map(drop)
 }
 

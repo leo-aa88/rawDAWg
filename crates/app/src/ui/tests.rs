@@ -5751,74 +5751,62 @@ fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
     assert_eq!(kept.len(), 1, "never deleted outright");
     assert_eq!(rawdawg_project::load_project_dir(&kept[0]).unwrap().name, "Old");
     assert!(h.app.status_line.ends_with(&kept[0].display().to_string()), "it says where: {}", h.app.status_line);
-    // the next save into that folder, with the trash working again, tidies it
+    // nothing throws it away later on its own: the next save into that folder tells about it
     h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
     h.app.save_project_as(music.join("Another"));
     h.settle_trash();
-    assert!(!kept[0].exists(), "the leftover went to the trash");
-    assert_eq!(h.trash.contents().len(), 1);
+    assert!(kept[0].is_dir() && h.trash.contents().is_empty(), "still there, nothing trashed");
+    assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), kept);
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
 #[test]
-fn replacing_a_name_an_unfinished_replace_still_holds_keeps_its_old_project_visible_and_says_so() {
-    // the replace that ends it succeeds, or fails (then the folders kept are still said)
-    for fails in [false, true] {
-        replace_a_name_an_unfinished_replace_holds(fails);
-    }
-}
-
-fn replace_a_name_an_unfinished_replace_holds(fails: bool) {
-    let music = save_as_fixture(&format!("replace-again-{fails}"));
-    let old = music.join("Old.rawdawg");
-    let id = super::save_as::viewport_id();
+fn an_interrupted_save_as_is_told_about_and_its_folders_kept_only_when_the_user_asks() {
+    // a crash between a replace's renames left the old project aside and the new copy beside it
+    let music = save_as_fixture("leftovers");
+    let left = |kind: &str, name: &str| {
+        let dir = music.join(format!(".rawdawg-tx-999999999-1000-0123abcd{kind}"));
+        rawdawg_project::save_project_dir(&dir, &rawdawg_project::Project::new_default(name, serde_json::json!({}))).unwrap();
+        dir
+    };
+    let (aside, copy) = (left(".replaced", "Song"), left(".saving", "Song, newer"));
+    let names = || {
+        let mut n: Vec<String> = std::fs::read_dir(&music).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        n.sort();
+        n
+    };
+    let before = names();
+    // opening a project in that folder tells about them, and changes nothing
     let mut h = Harness::new(None);
-    h.app.save_project_as(music.join("Current"));
-    // a first replace of Old.rawdawg whose old project the trash refuses
-    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
-    open_save_as_from_the_menu(&mut h);
-    h.window_click(id, "Old.rawdawg");
-    h.window_click(id, "Save");
-    h.window_click(id, "Replace");
-    h.settle_trash();
-    assert!(h.app.status_line.contains("could not go to the"), "{}", h.app.status_line);
-    // the project moves on elsewhere; the folder at Old.rawdawg can no longer be shown to be the
-    // copy that replace put there (its mark is gone), so its old project cannot be let go
-    h.app.save_project_as(music.join("Elsewhere"));
-    h.settle_trash();
-    for e in std::fs::read_dir(old.join("recovery")).unwrap().flatten() {
-        if e.file_name().to_string_lossy().starts_with("replaced-in-") {
-            std::fs::remove_file(e.path()).unwrap();
-        }
+    h.app.open_project_checked(music.join("Old.rawdawg"));
+    h.frame(vec![]);
+    assert!(h.node("Left over from an interrupted Save As").is_some());
+    let texts = h.drawn_texts();
+    for (dir, what) in [(&aside, "a project moved aside to be replaced"), (&copy, "a new copy that was never put in place")] {
+        assert!(texts.iter().any(|t| t.contains(&dir.display().to_string()) && t.contains(what)), "{what}: {texts:?}");
     }
-    h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
-    // replacing Old.rawdawg again: that earlier replace ends with its old project kept, visible,
-    // and said, also when this save then fails (here the project does not validate)
-    let kept = music.join("Old (kept by an unfinished replace).rawdawg");
-    open_save_as_from_the_menu(&mut h);
-    h.window_click(id, "Old.rawdawg");
-    if fails {
-        h.app.project.ppq = 1;
-        h.window_click(id, "Save");
-        h.window_click(id, "Replace");
-        h.settle_workers();
-        assert!(h.app.files.save_as.confirm.is_none() && h.app.files.error.is_some(), "the save failed");
-        assert!(h.app.status_line.contains(&kept.display().to_string()), "it says where, though the save failed: {}", h.app.status_line);
-        assert!(h.app.files.error.as_deref().is_some_and(|e| e.contains(&kept.display().to_string())));
-        assert!(kept.is_dir());
-        h.app.project.ppq = rawdawg_types::units::PPQ;
-    }
-    h.window_click(id, "Save");
-    h.window_click(id, "Replace");
+    assert_eq!(names(), before, "nothing moved");
+    // not now: nothing changes, and it is told about again next time
+    let later = h.node("Not now").expect("Not now");
+    h.click_at(later.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.node("Left over from an interrupted Save As").is_none());
+    assert_eq!(names(), before);
+    h.app.save_project_as(music.join("Mine"));
     h.settle_trash();
-    assert_eq!(rawdawg_project::load_project_dir(&kept).unwrap().name, "Old", "the first old project");
-    if !fails {
-        assert!(h.app.status_line.contains(&kept.display().to_string()), "it says where: {}", h.app.status_line);
+    h.frame(vec![]);
+    assert!(h.node("Left over from an interrupted Save As").is_some(), "told again after a save there");
+    // kept: ordinary project folders beside it, named after their projects
+    let keep = h.node("Keep as project folders").expect("Keep as project folders");
+    h.click_at(keep.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.node("Left over from an interrupted Save As").is_none());
+    let kept = [music.join("Song (left by Save As).rawdawg"), music.join("Song, newer (left by Save As).rawdawg")];
+    for k in &kept {
+        assert!(rawdawg_project::load_project_dir(k).is_ok(), "{}", k.display());
+        assert!(h.app.status_line.contains(&k.display().to_string()), "{}", h.app.status_line);
     }
-    assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
-    let helpers: Vec<String> =
-        std::fs::read_dir(&music).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".rawdawg-tx-")).collect();
-    assert!(helpers.is_empty(), "no transaction left: {helpers:?}");
+    assert!(!aside.exists() && !copy.exists());
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
@@ -6114,9 +6102,9 @@ fn a_save_as_writes_on_a_worker_thread_and_nothing_cuts_it_short() {
     // a save that takes until the test lets it finish (a large project on a slow drive)
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
-    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check, trash| {
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check| {
         let _ = gate.lock().unwrap().recv();
-        super::project_files::run_save(src, dst, snapshot, check, trash)
+        super::project_files::run_save(src, dst, snapshot, check)
     }));
     for pressed in [true, false] {
         h.in_window_now(
@@ -6171,9 +6159,9 @@ fn a_save_as_writes_on_a_worker_thread_and_nothing_cuts_it_short() {
 fn gated_saves(h: &mut Harness) -> std::sync::mpsc::Sender<()> {
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
-    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check, trash| {
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check| {
         let _ = gate.lock().unwrap().recv();
-        super::project_files::run_save(src, dst, snapshot, check, trash)
+        super::project_files::run_save(src, dst, snapshot, check)
     }));
     release
 }

@@ -449,6 +449,7 @@ impl App {
             if app.files.read_only.is_none() && app.autosave_enabled {
                 app.files.recovery = rawdawg_project::recovery_candidates(&dir);
             }
+            app.notice_leftovers(&dir);
             app.files.last_autosave = Some(std::time::Instant::now());
         }
         // never-saved projects of an earlier session that ended without closing: now, or once

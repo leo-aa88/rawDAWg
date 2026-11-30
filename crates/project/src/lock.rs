@@ -9,8 +9,6 @@ use std::time::Duration;
 
 pub const LOCK_FILE: &str = "recovery/lock.json";
 pub const STALE_AFTER: Duration = Duration::from_secs(6 * 3600);
-/// How long taking a project's lock waits for another rawDAWg moving projects in its folder.
-pub const CLAIM_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockInfo {
@@ -156,24 +154,11 @@ impl ProjectLock {
     }
 
     /// Take the lock of the project in `dir`; `force` takes over a live holder (the user's
-    /// explicit choice). Under the claim on the names in its folder (see `replace::claim`), so
-    /// never while a Save As, a replace or recovery there is between its check and its renames:
-    /// it waits for them (up to `CLAIM_WAIT`, then fails). The project is checked to be there
-    /// before anything is written, and nothing is made outside it: a project folder that is gone
-    /// (moved aside by a replace, renamed, deleted) is never made again at its name.
+    /// explicit choice). Only of a project that is there: it is checked before anything is
+    /// written, and nothing is made outside it, so a project folder that is gone (moved aside by
+    /// a replace, renamed, deleted) is never made again at its name. Writing inside the project
+    /// is all it needs (nothing is made beside it).
     pub fn acquire(dir: &Path, force: bool) -> Result<Self, LockError> {
-        Self::acquire_within(dir, force, CLAIM_WAIT)
-    }
-
-    pub(crate) fn acquire_within(dir: &Path, force: bool, wait: Duration) -> Result<Self, LockError> {
-        let folder = crate::replace::folder_of(dir);
-        let _claim = crate::replace::claim_within(folder, wait).map_err(|e| {
-            LockError::Io(if e.kind() == std::io::ErrorKind::WouldBlock {
-                format!("another rawDAWg is moving projects in {}; try again in a moment", folder.display())
-            } else {
-                format!("{}: {e}", folder.join(crate::replace::CLAIM_FILE).display())
-            })
-        })?;
         if !dir.join(crate::persist::PROJECT_FILE).is_file() {
             return Err(LockError::Io(format!("{} is not a project folder (any more)", dir.display())));
         }
