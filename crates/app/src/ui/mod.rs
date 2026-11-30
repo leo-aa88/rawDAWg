@@ -625,6 +625,17 @@ impl App {
 
     /// Rebuild the plan when one is waiting and the engine has room for it (once per UI frame).
     fn retry_recompile(&mut self) {
+        // retired plans make room for the next swap; commands sent after a waiting plan wait for it
+        if let AudioState::Running(sys) = &mut self.audio
+            && sys.handle.collect_retired() > 0
+        {
+            // hosted plugins in a retired plan hand their audio halves back (as in `recompile`)
+            for m in self.other_mirrors.values_mut() {
+                if let Some(live) = rawdawg_plugin_host::hosted_mut(m.as_mut()) {
+                    live.collect_returns();
+                }
+            }
+        }
         if self.recompile_pending && matches!(&self.audio, AudioState::Running(sys) if sys.handle.can_publish_plan()) {
             self.recompile();
         }

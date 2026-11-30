@@ -1638,6 +1638,67 @@ fn a_held_parameter_change_is_dropped_for_a_synth_rebuilt_before_it_is_due() {
     assert_eq!(reports, vec![ParamReport { seq, applied: false }], "reported once, as dropped");
 }
 
+/// Issue 38, fourth review: report slots are reserved when a parameter command is sent, so a
+/// caller that never polls reports sees its parameter commands refused while transport and
+/// notes go on: `Stop` stops at the next block.
+#[test]
+fn unpolled_reports_never_hold_back_transport_commands() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[(0, 3600, 48)]);
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    assert!(handle.send(EngineCommand::Play).is_ok());
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    engine.render_block(&mut l, &mut r);
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let ev = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: master, value: 0.5 });
+    let mut admitted = 0usize;
+    for batch in 0..2 {
+        while admitted < (batch + 1) * 4_000 && handle.send(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_ok() {
+            admitted += 1;
+        }
+        engine.render_block(&mut l, &mut r);
+    }
+    assert!(handle.send(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_err(), "no report slot left: refused at admission");
+    assert_eq!(admitted, limits.max_control_messages_per_queue as usize + rawdawg_audio_engine::engine::MAX_PENDING_LIVE, "every report slot was used");
+    assert!(handle.send(EngineCommand::Stop).is_ok());
+    engine.render_block(&mut l, &mut r);
+    assert!(!engine.is_playing(), "Stop took effect at the next block");
+    // polling frees slots again
+    assert!(handle.poll_param_report().is_some());
+    assert!(handle.send(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_ok());
+}
+
+/// Issue 38, fourth review: the offline renderer's stream preflight takes transport commands
+/// only; a parameter change waits for the block that renders it and is reported then.
+#[test]
+fn stream_preflight_leaves_parameter_changes_to_the_block_that_renders_them() {
+    use rawdawg_audio_engine::commands::ParamReport;
+    let p = project_with_notes(&[(0, 3600, 48)]);
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    assert!(handle.send(EngineCommand::Play).is_ok());
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+    let seq = handle.send_numbered(EngineCommand::Param { instance: p.channels[0].instrument.id, id: master, value: d.to_normalized(-60.0) }).unwrap();
+    assert!(engine.streams_ready(256));
+    assert_eq!(handle.poll_param_report(), None, "not taken by the preflight");
+    assert!(engine.is_playing(), "the preflight took the transport command");
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut out = Vec::new();
+    for _ in 0..80 {
+        l.fill(0.0);
+        r.fill(0.0);
+        assert!(engine.streams_ready(256));
+        engine.render_block(&mut l, &mut r);
+        out.extend_from_slice(&l);
+    }
+    assert_eq!(handle.poll_param_report(), Some(ParamReport { seq, applied: true }));
+    assert!(rms(&out[40 * 256..]) < 1e-3, "the note plays at −60 dB: {}", rms(&out[40 * 256..]));
+}
+
 fn strip(p: &mut Project, id: rawdawg_types::MixerChannelId) -> &mut rawdawg_project::MixerChannel {
     p.mixer.channels.iter_mut().find(|m| m.id == id).unwrap()
 }

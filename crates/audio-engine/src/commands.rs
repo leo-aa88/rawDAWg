@@ -79,6 +79,23 @@ pub struct ParamReport {
     pub applied: bool,
 }
 
+impl EngineCommand {
+    /// Whether the engine answers this command with a [`ParamReport`].
+    pub fn reports_param(&self) -> bool {
+        match self {
+            EngineCommand::Param { .. } => true,
+            EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => matches!(event.kind, rawdawg_types::events::EventKind::Param { .. }),
+            _ => false,
+        }
+    }
+
+    /// Whether handling this command hands events to processors (they are staged for the next
+    /// rendered block only).
+    pub fn stages_events(&self) -> bool {
+        matches!(self, EngineCommand::Param { .. } | EngineCommand::Live { .. } | EngineCommand::LiveAt { .. } | EngineCommand::Panic { .. })
+    }
+}
+
 /// A live event as the engine applied it, with the absolute project frame it landed on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecordedEvent {

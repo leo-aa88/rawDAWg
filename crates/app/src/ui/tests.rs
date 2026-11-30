@@ -5421,3 +5421,28 @@ fn a_project_over_the_send_budget_opens_silent_and_plays_once_a_send_is_removed(
     assert_level("within the send budget", heard, exported);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue 38, fourth review: a Master move made after a preset load, while the mixer edit and the
+/// preset's plan still wait for the audio thread, reaches the preset's new synth (it waits for
+/// that plan), not the outgoing synth the preset replaces.
+#[test]
+fn a_master_move_after_a_queued_preset_load_reaches_the_new_synth() {
+    use rawdawg_project::Command;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    let instance = h.app.project.channels[0].instrument.id;
+    h.audio_held = true;
+    h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(-1.0) });
+    super::synth_panel::commit_patch(&mut h.app, instance, rawdawg_synthesizer::Patch { name: "Preset".into(), ..Default::default() });
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-30.0), true, true)]);
+    let master_db = serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap().master_db;
+    assert!((master_db + 30.0).abs() < 0.1, "committed {master_db} dB");
+    h.audio_held = false;
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("Master after a queued preset load", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}

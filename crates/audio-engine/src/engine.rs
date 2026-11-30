@@ -113,6 +113,10 @@ pub struct EngineHandle {
     plans: HandoffProducer<Plan>,
     record: QueueConsumer<RecordedEvent>,
     reports: QueueConsumer<ParamReport>,
+    /// Reports admitted commands are owed and not polled yet: a command that needs one is only
+    /// admitted while one is free, so the engine never waits for the report queue.
+    reports_owed: usize,
+    report_capacity: usize,
     pub status: Arc<EngineStatus>,
 }
 
@@ -128,15 +132,26 @@ impl EngineHandle {
         self.send(cmd)?;
         Ok(self.commands.stats().pushed() - 1)
     }
-    /// The next report on a parameter command. Drain these regularly: the engine takes no more
-    /// parameter (or live event) commands while the report queue is nearly full.
+    /// The next report on a parameter command. Parameter commands are refused while every
+    /// report slot is owed, so poll these; other commands never wait for them.
     pub fn poll_param_report(&mut self) -> Option<ParamReport> {
-        self.reports.pop()
+        let r = self.reports.pop();
+        if r.is_some() {
+            self.reports_owed -= 1;
+        }
+        r
     }
     pub fn send(&mut self, cmd: EngineCommand) -> Result<(), EngineCommand> {
-        let r = self.commands.push(cmd);
-        if r.is_err() {
+        let reports = cmd.reports_param();
+        if reports && self.reports_owed >= self.report_capacity {
             self.status.command_overflows.incr();
+            return Err(cmd);
+        }
+        let r = self.commands.push(cmd);
+        match r {
+            Ok(()) if reports => self.reports_owed += 1,
+            Ok(()) => {}
+            Err(_) => self.status.command_overflows.incr(),
         }
         r
     }
@@ -309,8 +324,8 @@ impl Engine {
         let (cmd_p, cmd_c) = ControlQueue::create::<EngineCommand>(limits.max_control_messages_per_queue as usize);
         let (plan_p, plan_c) = Handoff::create::<Plan>(4);
         let (rec_p, rec_c) = ControlQueue::create::<RecordedEvent>(limits.max_control_messages_per_queue as usize);
-        // room for every queued command's report plus the held timed events one may cancel
-        let (rep_p, rep_c) = ControlQueue::create::<ParamReport>(limits.max_control_messages_per_queue as usize + 2 * MAX_PENDING_LIVE + 2);
+        let report_capacity = limits.max_control_messages_per_queue as usize + MAX_PENDING_LIVE;
+        let (rep_p, rep_c) = ControlQueue::create::<ParamReport>(report_capacity);
         let status = Arc::new(EngineStatus::default());
         let engine = Engine {
             plan: Plan::empty(rate, max_frames),
@@ -354,7 +369,7 @@ impl Engine {
             monitor_write: 0,
             monitor_fill: 0,
         };
-        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, reports: rep_c, status })
+        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, reports: rep_c, reports_owed: 0, report_capacity, status })
     }
 
     pub fn status(&self) -> &Arc<EngineStatus> {
@@ -409,7 +424,7 @@ impl Engine {
         self.plan.tempo.frame_to_tick_floor(self.position, self.sample_rate).0
     }
 
-    /// RT: report what became of a parameter command (room is reserved before a command is taken).
+    /// RT: report what became of a parameter command (its slot was reserved when it was sent).
     fn report(&mut self, seq: Option<u64>, applied: bool) {
         if let Some(seq) = seq
             && self.reports.push(ParamReport { seq, applied }).is_err()
@@ -432,16 +447,16 @@ impl Engine {
         }
     }
 
-    /// Whether the report queue has room for whatever one more command or held event reports
-    /// (itself, and the held events a panic or all-notes-off cancels).
-    fn can_report(&self) -> bool {
-        self.reports.free_slots() > MAX_PENDING_LIVE + 1
-    }
-
-    /// RT: handle the queued commands, numbering them as the app's producer counted them. Stops
-    /// (leaving the rest for the next block) while their reports would not fit.
-    fn drain_commands(&mut self) {
-        while self.can_report() {
+    /// RT: handle the queued commands in order, numbering them as the app's producer counted
+    /// them. A command sent after a plan that is not installed yet waits for it (next block), so
+    /// it reaches the processors that were current when it was sent. With `events` false, stops
+    /// before the first command that hands events to processors (stream preflight: nothing is
+    /// rendered before the next block clears the stage).
+    fn drain_commands(&mut self, events: bool) {
+        while let Some(cmd) = self.commands.peek() {
+            if self.plans.peek_pending().is_some_and(|p| self.command_seq >= p.commands_before) || (!events && cmd.stages_events()) {
+                break;
+            }
             let Some(cmd) = self.commands.pop() else { break };
             let seq = self.command_seq;
             self.command_seq += 1;
@@ -736,8 +751,9 @@ impl Engine {
     /// `frames` of transport need (loops disabled); requests what is missing. Call from
     /// the rendering thread, not from an audio callback.
     pub fn streams_ready(&mut self, frames: usize) -> bool {
-        // apply queued transport commands first so the position/mode are current
-        self.drain_commands();
+        // apply queued transport commands first so the position/mode are current (events wait
+        // for the block that renders them)
+        self.drain_commands(false);
         if !self.playing || self.mode != TransportMode::Song {
             return true;
         }
@@ -1076,7 +1092,7 @@ impl Engine {
         let block_end = self.rendered + frames as u64;
         // held timed events due in this block, in the order they arrived
         let mut i = 0;
-        while i < self.pending_live.len() && self.can_report() {
+        while i < self.pending_live.len() {
             if self.pending_live[i].2 < block_end {
                 let (channel, event, at, seq) = self.pending_live.remove(i);
                 let offset = at.saturating_sub(self.rendered) as u32;
@@ -1085,7 +1101,7 @@ impl Engine {
                 i += 1;
             }
         }
-        self.drain_commands();
+        self.drain_commands(true);
         if self.pending_stop_release {
             self.pending_stop_release = false;
             self.release_all_scheduled();
