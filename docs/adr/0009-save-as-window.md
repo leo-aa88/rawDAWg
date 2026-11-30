@@ -135,7 +135,11 @@ journal reads and names the target, and whose target is in place has only failed
 replaced project away (the trash refused, or the folder in place no longer passes the check). It
 ends when the name is needed again: its folders are renamed to visible project folders
 (`<name> (kept by an unfinished replace).rawdawg`), its journal removed, and the save reports
-them. Staging also proves absence: the copy writer fails on any error reading a source file other
+them, also when the save itself then fails (`replace::SaveReport` carries them beside the
+result). The reservation check fails closed: a folder, or an entry of it, that cannot be read
+refuses the save (no name in it can be shown to be free); it runs before staging and again just
+before publication. Every Save As in the crate goes this way, the plain `rawdawg_project::save_as`
+included (it drops the lock it does not need). Staging also proves absence: the copy writer fails on any error reading a source file other
 than "not found", and a reference the copy lacks is excused only when the source has no file there
 either. Between processes, a replace of a running rawDAWg is never recovered; a race
 between one process's recovery and another's publication can still leave both copies beside each

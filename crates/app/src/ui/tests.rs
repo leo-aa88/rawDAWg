@@ -5762,7 +5762,14 @@ fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
 
 #[test]
 fn replacing_a_name_an_unfinished_replace_still_holds_keeps_its_old_project_visible_and_says_so() {
-    let music = save_as_fixture("replace-again");
+    // the replace that ends it succeeds, or fails (then the folders kept are still said)
+    for fails in [false, true] {
+        replace_a_name_an_unfinished_replace_holds(fails);
+    }
+}
+
+fn replace_a_name_an_unfinished_replace_holds(fails: bool) {
+    let music = save_as_fixture(&format!("replace-again-{fails}"));
     let old = music.join("Old.rawdawg");
     let id = super::save_as::viewport_id();
     let mut h = Harness::new(None);
@@ -5785,15 +5792,29 @@ fn replacing_a_name_an_unfinished_replace_still_holds_keeps_its_old_project_visi
         }
     }
     h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
-    // replacing Old.rawdawg again: that earlier replace ends with its old project kept, visible
+    // replacing Old.rawdawg again: that earlier replace ends with its old project kept, visible,
+    // and said, also when this save then fails (here the project does not validate)
+    let kept = music.join("Old (kept by an unfinished replace).rawdawg");
     open_save_as_from_the_menu(&mut h);
     h.window_click(id, "Old.rawdawg");
+    if fails {
+        h.app.project.ppq = 1;
+        h.window_click(id, "Save");
+        h.window_click(id, "Replace");
+        h.settle_workers();
+        assert!(h.app.files.save_as.confirm.is_none() && h.app.files.error.is_some(), "the save failed");
+        assert!(h.app.status_line.contains(&kept.display().to_string()), "it says where, though the save failed: {}", h.app.status_line);
+        assert!(h.app.files.error.as_deref().is_some_and(|e| e.contains(&kept.display().to_string())));
+        assert!(kept.is_dir());
+        h.app.project.ppq = rawdawg_types::units::PPQ;
+    }
     h.window_click(id, "Save");
     h.window_click(id, "Replace");
     h.settle_trash();
-    let kept = music.join("Old (kept by an unfinished replace).rawdawg");
     assert_eq!(rawdawg_project::load_project_dir(&kept).unwrap().name, "Old", "the first old project");
-    assert!(h.app.status_line.contains(&kept.display().to_string()), "it says where: {}", h.app.status_line);
+    if !fails {
+        assert!(h.app.status_line.contains(&kept.display().to_string()), "it says where: {}", h.app.status_line);
+    }
     assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
     let helpers: Vec<String> =
         std::fs::read_dir(&music).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".rawdawg-tx-")).collect();

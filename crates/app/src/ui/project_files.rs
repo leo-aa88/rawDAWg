@@ -135,7 +135,7 @@ pub(crate) struct SavePlan {
 
 /// A finished Save As: the replaced project (with the mark keeping tidy-ups away until it is in
 /// the trash) and the new project's lock.
-pub(crate) type SaveOutcome = Result<rawdawg_project::replace::Settled, rawdawg_project::PersistError>;
+pub(crate) type SaveOutcome = rawdawg_project::replace::SaveReport;
 
 /// The writing part of a Save As (no app state: it runs on a worker thread). Both kinds hand over
 /// the new project's lock, taken before anyone could open it.
@@ -610,6 +610,12 @@ impl App {
     /// The app's side of a finished Save As.
     fn finish_save(&mut self, plan: SavePlan, outcome: SaveOutcome) -> Result<(), rawdawg_project::PersistError> {
         let SavePlan { dst, revision, unsaved_before, session, old_name, new_name, .. } = plan;
+        let rawdawg_project::replace::SaveReport { result: outcome, kept } = outcome;
+        // settling the name may have kept an earlier replace's folders: said whatever came of the save
+        let kept_note = (!kept.is_empty()).then(|| {
+            let at: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
+            format!("an earlier replace of it could not finish; its projects are kept as {}", at.join(", "))
+        });
         // another project was opened meanwhile: the copy is on disk, but the open project is
         // not that one (its path, lock and history stay as they are)
         if session != self.session {
@@ -617,17 +623,20 @@ impl App {
                 Ok(saved) => {
                     drop(saved.lock);
                     self.status_line = format!("Saved a copy as {} (another project was opened meanwhile)", dst.display());
-                    self.tidy_in_background(dst, saved.replaced, saved.kept);
+                    self.tidy_in_background(dst, saved.replaced, kept);
                     Ok(())
                 }
                 Err(e) => {
                     self.status_line = format!("Save As to {} failed: {e}", dst.display());
+                    if let Some(n) = &kept_note {
+                        self.status_line = format!("{} — {n}", self.status_line);
+                    }
                     Err(e)
                 }
             };
         }
         match outcome {
-            Ok(rawdawg_project::replace::Settled { replaced: old, lock, kept }) => {
+            Ok(rawdawg_project::replace::Settled { replaced: old, lock }) => {
                 // the saved name, unless the user renamed the project meanwhile
                 if let Some(n) = new_name
                     && self.project.name == old_name
@@ -662,7 +671,13 @@ impl App {
                 Ok(())
             }
             Err(e) => {
-                self.files.error = Some(e.to_string());
+                self.files.error = Some(match &kept_note {
+                    Some(n) => format!("{e} — {n}"),
+                    None => e.to_string(),
+                });
+                if let Some(n) = kept_note {
+                    self.status_line = format!("Save As to {} failed — {n}", dst.display());
+                }
                 Err(e)
             }
         }
@@ -678,7 +693,9 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(30));
                 return;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(rawdawg_project::PersistError::Replace("the save stopped unexpectedly".into())),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                rawdawg_project::replace::SaveReport { result: Err(rawdawg_project::PersistError::Replace("the save stopped unexpectedly".into())), kept: Vec::new() }
+            }
         };
         let Some(job) = self.files.save_job.take() else { return };
         // the project can change again

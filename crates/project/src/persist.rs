@@ -346,8 +346,8 @@ pub fn save_as_target_is_free(dst: &Path) -> bool {
 /// manifest and every referenced asset and plugin-state file copied from `src`. The source
 /// is never modified. Returns the project as saved (same ids; the name is kept).
 pub fn save_as(src: Option<&Path>, dst: &Path, p: &Project) -> Result<(), PersistError> {
-    check_save_as_target(src, dst)?;
-    write_copy(src, dst, p)
+    // the same staged, reservation-checked publication as every Save As (the lock is not needed)
+    save_as_locked(src, dst, p).map(drop)
 }
 
 /// Save As holding the new folder's lock from before its manifest exists, so no other rawDAWg
