@@ -1,7 +1,7 @@
 //! Control messages from UI/MIDI threads to the real-time engine.
 
 use rawdawg_types::ChannelId;
-use rawdawg_types::events::TimedEvent;
+use rawdawg_types::events::{EventSource, TimedEvent};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -47,7 +47,9 @@ pub enum EngineCommand {
         event: TimedEvent,
         stream_frame: u64,
     },
-    /// Release everything from a source (focus loss, device disconnect) or all.
+    /// Release everything from a source (focus loss, device disconnect) or all: its notes
+    /// sounding on every channel, its events held for later blocks and those already staged in
+    /// the current one (so no note of the source starts after the panic).
     Panic {
         source: Option<rawdawg_types::events::EventSource>,
     },
@@ -68,13 +70,16 @@ pub enum EngineCommand {
     },
 }
 
-/// A timed live event for the engine's live input queue ([`crate::engine::LiveInputSender`]):
-/// the same placement as [`EngineCommand::LiveAt`], sent by the thread that received the event.
+/// What travels on the engine's live input queue ([`crate::engine::LiveInputSender`]). One
+/// queue carries a source's events and its cancellation, so a cancellation can never overtake
+/// the events sent before it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LiveInput {
-    pub channel: ChannelId,
-    pub event: TimedEvent,
-    pub stream_frame: u64,
+pub enum LiveInput {
+    /// A timed live event: the same placement as [`EngineCommand::LiveAt`].
+    Event { channel: ChannelId, event: TimedEvent, stream_frame: u64 },
+    /// End everything from `source` on every channel: notes sounding, events held for a later
+    /// block and events already staged in this one (see [`EngineCommand::Panic`]).
+    Cancel { source: EventSource },
 }
 
 /// A live event as the engine applied it, with the absolute project frame it landed on.

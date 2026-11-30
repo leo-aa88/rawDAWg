@@ -1685,3 +1685,156 @@ fn a_morph_rack_keeps_its_notes_and_automated_position_across_a_recompile() {
         assert!(rms(block) > 0.01, "the note keeps sounding through the swap (block {k})");
     }
 }
+
+/// An engine on the default project's synth channel, with its live input sender.
+fn live_rig(block: usize) -> (Engine, rawdawg_audio_engine::EngineHandle, rawdawg_audio_engine::LiveInputSender, rawdawg_types::ChannelId) {
+    let p = project_with_notes(&[]);
+    let ch = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let plan = compile(&p, 1, block, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), block, &limits);
+    engine.install_plan(plan);
+    let live = handle.take_live_input().expect("one live input");
+    (engine, handle, live, ch)
+}
+
+fn render_peak(engine: &mut Engine, block: usize, blocks: usize) -> f32 {
+    let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
+    let mut peak = 0.0f32;
+    for _ in 0..blocks {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        peak = l.iter().chain(&r).fold(peak, |m, s| m.max(s.abs()));
+    }
+    peak
+}
+
+#[test]
+fn a_burst_of_direct_input_is_rendered_without_allocating_and_in_bounded_batches() {
+    use rawdawg_audio_engine::engine::{LIVE_CANCEL_RESERVE, MAX_INPUTS_PER_BLOCK};
+    let (mut engine, handle, mut live, ch) = live_rig(64);
+    render_peak(&mut engine, 64, 1);
+    let capacity = live.free_slots();
+    let src = EventSource::MidiDevice(0);
+    // every slot but the reserve, all due in the next block: notes, releases and controllers
+    let burst = capacity - LIVE_CANCEL_RESERVE;
+    assert!(burst > 2 * MAX_INPUTS_PER_BLOCK, "the burst is larger than a block's batch");
+    for k in 0..burst as u32 {
+        let pitch = 36 + (k % 48) as u8;
+        let event = match k % 3 {
+            0 => TimedEvent::note_on(0, src, 0, k, pitch, 0.5),
+            1 => TimedEvent::note_off(0, src, 0, k - 1, pitch),
+            _ => TimedEvent::new(0, src, 0, rawdawg_types::events::EventKind::Control { cc: 1, value: (k % 128) as f32 / 127.0 }),
+        };
+        assert!(live.send_event(ch, event, 64 + u64::from(k % 64)), "event {k}");
+    }
+    assert!(!live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.5), 64), "the reserve is not for events");
+    assert_eq!(handle.status.live_input_overflows.get(), 1, "and the refusal is counted");
+    // one block takes one batch, and sorting and staging it allocate nothing
+    let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+    let (_, allocs) = measure_rt(|| engine.render_block(&mut l, &mut r));
+    assert_eq!(allocs, 0, "the render thread allocated while taking a burst of direct input");
+    assert_eq!(live.free_slots() - LIVE_CANCEL_RESERVE, MAX_INPUTS_PER_BLOCK, "one batch per block, not the whole queue");
+    // the rest follows in later blocks, still without allocating
+    let (_, allocs) = measure_rt(|| {
+        for _ in 0..8 {
+            engine.render_block(&mut l, &mut r);
+        }
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(live.free_slots(), capacity, "drained");
+    assert_eq!(handle.status.dropped_events.get(), 0, "nothing was dropped on the way");
+}
+
+#[test]
+fn a_cancel_on_the_live_queue_ends_every_note_sent_before_it_staged_held_or_sounding() {
+    let src = EventSource::MidiDevice(0);
+    let on = |id| TimedEvent::note_on(0, src, 0, id, 60, 0.9);
+    // reference: without a cancel the notes sound
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, on(1), 256 + 100));
+    assert!(render_peak(&mut engine, 256, 40) > 0.01);
+    // staged in this block (frame 100 of it), then cancelled in the same drain: never starts
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, on(1), 256 + 100));
+    assert!(live.send_cancel(src));
+    assert_eq!(render_peak(&mut engine, 256, 40), 0.0, "a note staged before the cancel must not start after it");
+    // held for a later block, then cancelled
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, on(1), 256 * 4));
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_cancel(src));
+    assert_eq!(render_peak(&mut engine, 256, 40), 0.0, "a held note must not start after the cancel");
+    // sounding, then cancelled: released
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, on(1), 256));
+    assert!(render_peak(&mut engine, 256, 10) > 0.01);
+    assert!(live.send_cancel(src));
+    render_peak(&mut engine, 256, 400);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "released");
+    // only that source: another device's note plays on
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(1), 0, 1, 60, 0.9), 256 + 100));
+    assert!(live.send_cancel(src));
+    assert!(render_peak(&mut engine, 256, 40) > 0.01, "another source is not cancelled");
+}
+
+#[test]
+fn a_panic_also_drops_direct_notes_already_staged_in_its_block() {
+    let src = EventSource::MidiDevice(0);
+    for panic in [EngineCommand::Panic { source: Some(src) }, EngineCommand::Panic { source: None }] {
+        let (mut engine, mut handle, mut live, ch) = live_rig(256);
+        render_peak(&mut engine, 256, 1);
+        // the direct note is drained into this block at frame 100; the panic comes after it
+        assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 100));
+        handle.send(panic.clone()).unwrap();
+        assert_eq!(render_peak(&mut engine, 256, 40), 0.0, "{panic:?}: the note started after the panic");
+    }
+}
+
+#[test]
+fn a_cancel_always_finds_room_after_the_events_filled_the_queue() {
+    use rawdawg_audio_engine::engine::LIVE_CANCEL_RESERVE;
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    let src = EventSource::MidiDevice(0);
+    let mut sent = 0;
+    while live.send_event(ch, TimedEvent::note_on(0, src, 0, sent, 60, 0.9), 256 + 100) {
+        sent += 1;
+    }
+    assert_eq!(live.free_slots(), LIVE_CANCEL_RESERVE);
+    for _ in 0..LIVE_CANCEL_RESERVE {
+        assert!(live.send_cancel(src), "the reserve takes cancellations");
+    }
+    assert!(!live.send_cancel(src), "a completely full queue says so");
+    // the queue drains a batch per block, so early notes play (late) before the cancels are
+    // reached; the cancels come after every one of them and release them all
+    render_peak(&mut engine, 256, 400);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "every note sent before the cancels is released");
+    assert_eq!(live.free_slots(), sent as usize + LIVE_CANCEL_RESERVE, "drained");
+}
+
+#[test]
+fn the_block_stamp_is_one_blocks_or_none() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (mut engine, handle, _live, _ch) = live_rig(256);
+    let st = &handle.status;
+    assert_eq!(st.block_stamp(), None, "nothing rendered yet: no stamp to place events with");
+    render_peak(&mut engine, 256, 3);
+    let stamp = st.block_stamp().expect("a consistent stamp");
+    assert_eq!((stamp.start_frame, stamp.frames), (512, 256));
+    // a reader that meets the writer halfway (new time written, frame and length not yet)
+    // gets nothing rather than a mix of two blocks
+    st.stamp_seq.fetch_add(1, SeqCst);
+    st.block_wall_us.store(stamp.wall_us + 5_333, SeqCst);
+    assert_eq!(st.block_stamp(), None);
+    st.block_start_frame.store(768, SeqCst);
+    st.stamp_seq.fetch_add(1, SeqCst);
+    assert_eq!(st.block_stamp().map(|s| s.start_frame), Some(768), "complete again: the new block");
+}

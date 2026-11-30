@@ -44,11 +44,39 @@ The rest of the audit (no change needed):
   one block old if a new block began in the microseconds between reading it and queueing; such
   an event plays at once and is counted in `late_events`. A whole block of extra latency on
   every note was a high price for excluding that.
-- **A consistent stamp.** The engine publishes the block's start frame, its clock time and its
-  length under an odd/even sequence number (`EngineStatus::block_stamp`), so a reader never
-  pairs one block's frame with another's time. The audio thread never waits for readers.
-- **Failure is visible.** A full live input queue hands the event back to the UI path and is
-  counted (`live_input_overflows`); a missing engine, channel or first block does the same.
+- **A consistent stamp, or none.** The engine publishes the block's start frame, its clock time
+  and its length under an odd/even sequence number. `EngineStatus::block_stamp` returns a stamp
+  only when the number was even before and unchanged after the read, and `None` otherwise (and
+  before the first block): a reader never pairs one block's frame with another's time. The audio
+  thread never waits for readers. Without a stamp an event is placed "as soon as possible".
+- **One ordered stream per source (revised after review 6106773922).** While the route has an
+  engine and a channel, a device's events go through the live queue and nowhere else; the
+  first version handed an event to the UI path when the queue was full, and a release that
+  found room a moment later could overtake its note, which then sounded for good.
+  - The queue keeps `LIVE_CANCEL_RESERVE` (32) slots that only cancellations may use. An event
+    that finds only the reserve is dropped and counted (`live_input_overflows`), and the route
+    queues `LiveInput::Cancel` for that source at once: everything it sent before is released,
+    and it resumes after. If even the reserve is full, the source sends nothing until its
+    cancellation is queued.
+  - Ending a device (disable, unplug) closes its midir connection first (`close` returns only
+    once no callback can run: ALSA joins the thread, WinMM holds the callback's lock through
+    `midiInStop`/`midiInReset`), then queues the cancellation on the same queue, after every
+    event it sent. Without an engine on the route the app sends `Panic` for the source instead.
+  - A cancellation, a `Panic` and a device's all-notes-off also drop the source's events
+    already staged in the current block. Before, a note drained into the block at frame 100
+    started after the release that sorts to frame 0.
+  - A source's stream frames only move forward (`SourceTiming`): an event never lands on or
+    before its predecessor's frame. Events of one frame sort releases first, so a note-on and
+    its note-off with one timestamp (two messages of one USB packet) would have left the note
+    stuck; the second moves one frame (21 µs at 48 kHz) later.
+- **Bounded work per block.** The engine takes at most what each queue held when the block
+  began, and never more than `MAX_INPUTS_PER_BLOCK` (1024), from the live queue and from the
+  UI's command queue: a producer refilling the slots it frees cannot keep the callback busy.
+  What is left waits a block (and counts as late if its frame passed). Staged events are sorted
+  in place (`sort_unstable_by` over a total order of every field, which orders exactly like the
+  stable sort did); the standard stable sort allocated once a block held more than a few events.
+- **Failure is visible.** Dropped live events are counted (`live_input_overflows`). A missing
+  engine or channel leaves the event to the UI (where nothing would play it either).
 
 Resulting steady MIDI latency: **one audio block + 2 ms margin + the device's delivery jitter**
 (about 4–5 ms at 64 frames and 48 kHz, 12–13 ms at WASAPI's 480 frames), followed by the
@@ -56,8 +84,10 @@ backend's output latency.
 
 ## Real-time safety
 
-The audio thread gained one `pop` loop over a preallocated queue (bounded by its capacity,
-4096) and two atomic increments per block. It takes no lock: device threads and the UI thread
+The audio thread gained one `pop` loop over a preallocated queue (at most 1024 per block) and
+two atomic increments per block. Event sorting and the purge of a cancelled source work in
+place: `a_burst_of_direct_input_is_rendered_without_allocating_and_in_bounded_batches` renders a
+full queue of mixed events under the allocation guard with zero heap operations. It takes no lock: device threads and the UI thread
 share the route behind a mutex that the audio thread never touches. Device threads are not
 real-time threads; they parse, lock briefly and push.
 
@@ -74,8 +104,13 @@ real-time threads; they parse, lock briefly and push.
 
 - `rawdawg_midi`: `poll()` returns `Vec<MidiEvent>` (event, time, `routed`); `MidiMessage` is
   gone; `MidiInputManager::with_tap`.
-- `rawdawg_audio_engine`: `LiveInput`, `LiveInputSender`, `EngineHandle::take_live_input`,
-  `EngineStatus::block_stamp`, `live_input_overflows`. `EngineCommand::LiveAt` is unchanged.
+- `rawdawg_audio_engine`: `LiveInput` (`Event`, `Cancel`), `LiveInputSender` (`send_event`,
+  `send_cancel`), `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
+  `live_input_overflows`. `EngineCommand::LiveAt` is unchanged; `Panic` now also drops the
+  source's events staged in its block.
+- `rawdawg_types::events::sort_events` sorts in place; `schedule_cmp` breaks the remaining ties
+  on the kind and its values (the same order as before for every input).
+- `rawdawg_midi::MidiInputManager::disable` returns the device's source with its releases.
 - Projects, presets and preferences: unchanged.
 
 ## Not verified here

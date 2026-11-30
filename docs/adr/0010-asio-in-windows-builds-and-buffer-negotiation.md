@@ -127,6 +127,15 @@ before any stream is opened (`OutputStream::prepare`), an input on a different A
 refused with the reason before it can take the output's driver away, and a rescan while an ASIO
 stream is open keeps the ASIO entries it had instead of losing them (`DeviceSnapshot::refreshed`).
 
+**An input stream wide enough for the chosen inputs (revised after review 6106773922).** CPAL's
+ASIO host offers an input config for every width from one channel to all of the driver's inputs,
+and the input was negotiated like the output (stereo first). Choosing "Mono: input 7" of an
+eight-input driver opened a stereo stream, and the capture clamped channel 7 to the stream's
+last channel: it recorded input 2. Now `choose_input_config` opens the narrowest stream that
+contains the selected channels, and a device without them is refused with what it has
+("input 7 is not available: this input device has 2 channel(s) at 48000 Hz");
+`CaptureProducer::new` refuses a channel outside its stream instead of clamping.
+
 ### 5. Glitches are counted, not fatal; diagnostics say what they measure
 
 - `classify_error`: `Xrun` is counted in `StreamStatus::xruns` (atomics only); `RealtimeDenied`

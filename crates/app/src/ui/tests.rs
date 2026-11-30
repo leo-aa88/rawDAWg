@@ -875,7 +875,7 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
         index: None,
     });
     // a finished take: 1.5 s of a mock stereo input, started at project frame 96 000 (bar 2)
-    let (mut producer, queues) = CaptureProducer::new(2, InputChannels::Stereo(0, 1));
+    let (mut producer, queues) = CaptureProducer::new(2, InputChannels::Stereo(0, 1)).unwrap();
     let writer = CaptureWriter::start(&dir, queues.writer, 48_000, 96_000).unwrap();
     let data: Vec<f32> = (0..72_000)
         .flat_map(|i| {
@@ -905,7 +905,7 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
     h.key(egui::Key::Z, egui::Modifiers::CTRL);
     assert_eq!(h.app.project.clips.len(), clips);
     // a crashed take: journal unfinished, header never finalized → recovered on open
-    let (mut producer, queues) = CaptureProducer::new(1, InputChannels::Mono(0));
+    let (mut producer, queues) = CaptureProducer::new(1, InputChannels::Mono(0)).unwrap();
     let writer = CaptureWriter::start(&dir, queues.writer, 48_000, 48_000).unwrap();
     producer.push_interleaved(&vec![0.3f32; 24_000]);
     producer.flush_partial();
@@ -1860,7 +1860,7 @@ fn a_loopback_take_of_the_metronome_measures_the_recording_latency() {
             }
         }
     }
-    let (mut producer, queues) = CaptureProducer::new(2, InputChannels::Stereo(0, 1));
+    let (mut producer, queues) = CaptureProducer::new(2, InputChannels::Stereo(0, 1)).unwrap();
     let writer = CaptureWriter::start(&dir, queues.writer, 48_000, 96_000).unwrap();
     // fed in blocks, as an input stream would (the queue is bounded)
     for chunk in mono.chunks(4800) {
@@ -6786,6 +6786,18 @@ fn midi_the_device_thread_already_played_is_shown_and_not_played_again() {
     assert_eq!(h.app.held_notes.pitches(), vec![60], "shown as held");
     h.app.midi_event(MidiEvent { event: TimedEvent::note_off(0, src, 0, 1, 60), time, routed: true });
     assert!(h.app.held_notes.pitches().is_empty());
+    // an unplugged device: rawDAWg's own (untimed) releases end the source in the engine, on
+    // the queue its notes went through, and the keys go dark
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let (_engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    h.app.live_route.connect(handle.take_live_input().unwrap(), 48_000);
+    h.app.midi_event(MidiEvent { event: TimedEvent::note_on(0, src, 0, 2, 62, 0.8), time, routed: true });
+    h.app.midi_event(MidiEvent { event: TimedEvent::note_off(0, src, 0, 2, 62), time: MidiTime::UNTIMED, routed: false });
+    assert_eq!(h.app.live_route.queued(), 0, "a per-note release is for the display");
+    h.app.midi_event(MidiEvent { event: TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }), time: MidiTime::UNTIMED, routed: false });
+    assert_eq!(h.app.live_route.queued(), 1, "the device's cancellation was queued after its notes");
+    assert!(h.app.held_notes.pitches().is_empty(), "the unplugged device's keys are let go");
+    h.app.live_route.disconnect();
     // the route follows the UI: the selected channel, and the controllers the UI keeps
     h.app.sync_live_route();
     let (channel, mask) = h.app.live_route.destination();

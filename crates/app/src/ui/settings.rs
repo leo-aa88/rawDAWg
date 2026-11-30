@@ -319,8 +319,8 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     Err(e) => app.status_line = format!("MIDI: {e}"),
                 }
             } else {
-                for ev in app.midi.disable(&id) {
-                    app.live(ev);
+                if let Some((source, releases)) = app.midi.disable(&id) {
+                    app.end_midi_source(source, &releases);
                 }
                 app.prefs.midi_enabled.retain(|x| x != &id);
             }

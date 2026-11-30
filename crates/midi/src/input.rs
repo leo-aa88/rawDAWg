@@ -279,14 +279,20 @@ impl MidiInputManager {
         Ok(())
     }
 
-    /// Disable a device; returns note-off events for notes it still holds.
-    pub fn disable(&mut self, id: &str) -> Vec<TimedEvent> {
-        let Some(mut c) = self.connections.remove(id) else { return vec![] };
+    /// Disable a device. Its thread is stopped first (midir's `close` returns only once no
+    /// callback can run any more), so nothing of it can reach the engine afterwards: the caller
+    /// then cancels the returned source wherever its events went (the direct route queues the
+    /// cancellation after all of them). Also returns note-offs for the notes it still held, for
+    /// the display. `None` for a device that was not enabled.
+    pub fn disable(&mut self, id: &str) -> Option<(EventSource, Vec<TimedEvent>)> {
+        let Connection { _conn, mut consumer, mut held, info } = self.connections.remove(id)?;
+        let _ = _conn.close();
         // what its thread queued before it stopped still counts as held
-        while let Some(m) = c.consumer.pop() {
-            c.held.track(&m.event);
+        while let Some(m) = consumer.pop() {
+            held.track(&m.event);
         }
-        c.held.release_all(EventSource::MidiDevice(c.info.source_index))
+        let source = EventSource::MidiDevice(info.source_index);
+        Some((source, held.release_all(source)))
     }
 
     /// Drain all queues and return the events with their source and their time: the device's
@@ -338,7 +344,7 @@ mod tests {
         }
         assert!(m.enable("no-such-device").is_err());
         assert!(m.poll().is_empty());
-        assert!(m.disable("no-such-device").is_empty());
+        assert!(m.disable("no-such-device").is_none());
     }
 
     #[test]

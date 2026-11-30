@@ -11,6 +11,7 @@ use rawdawg_dsp::processor::{ProcessContext, TransportView};
 use rawdawg_rt::handoff::{Handoff, HandoffConsumer, HandoffProducer};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_rt::shared::{AtomicF32, AtomicF64, Counter};
+use rawdawg_types::ChannelId;
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events};
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::units::SampleRate;
@@ -124,27 +125,43 @@ pub struct BlockStamp {
 
 impl EngineStatus {
     /// The last block's stamp, read as one consistent value from any thread but the audio
-    /// thread. The audio thread never waits: it marks the three fields as "being written" with
-    /// an odd sequence number, and a reader that sees one (or sees it change) reads again. A
-    /// reader that keeps colliding takes what it has after a few tries; the worst case is an
-    /// event placed one block off, as before this guard existed.
-    pub fn block_stamp(&self) -> BlockStamp {
-        let mut stamp = BlockStamp::default();
-        for _ in 0..8 {
+    /// thread, or `None` when no consistent value could be read.
+    ///
+    /// The audio thread never waits: it marks the three fields as "being written" with an odd
+    /// sequence number. A read counts only when the number was even before and unchanged after
+    /// it; a reader that keeps colliding gives up and says so rather than mixing two blocks.
+    /// `None` is also the answer before the engine rendered its first block.
+    pub fn block_stamp(&self) -> Option<BlockStamp> {
+        for _ in 0..STAMP_READ_TRIES {
             let before = self.stamp_seq.load(Ordering::Acquire);
-            stamp = BlockStamp {
-                start_frame: self.block_start_frame.load(Ordering::Acquire),
-                wall_us: self.block_wall_us.load(Ordering::Acquire),
-                frames: self.block_frames.load(Ordering::Acquire),
-            };
-            if before.is_multiple_of(2) && self.stamp_seq.load(Ordering::Acquire) == before {
-                break;
+            if before.is_multiple_of(2) {
+                let stamp = BlockStamp {
+                    start_frame: self.block_start_frame.load(Ordering::Acquire),
+                    wall_us: self.block_wall_us.load(Ordering::Acquire),
+                    frames: self.block_frames.load(Ordering::Acquire),
+                };
+                if self.stamp_seq.load(Ordering::Acquire) == before {
+                    return (before > 0 && stamp.frames > 0).then_some(stamp);
+                }
             }
             std::hint::spin_loop();
         }
-        stamp
+        None
     }
 }
+
+/// Tries a reader makes at a consistent block stamp (the writer holds it odd for a few stores).
+const STAMP_READ_TRIES: u32 = 64;
+
+/// Slots of the live input queue kept free for cancellations: an event is refused while only
+/// these are left, a cancellation is not, so a source can always be cancelled after its queue
+/// overflowed.
+pub const LIVE_CANCEL_RESERVE: usize = 32;
+
+/// Live inputs and commands the engine takes per block at most; the rest wait for the next
+/// block (timed events then play as soon as possible and count as late). Bounds the work of a
+/// callback even while producers keep refilling the queues.
+pub const MAX_INPUTS_PER_BLOCK: usize = 1024;
 
 /// Non-RT handle: sends commands and plans, reads status.
 pub struct EngineHandle {
@@ -165,17 +182,31 @@ pub struct LiveInputSender {
 }
 
 impl LiveInputSender {
-    /// Queue an event for the engine. `false` when the queue is full (counted): the caller
-    /// still has the event and delivers it another way.
-    pub fn send(&mut self, input: LiveInput) -> bool {
-        let ok = self.queue.push(input).is_ok();
-        if !ok {
+    /// Queue a timed event. `false` when only the cancellation reserve is left (counted as an
+    /// overflow): the event is dropped, and the caller must cancel its source before sending it
+    /// more, or a release could be lost while its note plays on.
+    pub fn send_event(&mut self, channel: ChannelId, event: TimedEvent, stream_frame: u64) -> bool {
+        if self.queue.free_slots() <= LIVE_CANCEL_RESERVE {
             self.status.live_input_overflows.incr();
+            return false;
         }
-        ok
+        self.queue.push(LiveInput::Event { channel, event, stream_frame }).is_ok()
+    }
+
+    /// Queue the cancellation of everything from `source` (it may use the reserve). Ordered
+    /// after every event sent before it. `false` only when the queue is completely full.
+    pub fn send_cancel(&mut self, source: EventSource) -> bool {
+        self.queue.push(LiveInput::Cancel { source }).is_ok()
     }
     pub fn status(&self) -> &Arc<EngineStatus> {
         &self.status
+    }
+    /// Free slots of the queue (including the cancellation reserve).
+    pub fn free_slots(&self) -> usize {
+        self.queue.free_slots()
+    }
+    pub fn capacity(&self) -> usize {
+        self.queue.capacity()
     }
 }
 
@@ -229,6 +260,18 @@ impl EventStage {
     fn clear(&mut self) {
         for e in &mut self.events {
             e.clear();
+        }
+    }
+    /// Drop the staged events of `source` (all when `None`) on every channel. In place.
+    fn purge(&mut self, source: Option<EventSource>) {
+        for e in &mut self.events {
+            e.retain(|ev| source.is_some_and(|s| ev.source != s));
+        }
+    }
+    /// [`Self::purge`] on one channel.
+    fn purge_channel(&mut self, channel: usize, source: Option<EventSource>) {
+        if let Some(e) = self.events.get_mut(channel) {
+            e.retain(|ev| source.is_some_and(|s| ev.source != s));
         }
     }
     /// Push without growing; returns false when full.
@@ -460,6 +503,23 @@ impl Engine {
         self.pending_live.retain(|(_, e, _)| source.is_some_and(|s| e.source != s));
     }
 
+    /// End everything from `source` (all when `None`) on every channel: its events held for
+    /// later blocks and those already staged in this one are dropped, so none of its notes can
+    /// start after this, and its sounding notes are released. Bounded, no allocation.
+    fn cancel(&mut self, source: Option<EventSource>) {
+        self.purge_pending(source);
+        self.stage.purge(source);
+        for ci in 0..self.plan.channels.len() {
+            let ev = TimedEvent::new(0, source.unwrap_or(EventSource::Transport), 0, EventKind::AllNotesOff { source });
+            if !self.stage.push(ci, ev) {
+                self.status.dropped_events.incr();
+            }
+        }
+        if source.is_none() {
+            self.active.clear();
+        }
+    }
+
     fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32) {
         // an all-notes-off (a disconnected device's release, focus loss) also cancels that
         // source's notes still waiting for a later block, or they would start after it
@@ -472,6 +532,11 @@ impl Engine {
             self.status.dropped_events.incr();
             return;
         };
+        // ...and its notes already staged earlier in this block on this channel (the release
+        // sorts to the block start, so a staged note-on would sound after it)
+        if let EventKind::AllNotesOff { source } = event.kind {
+            self.stage.purge_channel(ci, source);
+        }
         let mut ev = event;
         ev.frame = offset.min(self.block_frames.saturating_sub(1) as u32);
         if !self.stage.push(ci, ev) {
@@ -560,19 +625,7 @@ impl Engine {
             }
             EngineCommand::Live { channel, event } => self.place_live(channel, event, 0),
             EngineCommand::LiveAt { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame),
-            EngineCommand::Panic { source } => {
-                // held timed events of that source must not start notes after the panic
-                self.purge_pending(source);
-                for ci in 0..self.plan.channels.len() {
-                    let ev = TimedEvent::new(0, source.unwrap_or(EventSource::Transport), 0, EventKind::AllNotesOff { source });
-                    if !self.stage.push(ci, ev) {
-                        self.status.dropped_events.incr();
-                    }
-                }
-                if source.is_none() {
-                    self.active.clear();
-                }
-            }
+            EngineCommand::Panic { source } => self.cancel(source),
             EngineCommand::SetMasterProtection(b) => self.plan.master_protection = b,
             EngineCommand::SetMonitor(target) => {
                 self.monitor_target = target;
@@ -1088,13 +1141,22 @@ impl Engine {
                 i += 1;
             }
         }
-        // timed input sent by the threads that received it (bounded by the queue's capacity),
-        // before the UI's commands so a panic sent after a note still silences it
-        while let Some(input) = self.live_in.pop() {
-            self.place_timed(input.channel, input.event, input.stream_frame);
+        // timed input sent by the threads that received it, before the UI's commands so a panic
+        // sent after a note still silences it. Each queue gives at most what it held when the
+        // block began, and never more than MAX_INPUTS_PER_BLOCK: a producer refilling the slots
+        // this frees cannot keep the callback busy.
+        for _ in 0..self.live_in.len().min(MAX_INPUTS_PER_BLOCK) {
+            match self.live_in.pop() {
+                Some(LiveInput::Event { channel, event, stream_frame }) => self.place_timed(channel, event, stream_frame),
+                Some(LiveInput::Cancel { source }) => self.cancel(Some(source)),
+                None => break,
+            }
         }
-        while let Some(cmd) = self.commands.pop() {
-            self.handle_command(cmd);
+        for _ in 0..self.commands.len().min(MAX_INPUTS_PER_BLOCK) {
+            match self.commands.pop() {
+                Some(cmd) => self.handle_command(cmd),
+                None => break,
+            }
         }
         if self.pending_stop_release {
             self.pending_stop_release = false;

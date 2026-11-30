@@ -35,7 +35,7 @@ use rawdawg_dsp::processor::Processor;
 use rawdawg_midi::MidiInputManager;
 use rawdawg_project::{Command, History, Project};
 use rawdawg_synthesizer::Synth;
-use rawdawg_types::events::{EventSource, TimedEvent};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::{ChannelId, PRODUCT_NAME, TAGLINE, VERSION};
 use std::collections::HashMap;
@@ -902,7 +902,9 @@ impl App {
             return self.live(event);
         }
         let AudioState::Running(sys) = &self.audio else { return self.live(event) };
-        let stamp = sys.handle.status.block_stamp();
+        // no consistent stamp (no block rendered yet, or the reader kept meeting the writer):
+        // as soon as possible
+        let Some(stamp) = sys.handle.status.block_stamp() else { return self.live(event) };
         let sr = sys.sample_rate.0;
         let (clock, jitter) = self.midi_clocks.entry(dev).or_default();
         let wall = clock.wall_time(time);
@@ -1087,10 +1089,38 @@ impl App {
             self.held_notes.track(&input.event);
             return;
         }
+        // an unplugged device's releases (rawDAWg makes them, untimed): end the source where
+        // its notes went, after everything it sent; the per-note releases are for the display
+        if input.time.is_untimed()
+            && let EventSource::MidiDevice(_) = input.event.source
+        {
+            if let EventKind::AllNotesOff { source: Some(source) } = input.event.kind {
+                self.end_midi_source(source, &[]);
+            } else {
+                self.held_notes.track(&input.event);
+            }
+            return;
+        }
         if self.handle_midi_control(&input.event) {
             return;
         }
         self.live_timed(input.event, input.time);
+    }
+
+    /// A MIDI device ended (disabled, or unplugged), its thread stopped: cancel everything it
+    /// sent, on the queue its notes travel on so the cancellation comes after all of them (or
+    /// with a panic of that source when no engine takes the direct route), and let go of its keys
+    /// in the display.
+    pub(crate) fn end_midi_source(&mut self, source: EventSource, releases: &[TimedEvent]) {
+        for ev in releases {
+            #[cfg(test)]
+            self.live_log.push(*ev);
+            self.held_notes.track(ev);
+        }
+        self.held_notes.track(&TimedEvent::new(0, source, 0, EventKind::AllNotesOff { source: Some(source) }));
+        if !self.live_route.cancel(source) {
+            self.send(EngineCommand::Panic { source: Some(source) });
+        }
     }
 
     /// Keep the direct MIDI route pointed at the running engine, the selected channel and the
