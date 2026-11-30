@@ -141,9 +141,28 @@ refuses the save (no name in it can be shown to be free); it runs before staging
 before publication. Every Save As in the crate goes this way, the plain `rawdawg_project::save_as`
 included (it drops the lock it does not need). Staging also proves absence: the copy writer fails on any error reading a source file other
 than "not found", and a reference the copy lacks is excused only when the source has no file there
-either. Between processes, a replace of a running rawDAWg is never recovered; a race
-between one process's recovery and another's publication can still leave both copies beside each
-other, reported, never lost.
+either. Between processes, a replace of a running rawDAWg is never recovered.
+
+The folder's claim (`replace::claim`): every change to a transaction target's name in a folder,
+together with the check it relies on, happens under an exclusive OS file lock
+(`std::fs::File::lock`: `flock` on Ubuntu, `LockFileEx` on Windows) on `.rawdawg-claim` in that
+folder. A Save As holds it from its last reservation check through its publishing rename; a
+replace from its re-check (the name not reserved by any other transaction, the target still the
+one agreed to) through both renames and the journal states between them; recovery, the ending of
+an unfinished replace (with its kept folders' names) and the trash step after a replace hold it
+while they move anything. So no rawDAWg publishes into a name while another has the project there
+moved aside, and recovery never meets a half-done swap of a running save. The lock goes with
+the process however it ends, so a crash never leaves a folder claimed; the file stays (removing a
+lock file others may wait on would admit two holders); it is hidden (a dot name, and the hidden
+attribute on Windows). It is per folder, not per name: operations in one folder take turns, which
+is short except for recovery that moves a large project to a trash on another drive. A claim
+opens the file anew, so it also holds off other threads of the same process; it is never taken
+while held (it would wait for itself), and inside the process it is taken after `settling`. A
+folder where the claim cannot be taken (the lock is not supported there, or the file cannot be
+made) refuses the save, and recovery there reports and leaves things as they are. Kept folders
+of an unfinished replace take only a name that is free: nothing there and not reserved by
+another transaction (one interrupted between its renames needs that name to finish); a name that
+cannot be checked stops the ending instead of being taken.
 
 Closing: while unsaved changes wait for an answer, every close request is cancelled; the prompt
 being open is not an answer.

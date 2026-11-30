@@ -626,20 +626,33 @@ fn publish(from: &Path, to: &Path) -> std::io::Result<()> {
 /// removed, also when the write fails or something arrived there meanwhile. The new project's
 /// lock is taken before its manifest exists and handed to the caller.
 pub(crate) fn save_as_new(src: Option<&Path>, dst: &Path, p: &Project, fail: &[Step]) -> Result<ProjectLock, PersistError> {
+    save_as_new_hooked(src, dst, p, fail, &|| {})
+}
+
+/// `save_as_new` with a test hook run while it holds the claim, just before it publishes.
+pub(crate) fn save_as_new_hooked(src: Option<&Path>, dst: &Path, p: &Project, fail: &[Step], before_publish: &dyn Fn()) -> Result<ProjectLock, PersistError> {
     // an interrupted replace into this name is finished (or undone) first: by `clean_leftovers`,
     // which a save calls before it publishes
-    unreserved(dst)?;
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|source| PersistError::Io { path: parent.to_path_buf(), source })?;
-    }
+    unreserved(dst, None)?;
+    let folder = folder_of(dst);
+    fs::create_dir_all(folder).map_err(|source| PersistError::Io { path: folder.to_path_buf(), source })?;
     let tx = Tx::new(dst);
     let (mut lock, _) = stage(src, &tx.saving, p, fail, false)?;
-    // (checked again at the point of publication: staging can take long)
-    if let Err(e) = unreserved(dst) {
+    let give_up = |lock: ProjectLock, e: PersistError| {
         drop(lock);
         let _ = fs::remove_dir_all(&tx.saving);
-        return Err(e);
+        Err(e)
+    };
+    // checked again at the point of publication (staging can take long), and nothing else
+    // changes the folder's names from the check to the rename
+    let _claim = match claim(folder) {
+        Ok(c) => c,
+        Err(e) => return give_up(lock, claim_error(folder, e)),
+    };
+    if let Err(e) = unreserved(dst, None) {
+        return give_up(lock, e);
     }
+    before_publish();
     match injected(Step::Publish, fail).and_then(|()| publish(&tx.saving, dst)) {
         Ok(()) => {
             lock.moved_to(dst);
@@ -671,7 +684,7 @@ pub(crate) fn replace_with_hooks(
 ) -> Result<Replaced, PersistError> {
     let dst = check.target.clone();
     // an earlier replace of it not settled: its recovery depends on what is there now
-    unreserved(&dst)?;
+    unreserved(&dst, None)?;
     let tx = Tx::new(&dst);
     // our own staging copy (the source still holds everything in it) and journal: removed on failure
     let give_up = |tx: &Tx| {
@@ -705,6 +718,23 @@ pub(crate) fn replace_with_hooks(
         return Err(PersistError::Io { path: tx.journal.clone(), source: e });
     }
     after_journal();
+    // from the checks to the end of the swap no other rawDAWg changes the folder's names (and
+    // none publishes into the target while it is moved aside)
+    let folder = folder_of(&dst);
+    let _claim = match claim(folder) {
+        Ok(c) => c,
+        Err(e) => {
+            drop(new_lock);
+            give_up(&tx);
+            return Err(claim_error(folder, e));
+        }
+    };
+    // no other transaction took the name meanwhile (ours reserves it now too)
+    if let Err(e) = unreserved(&dst, Some(&tx.id)) {
+        drop(new_lock);
+        give_up(&tx);
+        return Err(e);
+    }
     // the project the user agreed to replace, still as it was and still ours
     if !check.still_current() {
         drop(new_lock);
@@ -806,6 +836,7 @@ pub fn trash_replaced(trash: &dyn Trash, old: &Path) -> Result<(), String> {
     };
     let journal = tx_path(old, &l.tx, JOURNAL);
     let parent = old.parent().ok_or_else(|| format!("{} has no folder", old.display()))?;
+    let _claim = claim(parent).map_err(|e| format!("{}: {}", old.display(), claim_error(parent, e)))?;
     let j = read_journal(&journal)
         .filter(|j| j.tx == l.tx && plain_target(&j.target) && l.tag == name_tag(&j.target))
         .ok_or_else(|| format!("{}: its journal cannot be read", old.display()))?;
@@ -827,6 +858,46 @@ fn dispose_replaced(trash: &dyn Trash, old: &Path, journal_path: &Path, journal:
     let _ = fs::remove_file(install_mark(dst, &journal.tx));
     let _ = fs::remove_file(journal_path);
     Ok(())
+}
+
+/// The file in a project folder's parent whose lock is the claim on the names in that folder (see
+/// `claim`). It stays there: removing a lock file others may be waiting on would let two holders
+/// in at once. Hidden (a dot name; on Windows also the hidden attribute).
+pub const CLAIM_FILE: &str = ".rawdawg-claim";
+
+/// A claim on the project names in one folder, across processes: every change to a transaction
+/// target's name (a Save As publishing, a replace swapping, recovery, an unfinished replace's
+/// folders kept, a replaced project to the trash) happens while holding it, together with the
+/// check it depends on, so no other rawDAWg changes that folder's names between the two. An OS
+/// file lock: released when this is dropped or the process ends, however it ends. It also holds
+/// off other threads of this process (each claim opens the file anew). Never taken while holding
+/// one: it would wait for itself.
+struct Claim {
+    _file: fs::File,
+}
+
+/// The folder a target name is in (`.` for a bare name).
+fn folder_of(dst: &Path) -> &Path {
+    match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Wait for the claim on the names in `folder` (which exists) and take it.
+fn claim(folder: &Path) -> std::io::Result<Claim> {
+    let mut open = fs::OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::attributes(&mut open, windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN);
+    let file = open.open(folder.join(CLAIM_FILE))?;
+    file.lock()?;
+    Ok(Claim { _file: file })
+}
+
+/// `claim` failing: nothing that needs it is done.
+fn claim_error(folder: &Path, e: std::io::Error) -> PersistError {
+    PersistError::Io { path: folder.join(CLAIM_FILE), source: e }
 }
 
 /// Recovery and publication of transaction targets, one at a time in this process: a save
@@ -887,22 +958,27 @@ fn settled_save(
 ) -> Result<Settled, PersistError> {
     let target = replacing.as_ref().map_or_else(|| dst.to_path_buf(), |c| c.target.clone());
     let there = fs::symlink_metadata(&target).is_ok();
-    if let Some(parent) = target.parent() {
+    let folder = folder_of(&target);
+    // (a folder not there yet holds nothing to settle)
+    if folder.is_dir() {
+        // what an interrupted replace left is settled, and the name freed, under one claim; the
+        // save then claims the folder again for its own check and publication
+        let claimed = claim(folder).map_err(|e| claim_error(folder, e))?;
         // (what cannot be settled is reported by the tidy-up after the save, and by the refusal
         // below when it is a transaction for this name)
-        let _ = clean_leftovers_held(held, parent, trash);
-    }
-    if replacing.is_none() && !there && fs::symlink_metadata(&target).is_ok() {
-        return Err(PersistError::ReplaceTargetChanged(target));
-    }
-    let mut retired = Vec::new();
-    while let Some((tx, members)) = reservation(&target).map_err(PersistError::ReplacePending)? {
-        if retired.contains(&tx) {
-            // it could not be ended (its journal stayed)
-            return Err(PersistError::ReplacePending(reserved_message(&target, &members)));
+        let _ = recover(held, &claimed, folder, trash);
+        if replacing.is_none() && !there && fs::symlink_metadata(&target).is_ok() {
+            return Err(PersistError::ReplaceTargetChanged(target));
         }
-        retire(&target, &tx, &members, kept).map_err(PersistError::ReplacePending)?;
-        retired.push(tx);
+        let mut retired = Vec::new();
+        while let Some((tx, members)) = reservation(&target, None).map_err(PersistError::ReplacePending)? {
+            if retired.contains(&tx) {
+                // it could not be ended (its journal stayed)
+                return Err(PersistError::ReplacePending(reserved_message(&target, &members)));
+            }
+            retire(&claimed, &target, &tx, &members, kept).map_err(PersistError::ReplacePending)?;
+            retired.push(tx);
+        }
     }
     let (replaced, lock) = match replacing {
         None => crate::persist::save_as_locked(src, &target, p).map(|lock| (None, lock))?,
@@ -915,15 +991,13 @@ fn settled_save(
 /// says or whether it reads): one with a journal or with a project moved aside. A Save As still
 /// staging (only a copy, no journal) reserves nothing: publishing never overwrites. Fails closed:
 /// a folder (or an entry in it) that cannot be read is an error, never "nothing reserved"; a
-/// folder that does not exist yet holds nothing.
+/// folder that does not exist yet holds nothing. `besides`: a transaction not counted (the
+/// caller's own).
 type Reserving = (String, Vec<(&'static str, PathBuf)>);
 
-fn reservation(dst: &Path) -> Result<Option<Reserving>, String> {
+fn reservation(dst: &Path, besides: Option<&str>) -> Result<Option<Reserving>, String> {
     let name = dst.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{} is not a folder name rawDAWg can check", dst.display()))?;
-    let parent = match dst.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let parent = folder_of(dst);
     let cannot = |e: std::io::Error| format!("{} cannot be read to check for an unfinished replace into {name} ({e}); nothing was saved there", parent.display());
     let entries = match fs::read_dir(parent) {
         Ok(rd) => rd,
@@ -934,16 +1008,17 @@ fn reservation(dst: &Path) -> Result<Option<Reserving>, String> {
     let mut groups: std::collections::BTreeMap<String, Vec<(&'static str, PathBuf)>> = std::collections::BTreeMap::new();
     for e in entries {
         let path = e.map_err(cannot)?.path();
-        if let Some(l) = leftover(&path).filter(|l| l.tag == tag) {
+        if let Some(l) = leftover(&path).filter(|l| l.tag == tag && Some(l.tx.as_str()) != besides) {
             groups.entry(l.tx).or_default().push((l.kind, path));
         }
     }
     Ok(groups.into_iter().find(|(_, members)| members.iter().any(|(k, _)| *k == JOURNAL || *k == REPLACED)))
 }
 
-/// Publication may go ahead at `dst`: no transaction reserves it, and that could be established.
-fn unreserved(dst: &Path) -> Result<(), PersistError> {
-    match reservation(dst) {
+/// Publication may go ahead at `dst`: no transaction (but `besides`) reserves it, and that could
+/// be established.
+fn unreserved(dst: &Path, besides: Option<&str>) -> Result<(), PersistError> {
+    match reservation(dst, besides) {
         Ok(None) => Ok(()),
         Ok(Some((_, members))) => Err(PersistError::ReplacePending(reserved_message(dst, &members))),
         Err(why) => Err(PersistError::ReplacePending(why)),
@@ -961,8 +1036,10 @@ fn reserved_message(dst: &Path, members: &[(&'static str, PathBuf)]) -> String {
 /// left is renamed to an ordinary, visible project folder beside it, and the transaction ends.
 /// Only for a transaction that is not running, whose journal reads and names `dst`, with `dst`
 /// in place. Each folder kept is added to `kept` as soon as it is moved (so it is reported also
-/// when a later step fails).
-fn retire(dst: &Path, tx: &str, members: &[(&'static str, PathBuf)], kept: &mut Vec<PathBuf>) -> Result<(), String> {
+/// when a later step fails). A name a folder is kept under is free: nothing there, and no other
+/// transaction reserving it (one interrupted between its renames needs it to finish); a name
+/// that cannot be shown to be free is never taken.
+fn retire(_claimed: &Claim, dst: &Path, tx: &str, members: &[(&'static str, PathBuf)], kept: &mut Vec<PathBuf>) -> Result<(), String> {
     let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let journal = members.iter().find(|(k, _)| *k == JOURNAL).map(|(_, p)| p.clone());
     let readable = journal.as_deref().and_then(read_journal).is_some_and(|j| j.tx == tx && j.target == name);
@@ -972,13 +1049,25 @@ fn retire(dst: &Path, tx: &str, members: &[(&'static str, PathBuf)], kept: &mut 
         return Err(reserved_message(dst, members));
     }
     let stem = name.strip_suffix(".rawdawg").unwrap_or(name);
+    let free = |p: &Path| -> Result<bool, String> {
+        match fs::symlink_metadata(p) {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} cannot be checked ({e}); {}", p.display(), reserved_message(dst, members))),
+        }
+        Ok(reservation(p, None)?.is_none())
+    };
     for (_, folder) in members.iter().filter(|(k, p)| (*k == SAVING || *k == REPLACED) && p.is_dir()) {
-        let free = (1..1000)
-            .map(|n| {
-                dst.with_file_name(if n == 1 { format!("{stem} (kept by an unfinished replace).rawdawg") } else { format!("{stem} (kept by an unfinished replace {n}).rawdawg") })
-            })
-            .find(|p| fs::symlink_metadata(p).is_err())
-            .ok_or_else(|| reserved_message(dst, members))?;
+        let mut name = None;
+        for n in 1..1000 {
+            let p =
+                dst.with_file_name(if n == 1 { format!("{stem} (kept by an unfinished replace).rawdawg") } else { format!("{stem} (kept by an unfinished replace {n}).rawdawg") });
+            if free(&p)? {
+                name = Some(p);
+                break;
+            }
+        }
+        let free = name.ok_or_else(|| reserved_message(dst, members))?;
         fs::rename(folder, &free).map_err(|e| format!("{}: {e}; {}", folder.display(), reserved_message(dst, members)))?;
         kept.push(free);
     }
@@ -1025,7 +1114,20 @@ pub fn clean_leftovers(parent: &Path, trash: &dyn Trash) -> Vec<String> {
 }
 
 /// `clean_leftovers` for a caller already holding `settling` (a save, before it publishes).
-pub fn clean_leftovers_held(_held: &Settling, parent: &Path, trash: &dyn Trash) -> Vec<String> {
+/// Recovery holds the folder's claim (see `claim`) while it changes names; a folder with nothing
+/// to settle is not claimed (nor the claim file made there).
+pub fn clean_leftovers_held(held: &Settling, parent: &Path, trash: &dyn Trash) -> Vec<String> {
+    if !fs::read_dir(parent).into_iter().flatten().flatten().any(|e| leftover(&e.path()).is_some()) {
+        return Vec::new();
+    }
+    match claim(parent) {
+        Ok(claimed) => recover(held, &claimed, parent, trash),
+        Err(e) => vec![format!("{}: {}; an interrupted replace there is left as it is", parent.display(), claim_error(parent, e))],
+    }
+}
+
+/// `clean_leftovers` under the folder's claim.
+fn recover(_held: &Settling, _claimed: &Claim, parent: &Path, trash: &dyn Trash) -> Vec<String> {
     let mut groups: std::collections::BTreeMap<String, Transaction> = std::collections::BTreeMap::new();
     for e in fs::read_dir(parent).into_iter().flatten().flatten() {
         let path = e.path();
@@ -1297,7 +1399,7 @@ mod tests {
         assert!(matches!(r, Err(PersistError::ReplaceTargetChanged(_))), "{:?}", r.err());
         assert_eq!(manifest(&song), after);
         assert_eq!(ProjectLock::read(&song), Some(theirs), "their lock is left as it is");
-        let names: Vec<String> = fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let names = names(&root);
         assert_eq!(names, vec!["Song.rawdawg".to_owned()], "nothing left beside it");
     }
 
@@ -1315,7 +1417,7 @@ mod tests {
             assert_eq!(manifest(&song), before, "{step:?}: the old project.json is byte for byte the same");
             assert_eq!(fs::read_to_string(song.join("notes.txt")).unwrap(), "keep", "{step:?}");
             assert!(ProjectLock::read(&song).is_none(), "{step:?}: its lock let go");
-            let names: Vec<String> = fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            let names = names(&root);
             assert_eq!(names, vec!["Song.rawdawg".to_owned()], "{step:?}: nothing left beside it");
         }
     }
@@ -1361,7 +1463,7 @@ mod tests {
     }
 
     fn names(root: &Path) -> Vec<String> {
-        let mut n: Vec<String> = fs::read_dir(root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "bin").collect();
+        let mut n: Vec<String> = fs::read_dir(root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "bin" && n != CLAIM_FILE).collect();
         n.sort();
         n
     }
@@ -1563,15 +1665,23 @@ mod tests {
         let song = root.join("Song.rawdawg");
         save_project_dir(&song, &project("Old")).unwrap();
         let trash = TestTrash { bin: root.join("bin"), refuse: false, got: Mutex::new(vec![]) };
-        // a tidy-up (another save's, in this process) runs while this replace waits before its swap
+        // a tidy-up (another save's, in this process) runs while this replace has its copy and
+        // journal written (before it claims the folder for its swap)
         let check = check_replace(None, &song).unwrap();
         let seen = Mutex::new(Vec::new());
-        let r = replace_with_hooks(None, check, &project("New"), &[], &|| {}, &|| {
-            let staging: Vec<PathBuf> = fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(SAVING)).collect();
-            assert_eq!(staging.len(), 1, "the new copy is there");
-            assert!(clean_leftovers(&root, &trash).is_empty());
-            seen.lock().unwrap().push(staging[0].is_dir());
-        })
+        let r = replace_with_hooks(
+            None,
+            check,
+            &project("New"),
+            &[],
+            &|| {
+                let staging: Vec<PathBuf> = fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(SAVING)).collect();
+                assert_eq!(staging.len(), 1, "the new copy is there");
+                assert!(clean_leftovers(&root, &trash).is_empty());
+                seen.lock().unwrap().push(staging[0].is_dir());
+            },
+            &|| {},
+        )
         .unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![true], "the running replace's copy was left alone");
         assert!(trash.got.lock().unwrap().is_empty(), "nothing went to the trash meanwhile");
@@ -2138,5 +2248,131 @@ mod tests {
         // readable again: the replace is finished as usual
         assert!(clean_leftovers(&root, &bin(&root)).is_empty());
         assert_eq!(load_project_dir(&song).unwrap().name, "New work");
+    }
+
+    #[test]
+    fn a_save_a_replace_and_recovery_never_change_a_folders_names_at_once() {
+        // (a claim from another thread of this process waits as one from another rawDAWg does:
+        // each opens the claim file anew)
+        let root = tmp("claim-replace");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let pending = Mutex::new(Some(check_replace(None, &song).unwrap()));
+        let (journaled, wait) = std::sync::mpsc::channel();
+        let (published, replaced) = std::thread::scope(|s| {
+            let running = Mutex::new(None);
+            // a Save As into the name, checked free and claimed: a replace of it starts meanwhile
+            let published = save_as_new_hooked(None, &song, &project("Unrelated"), &[], &|| {
+                let check = pending.lock().unwrap().take().unwrap();
+                let journaled = journaled.clone();
+                *running.lock().unwrap() =
+                    Some(s.spawn(move || replace_with_hooks(None, check, &project("Replacement"), &[], &|| journaled.send(()).unwrap(), &|| {}).map(|r| r.old)));
+                wait.recv().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert_eq!(load_project_dir(&song).unwrap().name, "Old", "the replace waits: nothing moved aside while the save holds the folder");
+            });
+            (published, running.lock().unwrap().take().unwrap().join().unwrap())
+        });
+        // the save never lands in the gap of the swap; the replace then goes through whole
+        assert!(matches!(published, Err(PersistError::Collision(_))), "{:?}", published.err());
+        let old = replaced.unwrap();
+        assert_eq!(load_project_dir(&song).unwrap().name, "Replacement");
+        assert_eq!(load_project_dir(&old).unwrap().name, "Old");
+        trash_replaced(&bin(&root), &old).unwrap();
+        assert_eq!(names(&root), vec!["Song.rawdawg"]);
+
+        // recovery of another name in the folder waits for a publication too
+        let root = tmp("claim-recovery");
+        let (song, s, r, _) = interrupted(&root, &DEAD, false, true, true, Some(TxState::Authorized));
+        let other = root.join("Other.rawdawg");
+        let lock = std::thread::scope(|sc| {
+            let running = Mutex::new(None);
+            let lock = save_as_new_hooked(None, &other, &project("Other"), &[], &|| {
+                let root = root.clone();
+                *running.lock().unwrap() = Some(sc.spawn(move || clean_leftovers(&root, &bin(&root))));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert!(!song.exists() && s.is_dir() && r.is_dir(), "recovery waits for the claim");
+            });
+            assert!(running.lock().unwrap().take().unwrap().join().unwrap().is_empty());
+            lock
+        });
+        drop(lock.unwrap());
+        assert_eq!(load_project_dir(&song).unwrap().name, "New work", "finished once the folder was free");
+        assert_eq!(load_project_dir(&other).unwrap().name, "Other");
+    }
+
+    #[test]
+    fn keeping_an_unfinished_replaces_folders_never_takes_a_name_another_replace_needs() {
+        let root = tmp("kept-name-reserved");
+        let (song, _) = with_sample(&root, "Song");
+        // the first replace of Song: its old project could not go to the trash, and then could
+        // not be thrown away (the copy in place lost its sample): kept with its journal
+        let (src, first) = with_sample(&root, "First");
+        let refusing = TestTrash { bin: root.join("bin"), refuse: true, got: Mutex::new(vec![]) };
+        let Settled { replaced, lock } = settled(Some(&src), &song, &first, Some(check_replace(Some(&src), &song).unwrap()), &refusing).unwrap();
+        drop(lock);
+        let (old, active) = replaced.unwrap();
+        drop(active);
+        fs::remove_file(song.join(sample_rel())).unwrap();
+        // a second replace, of the name the first one's folders would be kept under, stopped
+        // between its renames (authorized, the whole copy staged), its journal unreadable for now
+        let kept_name = "Song (kept by an unfinished replace).rawdawg";
+        let tx = format!("999999999-1000-0badc0de-{}", name_tag(kept_name));
+        let kept_at = root.join(kept_name);
+        let (s, r, j) = (tx_path(&kept_at, &tx, SAVING), tx_path(&kept_at, &tx, REPLACED), tx_path(&kept_at, &tx, JOURNAL));
+        save_project_dir(&s, &project("Kept new")).unwrap();
+        fs::write(install_mark(&s, &tx), "").unwrap();
+        save_project_dir(&r, &project("Kept old")).unwrap();
+        let files = inventory(&s).unwrap();
+        write_journal(&j, &Journal { tx: tx.clone(), target: kept_name.into(), state: TxState::Authorized, files, missing: Vec::new() }).unwrap();
+        let journal = fs::read(&j).unwrap();
+        fs::write(&j, "{ not json").unwrap();
+        // replacing Song again keeps the first replace's old project under a name nobody needs
+        let t = bin(&root);
+        let SaveReport { result, kept } = save_as_settled(None, &song, &project("Second"), Some(check_replace(None, &song).unwrap()), &t);
+        let Settled { replaced, lock } = result.unwrap();
+        drop(lock);
+        let second_kept = root.join("Song (kept by an unfinished replace 2).rawdawg");
+        assert_eq!(kept, vec![second_kept.clone()]);
+        assert!(!old.exists() && !kept_at.exists(), "the reserved name stays free");
+        assert_eq!(load_project_dir(&second_kept).unwrap().name, "Song", "the first old project");
+        let (mid, _active) = replaced.unwrap();
+        trash_replaced(&t, &mid).unwrap();
+        // its journal readable again: the second replace still finishes
+        fs::write(&j, journal).unwrap();
+        assert!(clean_leftovers(&root, &t).is_empty());
+        assert_eq!(load_project_dir(&kept_at).unwrap().name, "Kept new");
+        assert!(!s.exists() && !r.exists() && !j.exists());
+        assert_eq!(load_project_dir(&song).unwrap().name, "Second");
+    }
+
+    #[test]
+    fn a_replace_checks_the_name_again_once_it_holds_the_folder() {
+        let root = tmp("claim-recheck");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let check = check_replace(None, &song).unwrap();
+        // while this replace writes its copy, another rawDAWg's replace of the name stops halfway
+        let theirs = (tx_path(&song, &DEAD, REPLACED), tx_path(&song, &DEAD, JOURNAL));
+        let r = replace_with_hooks(
+            None,
+            check,
+            &project("New"),
+            &[],
+            &|| {
+                save_project_dir(&theirs.0, &project("Theirs")).unwrap();
+                write_journal(&theirs.1, &Journal { tx: DEAD.clone(), target: "Song.rawdawg".into(), state: TxState::Installed, files: Vec::new(), missing: Vec::new() }).unwrap();
+            },
+            &|| {},
+        );
+        assert!(matches!(&r, Err(PersistError::ReplacePending(m)) if m.contains("not settled")), "{:?}", r.as_ref().err());
+        assert_eq!(load_project_dir(&song).unwrap().name, "Old", "nothing swapped");
+        let mut expected = vec![file_name(&theirs.0), file_name(&theirs.1), "Song.rawdawg".to_owned()];
+        expected.sort();
+        assert_eq!(names(&root), expected, "only our own copy and journal went");
+    }
+
+    fn file_name(p: &Path) -> String {
+        p.file_name().unwrap().to_string_lossy().into_owned()
     }
 }
