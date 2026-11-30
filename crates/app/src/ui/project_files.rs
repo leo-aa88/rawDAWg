@@ -92,7 +92,7 @@ pub(crate) struct ProjectFilesState {
 pub(crate) struct SaveRunner(pub std::sync::Arc<SaveFn>);
 
 /// `run_save`'s shape: source folder, target, the project snapshot, a replace's check.
-pub(crate) type SaveFn = dyn Fn(Option<PathBuf>, PathBuf, Project, Option<rawdawg_project::replace::ReplaceCheck>) -> SaveOutcome + Send + Sync;
+pub(crate) type SaveFn = dyn Fn(Option<PathBuf>, PathBuf, Project, Option<rawdawg_project::replace::ReplaceCheck>, TrashHandle) -> SaveOutcome + Send + Sync;
 
 impl Default for SaveRunner {
     fn default() -> Self {
@@ -139,11 +139,9 @@ pub(crate) type SaveOutcome = Result<(Option<(PathBuf, rawdawg_project::replace:
 
 /// The writing part of a Save As (no app state: it runs on a worker thread). Both kinds hand over
 /// the new project's lock, taken before anyone could open it.
-pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, replacing: Option<rawdawg_project::replace::ReplaceCheck>) -> SaveOutcome {
-    match replacing {
-        None => rawdawg_project::save_as_locked(src.as_deref(), &dst, &snapshot).map(|lock| (None, lock)),
-        Some(check) => rawdawg_project::replace::replace_with(src.as_deref(), check, &snapshot).map(|r| (Some((r.old, r.active)), r.lock)),
-    }
+pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, replacing: Option<rawdawg_project::replace::ReplaceCheck>, trash: TrashHandle) -> SaveOutcome {
+    // an interrupted replace into that folder is settled first, and no recovery runs meanwhile
+    rawdawg_project::replace::save_as_settled(src.as_deref(), &dst, &snapshot, replacing, &*trash.0)
 }
 
 /// What the trash worker did after a save.
@@ -539,7 +537,7 @@ impl App {
     #[cfg(test)]
     pub(crate) fn save_project_as(&mut self, dst: PathBuf) {
         let (plan, snapshot) = self.plan_save(dst);
-        let outcome = run_save(plan.src.clone(), plan.dst.clone(), snapshot, None);
+        let outcome = run_save(plan.src.clone(), plan.dst.clone(), snapshot, None, self.files.trash.clone());
         let _ = self.finish_save(plan, outcome);
     }
 
@@ -569,9 +567,9 @@ impl App {
         let (plan, snapshot) = self.plan_save(replacing.as_ref().map_or(dst, |c| c.target.clone()));
         let (tx, rx) = std::sync::mpsc::channel();
         let (src, target) = (plan.src.clone(), plan.dst.clone());
-        let runner = self.files.save_runner.clone();
+        let (runner, trash) = (self.files.save_runner.clone(), self.files.trash.clone());
         let started = std::thread::Builder::new().name("rawdawg-save-as".into()).spawn(move || {
-            let _ = tx.send((runner.0)(src, target, snapshot, replacing));
+            let _ = tx.send((runner.0)(src, target, snapshot, replacing, trash));
         });
         match started {
             Ok(_) => self.files.save_job = Some(SaveJob { rx, plan }),
@@ -799,7 +797,9 @@ impl App {
         if close_requested && !self.files.closing {
             self.commit_deferred_edits();
         }
-        if close_requested && self.history.is_dirty() && !self.files.close_prompt {
+        // unsaved work waits for an answer: every close request is held back while it does (the
+        // prompt being open already is no answer; Save or Discard is)
+        if close_requested && self.history.is_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.files.close_prompt = true;
         }

@@ -6052,9 +6052,9 @@ fn a_save_as_writes_on_a_worker_thread_and_nothing_cuts_it_short() {
     // a save that takes until the test lets it finish (a large project on a slow drive)
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
-    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check| {
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check, trash| {
         let _ = gate.lock().unwrap().recv();
-        super::project_files::run_save(src, dst, snapshot, check)
+        super::project_files::run_save(src, dst, snapshot, check, trash)
     }));
     for pressed in [true, false] {
         h.in_window_now(
@@ -6109,9 +6109,9 @@ fn a_save_as_writes_on_a_worker_thread_and_nothing_cuts_it_short() {
 fn gated_saves(h: &mut Harness) -> std::sync::mpsc::Sender<()> {
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
-    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check| {
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check, trash| {
         let _ = gate.lock().unwrap().recv();
-        super::project_files::run_save(src, dst, snapshot, check)
+        super::project_files::run_save(src, dst, snapshot, check, trash)
     }));
     release
 }
@@ -6279,6 +6279,22 @@ fn while_a_save_as_writes_the_project_is_held_as_it_is() {
 }
 
 #[test]
+fn every_close_request_waits_while_unsaved_changes_wait_for_an_answer() {
+    let mut h = Harness::new(None);
+    add_note(&mut h, 0);
+    for attempt in 0..3 {
+        h.close_main_window();
+        assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "attempt {attempt}: held back");
+        assert!(h.app.files.close_prompt && !h.app.files.closing, "attempt {attempt}");
+    }
+    // the answer lets it close
+    click(&mut h, "Discard and close");
+    assert!(h.app.files.closing);
+    h.close_main_window();
+    assert!(!h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "closes");
+}
+
+#[test]
 fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() {
     let music = save_as_fixture("leave-after-save");
     let old = music.join("Old.rawdawg");
@@ -6336,6 +6352,10 @@ fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() 
     h.settle_workers();
     assert!(!h.app.files.closing && !h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close), "not closed");
     assert!(h.app.files.close_prompt && h.app.history.is_dirty() && h.app.plugin_editor_edits.is_empty(), "asked again, with the edit in the project");
+    // the title bar's close while that question is open is held back too (no answer yet)
+    h.close_main_window();
+    assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "not closed");
+    assert!(h.app.files.close_prompt && !h.app.files.closing);
     click(&mut h, "Save and close");
     assert!(h.app.files.closing && !h.app.history.is_dirty());
     let saved = rawdawg_project::load_project_dir(&music.join("Second.rawdawg")).unwrap();
