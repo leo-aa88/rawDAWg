@@ -135,7 +135,7 @@ pub(crate) struct SavePlan {
 
 /// A finished Save As: the replaced project (with the mark keeping tidy-ups away until it is in
 /// the trash) and the new project's lock.
-pub(crate) type SaveOutcome = Result<(Option<(PathBuf, rawdawg_project::replace::ActiveTx)>, ProjectLock), rawdawg_project::PersistError>;
+pub(crate) type SaveOutcome = Result<rawdawg_project::replace::Settled, rawdawg_project::PersistError>;
 
 /// The writing part of a Save As (no app state: it runs on a worker thread). Both kinds hand over
 /// the new project's lock, taken before anyone could open it.
@@ -151,6 +151,8 @@ pub(crate) struct TrashOutcome {
     pub old: Option<(PathBuf, Result<(), String>)>,
     /// Leftovers that could not be tidied.
     pub leftovers: Vec<String>,
+    /// Folders an earlier, unfinished replace of the same name left, kept beside it.
+    pub kept: Vec<PathBuf>,
 }
 
 pub(crate) struct RecoveryCompare {
@@ -612,10 +614,10 @@ impl App {
         // not that one (its path, lock and history stay as they are)
         if session != self.session {
             return match outcome {
-                Ok((old, lock)) => {
-                    drop(lock);
+                Ok(saved) => {
+                    drop(saved.lock);
                     self.status_line = format!("Saved a copy as {} (another project was opened meanwhile)", dst.display());
-                    self.tidy_in_background(dst, old);
+                    self.tidy_in_background(dst, saved.replaced, saved.kept);
                     Ok(())
                 }
                 Err(e) => {
@@ -625,7 +627,7 @@ impl App {
             };
         }
         match outcome {
-            Ok((old, lock)) => {
+            Ok(rawdawg_project::replace::Settled { replaced: old, lock, kept }) => {
                 // the saved name, unless the user renamed the project meanwhile
                 if let Some(n) = new_name
                     && self.project.name == old_name
@@ -656,7 +658,7 @@ impl App {
                     Some(_) => format!("Saved as {} (replaced the project there; moving the old one to the {})…", dst.display(), TRASH_NAME),
                     None => format!("Saved as {}", dst.display()),
                 };
-                self.tidy_in_background(dst, old);
+                self.tidy_in_background(dst, old, kept);
                 Ok(())
             }
             Err(e) => {
@@ -721,19 +723,23 @@ impl App {
     /// beside it tidied, on a thread of their own (a trash on another drive copies).
     /// `old`: the replaced project, with the mark that keeps other tidy-ups away from it until
     /// this one has put it in the trash.
-    fn tidy_in_background(&mut self, saved: PathBuf, old: Option<(PathBuf, rawdawg_project::replace::ActiveTx)>) {
+    /// `kept`: folders an earlier, unfinished replace of the same name left (reported).
+    fn tidy_in_background(&mut self, saved: PathBuf, old: Option<(PathBuf, rawdawg_project::replace::ActiveTx)>, kept: Vec<PathBuf>) {
         let Some(parent) = saved.parent().map(Path::to_path_buf) else { return };
         let trash = self.files.trash.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let started = std::thread::Builder::new().name("rawdawg-trash".into()).spawn(move || {
+            // no save publishes and no other tidy-up runs meanwhile (a save waits for this one)
+            let held = rawdawg_project::replace::settling();
             let old = old.map(|(o, active)| {
                 let moved = rawdawg_project::replace::trash_replaced(&*trash.0, &o);
                 (o, moved, active)
             });
             // the one just tried stays marked meanwhile (a refused one is reported once)
-            let leftovers = rawdawg_project::replace::clean_leftovers(&parent, &*trash.0);
+            let leftovers = rawdawg_project::replace::clean_leftovers_held(&held, &parent, &*trash.0);
             let old = old.map(|(o, moved, _active)| (o, moved));
-            let _ = tx.send(TrashOutcome { saved, old, leftovers });
+            drop(held);
+            let _ = tx.send(TrashOutcome { saved, old, leftovers, kept });
         });
         match started {
             Ok(_) => self.files.trash_job = Some(rx),
@@ -760,6 +766,10 @@ impl App {
                     format!("Saved as {}, but the project it replaced could not go to the {} ({e}): it is still in {}", outcome.saved.display(), TRASH_NAME, old.display())
             }
             None => {}
+        }
+        if !outcome.kept.is_empty() {
+            let kept: Vec<String> = outcome.kept.iter().map(|p| p.display().to_string()).collect();
+            self.status_line = format!("{} — an earlier replace of it could not finish; its projects are kept as {}", self.status_line, kept.join(", "));
         }
         if !outcome.leftovers.is_empty() {
             self.status_line = format!("{} — not tidied: {}", self.status_line, outcome.leftovers.join("; "));

@@ -214,10 +214,11 @@ pub(crate) enum Step {
     Publish,
 }
 
-/// A transaction's helpers beside the target are named by the transaction alone, so the names
-/// stay short and unambiguous whatever the project is called: `.rawdawg-tx-<pid>-<unix ms>-<id>`
+/// A transaction's helpers beside the target are named by the transaction, so the names stay
+/// short and unambiguous whatever the project is called: `.rawdawg-tx-<pid>-<unix ms>-<id>-<tag>`
 /// followed by `.saving` (the new copy), `.replaced` (the old project moved aside) or `.json` (the
-/// journal, which names the target).
+/// journal, which names the target). `<tag>` is the start of a hash of the target's folder name
+/// (see `name_tag`): the reservation of that name, readable without the journal.
 const TX_PREFIX: &str = ".rawdawg-tx-";
 const SAVING: &str = ".saving";
 const REPLACED: &str = ".replaced";
@@ -264,10 +265,17 @@ fn tx_path(beside: &Path, id: &str, kind: &str) -> PathBuf {
     beside.with_file_name(format!("{TX_PREFIX}{id}{kind}"))
 }
 
+/// Which target folder name a transaction is for, in 8 hex digits (of the name's SHA-256, case
+/// folded: on Windows names differing in case are one folder).
+fn name_tag(name: &str) -> String {
+    hex(&sha256(name.to_lowercase().as_bytes()))[..8].to_owned()
+}
+
 impl Tx {
     fn new(dst: &Path) -> Self {
         let uuid = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("{}-{}-{}", std::process::id(), crate::lock::now_ms(), &uuid[..8]);
+        let tag = name_tag(&dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let id = format!("{}-{}-{}-{tag}", std::process::id(), crate::lock::now_ms(), &uuid[..8]);
         Self { saving: tx_path(dst, &id, SAVING), replaced: tx_path(dst, &id, REPLACED), journal: tx_path(dst, &id, JOURNAL), active: ActiveTx::new(id.clone()), id }
     }
 }
@@ -468,17 +476,30 @@ fn check_references(dir: &Path, missing: &[(String, String)]) -> Result<(), Stri
     Ok(())
 }
 
-/// What a staged copy cannot resolve because the file is not there (its source did not have it
-/// either: it plays a stand-in). A file that is there but does not resolve (damaged, of another
-/// length) is an error: the copy is not whole, and replacing a project with it could throw away
-/// a good copy of the same file.
-fn staged_missing(dir: &Path) -> Result<Vec<(String, String)>, String> {
+/// What a staged copy cannot resolve because the file is not there, and provably not in its
+/// source either (`src`: no file at that path; it plays a stand-in). A file that is there but
+/// does not resolve (damaged, of another length), or one the source has or may have (it could
+/// not be read), is an error: the copy is not whole, and replacing a project with it could throw
+/// away a good copy of the same file.
+fn staged_missing(dir: &Path, src: Option<&Path>) -> Result<Vec<(String, String)>, String> {
     let refs = references(dir).ok_or_else(|| format!("{} does not read as a project", dir.display()))?;
     let mut missing = Vec::new();
     for r in refs {
         match r.check(dir) {
             Ok(()) => {}
-            Err((true, _)) => missing.push(r.key()),
+            Err((true, why)) => {
+                let rel = match &r {
+                    Reference::Asset { rel, .. } | Reference::State { rel, .. } => rel,
+                };
+                if let Some(src) = src {
+                    match fs::symlink_metadata(rel.split('/').fold(src.to_path_buf(), |p, c| p.join(c))) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("{rel} could not be read from the project being saved ({e})")),
+                        Ok(_) => return Err(format!("{why} from the copy, though the project being saved has it")),
+                    }
+                }
+                missing.push(r.key());
+            }
             Err((false, why)) => return Err(why),
         }
     }
@@ -607,12 +628,8 @@ fn publish(from: &Path, to: &Path) -> std::io::Result<()> {
 pub(crate) fn save_as_new(src: Option<&Path>, dst: &Path, p: &Project, fail: &[Step]) -> Result<ProjectLock, PersistError> {
     // an interrupted replace into this name is finished (or undone) first: by `clean_leftovers`,
     // which a save calls before it publishes
-    if let Some(journal) = pending_for(dst) {
-        return Err(PersistError::ReplacePending(format!(
-            "an interrupted replace into {} is not settled yet (its journal is {}); nothing was saved there. Choose another name, or save again once it is settled",
-            dst.display(),
-            journal.display()
-        )));
+    if let Some((_, members)) = reservation(dst) {
+        return Err(PersistError::ReplacePending(reserved_message(dst, &members)));
     }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|source| PersistError::Io { path: parent.to_path_buf(), source })?;
@@ -649,6 +666,10 @@ pub(crate) fn replace_with_hooks(
     before_rename: &dyn Fn(),
 ) -> Result<Replaced, PersistError> {
     let dst = check.target.clone();
+    // an earlier replace of it not settled: its recovery depends on what is there now
+    if let Some((_, members)) = reservation(&dst) {
+        return Err(PersistError::ReplacePending(reserved_message(&dst, &members)));
+    }
     let tx = Tx::new(&dst);
     // our own staging copy (the source still holds everything in it) and journal: removed on failure
     let give_up = |tx: &Tx| {
@@ -667,7 +688,7 @@ pub(crate) fn replace_with_hooks(
     // the journal: the copy is staged (recovery would only throw it away)
     let target = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // every file it refers to is whole (or was already missing in the source)
-    let missing = match staged_missing(&tx.saving) {
+    let missing = match staged_missing(&tx.saving, src) {
         Ok(m) => m,
         Err(why) => {
             drop(new_lock);
@@ -758,6 +779,8 @@ pub fn is_replaced_folder(path: &Path) -> bool {
 struct Leftover {
     kind: &'static str,
     tx: String,
+    /// The target name it reserves (`name_tag`).
+    tag: String,
     made_by: LockInfo,
 }
 
@@ -765,11 +788,13 @@ fn leftover(path: &Path) -> Option<Leftover> {
     let rest = path.file_name()?.to_str()?.strip_prefix(TX_PREFIX)?;
     // the longest suffix first (".json.next" before ".json")
     let (kind, tx) = [JOURNAL_NEXT, SAVING, REPLACED, JOURNAL].into_iter().find_map(|k| rest.strip_suffix(k).map(|tx| (k, tx)))?;
-    let mut parts = tx.splitn(3, '-');
+    let hex8 = |id: &&str| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut parts = tx.splitn(4, '-');
     let pid = parts.next()?.parse().ok()?;
     let ms = parts.next()?.parse().ok()?;
-    parts.next().filter(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    Some(Leftover { kind, tx: tx.to_owned(), made_by: LockInfo { pid, host: crate::lock::hostname(), acquired_unix_ms: ms } })
+    parts.next().filter(hex8)?;
+    let tag = parts.next().filter(hex8)?.to_owned();
+    Some(Leftover { kind, tx: tx.to_owned(), tag, made_by: LockInfo { pid, host: crate::lock::hostname(), acquired_unix_ms: ms } })
 }
 
 /// Move a project `replace_with` set aside to the trash, then its transaction's journal away.
@@ -779,7 +804,9 @@ pub fn trash_replaced(trash: &dyn Trash, old: &Path) -> Result<(), String> {
     };
     let journal = tx_path(old, &l.tx, JOURNAL);
     let parent = old.parent().ok_or_else(|| format!("{} has no folder", old.display()))?;
-    let j = read_journal(&journal).filter(|j| j.tx == l.tx && plain_target(&j.target)).ok_or_else(|| format!("{}: its journal cannot be read", old.display()))?;
+    let j = read_journal(&journal)
+        .filter(|j| j.tx == l.tx && plain_target(&j.target) && l.tag == name_tag(&j.target))
+        .ok_or_else(|| format!("{}: its journal cannot be read", old.display()))?;
     dispose_replaced(trash, old, &journal, &j, &parent.join(&j.target))
 }
 
@@ -814,44 +841,109 @@ pub fn settling() -> Settling {
     Settling(SETTLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// What `save_as_settled` did.
+pub struct Settled {
+    /// Where the replaced project was moved (for `trash_replaced`), with the mark keeping
+    /// recovery away from it.
+    pub replaced: Option<(PathBuf, ActiveTx)>,
+    /// The saved project's lock (held from before its manifest existed).
+    pub lock: ProjectLock,
+    /// Folders an earlier, unfinished replace of the same name left, kept as ordinary project
+    /// folders beside it (its replaced project could not go to the trash).
+    pub kept: Vec<PathBuf>,
+}
+
 /// A Save As into `dst` (a new folder), or the replace `replacing` asked about, done only once
 /// what an interrupted replace left beside it is settled, with recovery and other publications
-/// held off in this process until it is done. Returns where the replaced project was moved (for
-/// `trash_replaced`, with the mark keeping recovery away from it) and the saved project's lock.
+/// held off in this process until it is done. A transaction still reserving the name refuses
+/// the save (`ReplacePending`, saying where it is), unless it only failed to throw its replaced
+/// project away: then its folders are kept, visible, and reported in `kept`.
 /// `PersistError::ReplaceTargetChanged` when recovery put a project at a name that was free:
 /// replacing that one is a question of its own.
-pub fn save_as_settled(
-    src: Option<&Path>,
-    dst: &Path,
-    p: &Project,
-    replacing: Option<ReplaceCheck>,
-    trash: &dyn Trash,
-) -> Result<(Option<(PathBuf, ActiveTx)>, ProjectLock), PersistError> {
+pub fn save_as_settled(src: Option<&Path>, dst: &Path, p: &Project, replacing: Option<ReplaceCheck>, trash: &dyn Trash) -> Result<Settled, PersistError> {
     let held = settling();
     let target = replacing.as_ref().map_or_else(|| dst.to_path_buf(), |c| c.target.clone());
     let there = fs::symlink_metadata(&target).is_ok();
     if let Some(parent) = target.parent() {
-        // (what cannot be settled is reported by the tidy-up after the save; a transaction left
-        // for this very name makes the save refuse below)
+        // (what cannot be settled is reported by the tidy-up after the save, and by the refusal
+        // below when it is a transaction for this name)
         let _ = clean_leftovers_held(&held, parent, trash);
     }
-    match replacing {
-        None if !there && fs::symlink_metadata(&target).is_ok() => Err(PersistError::ReplaceTargetChanged(target)),
-        None => crate::persist::save_as_locked(src, &target, p).map(|lock| (None, lock)),
-        Some(check) => replace_with(src, check, p).map(|r| (Some((r.old, r.active)), r.lock)),
+    if replacing.is_none() && !there && fs::symlink_metadata(&target).is_ok() {
+        return Err(PersistError::ReplaceTargetChanged(target));
     }
+    let mut kept = Vec::new();
+    let mut retired = Vec::new();
+    while let Some((tx, members)) = reservation(&target) {
+        if retired.contains(&tx) {
+            // it could not be ended (its journal stayed)
+            return Err(PersistError::ReplacePending(reserved_message(&target, &members)));
+        }
+        kept.extend(retire(&target, &tx, &members).map_err(PersistError::ReplacePending)?);
+        retired.push(tx);
+    }
+    let (replaced, lock) = match replacing {
+        None => crate::persist::save_as_locked(src, &target, p).map(|lock| (None, lock))?,
+        Some(check) => replace_with(src, check, p).map(|r| (Some((r.old, r.active)), r.lock))?,
+    };
+    Ok(Settled { replaced, lock, kept })
 }
 
-/// The journal of a transaction beside `dst` that names it as its target: an interrupted (or
-/// running) replace into that name, not settled yet. Nothing else may be published there.
-fn pending_for(dst: &Path) -> Option<PathBuf> {
+/// A transaction beside `dst` that reserves its name (by its helpers' tag, whatever its journal
+/// says or whether it reads): one with a journal or with a project moved aside. A Save As still
+/// staging (only a copy, no journal) reserves nothing: publishing never overwrites.
+fn reservation(dst: &Path) -> Option<(String, Vec<(&'static str, PathBuf)>)> {
     let (parent, name) = (dst.parent()?, dst.file_name()?.to_str()?);
-    fs::read_dir(parent)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .find(|path| leftover(path).is_some_and(|l| l.kind == JOURNAL && read_journal(path).is_some_and(|j| j.tx == l.tx && j.target == name)))
+    let tag = name_tag(name);
+    let mut groups: std::collections::BTreeMap<String, Vec<(&'static str, PathBuf)>> = std::collections::BTreeMap::new();
+    for path in fs::read_dir(parent).into_iter().flatten().flatten().map(|e| e.path()) {
+        if let Some(l) = leftover(&path).filter(|l| l.tag == tag) {
+            groups.entry(l.tx).or_default().push((l.kind, path));
+        }
+    }
+    groups.into_iter().find(|(_, members)| members.iter().any(|(k, _)| *k == JOURNAL || *k == REPLACED))
+}
+
+/// Why nothing may be published at `dst` now: a transaction reserving its name was not settled.
+fn reserved_message(dst: &Path, members: &[(&'static str, PathBuf)]) -> String {
+    let at: Vec<String> = members.iter().map(|(_, p)| p.display().to_string()).collect();
+    format!("an earlier replace of {} is not settled ({}); nothing was saved there. Choose another name, or save again once it is settled", dst.display(), at.join(", "))
+}
+
+/// The end of a transaction whose replaced project cannot go to the trash (the folder in place
+/// does not pass the check, or the trash refused) while the name is needed again: every folder it
+/// left is renamed to an ordinary, visible project folder beside it, and the transaction ends.
+/// Only for a transaction that is not running, whose journal reads and names `dst`, with `dst`
+/// in place. Returns the folders kept.
+fn retire(dst: &Path, tx: &str, members: &[(&'static str, PathBuf)]) -> Result<Vec<PathBuf>, String> {
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let journal = members.iter().find(|(k, _)| *k == JOURNAL).map(|(_, p)| p.clone());
+    let readable = journal.as_deref().and_then(read_journal).is_some_and(|j| j.tx == tx && j.target == name);
+    let made_by = members.iter().find_map(|(_, p)| leftover(p)).map(|l| l.made_by);
+    let running = is_active(tx) || made_by.is_some_and(|m| crate::lock::is_live(&m) && m.pid != std::process::id());
+    if !readable || running || fs::symlink_metadata(dst).is_err() {
+        return Err(reserved_message(dst, members));
+    }
+    let stem = name.strip_suffix(".rawdawg").unwrap_or(name);
+    let mut kept = Vec::new();
+    for (_, folder) in members.iter().filter(|(k, p)| (*k == SAVING || *k == REPLACED) && p.is_dir()) {
+        let free = (1..1000)
+            .map(|n| {
+                dst.with_file_name(if n == 1 { format!("{stem} (kept by an unfinished replace).rawdawg") } else { format!("{stem} (kept by an unfinished replace {n}).rawdawg") })
+            })
+            .find(|p| fs::symlink_metadata(p).is_err())
+            .ok_or_else(|| reserved_message(dst, members))?;
+        fs::rename(folder, &free).map_err(|e| format!("{}: {e}; {}", folder.display(), reserved_message(dst, members)))?;
+        kept.push(free);
+    }
+    let _ = fs::remove_file(install_mark(dst, tx));
+    for (k, p) in members {
+        if *k == JOURNAL || *k == JOURNAL_NEXT {
+            let _ = fs::remove_file(p);
+        }
+    }
+    sync_dir(dst.parent());
+    Ok(kept)
 }
 
 /// One interrupted transaction's helpers (kind, path) and who made them.
@@ -914,7 +1006,7 @@ pub fn clean_leftovers_held(_held: &Settling, parent: &Path, trash: &dyn Trash) 
                 true
             }
         };
-        let journal = journal_path.as_deref().and_then(read_journal).filter(|j| j.tx == tx && plain_target(&j.target));
+        let journal = journal_path.as_deref().and_then(read_journal).filter(|j| j.tx == tx && plain_target(&j.target) && tx.ends_with(&format!("-{}", name_tag(&j.target))));
         let Some(journal) = journal else {
             if journal_path.is_some() {
                 problems.push(format!("{}: a transaction journal that cannot be read or is not its own; left alone", parent.display()));
@@ -1223,7 +1315,8 @@ mod tests {
         n
     }
 
-    const DEAD: &str = "999999999-1000-0123abcd";
+    /// A transaction of a process that is gone, for "Song.rawdawg".
+    static DEAD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("999999999-1000-0123abcd-{}", name_tag("Song.rawdawg")));
 
     fn bin(root: &Path) -> TestTrash {
         TestTrash { bin: root.join("bin"), refuse: false, got: Mutex::new(vec![]) }
@@ -1235,7 +1328,7 @@ mod tests {
         // between the renames, authorized, the whole copy: the swap is finished
         for state in [Authorized, Installed] {
             let root = tmp(&format!("recover-forward-{state:?}"));
-            let (song, ..) = interrupted(&root, DEAD, false, true, true, Some(state));
+            let (song, ..) = interrupted(&root, &DEAD, false, true, true, Some(state));
             let t = bin(&root);
             assert!(clean_leftovers(&root, &t).is_empty());
             assert_eq!(load_project_dir(&song).unwrap().name, "New work", "{state:?}: the copy is in place");
@@ -1245,8 +1338,8 @@ mod tests {
         // only staged (the folder moved aside was never checked: it may have been saved over since):
         // the old project goes back, the copy to the trash
         let root = tmp("recover-not-authorized");
-        let (song, ..) = interrupted(&root, DEAD, false, true, true, Some(Staged));
-        save_project_dir(&root.join(format!("{TX_PREFIX}{DEAD}{REPLACED}")), &project("Saved elsewhere")).unwrap();
+        let (song, ..) = interrupted(&root, &DEAD, false, true, true, Some(Staged));
+        save_project_dir(&root.join(format!("{TX_PREFIX}{}{REPLACED}", *DEAD)), &project("Saved elsewhere")).unwrap();
         let t = bin(&root);
         assert!(clean_leftovers(&root, &t).is_empty());
         assert_eq!(load_project_dir(&song).unwrap().name, "Saved elsewhere", "the changed project is back, not replaced");
@@ -1255,7 +1348,7 @@ mod tests {
         // authorized, but the copy lost a sample (or changed): the old project goes back, the copy is
         // kept and reported
         let root = tmp("recover-incomplete");
-        let (song, s, _, j) = interrupted(&root, DEAD, false, true, true, Some(Authorized));
+        let (song, s, _, j) = interrupted(&root, &DEAD, false, true, true, Some(Authorized));
         fs::remove_file(s.join(sample_rel())).unwrap();
         let t = bin(&root);
         let problems = clean_leftovers(&root, &t);
@@ -1263,20 +1356,20 @@ mod tests {
         assert_eq!(load_project_dir(&song).unwrap().name, "Old", "the complete original is back");
         assert!(s.is_dir() && j.is_file() && t.got.lock().unwrap().is_empty(), "the copy and its journal kept, nothing trashed");
         let root = tmp("recover-truncated");
-        let (song, s, ..) = interrupted(&root, DEAD, false, true, true, Some(Authorized));
+        let (song, s, ..) = interrupted(&root, &DEAD, false, true, true, Some(Authorized));
         let bytes = fs::read(s.join(PROJECT_FILE)).unwrap();
         fs::write(s.join(PROJECT_FILE), &bytes[..bytes.len() / 2]).unwrap();
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert_eq!(load_project_dir(&song).unwrap().name, "Old");
         // no journal at all: nothing was moved yet; a copy goes to the trash
         let root = tmp("recover-no-journal");
-        let (song, ..) = interrupted(&root, DEAD, true, true, false, None);
+        let (song, ..) = interrupted(&root, &DEAD, true, true, false, None);
         let t = bin(&root);
         assert!(clean_leftovers(&root, &t).is_empty());
         assert_eq!((load_project_dir(&song).unwrap().name, t.got.lock().unwrap().len()), ("In place".to_owned(), 1));
         // a Save As that stopped before publishing (no journal, no folder): its copy to the trash
         let root = tmp("recover-unpublished");
-        let (song, ..) = interrupted(&root, DEAD, false, true, false, None);
+        let (song, ..) = interrupted(&root, &DEAD, false, true, false, None);
         let t = bin(&root);
         assert!(clean_leftovers(&root, &t).is_empty());
         assert!(!song.exists() && t.got.lock().unwrap().len() == 1);
@@ -1287,23 +1380,23 @@ mod tests {
         use TxState::*;
         // installed: the old project goes
         let root = tmp("recover-installed");
-        let (song, s, ..) = interrupted(&root, DEAD, false, true, true, Some(Installed));
+        let (song, s, ..) = interrupted(&root, &DEAD, false, true, true, Some(Installed));
         fs::rename(&s, &song).unwrap();
         let t = bin(&root);
         assert!(clean_leftovers(&root, &t).is_empty());
         assert_eq!((load_project_dir(&song).unwrap().name, names(&root)), ("New work".to_owned(), vec!["Song.rawdawg".to_owned()]));
         assert_eq!(t.got.lock().unwrap().len(), 1);
-        assert!(!install_mark(&song, DEAD).exists(), "its mark goes with the journal");
+        assert!(!install_mark(&song, &DEAD).exists(), "its mark goes with the journal");
         // "installed", the copy in place lost a sample it was written with: kept
         let root = tmp("recover-installed-lost-sample");
-        let (song, s, r, j) = interrupted(&root, DEAD, false, true, true, Some(Installed));
+        let (song, s, r, j) = interrupted(&root, &DEAD, false, true, true, Some(Installed));
         fs::rename(&s, &song).unwrap();
         fs::remove_file(song.join(sample_rel())).unwrap();
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert!(r.is_dir() && j.is_file(), "the old project and the journal kept");
         // "installed", but the folder in place is not that copy (another project, no mark): kept
         let root = tmp("recover-installed-other");
-        let (song, _, r, j) = interrupted(&root, DEAD, true, false, true, Some(Installed));
+        let (song, _, r, j) = interrupted(&root, &DEAD, true, false, true, Some(Installed));
         // (even holding the same sample: only the mark tells the copy apart)
         fs::write(song.join(sample_rel()), "RIFF and some samples").unwrap();
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
@@ -1311,14 +1404,14 @@ mod tests {
         // authorized, and the folder in place is the listed copy (it moved in before "installed"
         // was written): the same
         let root = tmp("recover-moved-in");
-        let (song, s, r, _) = interrupted(&root, DEAD, false, true, true, Some(Authorized));
+        let (song, s, r, _) = interrupted(&root, &DEAD, false, true, true, Some(Authorized));
         fs::rename(&s, &song).unwrap();
         let t = bin(&root);
         assert!(clean_leftovers(&root, &t).is_empty());
         assert!(!r.exists() && load_project_dir(&song).unwrap().name == "New work");
         // staged, never swapped: the copy goes, the project stays
         let root = tmp("recover-never");
-        let (song, ..) = interrupted(&root, DEAD, true, true, false, Some(Staged));
+        let (song, ..) = interrupted(&root, &DEAD, true, true, false, Some(Staged));
         let t = bin(&root);
         assert!(clean_leftovers(&root, &t).is_empty());
         assert_eq!((load_project_dir(&song).unwrap().name, names(&root)), ("In place".to_owned(), vec!["Song.rawdawg".to_owned()]));
@@ -1326,27 +1419,31 @@ mod tests {
         // a journal of another transaction; a journal that names a path out of the folder; an old
         // project aside without its journal
         let root = tmp("recover-ambiguous");
-        let (song, s, r, _) = interrupted(&root, DEAD, true, true, true, Some(Authorized));
+        let (song, s, r, _) = interrupted(&root, &DEAD, true, true, true, Some(Authorized));
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert!(song.is_dir() && s.is_dir() && r.is_dir());
         let root = tmp("recover-foreign");
-        let (song, s, r, j) = interrupted(&root, DEAD, false, true, true, None);
+        let (song, s, r, j) = interrupted(&root, &DEAD, false, true, true, None);
         let files = inventory(&s).unwrap();
-        write_journal(&j, &Journal { tx: "1-1-00000000".into(), target: "Song.rawdawg".into(), state: Authorized, files: files.clone(), missing: Vec::new() }).unwrap();
+        write_journal(
+            &j,
+            &Journal { tx: format!("1-1-00000000-{}", name_tag("Song.rawdawg")), target: "Song.rawdawg".into(), state: Authorized, files: files.clone(), missing: Vec::new() },
+        )
+        .unwrap();
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert!(!song.exists() && s.is_dir() && r.is_dir(), "nothing moved");
         let escape = format!("rawdawg-escape-{}.rawdawg", std::process::id());
         let _ = fs::remove_dir_all(root.parent().unwrap().join(&escape));
-        write_journal(&j, &Journal { tx: DEAD.into(), target: format!("../{escape}"), state: Authorized, files, missing: Vec::new() }).unwrap();
+        write_journal(&j, &Journal { tx: DEAD.clone(), target: format!("../{escape}"), state: Authorized, files, missing: Vec::new() }).unwrap();
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert!(!song.exists() && !root.parent().unwrap().join(&escape).exists(), "never outside the folder");
         let root = tmp("recover-no-journal-old");
-        let (song, _, r, _) = interrupted(&root, DEAD, false, false, true, None);
+        let (song, _, r, _) = interrupted(&root, &DEAD, false, false, true, None);
         assert_eq!(clean_leftovers(&root, &bin(&root)).len(), 1);
         assert!(!song.exists() && r.is_dir());
         // a refusing trash: the project is restored anyway and the copy stays where it is
         let root = tmp("recover-refusing");
-        let (song, s, ..) = interrupted(&root, DEAD, false, true, true, Some(Staged));
+        let (song, s, ..) = interrupted(&root, &DEAD, false, true, true, Some(Staged));
         let refusing = TestTrash { bin: root.join("bin"), refuse: true, got: Mutex::new(vec![]) };
         assert_eq!(clean_leftovers(&root, &refusing).len(), 1);
         assert_eq!(load_project_dir(&song).unwrap().name, "Old");
@@ -1363,12 +1460,14 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let live = root.join(format!("{TX_PREFIX}{}-{}-fedcba98{SAVING}", child.id(), crate::lock::now_ms()));
+        let live = root.join(format!("{TX_PREFIX}{}-{}-fedcba98-{}{SAVING}", child.id(), crate::lock::now_ms(), name_tag("Song.rawdawg")));
         fs::create_dir_all(&live).unwrap();
         let foreign = [
             root.join(".rawdawg-tx-1-1000-xyz.replaced"),
             root.join("rawdawg-tx-1-1000-0123abcd.replaced"),
             root.join(".rawdawg-tx-1-1000-0123abcd.replaced.bak"),
+            // (the format before name tags: not a transaction of this version)
+            root.join(".rawdawg-tx-1-1000-0123abcd.replaced"),
             root.join(".Song.rawdawg.replaced-1-1000-0123abcd"),
         ];
         for f in &foreign {
@@ -1606,7 +1705,7 @@ mod tests {
         assert!(!r.old.exists() && t.got.lock().unwrap().len() == 1);
         // a journal that never got past "staged" never lets it go
         let root = tmp("first-disposal-staged");
-        let (song, s, r, j) = interrupted(&root, DEAD, false, true, true, Some(TxState::Staged));
+        let (song, s, r, j) = interrupted(&root, &DEAD, false, true, true, Some(TxState::Staged));
         fs::rename(&s, &song).unwrap();
         assert!(trash_replaced(&bin(&root), &r).is_err());
         assert!(r.is_dir() && j.is_file());
@@ -1726,7 +1825,7 @@ mod tests {
         // recovery: an authorized swap whose copy was listed with the damaged bytes (the list
         // describes what was staged, not what the project needs): the old project goes back
         let root = tmp("damaged-copy-recovery");
-        let (song, s, _, j) = interrupted(&root, DEAD, false, true, true, Some(TxState::Authorized));
+        let (song, s, _, j) = interrupted(&root, &DEAD, false, true, true, Some(TxState::Authorized));
         fs::write(s.join(sample_rel()), damaged).unwrap();
         let mut journal = read_journal(&j).unwrap();
         journal.files = inventory(&s).unwrap();
@@ -1739,8 +1838,8 @@ mod tests {
         // a finished swap goes through the same disposal check: a copy without the mark that
         // proves it is moved in, but the old project is kept
         let root = tmp("recovery-disposal-check");
-        let (song, s, r, j) = interrupted(&root, DEAD, false, true, true, Some(TxState::Authorized));
-        fs::remove_file(install_mark(&s, DEAD)).unwrap();
+        let (song, s, r, j) = interrupted(&root, &DEAD, false, true, true, Some(TxState::Authorized));
+        fs::remove_file(install_mark(&s, &DEAD)).unwrap();
         let t = bin(&root);
         assert_eq!(clean_leftovers(&root, &t).len(), 1);
         assert_eq!(load_project_dir(&song).unwrap().name, "New work");
@@ -1787,7 +1886,7 @@ mod tests {
     fn a_save_into_the_name_of_an_interrupted_replace_settles_it_first() {
         // a crash between the renames left "Song.rawdawg" absent; an unrelated project is saved there
         let root = tmp("pending-name");
-        let (song, s, r, _) = interrupted(&root, DEAD, false, true, true, Some(TxState::Authorized));
+        let (song, s, r, _) = interrupted(&root, &DEAD, false, true, true, Some(TxState::Authorized));
         let unrelated = project("Unrelated");
         // straight to the publication: refused while the replace is not settled
         assert!(matches!(crate::persist::save_as_locked(None, &song, &unrelated), Err(PersistError::ReplacePending(_))));
@@ -1801,13 +1900,13 @@ mod tests {
         assert_eq!(load_project_dir(&t.got.lock().unwrap()[0]).unwrap().name, "Old");
         // the question answered: the replace of what is there now goes through
         let check = check_replace(None, &song).unwrap();
-        let (old, _lock) = save_as_settled(None, &song, &unrelated, Some(check), &t).unwrap();
+        let Settled { replaced: old, lock: _lock, .. } = save_as_settled(None, &song, &unrelated, Some(check), &t).unwrap();
         assert_eq!(load_project_dir(&song).unwrap().name, "Unrelated");
         assert!(old.is_some());
         // a replace still under way into that name (here: running in this process; recovery keeps
         // out of it, as of another running rawDAWg's): nothing is saved there
         let root = tmp("pending-name-live");
-        let live = format!("{}-{}-0123abcd", std::process::id(), crate::lock::now_ms());
+        let live = format!("{}-{}-0123abcd-{}", std::process::id(), crate::lock::now_ms(), name_tag("Song.rawdawg"));
         let (song, s, r, _) = interrupted(&root, &live, false, true, true, Some(TxState::Authorized));
         let _running = ActiveTx::new(live.clone());
         let saved = save_as_settled(None, &song, &unrelated, None, &bin(&root));
@@ -1816,15 +1915,140 @@ mod tests {
         // a copy staged for a project that has gone since (never swapped): it goes to the trash, so
         // the name is not held up for good
         let root = tmp("pending-name-staged");
-        let (song, ..) = interrupted(&root, DEAD, false, true, false, Some(TxState::Staged));
+        let (song, ..) = interrupted(&root, &DEAD, false, true, false, Some(TxState::Staged));
         let t = bin(&root);
-        let (_, lock) = save_as_settled(None, &song, &unrelated, None, &t).unwrap();
+        let Settled { lock, .. } = save_as_settled(None, &song, &unrelated, None, &t).unwrap();
         drop(lock);
         assert_eq!(load_project_dir(&song).unwrap().name, "Unrelated");
         assert_eq!((names(&root), t.got.lock().unwrap().len()), (vec!["Song.rawdawg".to_owned()], 1));
         // a free name with no transaction is saved as before
-        let (_, lock) = save_as_settled(None, &root.join("Other.rawdawg"), &unrelated, None, &bin(&root)).unwrap();
+        let Settled { lock, .. } = save_as_settled(None, &root.join("Other.rawdawg"), &unrelated, None, &bin(&root)).unwrap();
         drop(lock);
         assert_eq!(load_project_dir(&root.join("Other.rawdawg")).unwrap().name, "Unrelated");
+    }
+
+    #[test]
+    fn a_file_the_copy_lacks_is_excused_only_when_the_source_has_none_either() {
+        let root = tmp("source-evidence");
+        let (src, _) = with_sample(&root, "Source");
+        let staged = root.join("Staged.rawdawg");
+        fs::create_dir_all(&staged).unwrap();
+        fs::copy(src.join(PROJECT_FILE), staged.join(PROJECT_FILE)).unwrap();
+        // the copy lacks the sample, the source has it: not a stand-in, the copy is not whole
+        let r = staged_missing(&staged, Some(&src));
+        assert!(r.as_ref().is_err_and(|e| e.contains("has it")), "{r:?}");
+        // the source lacks it too: excused, and listed
+        fs::remove_file(src.join(sample_rel())).unwrap();
+        assert_eq!(staged_missing(&staged, Some(&src)).unwrap().len(), 1);
+        // something unreadable in its place in the source is no proof of absence
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = src.join(sample_rel()).parent().unwrap().to_path_buf();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let denied = fs::symlink_metadata(src.join(sample_rel())).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+            let r = staged_missing(&staged, Some(&src));
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            // (as root nothing is denied: nothing to check there)
+            if denied {
+                assert!(r.as_ref().is_err_and(|e| e.contains("could not be read")), "{r:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_sample_that_cannot_be_read_fails_the_replace_instead_of_dropping_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("unreadable-source");
+        let (song, _) = with_sample(&root, "Song");
+        let (src, p) = with_sample(&root, "Source");
+        let dir = src.join(sample_rel()).parent().unwrap().to_path_buf();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::metadata(src.join(sample_rel())).is_ok() {
+            // running as root: permissions deny nothing
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let before = names(&root);
+        let check = check_replace(Some(&src), &song).unwrap();
+        let r = replace_with(Some(&src), check, &p);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err(), "the copy would lack a sample the source has");
+        assert_eq!(fs::read(song.join(sample_rel())).unwrap(), SAMPLE, "the project there keeps its sample");
+        assert_eq!(names(&root), before, "nothing moved or left behind");
+        // a plain Save As fails the same way (rather than writing a project without it)
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = crate::persist::save_as_locked(Some(&src), &root.join("Copy.rawdawg"), &p);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err() && !root.join("Copy.rawdawg").exists());
+    }
+
+    #[test]
+    fn a_name_stays_reserved_while_its_journal_cannot_be_read() {
+        let root = tmp("unreadable-journal");
+        let (song, s, r, j) = interrupted(&root, &DEAD, false, true, true, Some(TxState::Authorized));
+        let journal = fs::read(&j).unwrap();
+        fs::write(&j, "{ not json").unwrap();
+        let unrelated = project("Unrelated");
+        let t = bin(&root);
+        let saved = save_as_settled(None, &song, &unrelated, None, &t);
+        assert!(matches!(&saved, Err(PersistError::ReplacePending(m)) if m.contains("not settled")), "{:?}", saved.err());
+        assert!(matches!(crate::persist::save_as_locked(None, &song, &unrelated), Err(PersistError::ReplacePending(_))));
+        assert!(!song.exists() && s.is_dir() && r.is_dir() && t.got.lock().unwrap().is_empty(), "nothing moved");
+        // other names in that folder are not held up
+        let Settled { lock, .. } = save_as_settled(None, &root.join("Other.rawdawg"), &unrelated, None, &t).unwrap();
+        drop(lock);
+        // readable again: recovery finishes the replace, and the name is then a question of its own
+        fs::write(&j, journal).unwrap();
+        let saved = save_as_settled(None, &song, &unrelated, None, &t);
+        assert!(matches!(saved, Err(PersistError::ReplaceTargetChanged(_))), "{:?}", saved.err());
+        assert_eq!(load_project_dir(&song).unwrap().name, "New work");
+    }
+
+    #[test]
+    fn replacing_again_keeps_an_unfinished_earlier_replace_visible_instead_of_cutting_it_loose() {
+        let root = tmp("replace-again");
+        let (song, _) = with_sample(&root, "Song");
+        // the first replace: the old project cannot go to the trash, and the installed copy then
+        // fails its check (its sample is gone): recovery keeps the old project and its journal
+        let (src, first) = with_sample(&root, "First");
+        let check = check_replace(Some(&src), &song).unwrap();
+        let refusing = TestTrash { bin: root.join("bin"), refuse: true, got: Mutex::new(vec![]) };
+        let Settled { replaced, lock, .. } = save_as_settled(Some(&src), &song, &first, Some(check), &refusing).unwrap();
+        drop(lock);
+        let (old, _active) = replaced.unwrap();
+        assert!(trash_replaced(&refusing, &old).is_err());
+        drop(_active);
+        fs::remove_file(song.join(sample_rel())).unwrap();
+        let t = bin(&root);
+        assert_eq!(clean_leftovers(&root, &t).len(), 1, "kept and reported");
+        assert!(old.is_dir());
+        // a replace straight away is refused: the earlier one is not settled
+        let second = project("Second");
+        assert!(matches!(replace_with(None, check_replace(None, &song).unwrap(), &second), Err(PersistError::ReplacePending(_))));
+        // through the save: the earlier replace ends with its old project kept, visible, and said
+        let Settled { replaced, lock, kept } = save_as_settled(None, &song, &second, Some(check_replace(None, &song).unwrap()), &t).unwrap();
+        drop(lock);
+        assert_eq!(kept, vec![root.join("Song (kept by an unfinished replace).rawdawg")]);
+        assert_eq!(load_project_dir(&kept[0]).unwrap().name, "Song", "the first old project");
+        assert_eq!(fs::read(kept[0].join(sample_rel())).unwrap(), SAMPLE, "with its sample");
+        assert!(!old.exists());
+        let (mid, _active) = replaced.unwrap();
+        trash_replaced(&t, &mid).unwrap();
+        assert_eq!(load_project_dir(&song).unwrap().name, "Second");
+        let mut expected = vec!["First.rawdawg".to_owned(), "Song (kept by an unfinished replace).rawdawg".to_owned(), "Song.rawdawg".to_owned()];
+        expected.sort();
+        assert_eq!(names(&root), expected, "no transaction left");
+        // one still running is never cut loose
+        let (song, ..) = (root.join("Song.rawdawg"), ());
+        let running = Tx::new(&song);
+        fs::create_dir(&running.replaced).unwrap();
+        // (its journal reads and names the target: only its running keeps it from ending)
+        write_journal(&running.journal, &Journal { tx: running.id.clone(), target: "Song.rawdawg".into(), state: TxState::Installed, files: Vec::new(), missing: Vec::new() })
+            .unwrap();
+        let r = save_as_settled(None, &song, &project("Third"), Some(check_replace(None, &song).unwrap()), &t);
+        assert!(matches!(r, Err(PersistError::ReplacePending(_))), "{:?}", r.err());
+        assert!(running.replaced.is_dir());
     }
 }

@@ -37,10 +37,12 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   folders, the project's folder, recent projects' folders, Windows drives) are probed on a thread
   too. Names follow Windows' rules on both systems (forbidden characters, reserved names,
   trailing dot/space, length); the name field also takes a path.
-- **Helpers beside the target** are named by the transaction alone, never by the project:
-  `.rawdawg-tx-<pid>-<unix ms>-<id>` + `.saving` (the new copy), `.replaced` (the old project
-  moved aside) or `.json` (the journal, which names the target). The names stay short and parse
-  unambiguously for any valid project name (up to 255 bytes, also ones containing `.saving-`).
+- **Helpers beside the target** are named by the transaction, never by the project's name
+  itself: `.rawdawg-tx-<pid>-<unix ms>-<id>-<tag>` + `.saving` (the new copy), `.replaced` (the
+  old project moved aside) or `.json` (the journal, which names the target). `<tag>` is 8 hex
+  digits of the SHA-256 of the target's folder name (case folded): the reservation of that name,
+  readable without the journal. The names stay short and parse unambiguously for any valid
+  project name (up to 255 bytes, also ones containing `.saving-`).
 - **Staging (every Save As).** The new project is written into a `.saving` folder beside the
   target that the save makes atomically (`create_dir`), locks (`ProjectLock::reserve`, a
   `create_new` lock file), reads back and syncs to disk (on Windows through a writable handle); a
@@ -125,8 +127,17 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
 One owner for a destination: the Save As worker (`replace::save_as_settled`) holds
 `replace::settling` (recovery and publication one at a time in this process), settles what an
 interrupted replace left in the folder, and only then publishes; if recovery put a project at a
-name that was free, replacing it is asked again. A name an unsettled journal targets is refused
-(`ReplacePending`). Between processes, a replace of a running rawDAWg is never recovered; a race
+name that was free, replacing it is asked again. The tidy-up after a save holds it too. A
+transaction with a journal or a moved-aside project whose tag names the target reserves it, whether
+its journal reads or not: Save As and Replace both refuse such a name (`ReplacePending`, naming
+the folders), except for one case that ends instead. A transaction that is not running, whose
+journal reads and names the target, and whose target is in place has only failed to throw its
+replaced project away (the trash refused, or the folder in place no longer passes the check). It
+ends when the name is needed again: its folders are renamed to visible project folders
+(`<name> (kept by an unfinished replace).rawdawg`), its journal removed, and the save reports
+them. Staging also proves absence: the copy writer fails on any error reading a source file other
+than "not found", and a reference the copy lacks is excused only when the source has no file there
+either. Between processes, a replace of a running rawDAWg is never recovered; a race
 between one process's recovery and another's publication can still leave both copies beside each
 other, reported, never lost.
 
