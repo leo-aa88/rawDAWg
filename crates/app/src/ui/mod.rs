@@ -222,6 +222,8 @@ pub(crate) struct App {
     screenshot_requested: bool,
     /// Set when a same-frame `Ctrl+S` follows `Enter` in the mixer rename dialog and must run after it commits.
     deferred_save: bool,
+    /// The last frame ran the UI (`draw_parts`); false after a logic-only frame (hidden window).
+    drew_last_frame: bool,
     /// Layer of the widget that held keyboard focus at the end of the previous pass (for Escape dialog routing).
     focused_layer: Option<egui::LayerId>,
 }
@@ -345,6 +347,7 @@ impl App {
             started: std::time::Instant::now(),
             screenshot_requested: false,
             deferred_save: false,
+            drew_last_frame: false,
             focused_layer: None,
             prefs,
             piano_roll: Default::default(),
@@ -1961,7 +1964,7 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.step(ctx);
+        self.logic_pass(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1986,6 +1989,16 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// What eframe's `logic` runs every frame, also when the window is hidden and no UI runs.
+    pub(crate) fn logic_pass(&mut self, ctx: &egui::Context) {
+        self.step(ctx);
+        // the UI takes a save's answer at the end of its frame; with the window hidden (the last
+        // frame drew nothing) no click or key can take the close back, so take it here
+        if !std::mem::take(&mut self.drew_last_frame) {
+            presets::take_save_answer(self, ctx);
+        }
+    }
+
     /// Per-frame logic (shortcuts, input polling, engine housekeeping). Also used by headless tests.
     pub(crate) fn step(&mut self, ctx: &egui::Context) {
         theme::apply(ctx);
@@ -1993,7 +2006,6 @@ impl App {
         if !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
         }
-        // preset saves first: a close requested in the frame a save answers waits for that answer
         presets::poll_library(self, ctx);
         self.poll_project_files(ctx);
         self.poll_plugins();
@@ -2151,9 +2163,12 @@ impl App {
             ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = prev);
             layer
         });
-        // a Save pressed in this frame started its write after `step` looked at the close
-        // request: hold the close for it too
+        // the one close decision, after this frame's input: a Save pressed in this frame started
+        // its write after `step` looked at the close request, so hold the close for it too; then
+        // a finished save closes the window only if the close still stands
         self.guard_close(ui.ctx());
+        presets::take_save_answer(self, ui.ctx());
+        self.drew_last_frame = true;
     }
 
     fn editor_contents(&mut self, ui: &mut egui::Ui) {

@@ -246,8 +246,7 @@ pub(crate) fn save_unique(dir: &Path, patch: &Patch, name: &str, character: &str
     SaveOutcome::Failed(format!("too many presets named like “{name}” in {}", dir.display()))
 }
 
-/// Every frame, whichever editor is shown: take what the library threads finished (a new list,
-/// the answer to a save), and hold a close request while a save is still running.
+/// Every frame, whichever editor is shown: take a new list the library thread finished.
 pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
     let st = &mut app.synth_panel.presets;
     if let Some(rx) = &st.scan_rx {
@@ -261,8 +260,12 @@ pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
             Err(TryRecvError::Disconnected) => st.scan_rx = None,
         }
     }
-    // before taking an answer: a close requested in the frame the save fails is not let through
-    app.guard_close(ctx);
+}
+
+/// Every frame, at its end (after the close guard): take the answer to a running save. Only
+/// now, once this frame's input is handled: a **Don't close** click or an Escape in the frame
+/// the save finishes has taken the close back before the answer decides whether to close.
+pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
     let st = &mut app.synth_panel.presets;
     let outcome = match &st.save {
         None => return,
@@ -277,6 +280,8 @@ pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
     };
     st.save = None;
     let close = std::mem::take(&mut st.close_after_save);
+    // the next frame shows the answer (the row, the error, the list)
+    ctx.request_repaint();
     match outcome {
         SaveOutcome::Saved(path) => {
             app.status_line = format!("Saved preset to {}", path.display());
@@ -389,7 +394,7 @@ fn cancel_preview(app: &mut App) {
 }
 
 /// The save row's Save button: save the current sound under the typed name on the library
-/// thread; the row is held until it answers (`poll_library`).
+/// thread; the row is held until it answers (`take_save_answer`).
 fn save_user_preset(app: &mut App, instance: InstanceId) {
     let st = &mut app.synth_panel.presets;
     let name = st.save_name.trim().to_owned();

@@ -75,10 +75,20 @@ impl Harness {
     }
 
     fn run(&mut self, input: egui::RawInput) {
+        self.run_split(input, |_| {});
+    }
+
+    /// One frame as eframe runs it (`logic`, then the UI), with `between` run after the logic
+    /// and before the UI (something that happens while the frame is under way).
+    fn run_split(&mut self, input: egui::RawInput, between: impl FnOnce(&mut App)) {
         let app = &mut self.app;
         let parts = self.parts;
+        let mut between = Some(between);
         let mut out = self.ctx.run_ui(input, |ui| {
-            app.step(ui.ctx());
+            app.logic_pass(ui.ctx());
+            if let Some(f) = between.take() {
+                f(app);
+            }
             app.draw_parts(ui, parts);
         });
         // no renderer here: acknowledge the font texture deltas explicitly
@@ -1476,7 +1486,7 @@ fn every_close_request_waits_while_a_preset_save_runs() {
     drop(other_window);
     settle_presets(&mut h);
     assert!(user_preset_dir(&h).join("Twice Closed Pad.rawdawgpreset").exists(), "the preset was written");
-    assert!(h.commands.contains(&egui::ViewportCommand::Close), "then the window closes: {:?}", h.commands);
+    assert_eq!(h.commands.iter().filter(|c| **c == egui::ViewportCommand::Close).count(), 1, "then the window closes, once: {:?}", h.commands);
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
@@ -1585,6 +1595,123 @@ fn a_preset_save_finishing_under_the_save_as_of_save_and_close_leaves_the_close_
     h.frame(vec![]);
     assert!(!h.commands.contains(&egui::ViewportCommand::Close), "the project is not saved yet: {:?}", h.commands);
     assert!(h.app.files.dialog == Some(super::project_files::FileDialog::SaveAs) && !h.app.files.close_prompt, "the Save As stays in front, not asked again");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Let the save run and write for real, but hand its answer to the app only when the test says
+/// so: returns the sender the app now listens to and the real writer's receiver.
+fn hold_save_answer(h: &mut Harness) -> (std::sync::mpsc::Sender<super::presets::SaveOutcome>, std::sync::mpsc::Receiver<super::presets::SaveOutcome>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pending = h.app.synth_panel.presets.save.as_mut().expect("a save is running");
+    (tx, std::mem::replace(&mut pending.rx, rx))
+}
+
+/// A clean project, the preset folder held by "another window", Save pressed for `name` and the
+/// window's close button clicked: the save waits, and so does the close.
+fn close_waiting_for_a_save(h: &mut Harness, name: &str) -> std::fs::File {
+    settle_presets(h);
+    assert!(!h.app.history.is_dirty());
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(h)).unwrap();
+    press_preset_save(h, name);
+    assert!(!close_request_closes(h));
+    h.frame(vec![]);
+    other_window
+}
+
+/// The real writer's answer, once it has written.
+fn written_answer(real: &std::sync::mpsc::Receiver<super::presets::SaveOutcome>) -> super::presets::SaveOutcome {
+    let answer = real.recv_timeout(std::time::Duration::from_secs(10)).expect("the writer answers");
+    assert!(matches!(answer, super::presets::SaveOutcome::Saved(_)), "{answer:?}");
+    answer
+}
+
+fn pointer_button(at: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn dont_close_released_as_the_save_answer_arrives_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Stay Pad");
+    let stay = h.node("Don't close").expect("the wait window offers to stay").center();
+    let (tx, real) = hold_save_answer(&mut h);
+    drop(other_window);
+    let answer = written_answer(&real);
+    h.move_to(stay);
+    h.frame(vec![pointer_button(stay, true)]);
+    h.commands.clear();
+    // the answer is there when the frame of the release starts
+    tx.send(answer).unwrap();
+    h.frame(vec![pointer_button(stay, false)]);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(!h.commands.contains(&egui::ViewportCommand::Close), "Don't close was clicked: {:?}", h.commands);
+    assert!(h.app.synth_panel.presets.save.is_none() && !h.app.synth_panel.presets.close_after_save);
+    assert!(user_preset_dir(&h).join("Stay Pad.rawdawgpreset").exists(), "the preset was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn dont_close_released_while_the_save_answer_arrives_mid_frame_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Mid Frame Pad");
+    let stay = h.node("Don't close").expect("the wait window offers to stay").center();
+    let (tx, real) = hold_save_answer(&mut h);
+    drop(other_window);
+    let answer = written_answer(&real);
+    h.move_to(stay);
+    h.frame(vec![pointer_button(stay, true)]);
+    h.commands.clear();
+    // the answer arrives after the frame's logic, before its UI
+    let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), events: vec![pointer_button(stay, false)], ..Default::default() };
+    h.run_split(input, move |_| tx.send(answer).unwrap());
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(!h.commands.contains(&egui::ViewportCommand::Close), "Don't close was clicked: {:?}", h.commands);
+    assert!(h.app.synth_panel.presets.save.is_none() && !h.app.synth_panel.presets.close_after_save);
+    assert!(user_preset_dir(&h).join("Mid Frame Pad.rawdawgpreset").exists(), "the preset was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn escape_pressed_as_the_save_answer_arrives_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Escape Pad");
+    let (tx, real) = hold_save_answer(&mut h);
+    drop(other_window);
+    let answer = written_answer(&real);
+    h.commands.clear();
+    tx.send(answer).unwrap();
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!h.commands.contains(&egui::ViewportCommand::Close), "Escape took the close back: {:?}", h.commands);
+    assert!(h.app.synth_panel.presets.save.is_none() && !h.app.synth_panel.presets.close_after_save);
+    assert!(user_preset_dir(&h).join("Escape Pad.rawdawgpreset").exists(), "the preset was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_hidden_window_still_closes_once_its_waiting_save_is_written() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Hidden Pad");
+    assert!(h.app.synth_panel.presets.close_after_save);
+    h.commands.clear();
+    drop(other_window);
+    // minimized: eframe runs only the logic, no UI, until the window is shown again
+    let mut commands = Vec::new();
+    for _ in 0..2000 {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), ..Default::default() };
+        let app = &mut h.app;
+        let out = h.ctx.run_logic(&input, |ctx| app.logic_pass(ctx));
+        commands.extend(out.viewport_commands.into_values().flatten());
+        if commands.contains(&egui::ViewportCommand::Close) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(commands.contains(&egui::ViewportCommand::Close), "the close goes ahead without a UI frame: {commands:?}");
+    assert!(user_preset_dir(&h).join("Hidden Pad.rawdawgpreset").exists(), "the preset was written");
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
