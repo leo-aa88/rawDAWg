@@ -79,10 +79,14 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   otherwise the old project is moved back (the copy goes to the trash if never authorized, or is
   kept and reported if authorized but incomplete or changed); target in place + old aside →
   the old one goes to the trash only once authorized and the folder in place is the copy (its
-  mark), its manifest reads, and every file that manifest refers to now (samples and out-of-line
-  plugin states, each named by its content hash) is there with that content, except one already
-  missing when the copy was staged: the journal records those references (path and hash) as
-  `missing`, and only a reference on that list may be absent; any other read failure keeps both.
+  mark), its manifest reads, and every file that manifest refers to now resolves as the loader
+  requires (samples by length and content hash; out-of-line plugin states by name, declared
+  length, the size limit and hash), except one with no file at all when the copy was staged: the
+  journal records those references as `missing`, and only a reference on that list may be
+  absent; any other failure keeps both. The same check runs on the staged copy before anything
+  moves (a file present but not resolving refuses the replace: it could throw away a good copy of
+  the same file) and before recovery finishes a swap, which then disposes of the old project
+  through the same path as a live replace.
   Ordinary loading accepts a missing state with a stand-in, so it is not proof; later saves may
   change the references. Otherwise both are kept and reported (`dispose_replaced`, the one
   disposal path: the trash step right after a live save goes through it too); target in place +
@@ -117,6 +121,17 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   delete for good on a drive without a Recycle Bin; hence the fixed-drive check
   (`GetDriveTypeW`). Linux uses the freedesktop trash (the drive's own trash, else the home
   trash; across drives it copies, then deletes the original).
+
+One owner for a destination: the Save As worker (`replace::save_as_settled`) holds
+`replace::settling` (recovery and publication one at a time in this process), settles what an
+interrupted replace left in the folder, and only then publishes; if recovery put a project at a
+name that was free, replacing it is asked again. A name an unsettled journal targets is refused
+(`ReplacePending`). Between processes, a replace of a running rawDAWg is never recovered; a race
+between one process's recovery and another's publication can still leave both copies beside each
+other, reported, never lost.
+
+Closing: while unsaved changes wait for an answer, every close request is cancelled; the prompt
+being open is not an answer.
 
 Deferred edits and leaving the project: edits that arrive while a save holds the project (a
 MIDI controller, a plugin window outside the modal main window) are committed when the hold ends.
