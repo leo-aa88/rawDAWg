@@ -54,6 +54,9 @@ pub struct GuiOptions {
     /// Folder for never-saved projects and their autosaves (default: `unsaved` in the per-user
     /// data folder; tests use their own).
     pub recovery_dir: Option<PathBuf>,
+    /// Folder for the user's synth presets (default: `presets` in the per-user data folder;
+    /// tests use their own).
+    pub presets_dir: Option<PathBuf>,
 }
 
 pub fn run_gui(opts: GuiOptions) -> anyhow::Result<()> {
@@ -361,6 +364,7 @@ impl App {
             midi_dirty: HashMap::new(),
             persist_prefs,
         };
+        app.synth_panel.presets.dir = opts.presets_dir.clone().or_else(presets::user_preset_dir);
         app.rebuild_mirrors();
         app.recompile();
         if let Some(path) = &preset_to_import {

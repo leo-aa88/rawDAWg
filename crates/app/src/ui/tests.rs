@@ -38,6 +38,10 @@ impl Harness {
     /// A test app whose never-saved projects live in `recovery` (a crash test starts two apps on
     /// the same folder).
     fn with_recovery_dir(project_dir: Option<&str>, ui_preset: Option<&str>, recovery: PathBuf) -> Self {
+        // and a user preset folder of its own (created on the first save), never the user's
+        static NEXT_PRESETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT_PRESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let presets = std::env::temp_dir().join(format!("rawdawg-test-presets-{}-{n}", std::process::id()));
         let ctx = egui::Context::default();
         let opts = GuiOptions {
             open: project_dir.map(PathBuf::from),
@@ -49,6 +53,7 @@ impl Harness {
             ui_preset: ui_preset.map(str::to_owned),
             catalog: None,
             recovery_dir: Some(recovery),
+            presets_dir: Some(presets),
         };
         let app = App::build(&ctx, opts, Preferences::default(), false);
         let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H) };
@@ -998,6 +1003,157 @@ fn open_accepts_preset_files_and_the_project_marker() {
     let h = Harness::new(Some(marker.to_str().unwrap()));
     assert_eq!(h.app.project.project_id, p.project_id, "{}", h.app.status_line);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The test app's user preset folder.
+fn user_preset_dir(h: &Harness) -> PathBuf {
+    h.app.synth_panel.presets.dir.clone().expect("test apps have a preset folder")
+}
+
+/// Every preset file in the user preset folder, sorted.
+fn user_preset_files(h: &Harness) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(user_preset_dir(h)).map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect()).unwrap_or_default();
+    files.sort();
+    files
+}
+
+/// Put a synth preset named `name` into the user preset folder as `file`, the way a copied-in
+/// file (or one saved before names had to be unique) arrives.
+fn put_user_preset(h: &Harness, file: &str, name: &str) -> PathBuf {
+    let dir = user_preset_dir(h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch = rawdawg_synthesizer::presets::factory_presets()[3].patch.clone();
+    let path = dir.join(file);
+    rawdawg_project::preset::write_preset(&path, &rawdawg_project::preset::PresetManifest::new_synth(name, &patch, &["bass".to_owned()]), &[]).unwrap();
+    path
+}
+
+/// In the synth panel: open the save row (unless open), type `name` over the field's text and
+/// press the row's Save button.
+fn save_preset_as(h: &mut Harness, name: &str) {
+    if !h.app.synth_panel.presets.show_save {
+        let open = h.scroll_into_view("Save as preset…", |h| h.node("Save as preset…"));
+        h.click_at(open.center(), egui::PointerButton::Primary);
+    }
+    let field = h.scroll_into_view("the preset name field", |h| {
+        h.frame(vec![]);
+        h.ctx.read_response(super::presets::save_name_id()).map(|r| r.rect)
+    });
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text(name.into())]);
+    let save = preset_save_button(h);
+    h.click_at(save.center(), egui::PointerButton::Primary);
+}
+
+/// Whether the refusal is shown right under the preset name field (the status bar repeats it).
+fn save_row_says_taken(h: &mut Harness) -> bool {
+    let field = h.rect(super::presets::save_name_id());
+    h.drawn_nodes().into_iter().any(|(t, r)| t == super::presets::DUPLICATE_NAME && r.top() >= field.bottom() - 1.0 && r.top() < field.bottom() + 40.0)
+}
+
+/// The save row's Save button (not the project's Save).
+fn preset_save_button(h: &mut Harness) -> egui::Rect {
+    let field = h.rect(super::presets::save_name_id());
+    h.drawn_nodes().into_iter().find(|(t, r)| t == "Save" && r.center().y > field.top() && r.center().y < field.bottom()).map(|(_, r)| r).expect("the save row has a Save button")
+}
+
+#[test]
+fn saving_a_preset_under_a_taken_name_is_refused_with_the_row_left_open() {
+    use super::presets::DUPLICATE_NAME;
+    let mut h = Harness::new(None);
+    h.app.typing_enabled = true;
+    let instance = h.app.project.channels[0].instrument.id;
+    save_preset_as(&mut h, "My Bass");
+    assert!(h.app.status_line.starts_with("Saved preset"), "{}", h.app.status_line);
+    assert!(!h.app.synth_panel.presets.show_save, "a successful save closes the row");
+    let files = user_preset_files(&h);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let saved = std::fs::read(&files[0]).unwrap();
+    assert!(h.drawn_texts().iter().any(|t| t == "👤 My Bass"), "the new preset is listed");
+
+    // a different sound under the same name: nothing is written, the row stays open with the reason
+    let mut louder = h.app.synth_mirrors[&instance].patch().clone();
+    louder.master_db -= 3.0;
+    super::synth_panel::commit_patch(&mut h.app, instance, louder);
+    save_preset_as(&mut h, "My Bass");
+    assert!(save_row_says_taken(&mut h), "the reason is shown in the save row");
+    assert_eq!(h.app.status_line, DUPLICATE_NAME);
+    assert!(h.app.synth_panel.presets.show_save, "the row stays open for another name");
+    assert_eq!(user_preset_files(&h), files, "no second file");
+    assert_eq!(std::fs::read(&files[0]).unwrap(), saved, "the existing preset is unchanged");
+    let texts = h.drawn_texts();
+    assert_eq!(texts.iter().filter(|t| t.starts_with("👤 My Bass")).count(), 1, "one preset of that name in the browser: {texts:?}");
+
+    // letter case and extra spaces do not make it another name, and factory names are taken too
+    let factory = rawdawg_synthesizer::presets::factory_presets()[0].name;
+    for taken in [" my  BASS ", factory] {
+        // typing the name clears the earlier reason in the row; clear the status bar's copy too
+        h.app.status_line.clear();
+        save_preset_as(&mut h, taken);
+        assert!(save_row_says_taken(&mut h) && h.app.status_line == DUPLICATE_NAME, "{taken:?} is refused");
+        assert_eq!(user_preset_files(&h), files, "{taken:?} wrote no file");
+    }
+
+    // the keyboard is back in the name: typing replaces it (and plays no notes), the reason goes
+    assert!(h.ctx.memory(|m| m.has_focus(super::presets::save_name_id())), "the name field has the keyboard after a refusal");
+    h.app.live_log.clear();
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![
+        egui::Event::Key { key: egui::Key::B, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Text("Deep Bass".into()),
+    ]);
+    h.frame(vec![egui::Event::Key { key: egui::Key::B, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    assert!(h.app.live_log.is_empty(), "keys typed into the name do not play notes");
+    assert!(!save_row_says_taken(&mut h), "editing the name clears the reason");
+    let save = preset_save_button(&mut h);
+    h.click_at(save.center(), egui::PointerButton::Primary);
+    assert!(h.app.status_line.starts_with("Saved preset"), "{}", h.app.status_line);
+    assert!(!h.app.synth_panel.presets.show_save);
+    assert_eq!(user_preset_files(&h).len(), 2);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "👤 My Bass") && texts.iter().any(|t| t == "👤 Deep Bass"), "{texts:?}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_added_to_the_folder_after_the_scan_still_takes_its_name() {
+    let mut h = Harness::new(None);
+    // the browser has scanned the (empty) folder; another window saves "Shared Pad" meanwhile
+    assert!(h.app.synth_panel.presets.scanned && h.app.synth_panel.presets.user.is_empty());
+    let other = put_user_preset(&h, "From elsewhere.rawdawgpreset", "Shared Pad");
+    save_preset_as(&mut h, "Shared Pad");
+    assert!(save_row_says_taken(&mut h), "refused: {}", h.app.status_line);
+    assert_eq!(user_preset_files(&h), vec![other], "nothing else was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn different_names_with_the_same_file_name_both_save() {
+    let mut h = Harness::new(None);
+    save_preset_as(&mut h, "A/B");
+    save_preset_as(&mut h, "A_B");
+    let dir = user_preset_dir(&h);
+    assert_eq!(user_preset_files(&h), vec![dir.join("A_B 2.rawdawgpreset"), dir.join("A_B.rawdawgpreset")]);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "👤 A/B") && texts.iter().any(|t| t == "👤 A_B"), "{texts:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn same_named_presets_already_in_the_folder_are_told_apart_by_file_name() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    put_user_preset(&h, "My Bass 2.rawdawgpreset", "My Bass");
+    put_user_preset(&h, "other.rawdawgpreset", "my bass");
+    put_user_preset(&h, "Lead.rawdawgpreset", "Lead");
+    let rescan = h.scroll_into_view("Rescan", |h| h.node("Rescan"));
+    h.click_at(rescan.center(), egui::PointerButton::Primary);
+    let texts = h.drawn_texts();
+    for label in ["👤 My Bass", "👤 My Bass (My Bass 2)", "👤 my bass (other)", "👤 Lead"] {
+        assert_eq!(texts.iter().filter(|t| *t == label).count(), 1, "{label:?} listed once: {texts:?}");
+    }
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
 #[test]
