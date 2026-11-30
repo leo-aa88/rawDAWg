@@ -1715,6 +1715,49 @@ fn a_hidden_window_still_closes_once_its_waiting_save_is_written() {
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
+/// One frame carrying `events` in which the window system also asks the window to close again.
+fn frame_with_close_request(h: &mut Harness, events: Vec<egui::Event>) {
+    let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), events, ..Default::default() };
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    h.run(input);
+}
+
+#[test]
+fn dont_close_released_with_another_close_request_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Repeat Close Pad");
+    let stay = h.node("Don't close").expect("the wait window offers to stay").center();
+    h.move_to(stay);
+    h.frame(vec![pointer_button(stay, true)]);
+    h.commands.clear();
+    // the close button clicked again in the frame that releases Don't close
+    frame_with_close_request(&mut h, vec![pointer_button(stay, false)]);
+    assert!(h.commands.contains(&egui::ViewportCommand::CancelClose), "that request is cancelled too: {:?}", h.commands);
+    assert!(!h.app.synth_panel.presets.close_after_save, "Don't close stands");
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Repeat Close Pad.rawdawgpreset").exists(), "the preset was written");
+    assert!(!h.commands.contains(&egui::ViewportCommand::Close), "the window stays: {:?}", h.commands);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn cancel_on_the_project_question_with_another_close_request_keeps_the_window() {
+    let mut h = Harness::new(None);
+    make_project_dirty(&mut h);
+    assert!(!close_request_closes(&mut h));
+    h.frame(vec![]);
+    let cancel = h.node("Cancel").expect("the unsaved-changes question offers Cancel").center();
+    h.move_to(cancel);
+    h.frame(vec![pointer_button(cancel, true)]);
+    h.commands.clear();
+    frame_with_close_request(&mut h, vec![pointer_button(cancel, false)]);
+    assert!(h.commands.contains(&egui::ViewportCommand::CancelClose), "{:?}", h.commands);
+    assert!(!h.app.files.close_prompt, "Cancel stands: the question is not asked again");
+    h.frame(vec![]);
+    assert!(h.node("Save and close").is_none() && h.app.history.is_dirty());
+}
+
 #[test]
 fn a_readable_preset_settles_a_taken_name_despite_an_unreadable_one() {
     use super::presets::{SaveOutcome, SaveTicket, save_unique};

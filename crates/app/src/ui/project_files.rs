@@ -513,6 +513,12 @@ impl App {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        // one decision per request: taken back in this frame (Don't close, Cancel, Escape), it
+        // stays cancelled and is not set up again by the check after the UI
+        if self.close_taken_back {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
         if self.synth_panel.presets.save.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.synth_panel.presets.close_after_save = true;
@@ -528,6 +534,7 @@ impl App {
     /// it opened, or the preset wait): forget every reason to close, so a save finishing later
     /// does not start the close again.
     pub(crate) fn keep_open(&mut self) {
+        self.close_taken_back = true;
         self.files.close_prompt = false;
         self.files.close_after_save = false;
         self.synth_panel.presets.close_after_save = false;

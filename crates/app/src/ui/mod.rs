@@ -224,6 +224,9 @@ pub(crate) struct App {
     deferred_save: bool,
     /// The last frame ran the UI (`draw_parts`); false after a logic-only frame (hidden window).
     drew_last_frame: bool,
+    /// The user took a close back in this frame (`keep_open`): this frame's close request stays
+    /// cancelled, whatever looks at it later in the frame.
+    close_taken_back: bool,
     /// Layer of the widget that held keyboard focus at the end of the previous pass (for Escape dialog routing).
     focused_layer: Option<egui::LayerId>,
 }
@@ -348,6 +351,7 @@ impl App {
             screenshot_requested: false,
             deferred_save: false,
             drew_last_frame: false,
+            close_taken_back: false,
             focused_layer: None,
             prefs,
             piano_roll: Default::default(),
@@ -2001,6 +2005,7 @@ impl App {
 
     /// Per-frame logic (shortcuts, input polling, engine housekeeping). Also used by headless tests.
     pub(crate) fn step(&mut self, ctx: &egui::Context) {
+        self.close_taken_back = false;
         theme::apply(ctx);
         self.deferred_save = mixer::split_save_around_rename_enter(self, ctx);
         if !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {

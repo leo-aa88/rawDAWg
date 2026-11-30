@@ -138,6 +138,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - No GitHub comment was posted (owner's instruction).
 - `cargo fmt --all -- --check`, `git diff --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` exited 0. `cargo test --workspace --locked` exited 0 (580 passed, 0 failed, 5 ignored). `cargo xtask verify --suite headless` exited 0. `cargo xtask verify --suite plugins` (WSLg display) exited 0 (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED). Not run: a real native close of the GUI during a save, and a minimized window closing after its save (GUI-01).
 
+### Unique preset names, sixth review follow-up (2026-11-30, SYN-08, PR #41 review of `f17c19a`)
+
+- Review finding (BLOCKING): a native close request in the frame that releases **Don't close** was decided twice. `App::guard_close` in `step` answered it, the dialog's `keep_open` took the close back, and the second `guard_close` after the UI read the same request and set the preset's close intent again; once the writer finished, the commands were `[CancelClose, CancelClose, Close]`. Cancel on the **Unsaved changes** question had the same gap (the question reopened).
+- Fix: `keep_open` records `App::close_taken_back` (cleared at the start of `step`); while it is set, `guard_close` only cancels this frame's request and sets nothing up again. The check after the UI still holds the close for a Save started by this frame's UI (`a_save_pressed_in_the_frame_of_a_close_request_still_holds_the_close` passes).
+- Regression tests (+2): `dont_close_released_with_another_close_request_keeps_the_window` (real writer; second native close in the release frame → `CancelClose`, intent stays cleared, after the write no `Close`), `cancel_on_the_project_question_with_another_close_request_keeps_the_window`. Mutation checks: dropping the taken-back branch, and `keep_open` not recording it, each failed both tests.
+- CI run 46527827179 on `f17c19a`: Dependency audit, Ubuntu 24.04 and Windows 2022 passed.
+- No GitHub comment was posted (owner's instruction).
+- `cargo fmt --all -- --check`, `git diff --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` exited 0. `cargo test --workspace --locked` exited 0 (582 passed, 0 failed, 5 ignored). `cargo xtask verify --suite headless` exited 0. `cargo xtask verify --suite plugins` (WSLg display) exited 0 (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED). Not run: a real native close of the GUI during a save (GUI-01).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
