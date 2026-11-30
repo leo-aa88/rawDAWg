@@ -29,8 +29,8 @@ use crate::audio::AudioSystem;
 use crate::prefs::Preferences;
 use crate::theme;
 use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+use rawdawg_audio_io::DeviceSnapshot;
 use rawdawg_audio_io::stream::StreamConfigRequest;
-use rawdawg_audio_io::{DeviceSnapshot, enumerate};
 use rawdawg_dsp::processor::Processor;
 use rawdawg_midi::MidiInputManager;
 use rawdawg_project::{Command, History, Project};
@@ -209,6 +209,9 @@ pub(crate) struct App {
     /// Per MIDI device: its clock mapped onto the process clock, and its latency (timestamped
     /// input, `rawdawg_audio_engine::timing`).
     midi_clocks: HashMap<u16, (rawdawg_midi::MidiClock, rawdawg_audio_engine::timing::JitterBuffer)>,
+    /// MIDI device threads send notes straight to the engine through this (the UI thread only
+    /// shows them); it follows the running engine, the selected channel and the mapped CCs.
+    pub(crate) live_route: std::sync::Arc<crate::live_route::LiveRoute>,
     /// The playhead while no engine runs (set by seeking).
     offline_playhead: i64,
     /// Deterministic tests only: every live event sent to the engine.
@@ -257,11 +260,15 @@ impl App {
         let start_revision = project.revision.max(project_path.as_deref().map_or(0, rawdawg_project::persist::highest_autosave_revision));
         let autosave_enabled = opts.ui_preset.is_none() && opts.screenshot.is_none();
         let unsaved_root = opts.recovery_dir.clone().or_else(|| directories::ProjectDirs::from("", "", rawdawg_types::PACKAGE_NAME).map(|d| d.data_dir().join("unsaved")));
-        let devices = enumerate();
+        let device_id = opts.device.clone().or(prefs.audio_device_id.clone());
+        // ASIO drivers are third-party code loaded just to be listed: only when ASIO is in use
+        // (otherwise when the user chooses ASIO or presses Rescan in Settings)
+        let devices = rawdawg_audio_io::enumerate_for(&[device_id.as_deref(), prefs.input_device_id.as_deref().filter(|_| prefs.input_enabled)]);
         let req = StreamConfigRequest {
-            device_id: opts.device.clone().or(prefs.audio_device_id.clone()),
+            // no size chosen: one the device offers (never a request it would have to refuse)
+            buffer_frames: opts.buffer.or(prefs.buffer_frames).or_else(|| crate::audio::default_buffer_request(&devices, device_id.as_deref(), prefs.sample_rate_hz)),
+            device_id,
             sample_rate_hz: prefs.sample_rate_hz,
-            buffer_frames: opts.buffer.or(prefs.buffer_frames).or(Some(256)),
         };
         let audio = if opts.no_audio {
             AudioState::Disabled
@@ -274,8 +281,8 @@ impl App {
             });
             match AudioSystem::start(&req, input_req.as_ref(), &limits) {
                 Ok(sys) => {
-                    if let Some(n) = &sys.note {
-                        status_line = n.clone();
+                    if let Some(n) = sys.note() {
+                        status_line = n.to_owned();
                     }
                     AudioState::Running(Box::new(sys))
                 }
@@ -285,7 +292,8 @@ impl App {
                 }
             }
         };
-        let mut midi = MidiInputManager::new();
+        let live_route = crate::live_route::LiveRoute::new();
+        let mut midi = MidiInputManager::with_tap(live_route.tap_factory());
         for id in prefs.midi_enabled.clone() {
             if let Err(e) = midi.enable(&id) {
                 log::info!("MIDI device {id} not enabled: {e}");
@@ -339,6 +347,7 @@ impl App {
             settings: settings::SettingsState::from_request(&req),
             midi_rescan_counter: 0,
             midi_clocks: HashMap::new(),
+            live_route,
             offline_playhead: 0,
             #[cfg(test)]
             live_log: Vec::new(),
@@ -882,24 +891,22 @@ impl App {
         }
     }
 
-    /// A timestamped MIDI event: placed on the audio stream at the time it was sent plus a
-    /// steady latency, so delivery jitter (USB, the MIDI thread, the UI frame) does not move it.
+    /// A timestamped MIDI event the device's thread left to the UI (a controller the UI did not
+    /// map after all, or anything while the direct route had no engine): placed on the audio
+    /// stream at the time it was sent plus a steady latency, so delivery jitter (USB, the MIDI
+    /// thread, the UI frame) does not move it. Notes normally never come this way
+    /// (`crate::live_route`): the UI frame would be part of their latency.
     fn live_timed(&mut self, event: TimedEvent, time: rawdawg_midi::MidiTime) {
         let EventSource::MidiDevice(dev) = event.source else { return self.live(event) };
         if time.is_untimed() {
             return self.live(event);
         }
         let AudioState::Running(sys) = &self.audio else { return self.live(event) };
-        let st = &sys.handle.status;
-        let (frame, block_wall, block) = (
-            st.block_start_frame.load(std::sync::atomic::Ordering::Acquire),
-            st.block_wall_us.load(std::sync::atomic::Ordering::Relaxed),
-            st.block_frames.load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let stamp = sys.handle.status.block_stamp();
         let sr = sys.sample_rate.0;
         let (clock, jitter) = self.midi_clocks.entry(dev).or_default();
         let wall = clock.wall_time(time);
-        let target = rawdawg_audio_engine::timing::place_event(jitter, frame, block_wall, block, sr, wall, rawdawg_rt::clock::now_us());
+        let target = rawdawg_audio_engine::timing::place_event(jitter, stamp.start_frame, stamp.wall_us, stamp.frames, sr, wall, rawdawg_rt::clock::now_us());
         #[cfg(test)]
         self.live_log.push(event);
         self.held_notes.track(&event);
@@ -1061,16 +1068,44 @@ impl App {
         if self.midi_rescan_counter.is_multiple_of(60) {
             self.midi.rescan();
         }
+        self.sync_live_route();
         let events = self.midi.poll();
         if !events.is_empty() {
             self.midi_activity = self.midi_activity.wrapping_add(events.len() as u64);
         }
-        for (ev, time) in events {
-            if self.handle_midi_control(&ev) {
-                continue;
-            }
-            self.live_timed(ev, time);
+        for input in events {
+            self.midi_event(input);
         }
+    }
+
+    /// One MIDI event on the UI thread. What the device's thread already sent to the engine
+    /// (`routed`) is only shown here; the rest is the UI's to map or play.
+    pub(crate) fn midi_event(&mut self, input: rawdawg_midi::MidiEvent) {
+        if input.routed {
+            #[cfg(test)]
+            self.live_log.push(input.event);
+            self.held_notes.track(&input.event);
+            return;
+        }
+        if self.handle_midi_control(&input.event) {
+            return;
+        }
+        self.live_timed(input.event, input.time);
+    }
+
+    /// Keep the direct MIDI route pointed at the running engine, the selected channel and the
+    /// controllers the UI handles itself (mapped ones; all of them while MIDI learn waits).
+    pub(crate) fn sync_live_route(&mut self) {
+        match &mut self.audio {
+            AudioState::Running(sys) => {
+                if let Some(sender) = sys.handle.take_live_input() {
+                    self.live_route.connect(sender, sys.sample_rate.0);
+                }
+            }
+            _ => self.live_route.disconnect(),
+        }
+        let ui_controls = if self.midi_learn.is_some() { u128::MAX } else { crate::live_route::control_mask(self.project.midi_mappings.iter().map(|m| m.cc)) };
+        self.live_route.set_destination(self.selected_channel, ui_controls);
     }
 
     pub(crate) fn is_playing(&self) -> bool {
@@ -1102,6 +1137,22 @@ impl App {
         self.restart_audio_with(req, true);
     }
 
+    /// Look for audio devices again. A single-driver audio system (ASIO) cannot list its
+    /// drivers while one of them is open, so its entries are kept as they were then.
+    pub(crate) fn rescan_audio_devices(&mut self) {
+        use rawdawg_audio_io::AudioBackend;
+        let mut busy: Vec<AudioBackend> = Vec::new();
+        if let AudioState::Running(sys) = &self.audio {
+            busy.push(sys.stream.config.backend);
+            if sys.input.is_some() {
+                let input = self.prefs.input_device_id.as_deref().and_then(AudioBackend::of_device_id).or(self.devices.default_backend);
+                busy.extend(input);
+            }
+        }
+        busy.retain(|b| b.single_driver());
+        self.devices = self.devices.refreshed(&busy);
+    }
+
     fn restart_audio_with(&mut self, req: &StreamConfigRequest, persist: bool) {
         // the old stream's notes end with it: forget the keys (no release will come for them)
         self.held.clear();
@@ -1110,6 +1161,7 @@ impl App {
         if let AudioState::Running(sys) = &self.audio {
             self.offline_playhead = sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0);
         }
+        self.live_route.disconnect(); // the old engine's input ends with it
         self.audio = AudioState::Disabled; // drops the old stream first
         let input_req = self.prefs.input_enabled.then(|| rawdawg_audio_io::capture::InputConfigRequest {
             device_id: self.prefs.input_device_id.clone(),
@@ -1119,11 +1171,12 @@ impl App {
         });
         match AudioSystem::start(req, input_req.as_ref(), &self.limits) {
             Ok(sys) => {
-                self.status_line = match &sys.note {
-                    Some(n) => n.clone(),
-                    None => format!("Audio: {} at {} Hz", sys.stream.config.device_name, sys.stream.config.sample_rate_hz),
+                self.status_line = match sys.note() {
+                    Some(n) => n.to_owned(),
+                    None => format!("Audio: {} ({}) at {} Hz", sys.stream.config.device_name, sys.stream.config.backend.label(), sys.stream.config.sample_rate_hz),
                 };
                 self.audio = AudioState::Running(Box::new(sys));
+                self.sync_live_route();
                 if persist {
                     self.prefs.audio_device_id = req.device_id.clone();
                     self.prefs.sample_rate_hz = req.sample_rate_hz;
@@ -1295,15 +1348,19 @@ impl App {
         match &self.audio {
             AudioState::Running(sys) => {
                 let st = &sys.stream.status;
-                let load = st.last_load(sys.stream.config.sample_rate_hz) * 100.0;
-                ui.label(egui::RichText::new(format!("CPU {load:.0}%")).color(if load > 80.0 { theme::WARNING } else { theme::TEXT_SECONDARY }));
-                let xruns = st.xruns.get();
-                if xruns > 0 {
-                    ui.label(egui::RichText::new(format!("xruns {xruns}")).color(theme::WARNING));
+                let load = f64::from(st.last_load.load()) * 100.0;
+                ui.label(egui::RichText::new(format!("CPU {load:.0}%")).color(if load > 80.0 { theme::WARNING } else { theme::TEXT_SECONDARY }))
+                    .on_hover_text("Time the last audio callback took, as a share of its deadline");
+                // glitches: the driver's own count, plus callbacks that came too late to be on time
+                let (xruns, late) = (st.xruns.get(), st.late_callbacks.get());
+                if xruns + late > 0 {
+                    ui.label(egui::RichText::new(format!("xruns {}", xruns + late)).color(theme::WARNING))
+                        .on_hover_text(format!("{xruns} reported by the audio driver, {late} late callbacks measured by rawDAWg. Details in Settings."));
                 }
                 let frames = st.last_callback_frames.load(std::sync::atomic::Ordering::Relaxed);
                 // a long device name is cut (it is on hover), so it never runs under the controls
-                let text = format!("{} · {} Hz · {} frames", sys.stream.config.device_name, sys.stream.config.sample_rate_hz, frames);
+                let c = &sys.stream.config;
+                let text = format!("{} · {} · {} Hz · {} frames", c.device_name, c.backend.label(), c.sample_rate_hz, frames);
                 bounded_label(ui, egui::RichText::new(&text).color(theme::TEXT_SECONDARY), full * 0.22).on_hover_text(format!("{text}\nActual device callback size"));
             }
             AudioState::Disabled => {
@@ -2061,7 +2118,8 @@ impl App {
             sys.handle.collect_retired();
             if sys.stream.is_failed() {
                 let msg = sys.stream.status.error_message().unwrap_or_else(|| "stream lost".into());
-                let fixed_buffer = sys.stream.config.requested_buffer_frames;
+                let fixed_buffer = sys.stream.config.buffer.asked_frames;
+                let requested_buffer = sys.stream.config.buffer.requested_frames;
                 self.offline_playhead = sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0);
                 self.audio = AudioState::Failed(msg.clone());
                 self.held.clear();
@@ -2076,8 +2134,12 @@ impl App {
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     let req = StreamConfigRequest { buffer_frames: None, ..self.settings.request() };
                     self.restart_audio_with(&req, false);
-                    if matches!(self.audio, AudioState::Running(_)) {
-                        self.status_line = format!("Device refused a {b}-frame buffer ({msg}); running with the device default buffer. Change it in Settings.");
+                    if let AudioState::Running(sys) = &mut self.audio {
+                        // the running stream says what happened to the request, in Settings too
+                        let note = crate::audio::refused_buffer_note(b, &msg);
+                        sys.stream.config.buffer.requested_frames = requested_buffer.or(Some(b));
+                        sys.stream.config.buffer.note = Some(note.clone());
+                        self.status_line = format!("{note}. Change it in Settings.");
                     }
                 } else {
                     self.status_line = "Audio stream lost; notes released. Use Retry audio.".into();

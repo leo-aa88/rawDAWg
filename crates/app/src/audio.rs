@@ -4,6 +4,7 @@ use anyhow::Context;
 use rawdawg_audio_engine::engine::{Engine, EngineHandle};
 use rawdawg_audio_io::capture::{CaptureBlock, InputConfigRequest, InputStream};
 use rawdawg_audio_io::stream::{CallbackInfo, OutputStream, RenderSource, StreamConfigRequest};
+use rawdawg_audio_io::{AudioBackend, DeviceSnapshot};
 use rawdawg_rt::QueueConsumer;
 use rawdawg_rt::alloc_guard::RtScope;
 use rawdawg_types::limits::EngineLimits;
@@ -33,8 +34,6 @@ pub struct AudioSystem {
     pub stream: OutputStream,
     pub handle: EngineHandle,
     pub sample_rate: SampleRate,
-    /// Human-readable note when the actual configuration differs from the request.
-    pub note: Option<String>,
     /// Input device, when enabled and opened.
     pub input: Option<InputSystem>,
     pub input_error: Option<String>,
@@ -49,50 +48,114 @@ impl AudioSystem {
             while q.pop().is_some() {}
         }
     }
+
+    /// Why the stream does not run at the requested buffer size, when it does not.
+    pub fn note(&self) -> Option<&str> {
+        self.stream.config.buffer.note.as_deref()
+    }
+}
+
+/// Why an input cannot be opened next to this output, before trying: a single-driver backend
+/// (ASIO) runs one driver for the whole process, so an input on another ASIO driver would
+/// take the output's driver away (or fail it).
+pub fn single_driver_conflict(output_backend: AudioBackend, output_id: &str, input_id: Option<&str>) -> Option<String> {
+    let input_id = input_id?;
+    let input_backend = AudioBackend::of_device_id(input_id)?;
+    (output_backend.single_driver() && input_backend == output_backend && input_id != output_id).then(|| {
+        format!(
+            "input unavailable: {0} runs one driver at a time, and the output uses another {0} driver. Choose the same {0} driver for the input, or an input of another audio system",
+            output_backend.label()
+        )
+    })
+}
+
+/// The buffer rawDAWg asks for when the user chose none: 256 frames where the device lets a
+/// size be chosen, moved into its range; the device's own size where the device has only one
+/// (WASAPI shared mode) or the driver owns the setting (ASIO, JACK: set in its control panel).
+pub fn default_buffer_request(devices: &DeviceSnapshot, device_id: Option<&str>, rate: Option<u32>) -> Option<u32> {
+    let preferred = EngineLimits::PREFERRED_BLOCK;
+    let info = match device_id {
+        Some(id) => devices.find(id),
+        None => devices.default_output(),
+    };
+    let Some(info) = info else {
+        // a device we know nothing about: an ASIO id still names its backend
+        return (!device_id.and_then(AudioBackend::of_device_id).is_some_and(AudioBackend::owns_buffer_size)).then_some(preferred);
+    };
+    let range = info.output_buffer_range(rate);
+    if info.backend.owns_buffer_size() || range.only().is_some() {
+        return None;
+    }
+    rawdawg_audio_io::plan_buffer(Some(preferred), range).ask
+}
+
+enum OpenError {
+    /// The device or its format could not be resolved: another buffer size changes nothing.
+    Prepare(anyhow::Error),
+    /// The stream was refused or failed as it started.
+    Open(anyhow::Error),
 }
 
 impl AudioSystem {
-    fn open_once(req: &StreamConfigRequest, input_req: Option<&InputConfigRequest>, limits: &EngineLimits) -> anyhow::Result<Self> {
-        let (rate_hz, _ch) = OutputStream::negotiate_only(req).context("negotiating audio format")?;
-        let rate = SampleRate::new(rate_hz).context("device reported a zero sample rate")?;
+    fn open_once(req: &StreamConfigRequest, input_req: Option<&InputConfigRequest>, limits: &EngineLimits) -> Result<Self, OpenError> {
+        // the output device is resolved before any stream exists (an ASIO driver cannot be
+        // looked up once another one is open), then the input opens, then the output starts
+        let prepared = OutputStream::prepare(req).context("negotiating audio format").map_err(OpenError::Prepare)?;
+        let rate_hz = prepared.sample_rate_hz();
+        let rate = SampleRate::new(rate_hz).context("device reported a zero sample rate").map_err(OpenError::Prepare)?;
         let max_frames = rawdawg_audio_io::stream::MAX_CHUNK_FRAMES;
         let (mut engine, handle) = Engine::new(rate, max_frames, limits);
-        // the input (if any) is opened at the output's rate; failure never blocks the output
+        // the input (if any) is opened at the output's rate and buffer; failure never blocks the output
         let (input, input_error) = match input_req {
             Some(ir) => {
-                let ir = InputConfigRequest { sample_rate_hz: Some(rate_hz), ..ir.clone() };
-                match InputStream::open(&ir) {
-                    Ok((stream, queues)) => {
-                        engine.set_monitor_queue(Some(queues.monitor));
-                        (Some(InputSystem { stream, writer_queue: Some(queues.writer) }), None)
-                    }
-                    Err(e) => (None, Some(format!("input unavailable: {e}"))),
+                let ir = InputConfigRequest { sample_rate_hz: Some(rate_hz), buffer_frames: prepared.asked_buffer_frames(), ..ir.clone() };
+                match single_driver_conflict(prepared.backend(), &prepared.device_id(), ir.device_id.as_deref()) {
+                    Some(conflict) => (None, Some(conflict)),
+                    None => match InputStream::open(&ir) {
+                        Ok((stream, queues)) => {
+                            engine.set_monitor_queue(Some(queues.monitor));
+                            (Some(InputSystem { stream, writer_queue: Some(queues.writer) }), None)
+                        }
+                        Err(e) => (None, Some(format!("input unavailable: {e}"))),
+                    },
                 }
             }
             None => (None, None),
         };
-        let stream = OutputStream::open(req, move |_sr| EngineSource { engine }).context("opening audio stream")?;
-        Ok(Self { stream, handle, sample_rate: rate, note: None, input, input_error })
+        let stream = prepared.start(EngineSource { engine }).context("opening audio stream").map_err(OpenError::Open)?;
+        Ok(Self { stream, handle, sample_rate: rate, input, input_error })
     }
 
     /// Open the requested device and start the engine with an empty plan.
     ///
-    /// If the device accepts the configuration but fails as soon as it runs (seen with
-    /// fixed period sizes on some ALSA bridges), retry once with the device's default
-    /// buffer size and report that in `note`. Stored preferences are never changed here.
+    /// A buffer size outside the device's range has already been moved to the nearest one it
+    /// offers, with the reason in the stream's buffer report. If the device then refuses the
+    /// size as the stream opens (an ASIO driver's step between sizes, a fixed period an ALSA
+    /// bridge rejects once running), the stream is opened once more with the device's own
+    /// buffer, and the report says which size was refused and why. The device and its backend
+    /// are never changed here, and stored preferences are never changed here.
     pub fn start(req: &StreamConfigRequest, input_req: Option<&InputConfigRequest>, limits: &EngineLimits) -> anyhow::Result<Self> {
         match Self::open_once(req, input_req, limits) {
             Ok(s) => Ok(s),
-            Err(first) if req.buffer_frames.is_some() => {
+            Err(OpenError::Prepare(e)) => Err(e),
+            Err(OpenError::Open(first)) if req.buffer_frames.is_some() => {
                 let fallback = StreamConfigRequest { buffer_frames: None, ..req.clone() };
-                let mut s =
-                    Self::open_once(&fallback, input_req, limits).map_err(|second| anyhow::anyhow!("{first:#}; fallback to device default buffer also failed: {second:#}"))?;
-                s.note = Some(format!("Buffer of {} frames was refused by the device ({first:#}); using the device default buffer", req.buffer_frames.unwrap_or(0)));
+                let mut s = Self::open_once(&fallback, input_req, limits).map_err(|second| {
+                    let (OpenError::Prepare(second) | OpenError::Open(second)) = second;
+                    anyhow::anyhow!("{first:#}; opening with the device's own buffer also failed: {second:#}")
+                })?;
+                s.stream.config.buffer.requested_frames = req.buffer_frames;
+                s.stream.config.buffer.note = Some(refused_buffer_note(req.buffer_frames.unwrap_or(0), &format!("{first:#}")));
                 Ok(s)
             }
-            Err(e) => Err(e),
+            Err(OpenError::Open(e)) => Err(e),
         }
     }
+}
+
+/// The note shown when a device refused a buffer size and its own was used instead.
+pub fn refused_buffer_note(frames: u32, reason: &str) -> String {
+    format!("The device refused a buffer of {frames} frames ({reason}); running with the device's own buffer")
 }
 
 /// `--audio-smoke`: play a 1 s A4 tone from the default synth through the real device.
@@ -108,15 +171,21 @@ pub fn smoke_test(device: Option<String>, buffer: Option<u32>) -> anyhow::Result
             return Ok(4);
         }
     };
+    let c = &sys.stream.config;
     println!(
-        "opened {} ({:?}) at {} Hz, {} ch, {} ; requested buffer {:?}",
-        sys.stream.config.device_name,
-        sys.stream.config.backend,
-        sys.stream.config.sample_rate_hz,
-        sys.stream.config.channels,
-        sys.stream.config.sample_format,
-        sys.stream.config.requested_buffer_frames
+        "opened {} ({}) at {} Hz, {} ch, {}; buffer requested {:?}, asked {:?}, negotiated {:?}",
+        c.device_name,
+        c.backend.label(),
+        c.sample_rate_hz,
+        c.channels,
+        c.sample_format,
+        c.buffer.requested_frames,
+        c.buffer.asked_frames,
+        c.buffer.negotiated_frames
     );
+    if let Some(note) = &c.buffer.note {
+        println!("buffer: {note}");
+    }
     let mut project = rawdawg_project::Project::new_default("smoke", serde_json::json!({}));
     project.sample_rate_hz = sys.sample_rate;
     let plan =
@@ -131,12 +200,18 @@ pub fn smoke_test(device: Option<String>, buffer: Option<u32>) -> anyhow::Result
     std::thread::sleep(std::time::Duration::from_millis(400));
     let st = &sys.stream.status;
     let est = &sys.handle.status;
+    let sizes = st.callback_frames_range().map_or_else(|| "none".to_owned(), |(lo, hi)| if lo == hi { format!("{lo}") } else { format!("{lo}-{hi}") });
+    let latency = st.output_latency_ms().map_or_else(|| "not reported".to_owned(), |ms| format!("{ms:.1} ms"));
     println!(
-        "callbacks {} frames {} xruns {} max callback {:.3} ms, engine blocks {} peak L {:.3} R {:.3} nonfinite {} failed {}",
+        "callbacks {} frames {} callback size {} frames, output latency {}, xruns reported {} late callbacks {} max callback {:.3} ms max load {:.0}%, engine blocks {} peak L {:.3} R {:.3} nonfinite {} failed {}",
         st.callbacks.get(),
         st.frames.load(std::sync::atomic::Ordering::Relaxed),
+        sizes,
+        latency,
         st.xruns.get(),
+        st.late_callbacks.get(),
         st.max_callback_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+        st.max_load.load() * 100.0,
         est.blocks.get(),
         est.master_peak_l.load(),
         est.master_peak_r.load(),
@@ -195,4 +270,102 @@ pub fn capture_smoke(device: Option<String>, channels: rawdawg_audio_io::capture
         stream.is_failed()
     );
     Ok(if stream.is_failed() || st.frames.load(std::sync::atomic::Ordering::Relaxed) == 0 { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rawdawg_audio_io::{DeviceInfo, SupportedRange};
+
+    fn device(backend: AudioBackend, id: &str, default: bool, buffer: Option<(u32, u32)>) -> DeviceInfo {
+        DeviceInfo {
+            backend,
+            id: id.into(),
+            name: id.into(),
+            is_default_output: default,
+            is_default_input: false,
+            output: vec![SupportedRange {
+                channels: 2,
+                min_rate_hz: 44_100,
+                max_rate_hz: 96_000,
+                sample_format: "F32".into(),
+                buffer_min: buffer.map(|b| b.0),
+                buffer_max: buffer.map(|b| b.1),
+                format_rank: 0,
+            }],
+            input: vec![],
+            default_output_rate_hz: Some(48_000),
+            default_output_channels: Some(2),
+            default_input_rate_hz: None,
+            default_input_channels: None,
+        }
+    }
+
+    fn snapshot(devices: Vec<DeviceInfo>) -> DeviceSnapshot {
+        DeviceSnapshot { hosts: vec![], default_backend: devices.first().map(|d| d.backend), devices, unscanned: vec![] }
+    }
+
+    #[test]
+    fn with_no_size_chosen_the_request_is_one_the_device_offers() {
+        // a device that lets the size be chosen gets the preferred 256 frames
+        let alsa = snapshot(vec![device(AudioBackend::Alsa, "alsa:hw:0", true, Some((32, 8192)))]);
+        assert_eq!(default_buffer_request(&alsa, None, None), Some(256));
+        assert_eq!(default_buffer_request(&alsa, Some("alsa:hw:0"), Some(48_000)), Some(256));
+        // ...moved into its range when 256 is outside it (never a request it has to refuse)
+        let coarse = snapshot(vec![device(AudioBackend::Alsa, "alsa:hw:0", true, Some((512, 8192)))]);
+        assert_eq!(default_buffer_request(&coarse, None, None), Some(512));
+        // a range the backend does not report can only be tried
+        let unknown = snapshot(vec![device(AudioBackend::Alsa, "alsa:pulse", true, None)]);
+        assert_eq!(default_buffer_request(&unknown, None, None), Some(256));
+        // WASAPI shared mode has one size: nothing to ask for (asking for 256 is what used to
+        // be dropped without a word)
+        let wasapi = snapshot(vec![device(AudioBackend::Wasapi, "wasapi:{a}", true, Some((480, 480)))]);
+        assert_eq!(default_buffer_request(&wasapi, None, None), None);
+        // an ASIO driver's size is set in its control panel: rawDAWg does not override it unasked
+        let asio =
+            snapshot(vec![device(AudioBackend::Wasapi, "wasapi:{a}", true, Some((480, 480))), device(AudioBackend::Asio, "asio:Focusrite USB ASIO", false, Some((16, 1024)))]);
+        assert_eq!(default_buffer_request(&asio, Some("asio:Focusrite USB ASIO"), None), None);
+        // a saved device that is not there now: its id still says whose buffer it is
+        assert_eq!(default_buffer_request(&wasapi, Some("asio:Focusrite USB ASIO"), None), None);
+        assert_eq!(default_buffer_request(&wasapi, Some("wasapi:{gone}"), None), Some(256));
+        assert_eq!(default_buffer_request(&DeviceSnapshot::default(), None, None), Some(256), "no device known: the stream reports what happens");
+    }
+
+    #[test]
+    fn an_input_on_another_asio_driver_is_refused_with_the_reason_before_it_can_take_the_output_down() {
+        let focusrite = "asio:Focusrite USB ASIO";
+        // the same driver for both directions is the normal ASIO duplex
+        assert_eq!(single_driver_conflict(AudioBackend::Asio, focusrite, Some(focusrite)), None);
+        // the system default input, or one of another audio system, runs next to an ASIO output
+        assert_eq!(single_driver_conflict(AudioBackend::Asio, focusrite, None), None);
+        assert_eq!(single_driver_conflict(AudioBackend::Asio, focusrite, Some("wasapi:{mic}")), None);
+        // another ASIO driver cannot: ASIO runs one driver per process
+        let why = single_driver_conflict(AudioBackend::Asio, focusrite, Some("asio:ASIO4ALL v2")).expect("refused");
+        assert!(why.contains("one driver at a time") && why.contains("ASIO"), "{why}");
+        // other audio systems open as many devices as they like
+        assert_eq!(single_driver_conflict(AudioBackend::Wasapi, "wasapi:{a}", Some("wasapi:{b}")), None);
+        assert_eq!(single_driver_conflict(AudioBackend::Wasapi, "wasapi:{a}", Some("asio:ASIO4ALL v2")), None);
+        assert_eq!(single_driver_conflict(AudioBackend::Alsa, "alsa:hw:0", Some("alsa:hw:1")), None);
+    }
+
+    #[test]
+    fn a_refused_buffer_says_which_size_why_and_what_runs_instead() {
+        let note = refused_buffer_note(96, "Buffer size 96 is not valid; sizes must start at 64 and increment by 64");
+        assert!(note.contains("96 frames"), "{note}");
+        assert!(note.contains("increment by 64"), "the driver's own reason is kept: {note}");
+        assert!(note.contains("device's own buffer"), "{note}");
+    }
+
+    #[test]
+    fn a_device_of_an_absent_audio_system_fails_by_name_and_nothing_else_is_opened() {
+        // a saved ASIO device on a machine (or a build) without it: the start fails and says so;
+        // it does not come back running on the default device of another audio system
+        let req = StreamConfigRequest { device_id: Some("asio:No Such Driver".into()), sample_rate_hz: None, buffer_frames: Some(64) };
+        let err = match AudioSystem::start(&req, None, &EngineLimits::DEFAULT) {
+            Ok(sys) => panic!("opened {} ({}) instead", sys.stream.config.device_name, sys.stream.config.backend.label()),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.to_ascii_lowercase().contains("asio"), "{err}");
+        assert!(!err.contains("also failed"), "the buffer is not retried for a device that does not exist: {err}");
+    }
 }

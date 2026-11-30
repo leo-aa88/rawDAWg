@@ -68,6 +68,8 @@ pub struct CaptureStatus {
     pub peak_l: AtomicF32,
     pub peak_r: AtomicF32,
     pub input_latency_s: AtomicF64,
+    /// Overruns the backend reported (the stream keeps running).
+    pub xruns: Counter,
     pub failed: AtomicBool,
     pub errors: Counter,
     pub error: std::sync::Mutex<Option<String>>,
@@ -178,16 +180,7 @@ impl CaptureProducer {
 
 fn find_input_device(req: &InputConfigRequest) -> Result<(cpal::Host, cpal::Device), StreamError> {
     if let Some(id) = &req.device_id {
-        for host_id in cpal::available_hosts() {
-            let Ok(host) = cpal::host_from_id(host_id) else { continue };
-            let Ok(devices) = host.devices() else { continue };
-            for d in devices {
-                if d.id().map(|i| i.to_string()).as_deref() == Ok(id.as_str()) {
-                    return Ok((host, d));
-                }
-            }
-        }
-        return Err(StreamError::DeviceNotFound(id.clone()));
+        return crate::stream::device_by_id_string(id);
     }
     let host = cpal::default_host();
     let dev = host.default_input_device().ok_or(StreamError::NoDevice)?;
@@ -226,31 +219,27 @@ impl InputStream {
         let (_host, device) = find_input_device(req)?;
         let supported = negotiate_input(&device, req)?;
         let mut config = supported.config();
-        if let Some(b) = req.buffer_frames {
-            let ok = match supported.buffer_size() {
-                cpal::SupportedBufferSize::Range { min, max } => (*min..=*max).contains(&b),
-                cpal::SupportedBufferSize::Unknown => true,
-            };
-            if ok {
-                config.buffer_size = cpal::BufferSize::Fixed(b);
-            }
+        // the input follows the output's buffer where it can; a size it does not offer moves to
+        // the nearest one it does (capture is re-blocked into fixed blocks either way)
+        let plan = crate::buffer::plan_buffer(req.buffer_frames, crate::stream::buffer_range_of(supported.buffer_size()));
+        if let Some(b) = plan.ask {
+            config.buffer_size = cpal::BufferSize::Fixed(b);
+        }
+        if let Some(note) = &plan.note {
+            log::info!("audio input: {note}");
         }
         let channels = usize::from(config.channels);
         let sample_rate = config.sample_rate;
         let (producer, queues) = CaptureProducer::new(channels, req.channels);
         let status = producer.status.clone();
         let err_status = status.clone();
-        let err_cb = move |e: cpal::Error| {
-            err_status.errors.incr();
-            err_status.failed.store(true, Ordering::Relaxed);
-            if let Ok(mut m) = err_status.error.lock() {
-                *m = Some(e.to_string());
-            }
-        };
+        let err_cb = move |e: cpal::Error| record_capture_error(&err_status, &e);
         let device_name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "input".into());
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => build::<f32>(&device, &config, producer, err_cb),
+            cpal::SampleFormat::F64 => build::<f64>(&device, &config, producer, err_cb),
             cpal::SampleFormat::I16 => build::<i16>(&device, &config, producer, err_cb),
+            cpal::SampleFormat::I24 => build::<cpal::I24>(&device, &config, producer, err_cb),
             cpal::SampleFormat::U16 => build::<u16>(&device, &config, producer, err_cb),
             cpal::SampleFormat::I32 => build::<i32>(&device, &config, producer, err_cb),
             other => return Err(StreamError::Build(format!("unsupported input sample format {other:?}"))),
@@ -262,6 +251,22 @@ impl InputStream {
 
     pub fn is_failed(&self) -> bool {
         self.status.failed.load(Ordering::Relaxed)
+    }
+}
+
+/// Record a backend error: a reported overrun or a notice keeps the capture running (atomics
+/// only); anything else ends it.
+pub fn record_capture_error(status: &CaptureStatus, e: &cpal::Error) {
+    match crate::stream::classify_error(e.kind()) {
+        crate::stream::ErrorClass::Xrun => status.xruns.incr(),
+        crate::stream::ErrorClass::Notice => {}
+        crate::stream::ErrorClass::Fatal => {
+            status.errors.incr();
+            status.failed.store(true, Ordering::Relaxed);
+            if let Ok(mut m) = status.error.lock() {
+                *m = Some(e.to_string());
+            }
+        }
     }
 }
 

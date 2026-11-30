@@ -143,7 +143,7 @@ on Ubuntu 24.04 and Windows 2022):
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings   # Windows code, type-checked from Linux
+DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings   # Windows code, type-checked from Linux (DOCS_RS: stub ASIO bindings, ADR 0010)
 cargo test --workspace --locked
 cargo xtask verify --suite headless
 cargo xtask verify --suite plugins     # needs a display; on a headless Ubuntu: xvfb-run -a cargo xtask verify --suite plugins
@@ -217,6 +217,17 @@ packages for Ubuntu and Windows.
   windows itself (`in_window`, `window_click`, `window_key`, `window_type`, `window_texts`,
   `window_close`, `settle_save_as`); clicks sent too close together count as double or triple
   clicks, so `window_click_at` leaves a second between separate clicks.
+- **Audio backends:**
+  - CPAL 0.18 reports glitches (`ErrorKind::Xrun`) and notices through the stream's error
+    callback; only `classify_error`'s `Fatal` kinds may end a stream.
+  - Listing ASIO devices loads every installed driver: only on request (`enumerate_for`,
+    `DeviceSnapshot::with_scanned`), never at a WASAPI user's startup or in headless tests.
+  - ASIO runs one driver per process: resolve devices before opening any stream, never
+    enumerate while an ASIO stream is open (`DeviceSnapshot::refreshed`), and never call
+    `Stream::buffer_size()` on a playing stream (it takes a lock the ASIO callback takes).
+  - WASAPI in CPAL 0.18.2 is shared mode only: one buffer size per rate (the 10 ms period).
+  - A device id carries its host (`asio:…`, `wasapi:…`); never open a stored device through
+    another host.
 - **File times are coarse:** never order events by file modification times without a margin. In
   tests, set times with `File::set_modified` instead of sleeping.
 - **Display and audio here:** the development machine is WSL2 with WSLg. Its audio device is a

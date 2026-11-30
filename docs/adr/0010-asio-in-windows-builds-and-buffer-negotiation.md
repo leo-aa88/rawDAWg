@@ -1,0 +1,201 @@
+# ADR 0010 — Native ASIO in every Windows build, and buffer sizes that are never dropped silently
+
+Status: accepted, **licence terms to be confirmed by the owner** (see "Owner review") · Date: 2026-11-29 ·
+Implements PLAT-02 ("WASAPI and supported ASIO drivers on Windows … explicit sample-rate/buffer/device
+controls, sensible default, clear fallback and recovery"). Proposes amendments to ARCHITECTURE.md §6
+and §8 and docs/README.md (listed at the end); no requirement is weakened.
+
+## Context
+
+The owner plays rawDAWg on Windows through a Focusrite Scarlett Solo and reported: backend WASAPI,
+48 kHz, requested buffer 32 frames, "actual buffer: device default", reported output latency
+42.6 ms, 0 xruns. That is not playable.
+
+What the code and CPAL 0.18.2 (the pinned version, read from `~/.cargo/registry`) actually do:
+
+- **WASAPI is shared mode only.** `cpal::host::wasapi` initializes every stream with
+  `AUDCLNT_SHAREMODE_SHARED`; there is no exclusive-mode option and no `IAudioClient3`
+  low-latency shared stream. In shared mode the callback period is the Windows device period
+  (10 ms: 480 frames at 48 kHz) whatever is requested, and CPAL reports exactly that as the
+  device's buffer range (`min == max`). The reported latency is the endpoint buffer the callback
+  keeps full plus the stream latency: the 42.6 ms of the report.
+- **rawDAWg dropped the request.** `OutputStream::open` asked for a fixed size only when it was
+  inside the device's range and otherwise said nothing; the Settings line labelled "Actual"
+  printed that (absent) request as "device default". The callback size actually delivered was
+  tracked but not shown there.
+- **ASIO was wired and never built.** `cpal/asio` was an optional Cargo feature that neither
+  `cargo xtask package` nor CI nor the release workflow enabled, so no official binary had it.
+- **A reported xrun ended the stream.** CPAL 0.18 reports glitches (`ErrorKind::Xrun`: ASIO
+  `kAsioOverload`, ALSA and PipeWire xruns, WASAPI capture) and notices (`RealtimeDenied`,
+  `DeviceChanged`) through the stream's error callback. rawDAWg treated every call of that
+  callback as a lost stream, tore audio down and, with a fixed buffer, reopened with the device
+  default.
+- **The xrun heuristic misread varying callback sizes.** It compared the gap before a callback
+  with *that* callback's own size, so a small callback after a large one counted as an xrun.
+
+## Decision
+
+### 1. ASIO is part of every Windows build
+
+`crates/audio-io/Cargo.toml` depends on `cpal` with the `asio` feature for
+`cfg(all(windows, not(rawdawg_no_asio)))`. There is no feature to remember: clippy, the tests, the
+verification suites, the MSI and the portable zip on Windows are all the configuration that
+ships. WASAPI stays compiled in and stays the system default; Linux builds are unchanged (the
+dependency is target-specific; `asio-sys` was already in `Cargo.lock`).
+
+- **Build needs.** LLVM/libclang (bindgen) and the Steinberg ASIO SDK. CI and the release
+  workflow fetch the SDK with `packaging/windows/fetch-asio-sdk.sh`, which pins
+  `ASIO-SDK_2.3.4_2025-10-15.zip` by SHA-256
+  (`d5ebf0c20dd2c5f43771fd0c1418f4b361bf52434ee670097cfa6b3a335e2eca`) and sets `CPAL_ASIO_DIR`.
+  Without that variable the `asio-sys` build script downloads whatever Steinberg serves that
+  day; the script exists so official builds use the reviewed version.
+- **Escape hatch.** `RUSTFLAGS="--cfg rawdawg_no_asio"` builds a WASAPI-only binary for a
+  contributor without LLVM. It is not an official build: `cargo xtask package --format msi|portable`
+  runs the built binary with `--audio-backends` and refuses to package one that does not list ASIO.
+  CI and the release smoke test check the same line.
+- **Type-checking from Linux.** `asio-sys` cannot build the SDK on a non-Windows host. With
+  `DOCS_RS=1` its build script writes stub bindings (the path docs.rs uses for
+  `x86_64-pc-windows-msvc` with the `asio` feature), so the cross clippy in AGENTS.md becomes
+  `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc`. That type-checks; it does not link.
+
+### 2. Licence and trademark
+
+The SDK (2.3.4) is dual-licensed: the proprietary Steinberg ASIO licence (a signed agreement is
+required before publishing) **or GPLv3** (`LICENSE.txt` and `README.md` inside the SDK, read on
+2026-11-29). rawDAWg's `LICENSE` is AGPL-3.0; GPLv3 §13 and AGPLv3 §13 permit combining the two,
+so the Windows binary, which statically links the SDK's host interface, is distributed under the
+GPLv3 option with no agreement to sign. The Rust binding crates (`cpal`, `asio-sys`) are
+Apache-2.0.
+
+Consequences recorded in the packages' `THIRD-PARTY-LICENSES.txt` (`xtask::package::asio_notice`):
+SDK version, the licence option used, where its source is published, and the notice Steinberg's
+usage guidelines ask for: *ASIO is a trademark and software of Steinberg Media Technologies GmbH.*
+The UI uses the word "ASIO" only as the name of the audio system (a permitted product-related
+use); the ASIO logo is not used.
+
+### 3. Three buffer numbers, never one
+
+| Number | Meaning | Where |
+|---|---|---|
+| requested | what the user chose (`None`: device default) | `BufferReport::requested_frames` |
+| negotiated | what the backend says the opened stream runs at (`cpal::StreamTrait::buffer_size`, asked before the stream plays) | `BufferReport::negotiated_frames` |
+| observed | frames per callback as delivered: last, smallest, largest | `StreamStatus` |
+
+`plan_buffer` (pure, tested) decides what to ask for: a size inside the device's range as it is;
+a size outside it moved to the **nearest size the device offers**, with the reason in
+`BufferReport::note`; "device default" stays "device default". If the device then refuses the
+size as the stream opens or just after it starts (an ASIO driver's step between sizes, a fixed
+period an ALSA bridge rejects), the stream is opened once more with the device's own buffer and
+the note says which size was refused and quotes the driver's reason. The note is shown in the
+status line and in Settings, outside the collapsed diagnostics. Preferences are never rewritten
+by a fallback.
+
+Settings offers only the sizes the chosen device offers (`buffer_choices`), names a single-size
+device as such (WASAPI shared mode: "Windows runs this device at 480 frames (10.0 ms) in shared
+mode … choose the interface's ASIO driver"), and says that an ASIO driver's size is set in the
+driver's own control panel.
+
+With no size chosen, rawDAWg asks for 256 frames where the device lets a size be chosen (moved
+into its range), and for nothing where the device has one size or the driver owns the setting
+(ASIO, JACK). It no longer asks for a size it knows the device will not give.
+
+**Granularity.** CPAL exposes a minimum and a maximum only. An ASIO driver's step (or
+power-of-two rule) is checked inside CPAL when the stream is built and comes back as an error
+whose text names the step; rawDAWg cannot list those sizes in advance (`asio-sys` cannot be
+queried next to CPAL: ASIO allows one driver instance per process, and CPAL's is private). The
+refusal path above reports it.
+
+### 4. The audio system is part of the device, and is never switched
+
+A device id is `"<host>:<device>"` (`asio:Focusrite USB ASIO`, `wasapi:{…}`). A stored id is
+looked up in its own host only (`device_by_id_string`). If the driver is missing the stream
+fails with the name; if the host is not in the build it says so (`BackendUnavailable`). Nothing
+falls back to the same hardware under another audio system. Settings shows the audio system as
+its own control when a machine has more than one, and lists that system's devices only, so the
+Scarlett's ASIO driver and its Windows device are never two look-alike rows of one list.
+
+**Startup never loads an ASIO driver unless ASIO is in use.** CPAL lists ASIO devices by
+loading each installed driver in turn: third-party code, in rawDAWg's process, some of it slow
+or fragile. The start-up scan (`enumerate_for`) therefore skips ASIO unless the stored output or
+input device is an ASIO one. ASIO is still offered as an audio system (`DeviceSnapshot::unscanned`);
+choosing it, or pressing Rescan, lists its drivers then. If none is found, nothing changes and
+the status line says to install the interface's driver and connect it. This keeps
+ARCHITECTURE §6's "no dependency on ASIO for baseline startup" true of a build that contains ASIO.
+
+ASIO runs one driver per process. Consequences handled explicitly: the output device is resolved
+before any stream is opened (`OutputStream::prepare`), an input on a different ASIO driver is
+refused with the reason before it can take the output's driver away, and a rescan while an ASIO
+stream is open keeps the ASIO entries it had instead of losing them (`DeviceSnapshot::refreshed`).
+
+### 5. Glitches are counted, not fatal; diagnostics say what they measure
+
+- `classify_error`: `Xrun` is counted in `StreamStatus::xruns` (atomics only); `RealtimeDenied`
+  and `DeviceChanged` are noted; every other kind ends the stream as before.
+- **xruns** are what the backend reports. **Late callbacks** are rawDAWg's own timing heuristic,
+  shown separately: a callback that starts more than 2.5 buffer durations (+2 ms) after the
+  previous one, the buffer duration being the largest of the last eight callbacks (the audio the
+  device held to bridge the gap).
+- **Load** is each callback's time over its own deadline (its frames at the sample rate).
+- **Output latency** is the backend's figure (ASIO: the driver's output latency; WASAPI: queued
+  frames plus stream latency; ALSA: the PCM delay). A backend that reports none yields
+  "not reported", never 0 ms. It is the path from the callback to the converter; it does not
+  include the wait for the next callback or the MIDI path (ADR 0011).
+
+## Alternatives considered
+
+- **Keep `asio` an optional feature and pass it when packaging.** Rejected: CI would test one
+  configuration and ship another, and an official build without ASIO would be one forgotten flag away.
+- **WASAPI exclusive mode or `IAudioClient3`.** Not available in CPAL 0.18.2. Writing a WASAPI
+  backend of our own would duplicate CPAL for one platform; revisit when CPAL offers it.
+- **Depend on `asio-sys` directly to read the granularity.** Rejected: a second `sys::Asio`
+  beside CPAL's would break ASIO's one-driver rule.
+- **Use the device default when a request is out of range.** Rejected: the nearest supported
+  size is closer to what was asked, and a single-size device ends at the same size either way.
+- **Count late callbacks with a running estimate of the device's queue.** Rejected: without the
+  device's real buffer depth it drifts with the difference between the audio clock and the
+  system clock and reports glitches that did not happen.
+
+## Compatibility
+
+- Preferences: unchanged keys. A stored buffer the device does not offer is shown as "not offered
+  by device" and negotiated with a note; it is not rewritten.
+- `ActualConfig::requested_buffer_frames` became `ActualConfig::buffer` (`BufferReport`);
+  `StreamStatus::xruns` now means reported xruns (the heuristic moved to `late_callbacks`);
+  `StreamStatus::last_load(sample_rate)` became the stored `last_load`/`max_load`.
+- The Cargo feature `asio` of `rawdawg` and `rawdawg-audio-io` is gone (always on for Windows).
+- CLI: new `--audio-backends`. `--audio-smoke` prints requested, asked and negotiated buffers,
+  the observed callback size, the reported latency or "not reported", and both glitch counts.
+
+## Owner review
+
+AGENTS.md reserves copyleft and distribution-term decisions for the owner. This ADR ties the
+Windows binary to a GPLv3-compatible licence: fine under today's AGPL-3.0 `LICENSE`. If the
+project licence ever changes to something GPL-incompatible, Windows builds need either
+`--cfg rawdawg_no_asio` or Steinberg's signed proprietary agreement.
+
+## Not verified here (hardware and Windows)
+
+- The Windows build with ASIO was type-checked from Linux only. The real compile, link and
+  package run in GitHub Actions on `windows-2022`; that run is pending a push.
+- No ASIO driver, no Scarlett and no Windows machine were available: enumeration and selection
+  of the Focusrite driver, the negotiated buffer, the reported latency and stability at 64 and
+  128 frames are gate **HW-02** in `PROGRESS.md`, with the exact steps.
+
+## Proposed amendments (specification files are not edited by this ADR)
+
+- ARCHITECTURE.md §6: "ASIO feature-build separate if SDK/license requires; no dependency on
+  ASIO for baseline startup" → ASIO is built into every Windows build next to WASAPI; WASAPI
+  remains the default and startup never needs an ASIO driver.
+- ARCHITECTURE.md §8: "do not bundle or auto-fetch proprietary SDK without approval; provide a
+  documented user-supplied SDK feature build" → the SDK is used under its GPLv3 option, fetched
+  by checksum in CI, never committed to the repository.
+- docs/README.md: "ASIO requires separately verified SDK/redistribution terms" → verified
+  (this ADR); the hardware check remains open.
+- TESTING.md §2: "ASIO builds and optional host backends separately when dependencies
+  available" → the ASIO build *is* the Windows build; its dependencies are always available in
+  CI (the SDK by checksum from Steinberg, libclang from the runner's LLVM, installed with
+  Chocolatey only if the runner image lacks it). "Never install random downloaded binaries
+  solely for tests" is kept: the SDK is vendor source pinned by hash and needed to build the
+  product, not a test-only download.
+- TESTING.md §6: "Verify Windows WASAPI (shared, exclusive if supported)" → exclusive mode is
+  not supported by the pinned CPAL; recorded as unsupported.

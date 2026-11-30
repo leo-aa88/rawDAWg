@@ -6277,3 +6277,377 @@ fn while_a_save_as_writes_the_project_is_held_as_it_is() {
     h.app.record.take = None;
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
+
+// ---------------------------------------------------------------------------------------------
+// audio settings: audio systems, devices, buffer sizes, diagnostics (no device is opened)
+
+fn fake_output(backend: rawdawg_audio_io::AudioBackend, id: &str, name: &str, default: bool, buffer: Option<(u32, u32)>, format: (&str, u8)) -> rawdawg_audio_io::DeviceInfo {
+    rawdawg_audio_io::DeviceInfo {
+        backend,
+        id: id.into(),
+        name: name.into(),
+        is_default_output: default,
+        is_default_input: false,
+        output: [44_100u32, 48_000, 96_000]
+            .into_iter()
+            .map(|rate| rawdawg_audio_io::SupportedRange {
+                channels: 2,
+                min_rate_hz: rate,
+                max_rate_hz: rate,
+                sample_format: format.0.into(),
+                // WASAPI's one size is its 10 ms period in frames at each rate
+                buffer_min: buffer.map(|b| if b.0 == b.1 && backend == rawdawg_audio_io::AudioBackend::Wasapi { rate / 100 } else { b.0 }),
+                buffer_max: buffer.map(|b| if b.0 == b.1 && backend == rawdawg_audio_io::AudioBackend::Wasapi { rate / 100 } else { b.1 }),
+                format_rank: format.1,
+            })
+            .collect(),
+        input: vec![],
+        default_output_rate_hz: Some(48_000),
+        default_output_channels: Some(2),
+        default_input_rate_hz: None,
+        default_input_channels: None,
+    }
+}
+
+const SCARLETT_WASAPI: &str = "wasapi:{0.0.0.00000000}.{scarlett}";
+const SCARLETT_ASIO: &str = "asio:Focusrite USB ASIO";
+
+/// A Windows machine with a Scarlett: the interface once as a Windows (WASAPI) device and once
+/// as its maker's ASIO driver, the laptop speakers, and a second ASIO driver.
+fn windows_with_a_scarlett() -> rawdawg_audio_io::DeviceSnapshot {
+    use rawdawg_audio_io::AudioBackend::{Asio, Wasapi};
+    rawdawg_audio_io::DeviceSnapshot {
+        hosts: vec![],
+        devices: vec![
+            fake_output(Wasapi, "wasapi:{0.0.0.00000000}.{speakers}", "Speakers (Realtek Audio)", false, Some((480, 480)), ("F32", 0)),
+            fake_output(Wasapi, SCARLETT_WASAPI, "Speakers (Focusrite USB Audio)", true, Some((480, 480)), ("F32", 0)),
+            fake_output(Asio, SCARLETT_ASIO, "Focusrite USB ASIO", false, Some((128, 128)), ("I32", 1)),
+            fake_output(Asio, "asio:ASIO4ALL v2", "ASIO4ALL v2", false, Some((64, 2048)), ("I32", 1)),
+        ],
+        default_backend: Some(Wasapi),
+        unscanned: vec![],
+    }
+}
+
+fn settings_on(devices: rawdawg_audio_io::DeviceSnapshot) -> Harness {
+    let mut h = Harness::new(None);
+    h.app.devices = devices;
+    h.app.settings = super::settings::SettingsState::default();
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h
+}
+
+/// The combo box in the settings row labelled `row`, which shows `shown`.
+fn combo_in_row(h: &mut Harness, row: &str, shown: &str) -> egui::Rect {
+    let nodes = h.drawn_nodes();
+    let label = nodes.iter().filter(|(t, _)| t == row).map(|(_, r)| *r).min_by(|a, b| a.width().total_cmp(&b.width())).unwrap_or_else(|| panic!("no row {row:?}"));
+    nodes
+        .iter()
+        .filter(|(t, r)| t == shown && (r.center().y - label.center().y).abs() < 12.0 && r.left() >= label.right() - 1.0)
+        .map(|(_, r)| *r)
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+        .unwrap_or_else(|| {
+            panic!(
+                "row {row:?} has no combo box showing {shown:?}: {:?}",
+                nodes.iter().filter(|(_, r)| (r.center().y - label.center().y).abs() < 12.0).map(|(t, _)| t).collect::<Vec<_>>()
+            )
+        })
+}
+
+/// Open the combo box of the settings row `row` (it shows `shown`); returns the entries of its
+/// list (what the click made appear), top to bottom, with where they are.
+fn open_list(h: &mut Harness, row: &str, shown: &str) -> Vec<(String, egui::Rect)> {
+    let key = |t: &str, r: &egui::Rect| (t.to_owned(), r.left().round() as i32, r.top().round() as i32);
+    h.frame(vec![]);
+    let before: std::collections::HashSet<_> = h.drawn_nodes().iter().map(|(t, r)| key(t, r)).collect();
+    let combo = combo_in_row(h, row, shown);
+    h.click_at(combo.center(), egui::PointerButton::Primary);
+    // a popup's first frame is an invisible sizing pass; let it take its place
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let mut entries: Vec<(String, egui::Rect)> = h.drawn_nodes().into_iter().filter(|(t, r)| !t.is_empty() && r.is_positive() && !before.contains(&key(t, r))).collect();
+    entries.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    entries
+}
+
+/// Pick `item` from the list of the settings row `row`, whose combo box shows `shown`.
+fn pick(h: &mut Harness, row: &str, shown: &str, item: &str) {
+    let entries = open_list(h, row, shown);
+    let entry =
+        entries.iter().find(|(t, _)| t == item).unwrap_or_else(|| panic!("{item:?} is not in the list of {row:?}: {:?}", entries.iter().map(|e| &e.0).collect::<Vec<_>>())).1;
+    h.click_at(entry.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+}
+
+/// The entries of the list of the settings row `row` (the list is closed again).
+fn list_of(h: &mut Harness, row: &str, shown: &str) -> Vec<String> {
+    let entries = open_list(h, row, shown);
+    // picking what is already chosen closes the list and changes nothing
+    let current =
+        entries.iter().find(|(t, _)| t == shown).unwrap_or_else(|| panic!("{shown:?} is not in the list of {row:?}: {:?}", entries.iter().map(|e| &e.0).collect::<Vec<_>>())).1;
+    h.click_at(current.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    entries.into_iter().map(|(t, _)| t).collect()
+}
+
+#[test]
+fn settings_keep_the_asio_driver_and_the_windows_device_of_one_interface_apart() {
+    use rawdawg_audio_io::AudioBackend::{Asio, Wasapi};
+    let mut h = settings_on(windows_with_a_scarlett());
+    // the audio system is named, and the device list holds that system's devices only
+    assert_eq!(h.app.settings.backend(&h.app.devices), Some(Wasapi));
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Audio system") && texts.iter().any(|t| t == "WASAPI"), "{texts:?}");
+    let wasapi_devices = list_of(&mut h, "Output device", "System default");
+    assert!(wasapi_devices.contains(&"Speakers (Focusrite USB Audio)".to_owned()) && wasapi_devices.contains(&"Speakers (Realtek Audio)".to_owned()), "{wasapi_devices:?}");
+    assert!(!wasapi_devices.iter().any(|d| d.contains("ASIO")), "no ASIO driver among the Windows devices: {wasapi_devices:?}");
+    // choosing ASIO takes its first driver and never leaves a WASAPI device selected under it
+    pick(&mut h, "Audio system", "WASAPI", "ASIO");
+    assert_eq!(h.app.settings.device_id.as_deref(), Some(SCARLETT_ASIO));
+    assert_eq!(h.app.settings.backend(&h.app.devices), Some(Asio));
+    let asio_devices = list_of(&mut h, "Output device", "Focusrite USB ASIO");
+    assert!(asio_devices.contains(&"ASIO4ALL v2".to_owned()), "{asio_devices:?}");
+    assert!(!asio_devices.iter().any(|d| d.contains("Speakers") || d == "System default"), "ASIO has no system default and no Windows devices: {asio_devices:?}");
+    // the driver's buffer is the driver's: one size, and where to change it
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t.contains("ASIO driver is set to 128 frames (2.7 ms)") && t.contains("control panel")), "{texts:?}");
+    assert_eq!(list_of(&mut h, "Buffer", "Device default"), vec!["Device default".to_owned(), "128 frames (2.7 ms)".to_owned()]);
+    // back to Windows audio: the system default again
+    pick(&mut h, "Audio system", "ASIO", "WASAPI");
+    assert_eq!(h.app.settings.device_id, None);
+    assert_eq!(h.app.settings.backend(&h.app.devices), Some(Wasapi));
+    // a machine with one audio system shows it, with nothing to choose
+    let mut linux = settings_on(rawdawg_audio_io::DeviceSnapshot {
+        hosts: vec![],
+        devices: vec![fake_output(rawdawg_audio_io::AudioBackend::Alsa, "alsa:default", "Default Audio Device", true, Some((32, 8192)), ("F32", 0))],
+        default_backend: Some(rawdawg_audio_io::AudioBackend::Alsa),
+        unscanned: vec![],
+    });
+    let texts = linux.drawn_texts();
+    assert!(texts.iter().any(|t| t == "ALSA"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "WASAPI" || t == "ASIO"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "device offers 32–8192 frames"), "{texts:?}");
+}
+
+#[test]
+fn asio_is_offered_before_its_drivers_were_listed_and_choosing_it_looks_for_them() {
+    use rawdawg_audio_io::AudioBackend::{Asio, Wasapi};
+    // a start on WASAPI: no ASIO driver was loaded, yet ASIO can be chosen
+    let mut devices = windows_with_a_scarlett();
+    devices.devices.retain(|d| d.backend == Wasapi);
+    devices.unscanned = vec![Asio];
+    let mut h = settings_on(devices);
+    assert_eq!(list_of(&mut h, "Audio system", "WASAPI"), vec!["WASAPI".to_owned(), "ASIO".to_owned()]);
+    pick(&mut h, "Audio system", "WASAPI", "ASIO");
+    match h.app.settings.device_id.clone() {
+        // this machine has no ASIO driver (every CI machine, every Linux one): nothing
+        // changes, the status line says what to do, and ASIO can be chosen again
+        None => {
+            assert!(h.app.status_line.contains("No ASIO driver found") && h.app.status_line.contains("choose ASIO again"), "{}", h.app.status_line);
+            assert_eq!(h.app.settings.backend(&h.app.devices), Some(Wasapi));
+            assert!(h.app.devices.selectable_backends().contains(&Asio));
+            assert!(h.app.devices.find(SCARLETT_WASAPI).is_some(), "the other devices are kept");
+        }
+        // a Windows machine with a real ASIO driver: its first driver was chosen
+        Some(id) => {
+            assert_eq!(rawdawg_audio_io::AudioBackend::of_device_id(&id), Some(Asio), "{id}");
+            assert!(h.app.devices.unscanned.is_empty());
+        }
+    }
+    // the headless test app itself never asked for ASIO devices
+    let h = Harness::new(None);
+    assert!(!h.app.devices.devices.iter().any(|d| d.backend == Asio));
+}
+
+#[test]
+fn the_buffer_list_offers_what_the_chosen_device_offers() {
+    let mut h = settings_on(windows_with_a_scarlett());
+    // WASAPI shared mode: its one size at this rate, and why 32 frames is not on offer
+    assert_eq!(list_of(&mut h, "Buffer", "Device default").into_iter().filter(|t| t.contains("frames")).collect::<Vec<_>>(), vec!["480 frames (10.0 ms)".to_owned()]);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t.contains("Windows runs this device at 480 frames (10.0 ms) in shared mode") && t.contains("ASIO driver")), "{texts:?}");
+    // the period is 10 ms at every rate: at 96 kHz the one size is 960 frames
+    h.app.settings.sample_rate = Some(96_000);
+    h.frame(vec![]);
+    assert_eq!(list_of(&mut h, "Buffer", "Device default").into_iter().filter(|t| t.contains("frames")).collect::<Vec<_>>(), vec!["960 frames (10.0 ms)".to_owned()]);
+    h.app.settings.sample_rate = None;
+    // a driver with a range offers the sizes inside it, with the range named
+    h.app.settings.choose_device(&h.app.devices.clone(), Some("asio:ASIO4ALL v2".into()));
+    h.frame(vec![]);
+    let sizes: Vec<String> = list_of(&mut h, "Buffer", "Device default").into_iter().filter(|t| t.contains("frames")).collect();
+    assert_eq!(sizes, ["64 frames (1.3 ms)", "128 frames (2.7 ms)", "256 frames (5.3 ms)", "512 frames (10.7 ms)", "1024 frames (21.3 ms)", "2048 frames (42.7 ms)"]);
+    assert!(h.drawn_texts().iter().any(|t| t == "device offers 64–2048 frames"));
+    // a chosen size the next device does not offer goes back to its default where it is seen
+    pick(&mut h, "Buffer", "Device default", "64 frames (1.3 ms)");
+    assert_eq!(h.app.settings.buffer, Some(64));
+    h.app.settings.choose_device(&h.app.devices.clone(), Some(SCARLETT_WASAPI.into()));
+    assert_eq!(h.app.settings.buffer, None, "64 frames is not a WASAPI size");
+    h.app.settings.buffer = Some(480);
+    h.app.settings.sample_rate = Some(96_000);
+    h.app.settings.choose_device(&h.app.devices.clone(), Some(SCARLETT_ASIO.into()));
+    assert_eq!((h.app.settings.buffer, h.app.settings.sample_rate), (None, Some(96_000)), "the rate is offered by the driver, the size is not");
+    // a size saved earlier that the device does not offer is shown as such, not as if it applied
+    h.app.settings.choose_device(&h.app.devices.clone(), None);
+    h.app.settings.sample_rate = None;
+    h.app.settings.buffer = Some(32);
+    h.frame(vec![]);
+    assert!(h.drawn_texts().iter().any(|t| t == "32 frames (not offered by device)"), "{:?}", h.drawn_texts());
+}
+
+#[test]
+fn a_saved_asio_device_comes_back_as_itself_after_a_restart_even_when_it_is_missing() {
+    let prefs = Preferences { audio_device_id: Some(SCARLETT_ASIO.into()), sample_rate_hz: Some(48_000), buffer_frames: Some(128), ..Preferences::default() };
+    // what is written is what is read
+    let json = serde_json::to_string(&prefs).unwrap();
+    let back: Preferences = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, prefs);
+    assert!(json.contains("asio:Focusrite USB ASIO"), "the audio system is part of the saved device: {json}");
+    // the next start asks for exactly that device (here with audio off: no device is touched)
+    let ctx = egui::Context::default();
+    let opts = |no_audio: bool| GuiOptions {
+        open: None,
+        safe_mode: false,
+        device: None,
+        buffer: None,
+        no_audio,
+        screenshot: None,
+        ui_preset: None,
+        catalog: None,
+        recovery_dir: Some(std::env::temp_dir().join(format!("rawdawg-test-asio-{}-{no_audio}", std::process::id()))),
+    };
+    let app = App::build(&ctx, opts(true), back.clone(), false);
+    assert_eq!(app.settings.request(), StreamConfigRequest { device_id: Some(SCARLETT_ASIO.into()), sample_rate_hz: Some(48_000), buffer_frames: Some(128) });
+    assert_eq!(app.settings.backend(&app.devices), Some(rawdawg_audio_io::AudioBackend::Asio), "also while the driver is not listed");
+    // started with audio on a machine without that driver: it fails by name. It is not opened
+    // through another audio system, and the saved choice is not overwritten
+    let app = App::build(&egui::Context::default(), opts(false), back.clone(), false);
+    match &app.audio {
+        AudioState::Failed(e) => assert!(e.to_ascii_lowercase().contains("asio"), "{e}"),
+        AudioState::Running(sys) => panic!("opened {} ({}) instead of the saved ASIO driver", sys.stream.config.device_name, sys.stream.config.backend.label()),
+        AudioState::Disabled => panic!("audio was asked for"),
+    }
+    assert_eq!(app.prefs.audio_device_id.as_deref(), Some(SCARLETT_ASIO));
+    assert_eq!(app.settings.device_id.as_deref(), Some(SCARLETT_ASIO));
+    // and the settings show the missing driver as missing, under its own audio system
+    let mut h = settings_on(windows_with_a_scarlett());
+    h.app.devices.devices.retain(|d| d.id != SCARLETT_ASIO);
+    h.app.settings.device_id = Some(SCARLETT_ASIO.into());
+    h.frame(vec![]);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Focusrite USB ASIO (not found)"), "{texts:?}");
+    assert_eq!(h.app.settings.backend(&h.app.devices), Some(rawdawg_audio_io::AudioBackend::Asio));
+}
+
+#[test]
+fn diagnostics_keep_requested_negotiated_and_observed_buffers_apart() {
+    use rawdawg_audio_io::stream::ActualConfig;
+    use rawdawg_audio_io::{AudioBackend, BufferReport, StreamStatus};
+    use std::sync::atomic::Ordering::Relaxed;
+    let row = |rows: &[(&'static str, String)], label: &str| rows.iter().find(|(l, _)| *l == label).unwrap_or_else(|| panic!("no {label} row")).1.clone();
+    // the report that started this: WASAPI, 32 frames requested, 480 delivered, 42.6 ms latency
+    let wasapi = ActualConfig {
+        device_id: SCARLETT_WASAPI.into(),
+        device_name: "Speakers (Focusrite USB Audio)".into(),
+        backend: AudioBackend::Wasapi,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "F32".into(),
+        buffer: BufferReport {
+            requested_frames: Some(32),
+            asked_frames: Some(480),
+            negotiated_frames: Some(480),
+            note: Some("This device runs at 480 frames only, so the requested 32 frames is not available; using 480 frames".into()),
+        },
+    };
+    let st = StreamStatus::default();
+    st.last_callback_frames.store(480, Relaxed);
+    st.min_callback_frames.store(480, Relaxed);
+    st.max_callback_frames.store(480, Relaxed);
+    st.last_callback_ns.store(1_250_000, Relaxed);
+    st.max_callback_ns.store(3_400_000, Relaxed);
+    st.last_load.store(0.125);
+    st.max_load.store(0.34);
+    st.output_latency_s.store(0.0426);
+    st.output_latency_reported.store(true, Relaxed);
+    let rows = super::settings::diagnostics(&wasapi, &st);
+    assert_eq!(row(&rows, "Audio system"), "WASAPI");
+    assert_eq!(row(&rows, "Device"), "Speakers (Focusrite USB Audio)");
+    assert_eq!(row(&rows, "Sample rate"), "48000 Hz");
+    assert_eq!(row(&rows, "Sample format"), "F32");
+    assert_eq!(row(&rows, "Channels"), "2");
+    assert_eq!(row(&rows, "Buffer requested"), "32 frames (0.7 ms)", "what was asked, not what runs");
+    assert_eq!(row(&rows, "Buffer negotiated"), "480 frames (10.0 ms)");
+    assert_eq!(row(&rows, "Callback size"), "480 frames (10.0 ms)");
+    assert_eq!(row(&rows, "Output latency"), "42.6 ms, as reported by the audio system");
+    assert_eq!(row(&rows, "Callback time"), "last 1.25 ms · max 3.40 ms");
+    assert_eq!(row(&rows, "Load"), "12% of the callback's deadline · peak 34%");
+    assert_eq!(row(&rows, "Xruns"), "0 reported by the audio system · 0 late callbacks");
+    assert_eq!(row(&rows, "Stream errors"), "0");
+    assert_eq!(super::settings::running_summary(&wasapi, &st), "Running: WASAPI · Speakers (Focusrite USB Audio) · 48000 Hz · 480 frames (10.0 ms) · output latency 42.6 ms");
+    // callbacks of varying size, a backend that reports neither its buffer nor a latency, glitches
+    let pulse = ActualConfig { backend: AudioBackend::Alsa, device_name: "pulse".into(), buffer: BufferReport::default(), ..wasapi.clone() };
+    let st = StreamStatus::default();
+    st.last_callback_frames.store(441, Relaxed);
+    st.min_callback_frames.store(441, Relaxed);
+    st.max_callback_frames.store(882, Relaxed);
+    st.xruns.add(2);
+    st.late_callbacks.add(5);
+    st.realtime_denied.store(true, Relaxed);
+    let rows = super::settings::diagnostics(&pulse, &st);
+    assert_eq!(row(&rows, "Buffer requested"), "device default");
+    assert_eq!(row(&rows, "Buffer negotiated"), "not reported by this audio system");
+    assert_eq!(row(&rows, "Callback size"), "441–882 frames (9.2–18.4 ms), varies; last 441");
+    assert_eq!(row(&rows, "Output latency"), "not reported by this audio system", "never 0.0 ms");
+    assert_eq!(row(&rows, "Xruns"), "2 reported by the audio system · 5 late callbacks");
+    assert!(row(&rows, "Scheduling").contains("real-time priority was refused"));
+    assert!(super::settings::running_summary(&pulse, &st).ends_with("441 frames (9.2 ms) · latency not reported"));
+    // nothing has run yet
+    let rows = super::settings::diagnostics(&pulse, &StreamStatus::default());
+    assert_eq!(row(&rows, "Callback size"), "no callback yet");
+    // an ASIO driver's latency is the driver's word
+    let asio = ActualConfig { backend: AudioBackend::Asio, ..wasapi };
+    let st = StreamStatus::default();
+    st.output_latency_s.store(0.0041);
+    st.output_latency_reported.store(true, Relaxed);
+    assert_eq!(row(&super::settings::diagnostics(&asio, &st), "Output latency"), "4.1 ms, as reported by the driver");
+    // what the settings say about a size before anything is opened
+    use rawdawg_audio_io::BufferRange;
+    assert_eq!(super::settings::buffer_hint(Some(AudioBackend::Alsa), BufferRange::Range { min: 32, max: 8192 }, Some(48_000)), None, "nothing to explain");
+    assert!(super::settings::buffer_hint(Some(AudioBackend::Asio), BufferRange::Range { min: 64, max: 2048 }, Some(48_000)).unwrap().contains("control panel"));
+    assert!(super::settings::buffer_hint(Some(AudioBackend::Alsa), BufferRange::Range { min: 1024, max: 1024 }, None).unwrap().contains("1024 frames only"));
+}
+
+#[test]
+fn midi_the_device_thread_already_played_is_shown_and_not_played_again() {
+    use rawdawg_midi::{MidiEvent, MidiTime};
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let mut h = Harness::new(None);
+    let src = EventSource::MidiDevice(0);
+    let time = MidiTime { device_us: 5_000, arrival_us: 5_300 };
+    // a note the device's thread sent to the engine itself: the keys show it
+    h.app.midi_event(MidiEvent { event: TimedEvent::note_on(0, src, 0, 1, 60, 0.8), time, routed: true });
+    assert_eq!(h.app.held_notes.pitches(), vec![60], "shown as held");
+    h.app.midi_event(MidiEvent { event: TimedEvent::note_off(0, src, 0, 1, 60), time, routed: true });
+    assert!(h.app.held_notes.pitches().is_empty());
+    // the route follows the UI: the selected channel, and the controllers the UI keeps
+    h.app.sync_live_route();
+    let (channel, mask) = h.app.live_route.destination();
+    assert_eq!(channel, h.app.selected_channel);
+    assert_eq!(mask, 0, "no mapped controller: every CC travels with the notes");
+    assert!(!h.app.live_route.is_connected(), "audio is off in this test: nothing to route to");
+    // a controller mapped to a parameter stays with the UI, and only that one
+    let mut h = Harness::with_preset(Some("../../fixtures/demo-song.rawdawg"), Some(&format!("effect:{}", rawdawg_effects::reverb::TYPE_ID)));
+    let iid = h.app.effect_editor.expect("the preset opened a fresh insert");
+    super::effect_panel::ensure_mirror(&mut h.app, iid).unwrap();
+    h.app.arm_midi_learn(iid, rawdawg_effects::reverb::P_DECAY);
+    h.app.sync_live_route();
+    assert_eq!(h.app.live_route.destination().1, u128::MAX, "while learning, the next controller is the UI's whichever it is");
+    let cc = TimedEvent::new(0, src, 0, EventKind::Control { cc: 74, value: 0.3 });
+    h.app.midi_event(MidiEvent { event: cc, time, routed: false });
+    assert_eq!(h.app.midi_mapping_for(iid, rawdawg_effects::reverb::P_DECAY).map(|m| m.cc), Some(74), "the UI learned it");
+    h.app.sync_live_route();
+    assert_eq!(h.app.live_route.destination().1, 1u128 << 74, "CC 74 moves a parameter now; the pedal and the wheel go straight to the engine");
+}

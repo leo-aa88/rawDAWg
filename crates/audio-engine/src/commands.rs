@@ -68,6 +68,15 @@ pub enum EngineCommand {
     },
 }
 
+/// A timed live event for the engine's live input queue ([`crate::engine::LiveInputSender`]):
+/// the same placement as [`EngineCommand::LiveAt`], sent by the thread that received the event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveInput {
+    pub channel: ChannelId,
+    pub event: TimedEvent,
+    pub stream_frame: u64,
+}
+
 /// A live event as the engine applied it, with the absolute project frame it landed on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecordedEvent {

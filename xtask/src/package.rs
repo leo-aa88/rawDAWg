@@ -180,6 +180,22 @@ fn external_packages(root: &Path) -> anyhow::Result<Vec<MetaPackage>> {
     Ok(pk)
 }
 
+/// The Steinberg ASIO SDK built into the Windows binary (through the `asio-sys` crate). It is
+/// not a crate, so it is recorded here: version, the licence option rawDAWg uses, and the
+/// trademark notice Steinberg's usage guidelines ask for (ADR 0010).
+pub const ASIO_SDK_VERSION: &str = "2.3.4 (2025-10-15)";
+
+pub fn asio_notice() -> String {
+    format!(
+        "Windows builds only: Steinberg ASIO SDK {ASIO_SDK_VERSION}, host interface, statically linked.\n\
+         Used under the GNU General Public License version 3 (the SDK is dual-licensed: Steinberg ASIO\n\
+         License or GPLv3), which is compatible with {DISPLAY_NAME}'s AGPL-3.0 license. The SDK sources are\n\
+         published by Steinberg at https://www.steinberg.net/developers/ ; {DISPLAY_NAME}'s own sources are at\n\
+         {HOMEPAGE} .\n\
+         ASIO is a trademark and software of Steinberg Media Technologies GmbH.\n"
+    )
+}
+
 /// `THIRD-PARTY-LICENSES.txt`: every external crate with its declared license expression.
 pub fn third_party_report(root: &Path) -> anyhow::Result<String> {
     let pk = external_packages(root)?;
@@ -190,6 +206,8 @@ pub fn third_party_report(root: &Path) -> anyhow::Result<String> {
     for p in &pk {
         s.push_str(&format!("{} {}  {}  {}\n", p.name, p.version, p.license.as_deref().unwrap_or("UNKNOWN"), p.repository.as_deref().unwrap_or("")));
     }
+    s.push_str("\nComponents that are not crates\n\n");
+    s.push_str(&asio_notice());
     Ok(s)
 }
 
@@ -607,8 +625,30 @@ fn copy_tree(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether the output of `rawdawg --audio-backends` names ASIO.
+pub fn lists_asio(backends: &str) -> bool {
+    backends.lines().any(|l| l.trim().eq_ignore_ascii_case("ASIO"))
+}
+
+/// An official Windows package carries native ASIO support: ask the built binary itself (it
+/// lists the audio systems compiled into it, touching no device) and refuse to package one
+/// built without it (`--cfg rawdawg_no_asio`, or a build that lost the dependency).
+pub fn require_asio(binary: &Path) -> anyhow::Result<()> {
+    let out = Command::new(binary).arg("--audio-backends").output().with_context(|| format!("running {} --audio-backends", binary.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !lists_asio(&text) {
+        bail!(
+            "{} was built without ASIO support (it lists: {}). Windows packages must include it: build without `--cfg rawdawg_no_asio`, with LLVM and the ASIO SDK available (CONTRIBUTING.md).",
+            binary.display(),
+            text.split_whitespace().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Windows payload directory shared by the MSI and the portable zip.
 fn windows_payload(root: &Path, release: &Path, dir: &Path) -> anyhow::Result<()> {
+    require_asio(&release.join(format!("{PACKAGE}.exe")))?;
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
     std::fs::copy(release.join(format!("{PACKAGE}.exe")), dir.join(format!("{PACKAGE}.exe")))?;
@@ -790,6 +830,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_windows_package_needs_asio_in_the_binary_and_the_notices_name_the_sdk() {
+        // what `rawdawg --audio-backends` prints on an official Windows build, and without ASIO
+        assert!(lists_asio("WASAPI\r\nASIO\r\n"));
+        assert!(lists_asio("ASIO\n"));
+        assert!(!lists_asio("WASAPI\n"));
+        assert!(!lists_asio(""));
+        assert!(!lists_asio("ASIO4ALL\n"), "only the audio system's own name counts");
+        // a binary that does not list it is refused (here: one that cannot even be run)
+        assert!(require_asio(Path::new("no-such-rawdawg-binary")).is_err());
+        let notice = asio_notice();
+        for needle in ["ASIO SDK 2.3.4", "General Public License version 3", "trademark and software of Steinberg Media Technologies GmbH"] {
+            assert!(notice.contains(needle), "{needle}");
+        }
+    }
 
     #[test]
     fn sha256_matches_known_vectors() {

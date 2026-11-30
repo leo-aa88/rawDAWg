@@ -26,14 +26,42 @@ Options:
 |---|---|
 | `--open <PATH>` | Open a project folder (`Something.rawdawg`), its `project.json` or its `project.rawdawg` marker; or import a `.rawdawgpreset` into a new project. |
 | `--no-audio` | Start without opening an audio device (editing and offline render still work). |
-| `--device <ID>` / `--buffer <FRAMES>` | Choose the output device (ids from `--list-audio-devices`) and request a buffer size. The status bar shows the actual negotiated configuration. |
+| `--device <ID>` / `--buffer <FRAMES>` | Choose the output device (ids from `--list-audio-devices`; the id names its audio system, as in `asio:Focusrite USB ASIO`) and request a buffer size. A size the device does not offer moves to the nearest one it does, and the status line says so. |
 | `--safe-mode` | Start without loading any third-party plugin; projects that use them keep their state in placeholders. |
 | `--scan-plugins` | Scan the plugin folders into the catalog (each module in its own process) and print a JSON report. |
 | `--list-audio-devices` | Print hosts and devices as JSON and exit. |
+| `--audio-backends` | Print the audio systems this build can open (`ALSA`, `WASAPI`, `ASIO`, …), one per line, and exit. No device is touched. |
 | `--audio-smoke` / `--capture-smoke` | Open the output (play a 1 s A4) or the input (capture 1 s), print the statistics and exit. |
 | `--headless-render <PROJECT> --output <FILE>` | Render without GUI or audio device to `.wav` or `.flac`. Options: `--mode pattern|song`, `--format pcm16|pcm24|float32|flac16|flac24`, `--stems <DIR>`, `--tail <s>`, `--sample-rate <Hz>`, `--start-tick`, `--end-tick`, `--unprotected` (bypass master protection). |
 
 Exit codes: 0 ok, 2 usage/IO error, 3 render reported engine health counters, 4 no usable device, 5 device opened but audio did not flow.
+
+## Audio device and latency
+
+**Settings › Audio** has four choices and then shows what is really running.
+
+- **Audio system.** How rawDAWg talks to the sound hardware. On Windows there are two: **WASAPI** (Windows audio, shared with other programs: always works, but Windows runs it at a fixed 10 ms period and adds its own buffering: tens of milliseconds of output latency) and **ASIO** (the interface maker's own driver: the low-latency one). Install the driver from your interface's maker (a Focusrite Scarlett's comes with Focusrite's own installer), then choose **ASIO** here; ASIO4ALL is not needed. rawDAWg looks for ASIO drivers only when you choose ASIO (or press **Rescan**, or when ASIO is what you used last), because looking means loading every installed driver. On Ubuntu the system is ALSA (JACK or PipeWire in builds made with them). With one audio system the row only names it.
+- **Output device.** The devices of that audio system only. The same interface is a different device under each system, and rawDAWg never moves from one to the other by itself: if a saved device is missing, audio stays off and says which device was not found.
+- **Sample rate** and **Buffer.** The buffer list holds the sizes the chosen device offers. A WASAPI device has exactly one (its 10 ms period). An ASIO driver's size is set in the driver's own control panel; "Device default" uses that, and a size picked here is asked of the driver. Smaller buffers mean less latency and more risk of crackles: 64 or 128 frames at 48 kHz is a good target on an ASIO interface.
+- **Apply** reopens the device. If the device refuses the size, rawDAWg opens it with the device's own buffer and says which size was refused and why (in the status line and under Apply). Your saved choice is not rewritten.
+
+Under Apply, one line says what runs. **Audio diagnostics** opens the details. They are separate things:
+
+| Row | What it is |
+|---|---|
+| Buffer requested | What you chose ("device default" if nothing). |
+| Buffer negotiated | What the audio system says it opened ("not reported" if it does not say). |
+| Callback size | Frames the device really asks for per call. A range means it varies. |
+| Output latency | Time from rawDAWg handing audio over to it leaving the converter, as the driver or the audio system reports it. "Not reported" when it reports none. It is not the buffer length and not the load. |
+| Callback time, Load | How long rendering one buffer took, and that as a share of the time available for it. Near 100% means crackles. |
+| Xruns | Glitches the audio system reported, and separately "late callbacks": times rawDAWg was called far too late to be on time (its own measurement; WASAPI reports no output xruns, so this is the only sign there). |
+| Stream errors | Errors that ended the stream. |
+
+**Reset peaks** forgets the maxima, so you can watch a change.
+
+What you feel when playing a MIDI keyboard is: about one buffer plus 2 ms for the note to be placed, plus the output latency. How much that is depends on the driver, so read it from the **Output latency** row: an ASIO driver at 64 or 128 frames usually reports a few milliseconds, WASAPI tens of milliseconds whatever is set, because of Windows' own buffering. The typing keyboard and the on-screen piano go through the window and add a screen frame.
+
+Windows builds include ASIO support. *ASIO is a trademark and software of Steinberg Media Technologies GmbH.*
 
 ## Playing
 
@@ -146,8 +174,12 @@ A project is a folder (`Song.rawdawg/`); every save writes a small `project.rawd
 ## Troubleshooting
 
 - **"Audio unavailable"** in the status bar: no output device could be opened. Check `rawdawg --list-audio-devices`, pick a device in **Settings › Audio**, then **Apply** (or **Retry audio** in the status bar; **Start audio** when audio was turned off). A long error is cut in the status bar; point at it for the whole text. Everything except playback keeps working.
+- **Too much delay between a key and its sound (Windows)**: you are on WASAPI. Choose **ASIO** as the audio system in **Settings › Audio** (see "Audio device and latency"); set the buffer in the driver's control panel to 64 or 128 frames.
+- **The buffer I asked for is not the one running**: the line under **Apply** says why. WASAPI has one size per sample rate; an ASIO driver may accept only certain steps (its message is quoted) or have its size fixed in its control panel.
+- **Choosing ASIO says "No ASIO driver found"**: no ASIO driver is installed, or its interface is unplugged (the driver then fails to load and is left out). Install the interface maker's driver, plug the interface in and choose ASIO again (or press **Rescan**; with audio stopped if another ASIO driver is running). `rawdawg --audio-backends` must print `ASIO`; a self-built binary made with `--cfg rawdawg_no_asio` has none.
+- **Recording with ASIO**: input and output must use the same ASIO driver (ASIO runs one driver at a time), or the input can be a WASAPI device.
 - **Crackles or rising xrun count**: raise the buffer (**Settings › Audio**, or `--buffer 512`), lower the synth's voice count, or bypass heavy effects (Reverb, Spectral and Pitch cost the most; Convolution with a long impulse response too). Under WSL or a virtual machine, occasional slow blocks come from the environment as well.
-- **MIDI timing**: notes from a MIDI device are placed by the device's own timestamps at a steady latency (about two audio buffers plus the time rawDAWg needs to pick them up, at most two buffers plus 40 ms), so a fast phrase keeps its rhythm instead of being bunched to the audio blocks. A smaller buffer means less latency. The status bar shows "late MIDI" with a count when something held rawDAWg up so long that notes could not be placed in time.
+- **MIDI timing**: notes from a MIDI device go from the device straight to the audio engine (they do not wait for the screen) and are placed by the device's own timestamps at a steady latency of about one audio buffer plus 2 ms, so a fast phrase keeps its rhythm instead of being bunched to the audio blocks. A smaller buffer means less latency. A controller you mapped to a parameter with MIDI learn is handled with the screen and may lag a frame behind. The status bar shows "late MIDI" with a count when something held rawDAWg up so long that notes could not be placed in time.
 - **No sound from a MIDI keyboard**: enable the device in **Settings › MIDI input** (on Ubuntu the user must be allowed to open ALSA sequencer devices; under WSL there is usually no MIDI at all). The status bar's MIDI counter shows how many messages arrive.
 - **Notes ring on after Stop**: long synth releases keep sounding until they fade; **Panic** silences everything at once.
 - **rawDAWg closed unexpectedly**: reopen the project; if autosaved changes are newer than the saved file, rawDAWg offers to recover them. An unfinished audio take is rebuilt onto a “Recovered” track. If third-party plugins were loaded at the time, **Settings › Plugins** says which; start with `--safe-mode` if the crash repeats.

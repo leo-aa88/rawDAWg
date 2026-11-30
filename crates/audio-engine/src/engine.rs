@@ -1,7 +1,7 @@
 //! Real-time engine core. Owns the live plan; renders blocks; applies commands
 //! at block boundaries; publishes status through atomics.
 
-use crate::commands::{EngineCommand, RecordedEvent, TransportMode};
+use crate::commands::{EngineCommand, LiveInput, RecordedEvent, TransportMode};
 use crate::plan::Plan;
 use crate::schedule::{Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
@@ -61,8 +61,12 @@ pub struct EngineStatus {
     pub block_wall_us: AtomicU64,
     /// Length of the last block (frames), for [`crate::timing`].
     pub block_frames: std::sync::atomic::AtomicU32,
+    /// Odd while the three stamp fields above are being written (see [`Self::block_stamp`]).
+    pub stamp_seq: std::sync::atomic::AtomicU32,
     /// Timed live events whose frame had already passed (played at the next block start).
     pub late_events: Counter,
+    /// Live input events (the direct MIDI route) refused because their queue was full.
+    pub live_input_overflows: Counter,
     /// Master output (mono sum) for the live scope.
     pub scope: rawdawg_rt::ScopeBuffer,
 }
@@ -100,10 +104,45 @@ impl Default for EngineStatus {
             block_start_frame: AtomicU64::new(0),
             block_wall_us: AtomicU64::new(0),
             block_frames: std::sync::atomic::AtomicU32::new(0),
+            stamp_seq: std::sync::atomic::AtomicU32::new(0),
             late_events: Counter::new(),
+            live_input_overflows: Counter::new(),
             metronome: AtomicBool::new(false),
             scope: rawdawg_rt::ScopeBuffer::new(4096),
         }
+    }
+}
+
+/// The start of the block the engine is rendering: its stream frame, the process-clock time it
+/// began at, and its length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct BlockStamp {
+    pub start_frame: u64,
+    pub wall_us: u64,
+    pub frames: u32,
+}
+
+impl EngineStatus {
+    /// The last block's stamp, read as one consistent value from any thread but the audio
+    /// thread. The audio thread never waits: it marks the three fields as "being written" with
+    /// an odd sequence number, and a reader that sees one (or sees it change) reads again. A
+    /// reader that keeps colliding takes what it has after a few tries; the worst case is an
+    /// event placed one block off, as before this guard existed.
+    pub fn block_stamp(&self) -> BlockStamp {
+        let mut stamp = BlockStamp::default();
+        for _ in 0..8 {
+            let before = self.stamp_seq.load(Ordering::Acquire);
+            stamp = BlockStamp {
+                start_frame: self.block_start_frame.load(Ordering::Acquire),
+                wall_us: self.block_wall_us.load(Ordering::Acquire),
+                frames: self.block_frames.load(Ordering::Acquire),
+            };
+            if before.is_multiple_of(2) && self.stamp_seq.load(Ordering::Acquire) == before {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        stamp
     }
 }
 
@@ -112,10 +151,40 @@ pub struct EngineHandle {
     commands: QueueProducer<EngineCommand>,
     plans: HandoffProducer<Plan>,
     record: QueueConsumer<RecordedEvent>,
+    live_input: Option<LiveInputSender>,
     pub status: Arc<EngineStatus>,
 }
 
+/// The sending end of an engine's live input queue: timed events placed on the stream by the
+/// thread that received them (a MIDI device thread), without passing through the UI thread.
+/// One sender per engine; several device threads share it behind their own lock (they are not
+/// real-time threads, the engine's end is lock-free).
+pub struct LiveInputSender {
+    queue: QueueProducer<LiveInput>,
+    status: Arc<EngineStatus>,
+}
+
+impl LiveInputSender {
+    /// Queue an event for the engine. `false` when the queue is full (counted): the caller
+    /// still has the event and delivers it another way.
+    pub fn send(&mut self, input: LiveInput) -> bool {
+        let ok = self.queue.push(input).is_ok();
+        if !ok {
+            self.status.live_input_overflows.incr();
+        }
+        ok
+    }
+    pub fn status(&self) -> &Arc<EngineStatus> {
+        &self.status
+    }
+}
+
 impl EngineHandle {
+    /// Take the live input sender (once): hand it to whatever receives timed input.
+    pub fn take_live_input(&mut self) -> Option<LiveInputSender> {
+        self.live_input.take()
+    }
+
     /// Next recorded live event (UI thread), if any.
     pub fn poll_recorded(&mut self) -> Option<RecordedEvent> {
         self.record.pop()
@@ -185,6 +254,8 @@ pub const MAX_PENDING_LIVE: usize = 256;
 pub struct Engine {
     plan: Plan,
     commands: QueueConsumer<EngineCommand>,
+    /// Timed live events sent straight from the threads that received them.
+    live_in: QueueConsumer<LiveInput>,
     plans: HandoffConsumer<Plan>,
     status: Arc<EngineStatus>,
     stage: EventStage,
@@ -283,10 +354,12 @@ impl Engine {
         let (cmd_p, cmd_c) = ControlQueue::create::<EngineCommand>(limits.max_control_messages_per_queue as usize);
         let (plan_p, plan_c) = Handoff::create::<Plan>(4);
         let (rec_p, rec_c) = ControlQueue::create::<RecordedEvent>(limits.max_control_messages_per_queue as usize);
+        let (live_p, live_c) = ControlQueue::create::<LiveInput>(limits.max_control_messages_per_queue as usize);
         let status = Arc::new(EngineStatus::default());
         let engine = Engine {
             plan: Plan::empty(rate, max_frames),
             commands: cmd_c,
+            live_in: live_c,
             plans: plan_c,
             status: status.clone(),
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
@@ -324,7 +397,8 @@ impl Engine {
             monitor_write: 0,
             monitor_fill: 0,
         };
-        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, status })
+        let live_input = Some(LiveInputSender { queue: live_p, status: status.clone() });
+        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, live_input, status })
     }
 
     pub fn status(&self) -> &Arc<EngineStatus> {
@@ -407,6 +481,24 @@ impl Engine {
         }
     }
 
+    /// A live event due at `stream_frame`: inside this block at its frame, held when it is due
+    /// later, played at once and counted as late when its frame has passed.
+    fn place_timed(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64) {
+        let start = self.rendered;
+        if stream_frame < start {
+            // already past: as soon as possible, and counted
+            self.status.late_events.incr();
+            self.place_live(channel, event, 0);
+        } else if stream_frame < start + self.block_frames as u64 {
+            self.place_live(channel, event, (stream_frame - start) as u32);
+        } else if self.pending_live.len() < MAX_PENDING_LIVE {
+            self.pending_live.push((channel, event, stream_frame));
+        } else {
+            self.status.late_events.incr();
+            self.place_live(channel, event, 0);
+        }
+    }
+
     fn handle_command(&mut self, cmd: EngineCommand) {
         match cmd {
             EngineCommand::Play => {
@@ -467,21 +559,7 @@ impl Engine {
                 }
             }
             EngineCommand::Live { channel, event } => self.place_live(channel, event, 0),
-            EngineCommand::LiveAt { channel, event, stream_frame } => {
-                let start = self.rendered;
-                if stream_frame < start {
-                    // already past: as soon as possible, and counted
-                    self.status.late_events.incr();
-                    self.place_live(channel, event, 0);
-                } else if stream_frame < start + self.block_frames as u64 {
-                    self.place_live(channel, event, (stream_frame - start) as u32);
-                } else if self.pending_live.len() < MAX_PENDING_LIVE {
-                    self.pending_live.push((channel, event, stream_frame));
-                } else {
-                    self.status.late_events.incr();
-                    self.place_live(channel, event, 0);
-                }
-            }
+            EngineCommand::LiveAt { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame),
             EngineCommand::Panic { source } => {
                 // held timed events of that source must not start notes after the panic
                 self.purge_pending(source);
@@ -993,9 +1071,12 @@ impl Engine {
         // 2. commands (timed live events due in this block first)
         self.stage.clear();
         self.block_frames = frames;
-        self.status.block_wall_us.store(rawdawg_rt::clock::now_us(), Ordering::Relaxed);
-        self.status.block_frames.store(frames as u32, Ordering::Relaxed);
+        // the stamp timed input is placed with: odd sequence while its three fields change
+        self.status.stamp_seq.fetch_add(1, Ordering::AcqRel);
+        self.status.block_wall_us.store(rawdawg_rt::clock::now_us(), Ordering::Release);
+        self.status.block_frames.store(frames as u32, Ordering::Release);
         self.status.block_start_frame.store(self.rendered, Ordering::Release);
+        self.status.stamp_seq.fetch_add(1, Ordering::AcqRel);
         let block_end = self.rendered + frames as u64;
         let mut i = 0;
         while i < self.pending_live.len() {
@@ -1006,6 +1087,11 @@ impl Engine {
             } else {
                 i += 1;
             }
+        }
+        // timed input sent by the threads that received it (bounded by the queue's capacity),
+        // before the UI's commands so a panic sent after a note still silences it
+        while let Some(input) = self.live_in.pop() {
+            self.place_timed(input.channel, input.event, input.stream_frame);
         }
         while let Some(cmd) = self.commands.pop() {
             self.handle_command(cmd);
