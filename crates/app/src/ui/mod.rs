@@ -1993,7 +1993,7 @@ impl App {
         if !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
         }
-        // preset saves first: a close request waits for a save still running
+        // preset saves first: a close requested in the frame a save answers waits for that answer
         presets::poll_library(self, ctx);
         self.poll_project_files(ctx);
         self.poll_plugins();
@@ -2153,7 +2153,7 @@ impl App {
         });
         // a Save pressed in this frame started its write after `step` looked at the close
         // request: hold the close for it too
-        presets::hold_close_for_save(self, ui.ctx());
+        self.guard_close(ui.ctx());
     }
 
     fn editor_contents(&mut self, ui: &mut egui::Ui) {

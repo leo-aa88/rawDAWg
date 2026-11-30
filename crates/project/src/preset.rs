@@ -208,11 +208,11 @@ pub fn write_preset(path: &Path, manifest: &PresetManifest, assets: &[(String, V
 /// anything exists at `path`; the temporary file is always removed.
 pub fn write_preset_new(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    // a hidden name with another extension: preset listings never pick it up
-    let staging = |attempt: u32| path.with_file_name(format!(".{file_name}.{}-{n}-{nanos:x}-{attempt}.tmp", std::process::id()));
+    // a short hidden name with another extension, whatever the preset is called (a name the file
+    // system takes as a preset is never too long for its staging file); listings never pick it up
+    let staging = |attempt: u32| path.with_file_name(format!(".rawdawg-{:x}-{n:x}-{nanos:x}-{attempt}.tmp", std::process::id()));
     write_preset_new_with(path, manifest, assets, staging, |from, to| std::fs::hard_link(from, to))
 }
 
@@ -560,6 +560,24 @@ mod tests {
         assert!(matches!(r, Err(PresetError::UnsafeEntry(_))), "{r:?}");
         assert!(!linked, "an unfinished archive is never published");
         assert!(files().is_empty(), "no partial preset and no temporary file: {:?}", files());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// File systems take names of up to 255 bytes; the staging file must not need more than the
+    /// preset itself. (Unix only: in a Windows temp folder the whole path would pass `MAX_PATH`.)
+    #[cfg(unix)]
+    #[test]
+    fn the_longest_preset_file_name_still_saves() {
+        let dir = tmp("long-name").parent().unwrap().to_owned();
+        let stem = "x".repeat(255 - ".rawdawgpreset".len());
+        let path = dir.join(format!("{stem}.rawdawgpreset"));
+        assert_eq!(path.file_name().unwrap().len(), 255);
+        let mut long = manifest();
+        long.name = stem.clone();
+        write_preset_new(&path, &long, &[]).unwrap();
+        assert_eq!(read_preset(&path).unwrap().manifest.name, stem);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no temporary file is left behind: {left:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

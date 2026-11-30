@@ -501,9 +501,43 @@ impl App {
         {
             self.autosave_now(&dir);
         }
-        if ctx.input(|i| i.viewport().close_requested()) && self.synth_panel.presets.save.is_none() && self.history.is_dirty() && !self.files.close_prompt {
+        self.guard_close(ctx);
+    }
+
+    /// The one answer to the window system's close request, given at the start of the frame and
+    /// again after the UI (a Save pressed in this frame starts its preset write only then; eframe
+    /// decides the close after both). While anything holds the close, every request is cancelled,
+    /// a second click on the window's close button included: a preset save still running (the
+    /// window closes once it is written), then unsaved project changes (the question decides).
+    pub(crate) fn guard_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.synth_panel.presets.save.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.synth_panel.presets.close_after_save = true;
+            ctx.request_repaint();
+        } else if self.history.is_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.files.close_prompt = true;
+            ctx.request_repaint();
+        }
+    }
+
+    /// The user took the close back (Cancel or Escape on the unsaved-changes question, a Save As
+    /// it opened, or the preset wait): forget every reason to close, so a save finishing later
+    /// does not start the close again.
+    pub(crate) fn keep_open(&mut self) {
+        self.files.close_prompt = false;
+        self.files.close_after_save = false;
+        self.synth_panel.presets.close_after_save = false;
+    }
+
+    /// A Save As ends without saving, or gives way to another dialog: when "Save and close"
+    /// opened it, the close is taken back with it.
+    fn forget_close_after_save(&mut self) {
+        if std::mem::take(&mut self.files.close_after_save) {
+            self.keep_open();
         }
     }
 
@@ -546,7 +580,7 @@ impl App {
             && layer == file_dialog_layer_id(kind)
         {
             self.files.dialog = None;
-            self.files.close_after_save = false;
+            self.forget_close_after_save();
             self.files.open_after_save = None;
             return true;
         }
@@ -576,12 +610,10 @@ impl App {
         if self.files.open_prompt.take().is_some() {
             return true;
         }
-        if self.files.close_prompt {
-            self.files.close_prompt = false;
-            return true;
-        }
-        // a close waiting for a preset save: Escape is "Don't close"
-        if std::mem::take(&mut self.synth_panel.presets.close_after_save) {
+        // the unsaved-changes question, or a close waiting for a preset save: Escape is Cancel
+        // ("Don't close"), for both
+        if self.files.close_prompt || self.synth_panel.presets.close_after_save {
+            self.keep_open();
             return true;
         }
         // Check whichever dialog window owns keyboard focus (recorded before Escape cleared focus
@@ -600,7 +632,7 @@ impl App {
             }
         }
         if self.files.dialog.take().is_some() {
-            self.files.close_after_save = false;
+            self.forget_close_after_save();
             self.files.open_after_save = None;
             return true;
         }
@@ -686,7 +718,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     // "Save and close" belongs to the Save As it opened: leaving that for another dialog (New,
     // Open) forgets it, or a later ordinary Save As would quit
     if !matches!(app.files.dialog, Some(FileDialog::SaveAs)) {
-        app.files.close_after_save = false;
+        app.forget_close_after_save();
         app.files.open_after_save = None;
     }
     // ---- file dialog (dark, in-app: a path field plus the recent list)
@@ -753,7 +785,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             app.files.dialog = None;
                             // the save was cancelled: rawDAWg stays open, nothing else opens
-                            app.files.close_after_save = false;
+                            app.forget_close_after_save();
                             app.files.open_after_save = None;
                         }
                     });
@@ -775,7 +807,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         });
         if !open {
             app.files.dialog = None;
-            app.files.close_after_save = false;
+            app.forget_close_after_save();
             app.files.open_after_save = None;
         }
     }
@@ -946,7 +978,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 if ui.button("Cancel").clicked() {
-                    app.files.close_prompt = false;
+                    app.keep_open();
                 }
             });
             if let Some(n) = &app.files.prompt_note {

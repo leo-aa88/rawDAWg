@@ -261,7 +261,8 @@ pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
             Err(TryRecvError::Disconnected) => st.scan_rx = None,
         }
     }
-    hold_close_for_save(app, ctx);
+    // before taking an answer: a close requested in the frame the save fails is not let through
+    app.guard_close(ctx);
     let st = &mut app.synth_panel.presets;
     let outcome = match &st.save {
         None => return,
@@ -282,8 +283,9 @@ pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
             st.show_save = false;
             st.save_error = None;
             scan_user_presets(st);
-            // with the unsaved-project question open, that question decides the close
-            if close && !app.files.close_prompt {
+            // with the unsaved-project question open, or the Save As it opened for the close,
+            // that decides the close
+            if close && !app.files.close_prompt && !app.files.close_after_save {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -301,24 +303,13 @@ pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-/// Answer a close request with `CancelClose` while a preset save runs, and close once it is
-/// written. Called at the start of the frame and again after the UI (a Save pressed in the same
-/// frame as the close request starts its write only then; eframe decides the close after both).
-pub(crate) fn hold_close_for_save(app: &mut App, ctx: &egui::Context) {
-    let st = &mut app.synth_panel.presets;
-    if st.save.is_some() && !st.close_after_save && ctx.input(|i| i.viewport().close_requested()) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        st.close_after_save = true;
-    }
-}
-
 /// While a close waits for a preset save: say so, and offer to close without it (only while
 /// nothing is being written) or not to close.
 pub(crate) fn close_wait_window(app: &mut App, ctx: &egui::Context) {
     let st = &mut app.synth_panel.presets;
     let Some(pending) = &st.save else { return };
-    // the unsaved-project question is answered first (it is in front)
-    if !st.close_after_save || app.files.close_prompt {
+    // the unsaved-project question (or the Save As it opened) is answered first
+    if !st.close_after_save || app.files.close_prompt || app.files.close_after_save {
         return;
     }
     let name = pending.name.clone();
@@ -346,7 +337,7 @@ pub(crate) fn close_wait_window(app: &mut App, ctx: &egui::Context) {
             app.status_line = format!("Finishing the preset “{name}”, then closing");
         }
     } else if stay {
-        st.close_after_save = false;
+        app.keep_open();
     }
 }
 
