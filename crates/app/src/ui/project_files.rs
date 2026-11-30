@@ -81,9 +81,9 @@ pub(crate) struct ProjectFilesState {
     pub trash: TrashHandle,
     /// Folders an interrupted Save As left beside the open or saved project, shown until answered.
     pub leftovers: Vec<rawdawg_project::replace::Leftover>,
-    /// The tidy-up after a save: the old project of a replace to the trash, then what an
-    /// interrupted Save As left in that folder.
-    pub trash_job: Option<std::sync::mpsc::Receiver<TrashOutcome>>,
+    /// The tidy-ups after saves: the old project of a replace to the trash, then what an
+    /// interrupted Save As left in that folder. One per save, each kept until it reported.
+    pub trash_jobs: Vec<std::sync::mpsc::Receiver<TrashOutcome>>,
     /// A Save As running on a worker thread.
     pub save_job: Option<SaveJob>,
     /// What writes a Save As (`run_save`; tests hold it on a gate).
@@ -147,6 +147,8 @@ pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, re
 /// What the trash worker did after a save.
 pub(crate) struct TrashOutcome {
     pub saved: PathBuf,
+    /// The folder scanned for leftovers.
+    pub folder: PathBuf,
     /// The replaced project and whether it reached the trash.
     pub old: Option<(PathBuf, Result<(), String>)>,
     /// Folders an interrupted Save As left beside it (to tell the user about).
@@ -278,6 +280,8 @@ impl App {
             Err(e) => {
                 self.status_line = format!("Could not open {}: {e}", path.display());
                 self.files.error = Some(e.to_string());
+                // an interrupted Save As may have left it beside its name: say so
+                self.notice_leftovers(&crate::prefs::absolute(&path));
                 return false;
             }
         };
@@ -292,6 +296,7 @@ impl App {
         // the engine must play the opened project, not an autosave being compared
         let compare = self.files.compare.take();
         if !self.open_project(dir.clone()) {
+            self.notice_leftovers(&dir);
             self.files.session_autosaves = left_autosaves;
             self.files.compare = compare;
             self.files.error = Some(self.status_line.clone());
@@ -736,44 +741,61 @@ impl App {
                 (path, o.trash(&*trash.0))
             });
             let leftovers = rawdawg_project::replace::leftovers(&parent);
-            let _ = tx.send(TrashOutcome { saved, old, leftovers });
+            let _ = tx.send(TrashOutcome { saved, folder: parent, old, leftovers });
         });
         match started {
-            Ok(_) => self.files.trash_job = Some(rx),
+            Ok(_) => self.files.trash_jobs.push(rx),
             Err(e) => self.status_line = format!("{} — could not start tidying up: {e}", self.status_line),
         }
     }
 
-    /// The trash worker's answer, once there: say where the old project went.
+    /// The trash workers' answers, each once there (none is dropped by a later save): say where
+    /// each old project went, and add what was left over to the notice.
     fn poll_trash(&mut self) {
-        let Some(rx) = &self.files.trash_job else { return };
-        let outcome = match rx.try_recv() {
-            Ok(o) => o,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.files.trash_job = None;
-                return;
+        let mut done = Vec::new();
+        self.files.trash_jobs.retain(|rx| match rx.try_recv() {
+            Ok(o) => {
+                done.push(o);
+                false
             }
-        };
-        self.files.trash_job = None;
-        match &outcome.old {
-            Some((_, Ok(()))) => self.status_line = format!("Saved as {}; the project it replaced is in the {}", outcome.saved.display(), TRASH_NAME),
-            Some((old, Err(e))) => {
-                self.status_line =
-                    format!("Saved as {}, but the project it replaced could not go to the {} ({e}): it is still in {}", outcome.saved.display(), TRASH_NAME, old.display())
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        });
+        let mut said = Vec::new();
+        for outcome in done {
+            match &outcome.old {
+                Some((_, Ok(()))) => said.push(format!("Saved as {}; the project it replaced is in the {}", outcome.saved.display(), TRASH_NAME)),
+                Some((old, Err(e))) => said.push(format!(
+                    "Saved as {}, but the project it replaced could not go to the {} ({e}): it is still in {}",
+                    outcome.saved.display(),
+                    TRASH_NAME,
+                    old.display()
+                )),
+                None => {}
             }
-            None => {}
+            self.show_leftovers(&outcome.folder, outcome.leftovers);
         }
-        if !outcome.leftovers.is_empty() {
-            self.files.leftovers = outcome.leftovers;
+        if !said.is_empty() {
+            self.status_line = said.join(" — ");
         }
     }
 
-    /// Folders an interrupted Save As left beside `project` (never moved or deleted on their own):
-    /// shown to the user, who decides.
-    pub(crate) fn notice_leftovers(&mut self, project: &Path) {
-        if let Some(parent) = project.parent() {
-            self.files.leftovers = rawdawg_project::replace::leftovers(parent);
+    /// What `leftovers` found in `folder` now, in the notice beside what other folders left.
+    fn show_leftovers(&mut self, folder: &Path, found: Vec<rawdawg_project::replace::Leftover>) {
+        self.files.leftovers.retain(|l| l.path.parent() != Some(folder));
+        self.files.leftovers.extend(found);
+    }
+
+    /// Folders an interrupted Save As left where the project `requested` is (or was): beside a
+    /// project folder, or beside the folder of a `project.json` or marker file. Also when the
+    /// project is missing (an interrupted replace leaves its name empty): an open that fails is
+    /// what sends the user looking. Shown to the user, who decides; never acted on.
+    pub(crate) fn notice_leftovers(&mut self, requested: &Path) {
+        let named = requested.file_name().and_then(|n| n.to_str());
+        let in_project = matches!(named, Some(rawdawg_project::persist::PROJECT_FILE) | Some(rawdawg_project::persist::PROJECT_MARKER));
+        let folder = if in_project { requested.parent().and_then(Path::parent) } else { requested.parent() };
+        if let Some(folder) = folder.filter(|f| !f.as_os_str().is_empty()) {
+            self.show_leftovers(folder, rawdawg_project::replace::leftovers(folder));
         }
     }
 

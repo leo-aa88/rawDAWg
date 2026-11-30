@@ -439,6 +439,10 @@ impl App {
             Some(other) => app.status_line = format!("Unknown --ui-preset {other}"),
             None => {}
         }
+        if let (None, Some(p)) = (&opened_dir, &project_to_open) {
+            // it did not open: an interrupted Save As may have left it beside its name
+            app.notice_leftovers(p);
+        }
         if let Some(dir) = opened_dir {
             // the constructor already loaded the project; add the lock and the recovery check
             match rawdawg_project::lock::ProjectLock::acquire(&dir, false) {

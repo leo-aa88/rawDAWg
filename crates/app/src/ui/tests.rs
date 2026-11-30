@@ -17,14 +17,18 @@ struct Harness {
     trash: std::sync::Arc<TestTrash>,
 }
 
-/// A trash folder of the test's own, or one that refuses.
+/// A trash folder of the test's own, or one that refuses, or holds a call until let go.
 struct TestTrash {
     bin: PathBuf,
     refuse: std::sync::atomic::AtomicBool,
+    hold: std::sync::atomic::AtomicBool,
 }
 
 impl rawdawg_project::replace::Trash for TestTrash {
     fn trash(&self, path: &std::path::Path) -> Result<(), String> {
+        while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("this test's trash refuses".into());
         }
@@ -102,7 +106,7 @@ impl Harness {
         let app = App::build(&ctx, opts, Preferences::default(), false);
         // a backend with OS windows: the harness renders them (Harness::render_window)
         ctx.set_embed_viewports(false);
-        let trash = std::sync::Arc::new(TestTrash { bin: PathBuf::from(format!("{}-trash", recovery.display())), refuse: Default::default() });
+        let trash = std::sync::Arc::new(TestTrash { bin: PathBuf::from(format!("{}-trash", recovery.display())), refuse: Default::default(), hold: Default::default() });
         let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), windows: Default::default(), trash: trash.clone() };
         h.app.files.trash = super::project_files::TrashHandle(trash);
         // fixed randomize seeds, so a test that randomizes can be reproduced (the app draws
@@ -312,7 +316,7 @@ impl Harness {
     fn settle_trash(&mut self) {
         for _ in 0..1000 {
             self.frame(vec![]);
-            if self.app.files.trash_job.is_none() {
+            if self.app.files.trash_jobs.is_empty() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -6520,4 +6524,83 @@ fn saving_a_project_whose_folder_is_gone_says_so_and_never_makes_it_again() {
     assert!(h.app.status_line.contains("is gone") && h.app.status_line.contains("Save As"), "{}", h.app.status_line);
     assert_eq!(rawdawg_project::load_project_dir(&aside).unwrap().name, "Song", "the moved project untouched");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn opening_a_project_an_interrupted_replace_left_missing_says_where_its_copies_are() {
+    // a crash between a replace's renames: the project's name is empty, both copies beside it
+    let music = save_as_fixture("missing-open");
+    let song = music.join("Old.rawdawg");
+    let mut h = Harness::new(None);
+    h.app.prefs.remember_project(song.clone());
+    let aside = music.join(".rawdawg-tx-999999999-1000-0123abcd.replaced");
+    std::fs::rename(&song, &aside).unwrap();
+    let copy = music.join(".rawdawg-tx-999999999-1000-0123abcd.saving");
+    rawdawg_project::save_project_dir(&copy, &rawdawg_project::Project::new_default("Old, newer", serde_json::json!({}))).unwrap();
+    let listed = |h: &mut Harness| {
+        h.frame(vec![]);
+        let texts = h.drawn_texts();
+        h.node("Left over from an interrupted Save As").is_some() && [&aside, &copy].iter().all(|d| texts.iter().any(|t| t.contains(&d.display().to_string())))
+    };
+    // File › Open › Recent: the open fails, and says where the copies are
+    h.app.files.dialog = Some(super::project_files::FileDialog::Open);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let recent = h.drawn_nodes().into_iter().find(|(t, _)| *t == song.display().to_string()).map(|(_, r)| r).expect("the Recent entry");
+    h.click_at(recent.center(), egui::PointerButton::Primary);
+    assert!(h.app.status_line.starts_with("Could not open"), "{}", h.app.status_line);
+    assert!(listed(&mut h), "the notice lists both copies");
+    assert!(aside.is_dir() && copy.is_dir() && !song.exists(), "nothing moved");
+    drop(h);
+    // started on it, also on its manifest or marker file
+    for start in [song.clone(), song.join("project.json"), song.join("project.rawdawg")] {
+        let mut h = Harness::new(Some(start.to_str().unwrap()));
+        assert!(h.app.status_line.starts_with("Could not open"), "{}", h.app.status_line);
+        assert!(listed(&mut h), "started on {}", start.display());
+    }
+    assert!(aside.is_dir() && copy.is_dir() && !song.exists());
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_later_save_never_loses_what_an_earlier_saves_trash_step_reports() {
+    let music = save_as_fixture("two-trash-steps");
+    let elsewhere = music.parent().unwrap().join("Elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    h.settle_trash();
+    // a replace in Music whose trash step is held
+    h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click(id, "Replace");
+    h.settle_workers();
+    assert_eq!(h.app.files.trash_jobs.len(), 1, "its trash step waits");
+    // meanwhile a Save As into another folder finishes its own tidy-up
+    h.app.save_project_as(elsewhere.join("Other"));
+    for _ in 0..500 {
+        h.frame(vec![]);
+        if h.app.files.trash_jobs.len() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(h.app.files.trash_jobs.len(), 1, "the first one is still waiting, still there");
+    // the first trash call then refuses: that is said, and the old project shown where it is
+    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    h.settle_trash();
+    assert!(h.app.status_line.contains("could not go to the"), "{}", h.app.status_line);
+    let kept: Vec<PathBuf> = std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| rawdawg_project::replace::is_replaced_folder(p)).collect();
+    assert_eq!(kept.len(), 1);
+    assert!(h.app.status_line.contains(&kept[0].display().to_string()), "{}", h.app.status_line);
+    assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), kept, "and in the notice");
+    // a later save elsewhere adds to the notice, never wipes what another folder left
+    h.app.save_project_as(elsewhere.join("Third"));
+    h.settle_trash();
+    assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), kept);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

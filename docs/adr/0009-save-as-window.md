@@ -71,14 +71,21 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   a rename back fails, nothing more is tried: both projects are kept where they are and the error
   (`PersistError::BothKept`) says where each one is. **The trash.** Only after that does the old
   project go to the OS trash (`OldProject::trash`, on a worker thread, never deleted outright),
-  and only if the project in its place still checks out as a whole project then; otherwise, or if
-  the trash refuses, it is kept and the status line says where.
+  and only if the folder in its place is still the copy this replace installed (a mark written
+  into the staged copy, `recovery/replaced-by-<save id>`, holding a random token the live replace
+  keeps; any other project at that name, however whole, is no proof) and still checks out as a
+  whole project then; otherwise, or if the trash refuses, it is kept and the status line says
+  where. The mark is removed once the old project is decided about. Each save's trash step reports
+  on its own (the app keeps one result per save until shown; a later save never drops it).
 - **No automatic recovery.** rawDAWg never finishes, undoes or disposes of an interrupted Save As
   on its own: after a crash or a failure it cannot undo, the state on disk may be ambiguous, and
   guessing is what risks a project. `replace::leftovers` lists the `.saving` and `.replaced`
   folders in a project's folder (not those a save of this process uses, nor another running
   rawDAWg's) with what each is and the project's name in it; the app shows them in a notice when
-  a project in that folder is opened and after every Save As there, also a failed one. The notice
+  a project in that folder is opened, when an open fails (the project itself may be what is
+  missing: the folder of the requested path is scanned, also when it names a `project.json` or
+  marker file; at startup too), and after every Save As there, also a failed one. Notices from
+  several folders add up; a new scan replaces only its own folder's entries. The notice
   moves nothing. **Keep as project folders** (the user's choice) renames each to an ordinary,
   visible project folder beside it, `<project name> (left by Save As).rawdawg` on a name that is
   free (`replace::keep_visible`), to open, compare or delete by hand; **Not now** leaves them and

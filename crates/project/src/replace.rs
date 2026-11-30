@@ -259,6 +259,7 @@ fn is_active(tx: &str) -> bool {
 
 /// One Save As's folders beside its target.
 struct Tx {
+    id: String,
     saving: PathBuf,
     replaced: PathBuf,
     active: ActiveTx,
@@ -269,7 +270,7 @@ impl Tx {
         let uuid = uuid::Uuid::new_v4().simple().to_string();
         let id = format!("{}-{}-{}", std::process::id(), crate::lock::now_ms(), &uuid[..8]);
         let at = |kind: &str| dst.with_file_name(format!("{TX_PREFIX}{id}{kind}"));
-        Self { saving: at(SAVING), replaced: at(REPLACED), active: ActiveTx::new(id) }
+        Self { saving: at(SAVING), replaced: at(REPLACED), active: ActiveTx::new(id.clone()), id }
     }
 }
 
@@ -519,12 +520,21 @@ fn check_installed(dst: &Path, missing: &[(String, String)]) -> Result<(), Strin
     check_references(dst, missing)
 }
 
+/// The file in the copy a replace installs that proves, until the old project is in the trash,
+/// that a folder at the target is that copy (a later save keeps unknown files in `recovery/`):
+/// `recovery/replaced-by-<save id>`, holding a random token.
+fn install_mark(project: &Path, tx: &str) -> PathBuf {
+    project.join(crate::persist::RECOVERY_DIR).join(format!("replaced-by-{tx}"))
+}
+
 /// The project a replace moved aside, waiting for the trash.
 pub struct OldProject {
     path: PathBuf,
-    /// Where the copy that replaced it is, and what that copy may lack.
+    /// Where the copy that replaced it is, what that copy may lack, and its mark.
     target: PathBuf,
     missing: Vec<(String, String)>,
+    tx: String,
+    token: String,
     /// Keeps `leftovers` from listing it meanwhile.
     _active: ActiveTx,
 }
@@ -534,14 +544,21 @@ impl OldProject {
         &self.path
     }
 
-    /// To the OS trash, once the project in its place is still a whole project (checked again:
-    /// the trash step runs after the save). Otherwise, or if the trash refuses, it is kept where
-    /// it is and the error says so.
+    /// To the OS trash, once the folder in its place is still the copy this replace installed
+    /// (its mark, with this replace's token) and still a whole project (checked again: the trash
+    /// step runs after the save). Otherwise, or if the trash refuses, it is kept where it is and
+    /// the error says so. The mark goes once the old project is decided about.
     pub fn trash(self, trash: &dyn Trash) -> Result<(), String> {
+        let mark = install_mark(&self.target, &self.tx);
+        if fs::read(&mark).ok().as_deref() != Some(self.token.as_bytes()) {
+            return Err(format!("{} is no longer the project this Save As put there, so the project it replaced is kept", self.target.display()));
+        }
         if let Err(why) = check_installed(&self.target, &self.missing) {
             return Err(format!("{} does not check out as a whole project ({why}), so the project it replaced is kept", self.target.display()));
         }
-        trash.trash(&self.path)
+        let done = trash.trash(&self.path);
+        let _ = fs::remove_file(mark);
+        done
     }
 }
 
@@ -576,6 +593,13 @@ pub(crate) fn replace_with_hooks(src: Option<&Path>, mut check: ReplaceCheck, p:
         drop(new_lock);
         let _ = fs::remove_dir_all(&tx.saving);
     };
+    // the mark that will tell, at the trash step, that the folder in place is this copy
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let mark = install_mark(&tx.saving, &tx.id);
+    if let Err(e) = fs::File::create(&mark).and_then(|mut f| std::io::Write::write_all(&mut f, token.as_bytes()).and_then(|()| f.sync_all())) {
+        give_up(new_lock);
+        return Err(PersistError::Io { path: mark, source: e });
+    }
     before_swap();
     // 2. the project the user agreed to replace, still as it was and still ours
     if !check.still_current() {
@@ -628,7 +652,7 @@ pub(crate) fn replace_with_hooks(src: Option<&Path>, mut check: ReplaceCheck, p:
     }
     // the old project's lock goes with it (released in the folder moved aside)
     drop(check);
-    Ok(Replaced { lock: new_lock, old: OldProject { path: tx.replaced, target: dst, missing, _active: tx.active } })
+    Ok(Replaced { lock: new_lock, old: OldProject { path: tx.replaced, target: dst, missing, tx: tx.id, token, _active: tx.active } })
 }
 
 /// What a Save As did: the new project's lock, and the project it replaced (for the trash).
@@ -1246,5 +1270,33 @@ mod tests {
         // once this process lets its own go and the other has ended, both are a crash's
         drop(tx.active);
         assert_eq!(leftovers(&root).len(), 2);
+    }
+
+    #[test]
+    fn only_the_copy_this_replace_installed_lets_the_old_project_go() {
+        let root = tmp("trash-identity");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let Replaced { lock, old } = replace_with(None, check_replace(None, &song).unwrap(), &project("New")).unwrap();
+        drop(lock);
+        let old_path = old.path().to_path_buf();
+        // before the trash step: the installed copy is moved away and another whole project put there
+        let moved = root.join("Moved.rawdawg");
+        fs::rename(&song, &moved).unwrap();
+        save_project_dir(&song, &project("Unrelated")).unwrap();
+        let t = bin(&root);
+        let r = old.trash(&t);
+        assert!(r.as_ref().is_err_and(|m| m.contains("no longer the project")), "{r:?}");
+        assert!(old_path.is_dir() && t.got.lock().unwrap().is_empty(), "the original is kept");
+        // the copy back in its place (saved again meanwhile, as the user may): that one is proof
+        let Replaced { lock, old } = replace_with(None, check_replace(None, &song).unwrap(), &project("Again")).unwrap();
+        drop(lock);
+        save_project_dir(&song, &project("Again, saved")).unwrap();
+        let old_path = old.path().to_path_buf();
+        old.trash(&t).unwrap();
+        assert!(!old_path.exists());
+        let marks = fs::read_dir(song.join(crate::persist::RECOVERY_DIR)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("replaced-by-")).count();
+        assert_eq!(marks, 0, "the mark goes once the old project is decided about");
+        assert!(load_project_dir(&moved).is_ok());
     }
 }
