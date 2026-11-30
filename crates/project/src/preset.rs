@@ -200,12 +200,18 @@ pub fn write_preset(path: &Path, manifest: &PresetManifest, assets: &[(String, V
     Ok(())
 }
 
-/// Write a preset archive at `path` only if nothing is there yet. The archive is completed in
-/// a temporary file of its own and then linked into place, which fails with
-/// [`std::io::ErrorKind::AlreadyExists`] (as `PresetError::Io`) instead of replacing a file
-/// that appeared meanwhile, also one another process wrote. Where the file system has no hard
-/// links, the file is created exclusively and filled from the finished archive.
+/// Write a preset archive at `path` only if nothing is there yet. The archive is completed and
+/// synced in a temporary file of its own, then hard-linked into place: one atomic step that
+/// fails with [`std::io::ErrorKind::AlreadyExists`] (as `PresetError::Io`) instead of
+/// replacing a file that appeared meanwhile, also one another process wrote. Readers never see
+/// a partial preset under `path`. A file system without hard links gets an error before
+/// anything exists at `path`; the temporary file is always removed.
 pub fn write_preset_new(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
+    write_preset_new_with(path, manifest, assets, |from, to| std::fs::hard_link(from, to))
+}
+
+/// [`write_preset_new`] with the publishing step passed in (tests inject failures).
+fn write_preset_new_with(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)], link: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<(), PresetError> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     manifest.validate()?;
     create_parent(path)?;
@@ -213,18 +219,17 @@ pub fn write_preset_new(path: &Path, manifest: &PresetManifest, assets: &[(Strin
     let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     // a hidden name with another extension: preset listings never pick it up
     let tmp = path.with_file_name(format!(".{file_name}.{}-{n}.tmp", std::process::id()));
-    let result = write_archive(&tmp, manifest, assets).and_then(|()| match std::fs::hard_link(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
-        Err(_) => {
-            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-            std::io::copy(&mut std::fs::File::open(&tmp)?, &mut out)?;
-            out.sync_all()?;
-            Ok(())
-        }
-    });
+    let result = write_archive(&tmp, manifest, assets).and_then(|()| link(&tmp, path).map_err(PresetError::from));
     let _ = std::fs::remove_file(&tmp);
-    result
+    result?;
+    // make the new name durable too (POSIX: the directory entry is in the parent)
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(d) = std::fs::File::open(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 fn create_parent(path: &Path) -> Result<(), PresetError> {
@@ -511,6 +516,27 @@ mod tests {
         assert_eq!(read_preset(&path).unwrap().manifest, first);
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from("exclusive.rawdawgpreset")], "no temporary file is left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_exclusive_write_leaves_nothing_under_the_preset_name() {
+        let path = tmp("exclusive-fail");
+        let dir = path.parent().unwrap().to_owned();
+        let files = || std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>();
+        // a file system without hard links: refused before the name exists
+        let r = write_preset_new_with(&path, &manifest(), &[], |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)));
+        assert!(matches!(r, Err(PresetError::Io(ref e)) if e.kind() == std::io::ErrorKind::Unsupported), "{r:?}");
+        assert!(files().is_empty(), "no partial preset and no temporary file: {:?}", files());
+        // the archive fails half-written (an asset entry it refuses after the manifest)
+        let mut linked = false;
+        let r = write_preset_new_with(&path, &manifest(), &[("../x.bin".to_owned(), vec![1; 64])], |_, _| {
+            linked = true;
+            Ok(())
+        });
+        assert!(matches!(r, Err(PresetError::UnsafeEntry(_))), "{r:?}");
+        assert!(!linked, "an unfinished archive is never published");
+        assert!(files().is_empty(), "no partial preset and no temporary file: {:?}", files());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

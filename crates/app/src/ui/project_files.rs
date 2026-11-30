@@ -501,7 +501,7 @@ impl App {
         {
             self.autosave_now(&dir);
         }
-        if ctx.input(|i| i.viewport().close_requested()) && self.history.is_dirty() && !self.files.close_prompt {
+        if ctx.input(|i| i.viewport().close_requested()) && self.synth_panel.presets.save.is_none() && self.history.is_dirty() && !self.files.close_prompt {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.files.close_prompt = true;
         }
@@ -578,6 +578,10 @@ impl App {
         }
         if self.files.close_prompt {
             self.files.close_prompt = false;
+            return true;
+        }
+        // a close waiting for a preset save: Escape is "Don't close"
+        if std::mem::take(&mut self.synth_panel.presets.close_after_save) {
             return true;
         }
         // Check whichever dialog window owns keyboard focus (recorded before Escape cleared focus
@@ -912,6 +916,8 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             });
         });
     }
+    // ---- a close waiting for a preset save
+    super::presets::close_wait_window(app, ctx);
     // ---- unsaved changes on close
     if app.files.close_prompt {
         egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(ctx, |ui| {

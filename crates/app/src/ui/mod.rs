@@ -1993,6 +1993,8 @@ impl App {
         if !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
         }
+        // preset saves first: a close request waits for a save still running
+        presets::poll_library(self, ctx);
         self.poll_project_files(ctx);
         self.poll_plugins();
         self.poll_plugin_editors(ctx);

@@ -11,6 +11,8 @@ use rawdawg_synthesizer::presets::{Character, factory_presets};
 use rawdawg_types::InstanceId;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 pub(crate) struct UserPreset {
@@ -30,7 +32,42 @@ pub(crate) enum SaveOutcome {
     Saved(PathBuf),
     /// A factory preset or a preset in the folder already has the name; nothing was written.
     Taken,
+    /// Cancelled (closing the app) before anything was written.
+    Cancelled,
     Failed(String),
+}
+
+/// Where a save stands, shared by the app and the save thread: it may be cancelled only while
+/// it is waiting, and once it starts writing it is never cancelled (the app waits for it).
+#[derive(Clone, Default)]
+pub(crate) struct SaveTicket(Arc<AtomicU8>);
+
+const WAITING: u8 = 0;
+const WRITING: u8 = 1;
+const CANCELLED: u8 = 2;
+
+impl SaveTicket {
+    /// Cancel a save that has not started writing; false when it has (it then completes).
+    pub(crate) fn cancel(&self) -> bool {
+        self.0.compare_exchange(WAITING, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() || self.0.load(Ordering::Acquire) == CANCELLED
+    }
+
+    /// The save thread, right before writing: false when the save was cancelled.
+    fn start_writing(&self) -> bool {
+        self.0.compare_exchange(WAITING, WRITING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == CANCELLED
+    }
+}
+
+/// A save running on its own thread.
+pub(crate) struct PendingSave {
+    pub name: String,
+    pub rx: Receiver<SaveOutcome>,
+    pub ticket: SaveTicket,
 }
 
 #[derive(Default)]
@@ -51,9 +88,14 @@ pub(crate) struct PresetBrowserState {
     pub export_path: String,
     pub preview_backup: Option<(InstanceId, Vec<u8>)>,
     /// The library read in progress (off the UI thread); the list shown is the previous one.
-    pub scan_rx: Option<Receiver<Vec<UserPreset>>>,
-    /// The save in progress (off the UI thread); the save row is held until it answers.
-    pub save_rx: Option<Receiver<SaveOutcome>>,
+    pub scan_rx: Option<Receiver<(Vec<UserPreset>, Option<String>)>>,
+    /// Why the last library read is incomplete (shown under the list).
+    pub library_error: Option<String>,
+    /// The save in progress (off the UI thread). The app polls it every frame, whichever
+    /// editor is shown; the save row is held and closing the app waits until it answers.
+    pub save: Option<PendingSave>,
+    /// The window was asked to close while a save ran: it closes when the save is written.
+    pub close_after_save: bool,
 }
 
 /// Shown when a save would give a second preset the same name.
@@ -74,31 +116,45 @@ fn name_key(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-/// The synth presets in `dir` with their manifests (no asset is inflated), sorted by file.
-fn synth_manifests(dir: &Path) -> Vec<(PathBuf, rawdawg_project::preset::PresetManifest)> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "rawdawgpreset")).collect();
-    entries.sort();
-    let mut out = Vec::new();
-    for path in entries {
-        match rawdawg_project::preset::read_preset_manifest(&path) {
-            Ok(m) if m.type_id == rawdawg_synthesizer::TYPE_ID => out.push((path, m)),
-            Ok(_) => {}
-            Err(e) => log::warn!("skipping preset {}: {e}", path.display()),
+/// The `.rawdawgpreset` files in `dir`, sorted; an error when the folder cannot be listed.
+fn preset_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+    let mut files = Vec::new();
+    for entry in rd {
+        let path = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?.path();
+        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "rawdawgpreset") {
+            files.push(path);
         }
     }
-    out
+    files.sort();
+    Ok(files)
 }
 
-/// Read the user preset library (runs on the library thread).
-fn read_library(dir: &Path) -> Vec<UserPreset> {
-    let mut user: Vec<UserPreset> = synth_manifests(dir)
-        .into_iter()
-        .filter_map(|(path, m)| {
-            let patch = Patch::from_json(&serde_json::to_vec(&m.state).unwrap_or_default()).ok()?;
-            Some(UserPreset { path, name: m.name, file_badge: None, character: m.tags.first().cloned().unwrap_or_default(), patch })
-        })
-        .collect();
+/// Read the user preset library for the browser (runs on the library thread): manifests only,
+/// no asset is inflated. What cannot be read is left out and reported.
+fn read_library(dir: &Path) -> (Vec<UserPreset>, Option<String>) {
+    let files = match preset_files(dir) {
+        Ok(f) => f,
+        // a folder not created yet holds no presets
+        Err(_) if !dir.exists() => return (Vec::new(), None),
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let mut unreadable = Vec::new();
+    let mut user = Vec::new();
+    for path in files {
+        match rawdawg_project::preset::read_preset_manifest(&path) {
+            Ok(m) if m.type_id == rawdawg_synthesizer::TYPE_ID => {
+                if let Ok(patch) = Patch::from_json(&serde_json::to_vec(&m.state).unwrap_or_default()) {
+                    user.push(UserPreset { path, name: m.name, file_badge: None, character: m.tags.first().cloned().unwrap_or_default(), patch });
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("skipping preset {}: {e}", path.display());
+                unreadable.push(path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default());
+            }
+        }
+    }
     // presets that share a name are told apart by their file names (the files always differ)
     let mut uses: HashMap<String, usize> = HashMap::new();
     for p in &user {
@@ -109,7 +165,21 @@ fn read_library(dir: &Path) -> Vec<UserPreset> {
             p.file_badge = p.path.file_name().map(|f| f.to_string_lossy().into_owned());
         }
     }
-    user
+    let error = (!unreadable.is_empty()).then(|| format!("Could not read {}", unreadable.join(", ")));
+    (user, error)
+}
+
+/// Whether a synth preset in `dir` has the name `key` (`name_key`). Unlike the browser's list,
+/// this is the guard of a save: a folder or a preset file that cannot be read is an error,
+/// since its name could be the one being saved.
+fn name_in_folder(dir: &Path, key: &str) -> Result<bool, String> {
+    for path in preset_files(dir)? {
+        let m = rawdawg_project::preset::read_preset_manifest(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if m.type_id == rawdawg_synthesizer::TYPE_ID && name_key(&m.name) == key {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Reread the library on a thread of its own; `poll_library` takes the result.
@@ -119,7 +189,7 @@ fn scan_user_presets(st: &mut PresetBrowserState) {
         st.user.clear();
         return;
     };
-    let (tx, rx) = channel();
+    let (tx, rx) = channel::<(Vec<UserPreset>, Option<String>)>();
     match std::thread::Builder::new().name("preset-library".into()).spawn(move || {
         let _ = tx.send(read_library(&dir));
     }) {
@@ -132,9 +202,11 @@ fn scan_user_presets(st: &mut PresetBrowserState) {
 /// preset in `dir` already has that name. The check and the publication happen under the
 /// folder's lock, so two saves (also from two rawDAWg windows) cannot both claim one name, and
 /// the file is published without replacing any other. Different names that make the same file
-/// name ("A/B", "A_B") get numbered files. `checked` runs between the check and the
-/// publication (tests interleave a second save there).
-pub(crate) fn save_unique(dir: &Path, patch: &Patch, name: &str, character: &str, checked: impl FnOnce()) -> SaveOutcome {
+/// name ("A/B", "A_B") get numbered files. A folder or preset that cannot be read refuses the
+/// save (the name cannot be shown to be free). A `ticket` cancelled before the writing starts
+/// writes nothing. `checked` runs between the check and the publication (tests interleave a
+/// second save there).
+pub(crate) fn save_unique(dir: &Path, patch: &Patch, name: &str, character: &str, ticket: &SaveTicket, checked: impl FnOnce()) -> SaveOutcome {
     let key = name_key(name);
     if factory_presets().iter().any(|p| name_key(p.name) == key) {
         return SaveOutcome::Taken;
@@ -143,10 +215,15 @@ pub(crate) fn save_unique(dir: &Path, patch: &Patch, name: &str, character: &str
         Ok(l) => l,
         Err(e) => return SaveOutcome::Failed(e.to_string()),
     };
-    if synth_manifests(dir).iter().any(|(_, m)| name_key(&m.name) == key) {
-        return SaveOutcome::Taken;
+    match name_in_folder(dir, &key) {
+        Ok(true) => return SaveOutcome::Taken,
+        Ok(false) => {}
+        Err(e) => return SaveOutcome::Failed(format!("could not check that the name is free: {e}")),
     }
     checked();
+    if !ticket.start_writing() {
+        return SaveOutcome::Cancelled;
+    }
     let mut p = patch.clone();
     p.name = name.to_owned();
     let manifest = rawdawg_project::preset::PresetManifest::new_synth(name, &p, &[character.to_owned()]);
@@ -163,22 +240,29 @@ pub(crate) fn save_unique(dir: &Path, patch: &Patch, name: &str, character: &str
     SaveOutcome::Failed(format!("too many presets named like “{name}” in {}", dir.display()))
 }
 
-/// Take what the library thread finished: a new list, or the answer to a save.
-fn poll_library(app: &mut App, ctx: &egui::Context) {
+/// Every frame, whichever editor is shown: take what the library threads finished (a new list,
+/// the answer to a save), and hold a close request while a save is still running.
+pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
     let st = &mut app.synth_panel.presets;
     if let Some(rx) = &st.scan_rx {
         match rx.try_recv() {
-            Ok(list) => {
+            Ok((list, error)) => {
                 st.user = list;
+                st.library_error = error;
                 st.scan_rx = None;
             }
             Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(30)),
             Err(TryRecvError::Disconnected) => st.scan_rx = None,
         }
     }
-    let outcome = match &st.save_rx {
+    if st.save.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+        // the preset is not written yet: closing waits for it (or is cancelled explicitly)
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        st.close_after_save = true;
+    }
+    let outcome = match &st.save {
         None => return,
-        Some(rx) => match rx.try_recv() {
+        Some(pending) => match pending.rx.try_recv() {
             Ok(o) => o,
             Err(TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -187,22 +271,72 @@ fn poll_library(app: &mut App, ctx: &egui::Context) {
             Err(TryRecvError::Disconnected) => SaveOutcome::Failed("the save stopped unexpectedly".into()),
         },
     };
-    st.save_rx = None;
+    st.save = None;
+    let close = std::mem::take(&mut st.close_after_save);
     match outcome {
         SaveOutcome::Saved(path) => {
             app.status_line = format!("Saved preset to {}", path.display());
             st.show_save = false;
             st.save_error = None;
             scan_user_presets(st);
+            if close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         SaveOutcome::Taken => {
             st.save_error = Some(DUPLICATE_NAME.to_owned());
-            app.status_line = DUPLICATE_NAME.to_owned();
+            app.status_line = if close { format!("Not closed: the preset was not saved. {DUPLICATE_NAME}") } else { DUPLICATE_NAME.to_owned() };
             // the click took the keyboard from the name: give it back for the new name
             ctx.memory_mut(|m| m.request_focus(save_name_id()));
         }
-        SaveOutcome::Failed(e) => app.status_line = format!("Could not save preset: {e}"),
+        SaveOutcome::Cancelled => {}
+        SaveOutcome::Failed(e) => {
+            st.save_error = Some(format!("Not saved: {e}"));
+            app.status_line = if close { format!("Not closed: the preset was not saved ({e})") } else { format!("Could not save preset: {e}") };
+        }
     }
+}
+
+/// While a close waits for a preset save: say so, and offer to close without it (only while
+/// nothing is being written) or not to close.
+pub(crate) fn close_wait_window(app: &mut App, ctx: &egui::Context) {
+    let st = &mut app.synth_panel.presets;
+    let Some(pending) = &st.save else { return };
+    if !st.close_after_save {
+        return;
+    }
+    let name = pending.name.clone();
+    let ticket = pending.ticket.clone();
+    let (mut close_now, mut stay) = (false, false);
+    egui::Window::new("Saving preset").id(close_wait_id()).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(
+        ctx,
+        |ui| {
+            ui.label(format!("rawDAWg closes as soon as the preset “{name}” is saved."));
+            ui.label(egui::RichText::new("It is waiting for another rawDAWg window that is saving presets.").small().color(theme::TEXT_SECONDARY));
+            ui.horizontal(|ui| {
+                close_now = ui.button("Close without saving the preset").clicked();
+                stay = ui.button("Don't close").clicked();
+            });
+        },
+    );
+    if close_now {
+        if ticket.cancel() {
+            st.save = None;
+            st.close_after_save = false;
+            app.status_line = format!("Closed without saving the preset “{name}”");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            // already writing: it is done in a moment, and the window closes then
+            app.status_line = format!("Finishing the preset “{name}”, then closing");
+        }
+    } else if stay {
+        st.close_after_save = false;
+    }
+}
+
+/// The window shown while a close waits for a preset save.
+pub(crate) fn close_wait_id() -> egui::Id {
+    egui::Id::unique("preset-close-wait")
 }
 
 pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch) {
@@ -259,15 +393,16 @@ fn save_user_preset(app: &mut App, instance: InstanceId) {
     let patch = app.synth_mirrors[&instance].patch().clone();
     let character = Character::ALL[st.save_character].key().to_owned();
     let (tx, rx) = channel();
+    let ticket = SaveTicket::default();
     let spawned = std::thread::Builder::new().name("preset-save".into()).spawn({
-        let name = name.clone();
+        let (name, ticket) = (name.clone(), ticket.clone());
         move || {
-            let _ = tx.send(save_unique(&dir, &patch, &name, &character, || {}));
+            let _ = tx.send(save_unique(&dir, &patch, &name, &character, &ticket, || {}));
         }
     });
     match spawned {
         Ok(_) => {
-            st.save_rx = Some(rx);
+            st.save = Some(PendingSave { name: name.clone(), rx, ticket });
             app.status_line = format!("Saving preset “{name}”…");
         }
         Err(e) => app.status_line = format!("Could not save preset: {e}"),
@@ -278,8 +413,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
     if !app.synth_panel.presets.scanned {
         scan_user_presets(&mut app.synth_panel.presets);
     }
-    poll_library(app, ui.ctx());
-    let saving = app.synth_panel.presets.save_rx.is_some();
+    let saving = app.synth_panel.presets.save.is_some();
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Presets").strong());
         ui.add(egui::TextEdit::singleline(&mut app.synth_panel.presets.search).hint_text("search").desired_width(120.0));
@@ -419,6 +553,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
         load(app, instance, &p);
     } else if let Some(p) = to_preview {
         preview(app, instance, &p);
+    }
+    if let Some(e) = &app.synth_panel.presets.library_error {
+        ui.label(egui::RichText::new(format!("{e} (Rescan to try again)")).small().color(theme::WARNING));
     }
     if app.synth_panel.presets.preview_backup.is_some() {
         ui.horizontal(|ui| {

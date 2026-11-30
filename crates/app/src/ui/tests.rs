@@ -11,6 +11,8 @@ struct Harness {
     parts: u8,
     /// Window size in points (W × H unless a test resizes it).
     size: egui::Vec2,
+    /// Every command the app sent to its window (close, cancel close, …), oldest first.
+    commands: Vec<egui::ViewportCommand>,
 }
 
 const W: f32 = 1400.0;
@@ -56,7 +58,7 @@ impl Harness {
             presets_dir: Some(presets),
         };
         let app = App::build(&ctx, opts, Preferences::default(), false);
-        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H) };
+        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), commands: Vec::new() };
         // fixed randomize seeds, so a test that randomizes can be reproduced (the app draws
         // them from launch entropy; `randomize_starts_from_a_different_seed_every_launch` checks that)
         h.app.synth_panel.evolve.seed_counter = 0x5EED_1234;
@@ -69,6 +71,10 @@ impl Harness {
 
     fn frame(&mut self, events: Vec<egui::Event>) {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), events, ..Default::default() };
+        self.run(input);
+    }
+
+    fn run(&mut self, input: egui::RawInput) {
         let app = &mut self.app;
         let parts = self.parts;
         let mut out = self.ctx.run_ui(input, |ui| {
@@ -77,6 +83,16 @@ impl Harness {
         });
         // no renderer here: acknowledge the font texture deltas explicitly
         out.textures_delta.clear();
+        if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
+            self.commands.extend(v.commands.iter().cloned());
+        }
+    }
+
+    /// One frame in which the window system asks the window to close (its close button).
+    fn request_close(&mut self) {
+        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        self.run(input);
     }
 
     /// The shapes one frame paints.
@@ -1059,7 +1075,7 @@ fn settle_presets(h: &mut Harness) {
     for _ in 0..2000 {
         h.frame(vec![]);
         let st = &h.app.synth_panel.presets;
-        if st.scan_rx.is_none() && st.save_rx.is_none() {
+        if st.scan_rx.is_none() && st.save.is_none() {
             h.frame(vec![]);
             return;
         }
@@ -1229,7 +1245,7 @@ fn a_preset_save_waits_off_the_ui_thread_with_the_row_held() {
     for _ in 0..10 {
         h.frame(vec![]);
     }
-    assert!(h.app.synth_panel.presets.save_rx.is_some(), "the UI keeps drawing while the save waits");
+    assert!(h.app.synth_panel.presets.save.is_some(), "the UI keeps drawing while the save waits");
     assert!(h.app.status_line.starts_with("Saving preset"), "{}", h.app.status_line);
     // the row is held: the name cannot change under the save
     let field = h.rect(super::presets::save_name_id());
@@ -1245,8 +1261,140 @@ fn a_preset_save_waits_off_the_ui_thread_with_the_row_held() {
 }
 
 #[test]
+fn a_save_refuses_when_the_folder_cannot_show_the_name_is_free() {
+    use super::presets::{SaveOutcome, SaveTicket, save_unique};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-unreadable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch = rawdawg_synthesizer::Patch::default();
+    let save = |name: &str| save_unique(&dir, &patch, name, "bass", &SaveTicket::default(), || {});
+    let presets = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".rawdawgpreset"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(save("Review Bass"), SaveOutcome::Saved(dir.join("Review Bass.rawdawgpreset")));
+    // a preset file that cannot be read could carry the name: refused, naming the file
+    std::fs::write(dir.join("Broken.rawdawgpreset"), b"not a zip").unwrap();
+    match save("Review Bass") {
+        SaveOutcome::Failed(e) => assert!(e.contains("Broken.rawdawgpreset"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_file(dir.join("Broken.rawdawgpreset")).unwrap();
+    // a folder that cannot be listed (write and search allowed, read not): refused too
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let listable = std::fs::read_dir(&dir).is_ok(); // root reads anyway
+        let outcome = save("Review Bass");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !listable {
+            match outcome {
+                SaveOutcome::Failed(e) => assert!(e.contains("cannot list"), "{e}"),
+                other => panic!("an unlistable folder must not count as empty: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(presets(), ["Review Bass.rawdawgpreset".to_owned()].into(), "only the first save wrote a preset");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unreadable_preset_is_reported_in_the_browser_and_blocks_the_save() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "Good.rawdawgpreset", "Good");
+    std::fs::write(user_preset_dir(&h).join("Broken.rawdawgpreset"), b"not a zip").unwrap();
+    let rescan = h.scroll_into_view("Rescan", |h| h.node("Rescan"));
+    h.click_at(rescan.center(), egui::PointerButton::Primary);
+    settle_presets(&mut h);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "👤 Good"), "what can be read is listed: {texts:?}");
+    assert!(texts.iter().any(|t| t == "Could not read Broken.rawdawgpreset (Rescan to try again)"), "{texts:?}");
+    save_preset_as(&mut h, "New Sound");
+    assert!(h.app.synth_panel.presets.show_save, "the row stays open");
+    let field = h.rect(super::presets::save_name_id());
+    let reason = h
+        .drawn_nodes()
+        .into_iter()
+        .find(|(t, r)| t.starts_with("Not saved: could not check that the name is free") && r.top() >= field.bottom() - 1.0 && r.top() < field.bottom() + 40.0);
+    assert!(reason.is_some_and(|(t, _)| t.contains("Broken.rawdawgpreset")), "the reason under the name names the file");
+    assert!(!user_preset_dir(&h).join("New Sound.rawdawgpreset").exists());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn closing_waits_for_a_preset_save_still_running() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Kept Pad");
+    // another editor in front: the save is followed all the same
+    h.app.editor_view = EditorView::Mixer;
+    h.frame(vec![]);
+    h.commands.clear();
+    h.request_close();
+    h.frame(vec![]);
+    assert!(h.commands.contains(&egui::ViewportCommand::CancelClose), "{:?}", h.commands);
+    assert!(!h.commands.contains(&egui::ViewportCommand::Close), "{:?}", h.commands);
+    assert!(h.drawn_texts().iter().any(|t| t == "rawDAWg closes as soon as the preset “Kept Pad” is saved."));
+    assert!(!user_preset_dir(&h).join("Kept Pad.rawdawgpreset").exists());
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Kept Pad.rawdawgpreset").exists(), "the preset was written");
+    let held = h.commands.iter().position(|c| *c == egui::ViewportCommand::CancelClose).unwrap();
+    assert!(h.commands[held..].contains(&egui::ViewportCommand::Close), "then the window closes: {:?}", h.commands);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn closing_without_a_waiting_preset_save_cancels_it_before_it_writes() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Dropped Pad");
+    let ticket = h.app.synth_panel.presets.save.as_ref().unwrap().ticket.clone();
+    // "Don't close" keeps the window and the save
+    h.request_close();
+    let stay = h.node("Don't close").expect("the wait window offers to stay");
+    h.click_at(stay.center(), egui::PointerButton::Primary);
+    assert!(!h.app.synth_panel.presets.close_after_save && h.app.synth_panel.presets.save.is_some());
+    // "Close without saving the preset" cancels it while it waits, and closes
+    h.commands.clear();
+    h.request_close();
+    let close = h.node("Close without saving the preset").expect("the wait window offers to close");
+    h.click_at(close.center(), egui::PointerButton::Primary);
+    assert!(h.commands.contains(&egui::ViewportCommand::Close), "{:?}", h.commands);
+    assert!(ticket.is_cancelled() && h.app.synth_panel.presets.save.is_none());
+    drop(other_window);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_cancelled_save_waiting_for_the_folder_writes_nothing() {
+    use super::presets::{SaveOutcome, SaveTicket, save_unique};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lock = rawdawg_project::preset::lock_preset_dir(&dir).unwrap();
+    let ticket = SaveTicket::default();
+    let save = std::thread::spawn({
+        let (dir, ticket) = (dir.clone(), ticket.clone());
+        move || save_unique(&dir, &rawdawg_synthesizer::Patch::default(), "Late Pad", "pad", &ticket, || {})
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(ticket.cancel(), "a waiting save can be cancelled");
+    drop(lock);
+    assert_eq!(save.join().unwrap(), SaveOutcome::Cancelled);
+    assert!(!dir.join("Late Pad.rawdawgpreset").exists(), "nothing was written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn two_saves_of_one_name_cannot_both_publish_it() {
-    use super::presets::{SaveOutcome, save_unique};
+    use super::presets::{SaveOutcome, SaveTicket, save_unique};
     let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-race-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1255,9 +1403,9 @@ fn two_saves_of_one_name_cannot_both_publish_it() {
     let mut early = None;
     // the first save has found the name free but not published it yet: a second save of the
     // same name (another window) runs now and gets time to finish
-    let first = save_unique(&dir, &patch, "Review Bass", "bass", || {
+    let first = save_unique(&dir, &patch, "Review Bass", "bass", &SaveTicket::default(), || {
         let (dir, patch) = (dir.clone(), patch.clone());
-        std::thread::spawn(move || tx.send(save_unique(&dir, &patch, "Review Bass", "bass", || {})).unwrap());
+        std::thread::spawn(move || tx.send(save_unique(&dir, &patch, "Review Bass", "bass", &SaveTicket::default(), || {})).unwrap());
         early = rx.recv_timeout(std::time::Duration::from_millis(300)).ok();
     });
     assert_eq!(early, None, "the second save waited for the first instead of checking the name meanwhile");
