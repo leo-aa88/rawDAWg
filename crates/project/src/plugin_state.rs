@@ -69,8 +69,7 @@ fn write_blob(dir: &Path, bytes: &[u8]) -> Result<String, PersistError> {
     if fs::metadata(&target).is_ok_and(|m| m.len() == bytes.len() as u64) {
         return Ok(rel);
     }
-    let parent = dir.join(PLUGIN_STATE_DIR);
-    fs::create_dir_all(&parent).map_err(|source| PersistError::Io { path: parent.clone(), source })?;
+    let parent = crate::persist::make_dirs_in(dir, PLUGIN_STATE_DIR).map_err(|source| PersistError::Io { path: dir.join(PLUGIN_STATE_DIR), source })?;
     let tmp = parent.join(format!(".partial-{}", std::process::id()));
     let io = |source| PersistError::Io { path: tmp.clone(), source };
     {

@@ -27,3 +27,6 @@ rustc-ice-*.txt
 fixtures/*.wav
 fixtures/*.sf2
 fixtures/demo-sampler.rawdawg/assets/
+
+# rawDAWg: the per-folder claim file Save As, Replace and opening a project lock (ADR 0009)
+.rawdawg-claim

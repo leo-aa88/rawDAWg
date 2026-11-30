@@ -642,7 +642,7 @@ impl App {
             return None;
         }
         if self.files.lock.is_none() {
-            self.files.lock = rawdawg_project::lock::ProjectLock::acquire(&dir, false).ok();
+            self.files.lock = rawdawg_project::lock::ProjectLock::acquire_working(&dir, false).ok();
         }
         self.project_path = Some(dir.clone());
         self.status_line = format!("Working folder {}", dir.display());
