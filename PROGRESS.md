@@ -313,6 +313,10 @@ Commands on the merged code (this machine, 2026-11-30, load average 15–24 from
 
 Mutation checks (each alone, restored after): no command reserve, a kept release dropped, a kept release never retried, kept transport releases retried after the owed MIDI releases: each failed its test (the last after the test gained the sustained-traffic case).
 
+Merged `feat/save-as-window` (Save As follow-up 13); conflicts in `PROGRESS.md` (both sections kept) and at the end of `crates/app/src/ui/tests.rs` (both new tests kept).
+
+Commands on the merged code (this machine, 2026-11-30, load average 17–30 from other sessions): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (675 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0 (GUI-02 PASS; PL-03/04/05 and the clean-machine install BLOCKED as before).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
