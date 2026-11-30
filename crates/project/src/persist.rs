@@ -118,9 +118,17 @@ pub fn project_to_json(p: &Project) -> Vec<u8> {
 /// On any failure before the final rename the existing project stays intact.
 pub fn save_project_dir(dir: &Path, p: &Project) -> Result<(), PersistError> {
     validate(p)?;
+    fs::create_dir_all(dir).map_err(io(dir))?;
+    save_project_in_place(dir, p)
+}
+
+/// Save into a project folder that is there (Save of the open project): never makes the folder
+/// itself, so a project folder that is gone (moved aside by a replace, deleted, renamed) is not
+/// made again as an empty shell at its name; the save fails instead.
+pub fn save_project_in_place(dir: &Path, p: &Project) -> Result<(), PersistError> {
+    validate(p)?;
     for sub in [ASSETS_DIR, PLUGIN_STATE_DIR, RECOVERY_DIR, CACHE_DIR] {
-        let d = dir.join(sub);
-        fs::create_dir_all(&d).map_err(io(&d))?;
+        make_dirs_in(dir, sub).map_err(io(&dir.join(sub)))?;
     }
     let on_disk = crate::plugin_state::spill(dir, p)?;
     let bytes = project_to_json(on_disk.as_ref().unwrap_or(p));
@@ -164,6 +172,23 @@ pub fn save_project_dir(dir: &Path, p: &Project) -> Result<(), PersistError> {
     Ok(())
 }
 
+/// Make `rel` (folders separated by `/`) inside `dir`, which must be there: `dir` itself is never
+/// made. Writes into a project folder go through this, so a project folder that is gone (moved
+/// aside by a replace in another rawDAWg, between its two renames) is never made again at its
+/// name. Returns the folder.
+pub(crate) fn make_dirs_in(dir: &Path, rel: &str) -> std::io::Result<PathBuf> {
+    let mut at = dir.to_path_buf();
+    for part in rel.split('/') {
+        at.push(part);
+        match fs::create_dir(&at) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && at.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(at)
+}
+
 /// Path of the previous manifest kept by the last save, if any.
 pub fn previous_manifest_path(dir: &Path) -> PathBuf {
     dir.join(PREVIOUS_MANIFEST)
@@ -177,8 +202,7 @@ pub const AUTOSAVE_KEEP: usize = 10;
 /// Never touches `project.json` or the dirty state.
 pub fn autosave(dir: &Path, p: &Project) -> Result<PathBuf, PersistError> {
     validate(p)?;
-    let d = dir.join(AUTOSAVE_DIR);
-    fs::create_dir_all(&d).map_err(io(&d))?;
+    let d = make_dirs_in(dir, AUTOSAVE_DIR).map_err(io(&dir.join(AUTOSAVE_DIR)))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_millis() as u64).unwrap_or(0);
     let target = d.join(format!("{now:013}-{:08}.json", p.revision));
     let tmp = d.join(format!("{now:013}-{:08}.json.tmp-{}", p.revision, std::process::id()));

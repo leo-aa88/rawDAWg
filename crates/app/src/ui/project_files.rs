@@ -199,7 +199,7 @@ impl App {
         }
         let dir = self.unsaved_dir()?;
         if self.files.lock.is_none() {
-            self.files.lock = ProjectLock::acquire(&dir, false).ok();
+            self.files.lock = ProjectLock::acquire_working(&dir, false).ok();
         }
         // a folder another window holds is not ours to write into
         self.files.lock.as_ref().map(|_| dir)
@@ -392,7 +392,7 @@ impl App {
         // a never-saved project's folder is taken with its lock or not at all: two windows
         // offered the same crash, and the other one recovered it first
         let lock = if unsaved {
-            match ProjectLock::acquire(&candidate.dir, false) {
+            match ProjectLock::acquire_working(&candidate.dir, false) {
                 Ok(l) => Some(l),
                 Err(_) => {
                     self.status_line = "That project was recovered in another rawDAWg window".to_owned();
@@ -523,13 +523,15 @@ impl App {
         };
         let revision = self.history.revision();
         self.project.revision = revision;
-        match rawdawg_project::save_project_dir(&path, &self.project) {
+        // into the folder that is there: one that is gone is not made again as an empty shell
+        match rawdawg_project::save_project_in_place(&path, &self.project) {
             Ok(()) => {
                 self.history.mark_saved_at(revision);
                 self.forget_session_autosaves();
                 self.files.last_autosave_note = None;
                 self.status_line = format!("Saved {}", path.display());
             }
+            Err(_) if !path.is_dir() => self.status_line = format!("Save failed: the project folder {} is gone; use File › Save As… to keep your work", path.display()),
             Err(e) => self.status_line = format!("Save failed: {e}"),
         }
     }

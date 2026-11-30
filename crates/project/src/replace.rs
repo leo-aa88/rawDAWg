@@ -872,27 +872,46 @@ pub const CLAIM_FILE: &str = ".rawdawg-claim";
 /// file lock: released when this is dropped or the process ends, however it ends. It also holds
 /// off other threads of this process (each claim opens the file anew). Never taken while holding
 /// one: it would wait for itself.
-struct Claim {
+pub(crate) struct Claim {
     _file: fs::File,
 }
 
 /// The folder a target name is in (`.` for a bare name).
-fn folder_of(dst: &Path) -> &Path {
+pub(crate) fn folder_of(dst: &Path) -> &Path {
     match dst.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     }
 }
 
-/// Wait for the claim on the names in `folder` (which exists) and take it.
-fn claim(folder: &Path) -> std::io::Result<Claim> {
+fn claim_file(folder: &Path) -> std::io::Result<fs::File> {
     let mut open = fs::OpenOptions::new();
     open.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::attributes(&mut open, windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN);
-    let file = open.open(folder.join(CLAIM_FILE))?;
+    open.open(folder.join(CLAIM_FILE))
+}
+
+/// Wait for the claim on the names in `folder` (which exists) and take it.
+fn claim(folder: &Path) -> std::io::Result<Claim> {
+    let file = claim_file(folder)?;
     file.lock()?;
     Ok(Claim { _file: file })
+}
+
+/// `claim`, waiting at most `wait` (for the UI thread: an open must not hang while another
+/// rawDAWg moves a large project to the trash). Past it: `ErrorKind::WouldBlock`.
+pub(crate) fn claim_within(folder: &Path, wait: std::time::Duration) -> std::io::Result<Claim> {
+    let file = claim_file(folder)?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Claim { _file: file }),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(fs::TryLockError::WouldBlock) => return Err(std::io::ErrorKind::WouldBlock.into()),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
 }
 
 /// `claim` failing: nothing that needs it is done.
@@ -2374,5 +2393,71 @@ mod tests {
 
     fn file_name(p: &Path) -> String {
         p.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn opening_or_writing_a_project_in_the_gap_of_a_swap_never_makes_its_folder_again() {
+        // between the two renames (as another rawDAWg's replace, or a crash, leaves it): the
+        // project's name is empty; an open resolved before it, a Save, an autosave or an import
+        // fail there and make nothing
+        let root = tmp("gap-open");
+        let (song, s, r, _) = interrupted(&root, &DEAD, false, true, true, Some(TxState::Authorized));
+        let wav = root.join("tone.wav");
+        fs::write(&wav, SAMPLE).unwrap();
+        assert!(ProjectLock::acquire(&song, false).is_err());
+        assert!(crate::persist::save_project_in_place(&song, &project("Late")).is_err());
+        assert!(crate::persist::autosave(&song, &project("Late")).is_err());
+        assert!(crate::assets::import_asset(&song, &wav).is_err());
+        assert!(!song.exists(), "the name stays empty");
+        // so the swap still finishes
+        assert!(clean_leftovers(&root, &bin(&root)).is_empty());
+        assert_eq!(load_project_dir(&song).unwrap().name, "New work");
+        assert!(!s.exists() && !r.exists());
+        // a folder at the name that is not a project (any more) is not locked, nor written into
+        let empty = root.join("Empty.rawdawg");
+        fs::create_dir(&empty).unwrap();
+        assert!(ProjectLock::acquire(&empty, false).is_err());
+        assert_eq!(fs::read_dir(&empty).unwrap().count(), 0, "nothing made in it");
+    }
+
+    #[test]
+    fn an_open_waits_for_a_replace_holding_the_folder_and_gives_up_after_a_while() {
+        let root = tmp("open-waits");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let check = check_replace(None, &song).unwrap();
+        let ours = check.lock.info.clone();
+        let opened = std::sync::atomic::AtomicBool::new(false);
+        let r = std::thread::scope(|sc| {
+            let running = Mutex::new(None);
+            let r = replace_with_hooks(None, check, &project("New"), &[], &|| {}, &|| {
+                // another window opens the project while this replace holds the folder for its swap
+                let (song, opened) = (&song, &opened);
+                *running.lock().unwrap() = Some(sc.spawn(move || {
+                    let l = ProjectLock::acquire(song, false);
+                    opened.store(true, std::sync::atomic::Ordering::SeqCst);
+                    l.map(|l| l.info.clone())
+                }));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert!(!opened.load(std::sync::atomic::Ordering::SeqCst), "the open waits for the swap");
+                assert_eq!(ProjectLock::read(song), Some(ours.clone()), "and has written nothing");
+            });
+            // after the swap it meets the new project (here in the same process, whose locks are
+            // never live for itself, so it takes that lock; another rawDAWg's would be refused)
+            assert!(running.lock().unwrap().take().unwrap().join().unwrap().is_ok());
+            r
+        });
+        let r = r.expect("the swap went through whole");
+        assert_eq!(load_project_dir(&song).unwrap().name, "New");
+        assert_eq!(load_project_dir(&r.old).unwrap().name, "Old");
+        // held past the wait: the open fails and writes nothing
+        let held = claim(&root).unwrap();
+        let other = root.join("Other.rawdawg");
+        save_project_dir(&other, &project("Other")).unwrap();
+        let l = ProjectLock::acquire_within(&other, false, std::time::Duration::from_millis(200));
+        assert!(matches!(&l, Err(crate::lock::LockError::Io(m)) if m.contains("another rawDAWg is moving projects")), "{:?}", l.as_ref().err());
+        assert!(ProjectLock::read(&other).is_none());
+        drop(held);
+        assert!(ProjectLock::acquire(&other, false).is_ok());
     }
 }

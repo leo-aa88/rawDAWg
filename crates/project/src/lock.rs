@@ -9,6 +9,8 @@ use std::time::Duration;
 
 pub const LOCK_FILE: &str = "recovery/lock.json";
 pub const STALE_AFTER: Duration = Duration::from_secs(6 * 3600);
+/// How long taking a project's lock waits for another rawDAWg moving projects in its folder.
+pub const CLAIM_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockInfo {
@@ -153,8 +155,39 @@ impl ProjectLock {
         serde_json::from_slice(&bytes).ok()
     }
 
-    /// Take the lock; `force` takes over a live holder (the user's explicit choice).
+    /// Take the lock of the project in `dir`; `force` takes over a live holder (the user's
+    /// explicit choice). Under the claim on the names in its folder (see `replace::claim`), so
+    /// never while a Save As, a replace or recovery there is between its check and its renames:
+    /// it waits for them (up to `CLAIM_WAIT`, then fails). The project is checked to be there
+    /// before anything is written, and nothing is made outside it: a project folder that is gone
+    /// (moved aside by a replace, renamed, deleted) is never made again at its name.
     pub fn acquire(dir: &Path, force: bool) -> Result<Self, LockError> {
+        Self::acquire_within(dir, force, CLAIM_WAIT)
+    }
+
+    pub(crate) fn acquire_within(dir: &Path, force: bool, wait: Duration) -> Result<Self, LockError> {
+        let folder = crate::replace::folder_of(dir);
+        let _claim = crate::replace::claim_within(folder, wait).map_err(|e| {
+            LockError::Io(if e.kind() == std::io::ErrorKind::WouldBlock {
+                format!("another rawDAWg is moving projects in {}; try again in a moment", folder.display())
+            } else {
+                format!("{}: {e}", folder.join(crate::replace::CLAIM_FILE).display())
+            })
+        })?;
+        if !dir.join(crate::persist::PROJECT_FILE).is_file() {
+            return Err(LockError::Io(format!("{} is not a project folder (any more)", dir.display())));
+        }
+        Self::write(dir, force)
+    }
+
+    /// Take the lock of a per-user working folder (a never-saved project's), made if missing.
+    /// Not for a folder the user chose: those are projects, locked with `acquire`.
+    pub fn acquire_working(dir: &Path, force: bool) -> Result<Self, LockError> {
+        std::fs::create_dir_all(dir).map_err(|e| LockError::Io(e.to_string()))?;
+        Self::write(dir, force)
+    }
+
+    fn write(dir: &Path, force: bool) -> Result<Self, LockError> {
         let path = dir.join(LOCK_FILE);
         if let Some(existing) = Self::read(dir)
             && is_live(&existing)
@@ -162,9 +195,7 @@ impl ProjectLock {
         {
             return Err(LockError::Held(existing));
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| LockError::Io(e.to_string()))?;
-        }
+        crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(|e| LockError::Io(format!("{}: {e}", dir.display())))?;
         let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
         std::fs::write(&path, serde_json::to_vec_pretty(&info).map_err(|e| LockError::Io(e.to_string()))?).map_err(|e| LockError::Io(e.to_string()))?;
         Ok(Self { path, info })
@@ -178,9 +209,7 @@ impl ProjectLock {
     pub fn reserve(dir: &Path) -> Result<Self, LockError> {
         use std::io::Write;
         let path = dir.join(LOCK_FILE);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| LockError::Io(e.to_string()))?;
-        }
+        crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(|e| LockError::Io(format!("{}: {e}", dir.display())))?;
         let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -262,8 +291,9 @@ mod tests {
 
     #[test]
     fn a_crashed_holder_leaves_a_lock_that_the_next_open_takes() {
-        let dir = std::env::temp_dir().join(format!("rawdawg-lock-crash-{}", now_ms()));
+        let dir = std::env::temp_dir().join(format!("rawdawg-lock-crash-{}", now_ms())).join("Song.rawdawg");
         std::fs::create_dir_all(dir.join("recovery")).unwrap();
+        std::fs::write(dir.join(crate::persist::PROJECT_FILE), "{}").unwrap();
         let mut child = sleeper();
         let info = LockInfo { pid: child.id(), host: hostname(), acquired_unix_ms: now_ms() };
         std::fs::write(dir.join(LOCK_FILE), serde_json::to_vec(&info).unwrap()).unwrap();

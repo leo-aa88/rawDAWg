@@ -78,6 +78,8 @@ fn autosave_ring_keeps_the_newest_and_recovery_offers_work_the_saved_project_lac
     assert!(recovery_candidates(&dir).is_empty(), "the save came after it");
     // a folder with autosaves but no manifest (a never-saved project): every autosave counts
     let unsaved = root.join("unsaved.rawdawg");
+    // (made first, as the app's working folder is: autosave never makes a project folder)
+    std::fs::create_dir_all(&unsaved).unwrap();
     autosave(&unsaved, &p).unwrap();
     assert_eq!(recovery_candidates(&unsaved).len(), 1);
     let _ = std::fs::remove_dir_all(&root);
@@ -123,6 +125,7 @@ fn recovery_offers_any_change_of_the_work_and_never_saved_folders_their_newest_s
     // a never-saved folder: the newest of its autosaves and its working manifest
     let unsaved = root.join("u.rawdawg");
     assert!(latest_snapshot(&unsaved).is_none());
+    std::fs::create_dir_all(&unsaved).unwrap();
     let mut w = p.clone();
     w.name = "early".into();
     autosave(&unsaved, &w).unwrap();

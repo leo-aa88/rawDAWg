@@ -64,8 +64,8 @@ pub fn import_asset(project_dir: &Path, source: &Path) -> Result<Asset, AssetErr
         return Err(AssetError::TooLarge(meta.len()));
     }
     let id = hash_file(source)?;
-    let dir = project_dir.join(ASSETS_DIR);
-    std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+    // (inside the project folder that is there: a folder that is gone is not made again)
+    let dir = crate::persist::make_dirs_in(project_dir, ASSETS_DIR).map_err(io(&project_dir.join(ASSETS_DIR)))?;
     let file_name = format!("{}.{ext}", id.as_hex());
     let dest = dir.join(&file_name);
     if !dest.exists() {
@@ -109,6 +109,9 @@ mod tests {
         let src = root.join("tone.wav");
         std::fs::write(&src, b"RIFFfakewavdata").unwrap();
         let project = root.join("P.rawdawg");
+        // only into a project folder that is there: one that is not is never made
+        assert!(import_asset(&project, &src).is_err() && !project.exists());
+        std::fs::create_dir(&project).unwrap();
         let a = import_asset(&project, &src).unwrap();
         assert_eq!(a.kind, AssetKind::Audio);
         assert!(a.path.starts_with("assets/sha256/") && a.path.ends_with(".wav"));

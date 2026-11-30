@@ -164,6 +164,16 @@ of an unfinished replace take only a name that is free: nothing there and not re
 another transaction (one interrupted between its renames needs that name to finish); a name that
 cannot be checked stops the ending instead of being taken.
 
+Opening a project takes part too: `ProjectLock::acquire` takes the folder's claim (waiting at most
+`lock::CLAIM_WAIT`, 5 s, so the UI thread never hangs on another rawDAWg's long trash move; past
+it the open is read-only with the reason), checks that `project.json` is still there, and only
+then writes its lock, making `recovery/` inside the folder that is there. Nothing that writes into
+a project folder makes the folder itself any more (`persist::make_dirs_in`: Save in place
+(`save_project_in_place`), autosave, sample import, plugin-state files, both lock paths): a
+project folder that is gone, as between a replace's two renames, fails the write instead of being
+made again as an empty shell that would block the install and the rollback. Only a per-user
+working folder of a never-saved project is made if missing (`ProjectLock::acquire_working`).
+
 Closing: while unsaved changes wait for an answer, every close request is cancelled; the prompt
 being open is not an answer.
 

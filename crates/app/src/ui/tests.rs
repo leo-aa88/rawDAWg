@@ -6899,3 +6899,23 @@ fn midi_the_device_thread_already_played_is_shown_and_not_played_again() {
     h.app.sync_live_route();
     assert_eq!(h.app.live_route.destination().1, 1u128 << 74, "CC 74 moves a parameter now; the pedal and the wheel go straight to the engine");
 }
+
+#[test]
+fn saving_a_project_whose_folder_is_gone_says_so_and_never_makes_it_again() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let song = root.join("Song.rawdawg");
+    rawdawg_project::save_project_dir(&song, &rawdawg_project::Project::new_default("Song", serde_json::json!({}))).unwrap();
+    let mut h = Harness::new(Some(song.to_str().unwrap()));
+    assert!(h.app.files.lock.is_some(), "opened with its lock");
+    // moved away meanwhile (as a replace in another rawDAWg does between its renames)
+    let aside = root.join("aside");
+    std::fs::rename(&song, &aside).unwrap();
+    h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.key_event(egui::Key::S, false, false, egui::Modifiers::NONE);
+    h.frame(vec![]);
+    assert!(!song.exists(), "no empty shell made at its name");
+    assert!(h.app.status_line.contains("is gone") && h.app.status_line.contains("Save As"), "{}", h.app.status_line);
+    assert_eq!(rawdawg_project::load_project_dir(&aside).unwrap().name, "Song", "the moved project untouched");
+    let _ = std::fs::remove_dir_all(&root);
+}
