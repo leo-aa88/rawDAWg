@@ -1738,6 +1738,89 @@ fn stop_and_panic_go_through_while_a_plan_waits_for_retirement() {
     assert_eq!(handle.poll_param_report(), Some(ParamReport { seq, applied: true }));
 }
 
+/// An engine playing `p` whose retirement slots are all taken (the app has not collected them),
+/// with a plan for `p` plus one more synth channel published but waiting. Returns the engine,
+/// its handle and the added channel.
+fn engine_with_a_waiting_plan_that_adds_a_channel(p: &Project) -> (Engine, rawdawg_audio_engine::engine::EngineHandle, rawdawg_types::ChannelId) {
+    let limits = EngineLimits::DEFAULT;
+    let mut added = p.clone();
+    let mut channel = p.channels[0].clone();
+    channel.id = rawdawg_types::ChannelId::new();
+    channel.instrument.id = rawdawg_types::InstanceId::new();
+    channel.name = "Added".into();
+    added.channels.push(channel.clone());
+    rawdawg_project::validate(&added).unwrap();
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    // four installed plans retire four (the engine's empty one first): every slot is taken
+    let live = compile(p, 0, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().fingerprints;
+    for revision in 1..=4 {
+        let fingerprints = if revision == 1 { Default::default() } else { live.clone() };
+        assert!(handle.publish_plan(compile(p, revision, 256, &limits, &fingerprints, &rawdawg_audio_engine::NoAssets).unwrap().plan).is_ok());
+        engine.render_block(&mut l, &mut r);
+    }
+    assert!(handle.publish_plan(compile(&added, 5, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap().plan).is_ok());
+    engine.render_block(&mut l, &mut r);
+    assert_eq!(engine.status().refused_swaps.get(), 1, "the added channel's plan waits");
+    (engine, handle, channel.id)
+}
+
+/// Issue 38, sixth review: keys wait for the plan that owns their channel while transport does
+/// not. With the plan that adds a synth waiting for a retirement slot, a key typed to the new
+/// channel (Add Synth selects it at once) and then `Stop` are sent: `Stop` takes effect at the
+/// next block, and the key plays on the new synth once its plan is installed, with nothing dropped.
+#[test]
+fn a_key_for_a_channel_a_waiting_plan_adds_plays_on_it_while_stop_goes_through() {
+    let p = project_with_notes(&[(0, 3600, 48)]);
+    let (mut engine, mut handle, added) = engine_with_a_waiting_plan_that_adds_a_channel(&p);
+    assert!(handle.send(EngineCommand::Play).is_ok());
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    block(&mut engine);
+    assert!(engine.is_playing());
+    assert!(handle.send(EngineCommand::Live { channel: added, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 72, 0.9) }).is_ok());
+    assert!(handle.send(EngineCommand::Stop).is_ok());
+    block(&mut engine);
+    assert!(!engine.is_playing(), "Stop took effect at the next block");
+    // the stopped pattern's note fades; the key waits for its channel
+    let quiet: Vec<f32> = (0..100).map(|_| block(&mut engine)).collect();
+    assert!(quiet[90..].iter().all(|&x| x < 1e-4), "nothing plays the key yet: {:?}", &quiet[90..]);
+    assert!(handle.collect_retired() > 0);
+    let heard: Vec<f32> = (0..20).map(|_| block(&mut engine)).collect();
+    assert!(heard[10..].iter().all(|&x| x > 0.02), "the key plays on the added synth: {:?}", &heard[10..]);
+    assert_eq!(engine.status().dropped_events.get(), 0, "nothing was dropped");
+}
+
+/// Issue 38, sixth review: a panic is never held back by a waiting plan, and it cancels keys sent
+/// before it that still wait for their plan, so they do not start after it.
+#[test]
+fn a_panic_cancels_keys_still_waiting_for_their_plan() {
+    let p = project_with_notes(&[]);
+    let (mut engine, mut handle, added) = engine_with_a_waiting_plan_that_adds_a_channel(&p);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    assert!(handle.send(EngineCommand::Live { channel: added, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 72, 0.9) }).is_ok());
+    assert!(handle.send(EngineCommand::Panic { source: None }).is_ok());
+    block(&mut engine);
+    assert!(handle.collect_retired() > 0);
+    let out: Vec<f32> = (0..40).map(|_| block(&mut engine)).collect();
+    assert!(out.iter().all(|&x| x < 1e-4), "the cancelled key never starts: {:?}", &out[..10]);
+    // a key sent after the panic plays
+    assert!(handle.send(EngineCommand::Live { channel: added, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 72, 0.9) }).is_ok());
+    let heard: Vec<f32> = (0..20).map(|_| block(&mut engine)).collect();
+    assert!(heard[10..].iter().all(|&x| x > 0.02), "a later key plays: {:?}", &heard[10..]);
+}
+
 /// Issue 38, fifth review: the stream preflight prepares the block it checks (plan, transport
 /// commands in order, events) and `render_block` renders that same block. A seek deep into a
 /// streamed clip queued after a parameter change, then Play, is waited for before rendering,

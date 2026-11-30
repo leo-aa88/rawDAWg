@@ -246,8 +246,9 @@ impl Sent {
 pub struct Engine {
     plan: Plan,
     commands: QueueConsumer<Queued>,
-    /// Parameter changes taken from the queue that wait for a plan published before them, in
-    /// order (bounded: capacity reserved in `new`; beyond it they are dropped and reported).
+    /// Commands addressed to processors (live events, parameter changes) taken from the queue
+    /// that wait for a plan published before them, in order (bounded: capacity reserved in
+    /// `new`; beyond it they are dropped, counted and reported).
     fenced: VecDeque<(EngineCommand, Sent)>,
     /// The block `streams_ready` prepared (its frame count): `render_block` renders that one
     /// instead of preparing another, so both see the same plan, transport and events.
@@ -481,16 +482,36 @@ impl Engine {
         }
     }
 
+    /// Drop the note events (keys, expression) from `source` (all when `None`) that wait for
+    /// their plan, in order: a panic sent after them cancels them. Parameter changes keep waiting.
+    fn purge_fenced(&mut self, source: Option<EventSource>) {
+        let mut i = 0;
+        while i < self.fenced.len() {
+            let cancelled = match &self.fenced[i].0 {
+                EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => {
+                    !matches!(event.kind, EventKind::Param { .. }) && source.is_none_or(|s| event.source == s)
+                }
+                _ => false,
+            };
+            if cancelled {
+                self.fenced.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Whether the command numbered `seq` was sent after a plan that is not installed yet.
     fn waits_for_plan(&self, seq: u64) -> bool {
         self.plans.peek_pending().is_some_and(|p| seq >= p.commands_before)
     }
 
     /// RT: handle the queued commands in order, numbering them as the app's producer counted
-    /// them. A parameter change sent after a plan that is not installed yet waits for it (in
-    /// `fenced`, with the ones after it), so it reaches the processors that were current when it
-    /// was sent; every other command (transport, notes, panic) is handled at once, so a plan
-    /// that cannot be installed yet never holds them back.
+    /// them. A command addressed to processors (a key, a parameter change) sent after a plan that
+    /// is not installed yet waits for it (in `fenced`, with the ones after it), so it reaches the
+    /// graph that was current when it was sent: a key for a channel that plan adds plays on that
+    /// channel. Transport, panic and settings commands are handled at once, so a plan that cannot
+    /// be installed yet never holds them back; a panic cancels the waiting events of its source.
     fn drain_commands(&mut self) {
         while let Some(&(_, sent)) = self.fenced.front() {
             if self.waits_for_plan(sent.seq) {
@@ -502,7 +523,7 @@ impl Engine {
         while let Some(Queued { cmd, receipt }) = self.commands.pop() {
             let sent = Sent { seq: self.command_seq, receipt };
             self.command_seq += 1;
-            if cmd.changes_param() && (!self.fenced.is_empty() || self.waits_for_plan(sent.seq)) {
+            if cmd.needs_graph() && (!self.fenced.is_empty() || self.waits_for_plan(sent.seq)) {
                 if self.fenced.len() < self.fenced.capacity() {
                     self.fenced.push_back((cmd, sent));
                 } else {
@@ -628,8 +649,10 @@ impl Engine {
                 }
             }
             EngineCommand::Panic { source } => {
-                // held timed events of that source must not start notes after the panic
+                // held timed events of that source, and those waiting for their plan, must not
+                // start notes after the panic
                 self.purge_pending(source);
+                self.purge_fenced(source);
                 for ci in 0..self.plan.channels.len() {
                     let ev = TimedEvent::new(0, source.unwrap_or(EventSource::Transport), 0, EventKind::AllNotesOff { source });
                     if !self.stage.push(ci, ev) {
