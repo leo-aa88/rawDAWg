@@ -14,6 +14,7 @@ use rawdawg_rt::shared::{AtomicF32, AtomicF64, Counter};
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events};
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::units::SampleRate;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
@@ -107,14 +108,20 @@ impl Default for EngineStatus {
     }
 }
 
+/// A command in the queue, with whether its sender wants a [`ParamReport`] for it.
+struct Queued {
+    cmd: EngineCommand,
+    receipt: bool,
+}
+
 /// Non-RT handle: sends commands and plans, reads status.
 pub struct EngineHandle {
-    commands: QueueProducer<EngineCommand>,
+    commands: QueueProducer<Queued>,
     plans: HandoffProducer<Plan>,
     record: QueueConsumer<RecordedEvent>,
     reports: QueueConsumer<ParamReport>,
-    /// Reports admitted commands are owed and not polled yet: a command that needs one is only
-    /// admitted while one is free, so the engine never waits for the report queue.
+    /// Reports numbered sends are owed and not polled yet: a numbered parameter command is only
+    /// admitted while a slot is free, so the engine never waits for the report queue.
     reports_owed: usize,
     report_capacity: usize,
     pub status: Arc<EngineStatus>,
@@ -126,14 +133,22 @@ impl EngineHandle {
         self.record.pop()
     }
 
-    /// Send a command and return its number in the command stream (the `seq` of its
-    /// [`ParamReport`] when it changes a parameter).
+    /// Send a command and return its number in the command stream. A parameter change sent this
+    /// way gets exactly one [`ParamReport`] with that number; it is refused while every report
+    /// slot is owed, so poll them ([`Self::poll_param_report`]).
     pub fn send_numbered(&mut self, cmd: EngineCommand) -> Result<u64, EngineCommand> {
-        self.send(cmd)?;
+        let receipt = cmd.changes_param();
+        if receipt && self.reports_owed >= self.report_capacity {
+            self.status.command_overflows.incr();
+            return Err(cmd);
+        }
+        self.push(Queued { cmd, receipt })?;
+        if receipt {
+            self.reports_owed += 1;
+        }
         Ok(self.commands.stats().pushed() - 1)
     }
-    /// The next report on a parameter command. Parameter commands are refused while every
-    /// report slot is owed, so poll these; other commands never wait for them.
+    /// The next report on a parameter change sent with [`Self::send_numbered`].
     pub fn poll_param_report(&mut self) -> Option<ParamReport> {
         let r = self.reports.pop();
         if r.is_some() {
@@ -141,19 +156,16 @@ impl EngineHandle {
         }
         r
     }
+    /// Send a command, best effort: refused only when the command queue is full, and no report
+    /// is kept for it (use [`Self::send_numbered`] to learn whether a parameter change arrived).
     pub fn send(&mut self, cmd: EngineCommand) -> Result<(), EngineCommand> {
-        let reports = cmd.reports_param();
-        if reports && self.reports_owed >= self.report_capacity {
+        self.push(Queued { cmd, receipt: false })
+    }
+    fn push(&mut self, q: Queued) -> Result<(), EngineCommand> {
+        self.commands.push(q).map_err(|q| {
             self.status.command_overflows.incr();
-            return Err(cmd);
-        }
-        let r = self.commands.push(cmd);
-        match r {
-            Ok(()) if reports => self.reports_owed += 1,
-            Ok(()) => {}
-            Err(_) => self.status.command_overflows.incr(),
-        }
-        r
+            q.cmd
+        })
     }
     /// Whether a plan published now would be accepted (the audio thread took the earlier ones).
     pub fn can_publish_plan(&self) -> bool {
@@ -217,9 +229,29 @@ const MAX_ACTIVE_SCHEDULED: usize = 2048;
 /// plays); beyond this they play at once and count as late.
 pub const MAX_PENDING_LIVE: usize = 256;
 
+/// A command's place in the command stream, and whether its sender wants a [`ParamReport`].
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    seq: u64,
+    receipt: bool,
+}
+
+impl Sent {
+    /// The number to report `event` under, when it changes a parameter and a report was asked for.
+    fn report_for(self, event: &TimedEvent) -> Option<u64> {
+        (self.receipt && matches!(event.kind, EventKind::Param { .. })).then_some(self.seq)
+    }
+}
+
 pub struct Engine {
     plan: Plan,
-    commands: QueueConsumer<EngineCommand>,
+    commands: QueueConsumer<Queued>,
+    /// Parameter changes taken from the queue that wait for a plan published before them, in
+    /// order (bounded: capacity reserved in `new`; beyond it they are dropped and reported).
+    fenced: VecDeque<(EngineCommand, Sent)>,
+    /// The block `streams_ready` prepared (its frame count): `render_block` renders that one
+    /// instead of preparing another, so both see the same plan, transport and events.
+    prepared: Option<usize>,
     /// Number of the next command taken from the queue (the app's producer counts the same
     /// sequence; see [`Plan::commands_before`]).
     command_seq: u64,
@@ -245,8 +277,8 @@ pub struct Engine {
     /// Length of the block being rendered.
     block_frames: usize,
     /// Timed live events due in a later block (bounded; capacity reserved in `new`).
-    /// With each: its stream frame, and its command number when it changes a parameter.
-    pending_live: Vec<(rawdawg_types::ChannelId, TimedEvent, u64, Option<u64>)>,
+    /// With each: its stream frame and its place in the command stream.
+    pending_live: Vec<(rawdawg_types::ChannelId, TimedEvent, u64, Sent)>,
     sample_rate: SampleRate,
     max_frames: usize,
     metronome_enabled: bool,
@@ -321,7 +353,7 @@ impl Engine {
     pub fn new(rate: SampleRate, max_frames: usize, limits: &EngineLimits) -> (Engine, EngineHandle) {
         // the clock timed live input is placed on, fixed before the audio thread reads it
         rawdawg_rt::clock::init();
-        let (cmd_p, cmd_c) = ControlQueue::create::<EngineCommand>(limits.max_control_messages_per_queue as usize);
+        let (cmd_p, cmd_c) = ControlQueue::create::<Queued>(limits.max_control_messages_per_queue as usize);
         let (plan_p, plan_c) = Handoff::create::<Plan>(4);
         let (rec_p, rec_c) = ControlQueue::create::<RecordedEvent>(limits.max_control_messages_per_queue as usize);
         let report_capacity = limits.max_control_messages_per_queue as usize + MAX_PENDING_LIVE;
@@ -330,6 +362,8 @@ impl Engine {
         let engine = Engine {
             plan: Plan::empty(rate, max_frames),
             commands: cmd_c,
+            fenced: VecDeque::with_capacity(limits.max_control_messages_per_queue as usize),
+            prepared: None,
             command_seq: 0,
             reports: rep_p,
             plans: plan_c,
@@ -437,38 +471,55 @@ impl Engine {
     fn purge_pending(&mut self, source: Option<EventSource>) {
         let mut i = 0;
         while i < self.pending_live.len() {
-            let (_, e, _, seq) = self.pending_live[i];
+            let (_, e, _, sent) = self.pending_live[i];
             if source.is_some_and(|s| e.source != s) {
                 i += 1;
             } else {
                 self.pending_live.remove(i);
-                self.report(seq, false);
+                self.report(sent.report_for(&e), false);
             }
         }
     }
 
+    /// Whether the command numbered `seq` was sent after a plan that is not installed yet.
+    fn waits_for_plan(&self, seq: u64) -> bool {
+        self.plans.peek_pending().is_some_and(|p| seq >= p.commands_before)
+    }
+
     /// RT: handle the queued commands in order, numbering them as the app's producer counted
-    /// them. A command sent after a plan that is not installed yet waits for it (next block), so
-    /// it reaches the processors that were current when it was sent. With `events` false, stops
-    /// before the first command that hands events to processors (stream preflight: nothing is
-    /// rendered before the next block clears the stage).
-    fn drain_commands(&mut self, events: bool) {
-        while let Some(cmd) = self.commands.peek() {
-            if self.plans.peek_pending().is_some_and(|p| self.command_seq >= p.commands_before) || (!events && cmd.stages_events()) {
+    /// them. A parameter change sent after a plan that is not installed yet waits for it (in
+    /// `fenced`, with the ones after it), so it reaches the processors that were current when it
+    /// was sent; every other command (transport, notes, panic) is handled at once, so a plan
+    /// that cannot be installed yet never holds them back.
+    fn drain_commands(&mut self) {
+        while let Some(&(_, sent)) = self.fenced.front() {
+            if self.waits_for_plan(sent.seq) {
                 break;
             }
-            let Some(cmd) = self.commands.pop() else { break };
-            let seq = self.command_seq;
+            let Some((cmd, sent)) = self.fenced.pop_front() else { break };
+            self.handle_command(cmd, sent);
+        }
+        while let Some(Queued { cmd, receipt }) = self.commands.pop() {
+            let sent = Sent { seq: self.command_seq, receipt };
             self.command_seq += 1;
-            self.handle_command(cmd, seq);
+            if cmd.changes_param() && (!self.fenced.is_empty() || self.waits_for_plan(sent.seq)) {
+                if self.fenced.len() < self.fenced.capacity() {
+                    self.fenced.push_back((cmd, sent));
+                } else {
+                    self.status.dropped_events.incr();
+                    self.report(sent.receipt.then_some(sent.seq), false);
+                }
+                continue;
+            }
+            self.handle_command(cmd, sent);
         }
     }
 
     /// Deliver a live event to a channel's instrument at `offset` frames into this block (and
-    /// echo it to the recorder with the project frame it lands on). `seq` numbers the command a
-    /// parameter event came with: it is reported, and dropped when the channel's processor was
-    /// built from the project after it was sent.
-    fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32, seq: Option<u64>) {
+    /// echo it to the recorder with the project frame it lands on). A parameter event is dropped
+    /// when the channel's processor was built from the project after it was sent, and reported
+    /// when its sender asked.
+    fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32, sent: Sent) {
         // an all-notes-off (a disconnected device's release, focus loss) also cancels that
         // source's notes still waiting for a later block, or they would start after it
         if let EventKind::AllNotesOff { source } = event.kind {
@@ -476,13 +527,13 @@ impl Engine {
         } else if matches!(event.kind, EventKind::Reset) {
             self.purge_pending(None);
         }
-        let seq = seq.filter(|_| matches!(event.kind, EventKind::Param { .. }));
+        let seq = sent.report_for(&event);
         let Some(ci) = self.plan.channel_index(channel) else {
             self.status.dropped_events.incr();
             self.report(seq, false);
             return;
         };
-        if seq.is_some_and(|n| n < self.plan.built_at(ci)) {
+        if matches!(event.kind, EventKind::Param { .. }) && sent.seq < self.plan.built_at(ci) {
             self.report(seq, false);
             return;
         }
@@ -497,7 +548,7 @@ impl Engine {
         }
     }
 
-    fn handle_command(&mut self, cmd: EngineCommand, seq: u64) {
+    fn handle_command(&mut self, cmd: EngineCommand, sent: Sent) {
         match cmd {
             EngineCommand::Play => {
                 if !self.playing {
@@ -530,14 +581,14 @@ impl Engine {
             EngineCommand::Param { instance, id, value } => {
                 let applied = match self.plan.slot_of(instance) {
                     // a processor built from the project after this was sent already has its state
-                    Some(slot) if seq < self.plan.built_at(slot) => false,
+                    Some(slot) if sent.seq < self.plan.built_at(slot) => false,
                     Some(slot) => self.stage.push(slot, TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id, value })),
                     None => false,
                 };
                 if !applied {
                     self.status.dropped_events.incr();
                 }
-                self.report(Some(seq), applied);
+                self.report(sent.receipt.then_some(sent.seq), applied);
             }
             EngineCommand::SetRecording(b) => {
                 self.recording = b;
@@ -558,22 +609,22 @@ impl Engine {
                     }
                 }
             }
-            EngineCommand::Live { channel, event } => self.place_live(channel, event, 0, Some(seq)),
+            EngineCommand::Live { channel, event } => self.place_live(channel, event, 0, sent),
             EngineCommand::LiveAt { channel, event, stream_frame } => {
                 let start = self.rendered;
                 if stream_frame < start {
                     // already past: as soon as possible, and counted
                     self.status.late_events.incr();
-                    self.place_live(channel, event, 0, Some(seq));
+                    self.place_live(channel, event, 0, sent);
                 } else if stream_frame < start + self.block_frames as u64 {
-                    self.place_live(channel, event, (stream_frame - start) as u32, Some(seq));
+                    self.place_live(channel, event, (stream_frame - start) as u32, sent);
                 } else if self.pending_live.len() < MAX_PENDING_LIVE {
-                    // held with its command number: reported, and checked against the processor, when it plays
-                    let seq = matches!(event.kind, EventKind::Param { .. }).then_some(seq);
-                    self.pending_live.push((channel, event, stream_frame, seq));
+                    // held with its place in the command stream: checked against the processor,
+                    // and reported, when it plays
+                    self.pending_live.push((channel, event, stream_frame, sent));
                 } else {
                     self.status.late_events.incr();
-                    self.place_live(channel, event, 0, Some(seq));
+                    self.place_live(channel, event, 0, sent);
                 }
             }
             EngineCommand::Panic { source } => {
@@ -750,14 +801,18 @@ impl Engine {
     /// Offline rendering: whether every streamed clip has the source frames the next
     /// `frames` of transport need (loops disabled); requests what is missing. Call from
     /// the rendering thread, not from an audio callback.
+    ///
+    /// The first call prepares the next block (plan swap, queued commands, seek) and later calls
+    /// check that same block, so commands sent while waiting go to the block after it. Render it
+    /// with [`Self::render_block`] and the same `frames`.
     pub fn streams_ready(&mut self, frames: usize) -> bool {
-        // apply queued transport commands first so the position/mode are current (events wait
-        // for the block that renders them)
-        self.drain_commands(false);
+        if self.prepared.is_none() {
+            self.prepare_block(frames.min(self.max_frames));
+        }
         if !self.playing || self.mode != TransportMode::Song {
             return true;
         }
-        let pos = self.pending_seek.unwrap_or(self.position);
+        let pos = self.position;
         let (start, end) = (pos, pos + frames as i64);
         let mut ready = true;
         for clip in self.plan.audio_clips.iter_mut() {
@@ -1070,11 +1125,9 @@ impl Engine {
         }
     }
 
-    /// Render one block into `out_l`/`out_r` (already zeroed, equal length ≤ max_frames).
-    /// This is the single render path for both real-time and offline operation.
-    pub fn render_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
-        let t0 = std::time::Instant::now();
-        let frames = out_l.len().min(out_r.len()).min(self.max_frames);
+    /// Steps 1–2 of a block: install a waiting plan, then take the timed events due in it and
+    /// the queued commands (transport, notes, parameter changes), and apply a stop or seek.
+    fn prepare_block(&mut self, frames: usize) {
         // 1. plan swap at block boundary (refused when retirement is full)
         if self.plans.try_swap_with(&mut self.plan, |new, old| new.migrate_from(old)) {
             self.on_plan_changed();
@@ -1094,14 +1147,14 @@ impl Engine {
         let mut i = 0;
         while i < self.pending_live.len() {
             if self.pending_live[i].2 < block_end {
-                let (channel, event, at, seq) = self.pending_live.remove(i);
+                let (channel, event, at, sent) = self.pending_live.remove(i);
                 let offset = at.saturating_sub(self.rendered) as u32;
-                self.place_live(channel, event, offset, seq);
+                self.place_live(channel, event, offset, sent);
             } else {
                 i += 1;
             }
         }
-        self.drain_commands(true);
+        self.drain_commands();
         if self.pending_stop_release {
             self.pending_stop_release = false;
             self.release_all_scheduled();
@@ -1111,6 +1164,26 @@ impl Engine {
             self.position = f;
             self.reseek_cursor();
         }
+        self.prepared = Some(frames);
+    }
+
+    /// Render one block into `out_l`/`out_r` (already zeroed, equal length ≤ max_frames).
+    /// This is the single render path for both real-time and offline operation.
+    pub fn render_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        let t0 = std::time::Instant::now();
+        let frames = out_l.len().min(out_r.len()).min(self.max_frames);
+        // the block `streams_ready` prepared, or a new one
+        let frames = match self.prepared {
+            Some(p) => {
+                debug_assert_eq!(p, frames, "render the block streams_ready prepared, with its length");
+                p.min(frames)
+            }
+            None => {
+                self.prepare_block(frames);
+                frames
+            }
+        };
+        self.prepared = None;
         // 3. transport schedule
         self.schedule_block(frames);
         // 4. channels → mixer buffers

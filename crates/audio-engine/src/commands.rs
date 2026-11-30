@@ -69,7 +69,8 @@ pub enum EngineCommand {
 }
 
 /// What became of a command that changes a parameter (`Param`, or `Live`/`LiveAt` carrying a
-/// parameter event), by its number in the command stream ([`crate::engine::EngineHandle::send_numbered`]).
+/// parameter event) sent with [`crate::engine::EngineHandle::send_numbered`], by its number in the
+/// command stream. Plain [`crate::engine::EngineHandle::send`] asks for no report.
 /// `applied` is false when the engine dropped it: its processor is not in the playing plan, its
 /// block's event stage was full, it was superseded by a processor built after it, or a panic
 /// cancelled it while it waited for its frame. Every such command gets exactly one report.
@@ -80,19 +81,14 @@ pub struct ParamReport {
 }
 
 impl EngineCommand {
-    /// Whether the engine answers this command with a [`ParamReport`].
-    pub fn reports_param(&self) -> bool {
+    /// Whether this command changes a parameter (it waits for the plans published before it, and
+    /// a numbered send of it gets a [`ParamReport`]).
+    pub fn changes_param(&self) -> bool {
         match self {
             EngineCommand::Param { .. } => true,
             EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => matches!(event.kind, rawdawg_types::events::EventKind::Param { .. }),
             _ => false,
         }
-    }
-
-    /// Whether handling this command hands events to processors (they are staged for the next
-    /// rendered block only).
-    pub fn stages_events(&self) -> bool {
-        matches!(self, EngineCommand::Param { .. } | EngineCommand::Live { .. } | EngineCommand::LiveAt { .. } | EngineCommand::Panic { .. })
     }
 }
 

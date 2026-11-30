@@ -1638,11 +1638,12 @@ fn a_held_parameter_change_is_dropped_for_a_synth_rebuilt_before_it_is_due() {
     assert_eq!(reports, vec![ParamReport { seq, applied: false }], "reported once, as dropped");
 }
 
-/// Issue 38, fourth review: report slots are reserved when a parameter command is sent, so a
-/// caller that never polls reports sees its parameter commands refused while transport and
-/// notes go on: `Stop` stops at the next block.
+/// Issue 38, fifth review: only a numbered send asks for a report. Plain `send` keeps its best
+/// effort contract (refused only by a full queue) for callers that never poll reports; numbered
+/// sends reserve a report slot each, and once all are owed only numbered parameter changes are
+/// refused: transport goes on, and polling frees slots again.
 #[test]
-fn unpolled_reports_never_hold_back_transport_commands() {
+fn plain_sends_never_wait_for_reports_and_numbered_ones_reserve_them() {
     use rawdawg_types::events::EventKind;
     let p = project_with_notes(&[(0, 3600, 48)]);
     let limits = EngineLimits::DEFAULT;
@@ -1653,27 +1654,128 @@ fn unpolled_reports_never_hold_back_transport_commands() {
     engine.render_block(&mut l, &mut r);
     let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
     let ev = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: master, value: 0.5 });
+    let capacity = limits.max_control_messages_per_queue as usize + rawdawg_audio_engine::engine::MAX_PENDING_LIVE;
+    // more plain parameter changes than there are report slots, in batches the engine takes
+    for _ in 0..3 {
+        for _ in 0..capacity / 2 {
+            assert!(handle.send(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_ok(), "a plain send waits for no report");
+        }
+        engine.render_block(&mut l, &mut r);
+    }
+    assert_eq!(handle.poll_param_report(), None, "plain sends get no report");
+    // numbered sends: one report slot each
     let mut admitted = 0usize;
     for batch in 0..2 {
-        while admitted < (batch + 1) * 4_000 && handle.send(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_ok() {
+        while admitted < (batch + 1) * 4_000 && handle.send_numbered(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_ok() {
             admitted += 1;
         }
         engine.render_block(&mut l, &mut r);
     }
-    assert!(handle.send(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_err(), "no report slot left: refused at admission");
-    assert_eq!(admitted, limits.max_control_messages_per_queue as usize + rawdawg_audio_engine::engine::MAX_PENDING_LIVE, "every report slot was used");
+    assert_eq!(admitted, capacity, "every report slot was used");
+    assert!(handle.send_numbered(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_err(), "no report slot left");
+    assert!(handle.send(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_ok(), "a plain send still goes");
     assert!(handle.send(EngineCommand::Stop).is_ok());
     engine.render_block(&mut l, &mut r);
     assert!(!engine.is_playing(), "Stop took effect at the next block");
-    // polling frees slots again
     assert!(handle.poll_param_report().is_some());
-    assert!(handle.send(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_ok());
+    assert!(handle.send_numbered(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_ok(), "polling freed a slot");
 }
 
-/// Issue 38, fourth review: the offline renderer's stream preflight takes transport commands
-/// only; a parameter change waits for the block that renders it and is reported then.
+/// Issue 38, fifth review: a plan the engine cannot install yet (every retirement slot is taken
+/// until the app collects them) holds back only the parameter changes sent after it. `Stop` and
+/// a panic sent after it take effect at the next block; the parameter change reaches the new
+/// plan's synth once it is installed.
 #[test]
-fn stream_preflight_leaves_parameter_changes_to_the_block_that_renders_them() {
+fn stop_and_panic_go_through_while_a_plan_waits_for_retirement() {
+    use rawdawg_audio_engine::commands::ParamReport;
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[(0, 3600, 48)]);
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    // every plan after the first carries the synth over (and the voices it plays)
+    let live = compile(&p, 0, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().fingerprints;
+    let mut revision = 0;
+    let mut plan = || {
+        revision += 1;
+        let fingerprints = if revision == 1 { Default::default() } else { live.clone() };
+        compile(&p, revision, 256, &limits, &fingerprints, &rawdawg_audio_engine::NoAssets).unwrap().plan
+    };
+    assert!(handle.send(EngineCommand::Play).is_ok());
+    let mouse = p.channels[0].id;
+    assert!(handle.send(EngineCommand::Live { channel: mouse, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 60, 0.9) }).is_ok());
+    // install plans, never collecting the retired ones, until a swap is refused
+    while engine.status().refused_swaps.get() == 0 {
+        assert!(handle.publish_plan(plan()).is_ok());
+        block(&mut engine);
+    }
+    for _ in 0..20 {
+        block(&mut engine);
+    }
+    assert!(engine.is_playing());
+    assert!(block(&mut engine) > 0.02, "the pattern and the held key sound");
+    // a parameter change and Stop, both after the waiting plan
+    let seq = handle.send_numbered(EngineCommand::Live { channel: mouse, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: master, value: 0.5 }) }).unwrap();
+    assert!(handle.send(EngineCommand::Stop).is_ok());
+    block(&mut engine);
+    assert!(!engine.is_playing(), "Stop took effect at the next block");
+    assert_eq!(handle.poll_param_report(), None, "the parameter change waits for its plan");
+    // a panic releases the held key at once
+    assert!(handle.send(EngineCommand::Panic { source: None }).is_ok());
+    let tail: Vec<f32> = (0..100).map(|_| block(&mut engine)).collect();
+    assert!(tail[90..].iter().all(|&x| x < 1e-4), "the panic released the key: {:?}", &tail[90..]);
+    assert_eq!(handle.poll_param_report(), None);
+    // the app collects retired plans: the waiting plan goes in, then the change applies to it
+    assert!(handle.collect_retired() > 0);
+    block(&mut engine);
+    assert_eq!(handle.poll_param_report(), Some(ParamReport { seq, applied: true }));
+}
+
+/// Issue 38, fifth review: the stream preflight prepares the block it checks (plan, transport
+/// commands in order, events) and `render_block` renders that same block. A seek deep into a
+/// streamed clip queued after a parameter change, then Play, is waited for before rendering,
+/// so no streamed frame is lost.
+#[test]
+fn stream_preflight_checks_the_block_that_is_rendered_after_every_queued_command() {
+    let (dir, p, _id) = long_clip_project("preflight");
+    let mut cache = rawdawg_audio_engine::ProjectAssetCache::new(Some(dir.clone()));
+    cache.sync(Some(dir.clone()), &p);
+    let limits = EngineLimits::DEFAULT;
+    let out = compile(&p, 1, 256, &limits, &Default::default(), &cache).unwrap();
+    let _worker = out.stream_worker.expect("a stream worker for the long clip");
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(out.plan);
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    assert!(handle.send(EngineCommand::SetMode(TransportMode::Song)).is_ok());
+    assert!(handle.send(EngineCommand::SetMasterProtection(false)).is_ok());
+    assert!(handle.send_numbered(EngineCommand::Param { instance: p.channels[0].instrument.id, id: master, value: 0.5 }).is_ok());
+    // half a bar into bar 2, which streams from 100 s into the file
+    assert!(handle.send(EngineCommand::SeekTick(3840 + 1920)).is_ok());
+    assert!(handle.send(EngineCommand::Play).is_ok());
+    let waited = std::time::Instant::now();
+    while !engine.streams_ready(256) {
+        assert!(waited.elapsed() < std::time::Duration::from_secs(10), "the stream never filled");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    engine.render_block(&mut l, &mut r);
+    assert_eq!(engine.status().stream_dropouts.get(), 0, "every streamed frame was there");
+    assert!(engine.is_playing());
+    assert!(rms(&l) > 0.2, "bar 2 sounds from the first block: {}", rms(&l));
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// Issue 38, fifth review: a parameter change the preflight takes (and reports) is rendered in
+/// the block the preflight prepared; that block is not prepared again, which would clear it.
+#[test]
+fn a_parameter_change_taken_by_the_preflight_is_heard_in_the_block_it_prepared() {
     use rawdawg_audio_engine::commands::ParamReport;
     let p = project_with_notes(&[(0, 3600, 48)]);
     let limits = EngineLimits::DEFAULT;
@@ -1684,8 +1786,8 @@ fn stream_preflight_leaves_parameter_changes_to_the_block_that_renders_them() {
     let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
     let seq = handle.send_numbered(EngineCommand::Param { instance: p.channels[0].instrument.id, id: master, value: d.to_normalized(-60.0) }).unwrap();
     assert!(engine.streams_ready(256));
-    assert_eq!(handle.poll_param_report(), None, "not taken by the preflight");
-    assert!(engine.is_playing(), "the preflight took the transport command");
+    assert!(engine.streams_ready(256), "asking again checks the same block");
+    assert_eq!(handle.poll_param_report(), Some(ParamReport { seq, applied: true }));
     let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     let mut out = Vec::new();
     for _ in 0..80 {
@@ -1695,7 +1797,6 @@ fn stream_preflight_leaves_parameter_changes_to_the_block_that_renders_them() {
         engine.render_block(&mut l, &mut r);
         out.extend_from_slice(&l);
     }
-    assert_eq!(handle.poll_param_report(), Some(ParamReport { seq, applied: true }));
     assert!(rms(&out[40 * 256..]) < 1e-3, "the note plays at −60 dB: {}", rms(&out[40 * 256..]));
 }
 

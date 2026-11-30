@@ -608,8 +608,6 @@ impl App {
         }
     }
 
-    /// Record that the live processor already holds `state` (applied through live
-    /// events or table handoff), so the next recompile carries it over.
     /// Persist preferences unless this is a headless test instance.
     pub(crate) fn save_prefs(&self) {
         if self.persist_prefs
@@ -619,8 +617,16 @@ impl App {
         }
     }
 
+    /// Record that the live processor already holds `state` (applied through live events or
+    /// table handoff), so the next recompile carries it over. Call it before committing `state`:
+    /// the processor holds it only when it already held the committed state the edit started
+    /// from. When that state never reached the engine (a preset load whose plan is still waiting
+    /// to be rebuilt), the processor plays an older one, and the rebuild replaces it instead.
     pub(crate) fn mark_live_state(&mut self, instance_id: rawdawg_types::InstanceId, type_id: &str, state: &serde_json::Value) {
-        self.live_fingerprints.insert(instance_id, rawdawg_audio_engine::fingerprint_state(type_id, state));
+        let committed = self.project.instance(instance_id).map(|i| rawdawg_audio_engine::fingerprint_state(type_id, &i.state));
+        if committed.is_some() && self.live_fingerprints.get(&instance_id) == committed.as_ref() {
+            self.live_fingerprints.insert(instance_id, rawdawg_audio_engine::fingerprint_state(type_id, state));
+        }
     }
 
     /// Rebuild the plan when one is waiting and the engine has room for it (once per UI frame).

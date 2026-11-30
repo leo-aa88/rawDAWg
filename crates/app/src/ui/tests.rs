@@ -5446,3 +5446,36 @@ fn a_master_move_after_a_queued_preset_load_reaches_the_new_synth() {
     assert_level("Master after a queued preset load", heard, exported);
     assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
 }
+
+/// Issue 38, fifth review: a preset load the engine refused (the plan handoff was full) is rebuilt
+/// from the project even when a Master move is committed before the rebuild. The move confirms
+/// Master on the synth that plays; it does not make the preset that never reached it count as live.
+#[test]
+fn a_refused_preset_load_is_not_lost_to_a_master_move_before_its_rebuild() {
+    use rawdawg_project::Command;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    let instance = h.app.project.channels[0].instrument.id;
+    h.audio_held = true;
+    for db in [-1.0, -2.0, -3.0, -4.0] {
+        h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(db) });
+    }
+    // a preset 20 dB quieter than the sound that plays
+    let mut preset = h.app.synth_mirrors[&instance].patch().clone();
+    preset.name = "Quiet".into();
+    for layer in &mut preset.layers {
+        layer.level_db -= 20.0;
+    }
+    super::synth_panel::commit_patch(&mut h.app, instance, preset);
+    assert!(h.app.recompile_pending, "the preset's plan did not fit");
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-6.0), true, true)]);
+    h.audio_held = false;
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    assert!(!h.app.recompile_pending, "rebuilt once the engine had room");
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("a refused preset load, then a Master move", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
