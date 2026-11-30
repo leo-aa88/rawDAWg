@@ -78,6 +78,34 @@ The rest of the audit (no change needed):
   - A cancellation, a `Panic` and a device's all-notes-off also drop the source's events
     already staged in the current block. Before, a note drained into the block at frame 100
     started after the release that sorts to frame 0.
+  - **A panic of every source is ordered against both queues (review 6108327766).** Escape
+    and the other global panics travel on the command queue, live input on its own queue,
+    and the engine drains a bounded batch of each, so a queue marker cannot place the panic
+    in the other queue. `EngineHandle::send` numbers each global panic
+    (`EngineCommand::GlobalPanic { epoch }`, the counter in `EngineStatus::panic_epoch`) before
+    queueing it, and the live sender stamps every input with the number current when it is
+    queued (read by the one thread holding the sender, so the numbers on the queue never go
+    down). The engine drops live input numbered below the last panic it applied (sent before
+    it; it would have ended anyway) and stops draining the live queue at input numbered above
+    it until the command queue delivers that panic. A note behind a full batch can no longer
+    survive Escape, and a note pressed just after Escape is no longer erased by it. A global
+    panic that did not fit in the command queue is owed like the others; live input sent after
+    it waits until it is queued (the UI flushes owed panics every frame).
+  - **A release is never dropped for lack of room in its block (review 6108327766).** The
+    block's event stage is bounded per channel (`max_scheduled_events_per_block`, at least
+    16). A cancellation whose release does not fit, or a live note-off or all-notes-off that
+    does not fit, makes the release of its source owed: it is staged first in the next block,
+    whose stage is empty then, and the source's events in between wait in the hold behind it,
+    so none of them is cut by it. The cost is up to one block of delay for that source's
+    release under that load, and a dropped note-off ends all of its source's notes. At most 8
+    sources are owed at once; a ninth makes the release of every source owed.
+  - **The recorder gets what played (review 6108327766).** Live events used to be echoed to
+    the recorder when they were staged, so a cancellation later in the drain could drop a
+    note that was already recorded (a take held a note that never sounded), and the
+    cancellation's release was never echoed (a cancelled note ran to the end of the take). The
+    engine now keeps the block's echo beside the stage, drops from it whatever a
+    cancellation, panic or all-notes-off drops from the stage, adds the releases they stage,
+    and sends it once the block's input is settled.
   - A source's stream frames only move forward (`SourceTiming`): an event never lands on or
     before its predecessor's frame. Events of one frame sort releases first, so a note-on and
     its note-off with one timestamp (two messages of one USB packet) would have left the note
@@ -111,8 +139,10 @@ backend's output latency.
 
 ## Real-time safety
 
-The audio thread gained one `pop` loop over a preallocated queue (at most 1024 per block) and
-two atomic increments per block. Event sorting and the purge of a cancelled source work in
+The audio thread gained one `peek`/`pop` loop over a preallocated queue (at most 1024 per
+block), two atomic increments per block, an 8-entry list of owed releases and a preallocated
+recorder echo of the block (`2 × 1024 + 256 + 8` entries, overflow counted in
+`record_overflows`). Event sorting and the purge of a cancelled source work in
 place: `a_burst_of_direct_input_is_rendered_without_allocating_and_in_bounded_batches` renders a
 full queue of mixed events under the allocation guard with zero heap operations. It takes no lock: device threads and the UI thread
 share the route behind a mutex that the audio thread never touches. Device threads are not
@@ -132,7 +162,9 @@ real-time threads; they parse, lock briefly and push.
 - `rawdawg_midi`: `poll()` returns `Vec<MidiEvent>` (event, time, `routed`); `MidiMessage` is
   gone; `MidiInputManager::with_tap`.
 - `rawdawg_audio_engine`: `LiveInput` (`Event`, `Cancel`), `LiveInputSender` (`send_event`,
-  `send_cancel`), `EngineHandle::flush_panics`, `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
+  `send_cancel`), `EngineCommand::GlobalPanic` (made by `EngineHandle::send` from
+  `Panic { source: None }`; callers keep sending the latter), `EngineStatus::panic_epoch`,
+  `EngineHandle::flush_panics`, `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
   `live_input_overflows`. `EngineCommand::LiveAt` is unchanged; `Panic` now also drops the
   source's events staged in its block.
 - `rawdawg_types::events::sort_events_with` (stable, allocation-free); `sort_events` and

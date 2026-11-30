@@ -50,8 +50,16 @@ pub enum EngineCommand {
     /// Release everything from a source (focus loss, device disconnect) or all: its notes
     /// sounding on every channel, its events held for later blocks and those already staged in
     /// the current one (so no note of the source starts after the panic).
+    /// `EngineHandle::send` turns `Panic { source: None }` into [`Self::GlobalPanic`].
     Panic {
         source: Option<rawdawg_types::events::EventSource>,
+    },
+    /// A panic of every source, numbered: what [`crate::engine::EngineHandle::send`] makes of
+    /// `Panic { source: None }` (send that, not this). Live input sent after it carries its
+    /// number, so the engine orders the panic against the live input queue as well as against
+    /// the commands queued before it.
+    GlobalPanic {
+        epoch: u64,
     },
     /// Enable/disable the master protection limiter (explicit user choice).
     SetMasterProtection(bool),
