@@ -91,14 +91,25 @@ The rest of the audit (no change needed):
     survive Escape, and a note pressed just after Escape is no longer erased by it. A global
     panic that did not fit in the command queue is owed like the others; live input sent after
     it waits until it is queued (the UI flushes owed panics every frame).
+  - **A panic is queued once, and its number applies once (review 6121081952).** `send` used
+    to keep a panic that did not fit *and* return it, numbered, for the caller to retry; the
+    retried copy applied the same number again and erased the note sent after the first. A
+    panic that does not fit is now kept and never returned (`send` returns `Ok`); the number is
+    a `PanicEpoch` that only the handle can make, so a caller cannot queue a number unrelated
+    to the one live input was sent under; and the engine ignores a global panic whose number
+    it already applied.
   - **A release is never dropped for lack of room in its block (review 6108327766).** The
     block's event stage is bounded per channel (`max_scheduled_events_per_block`, at least
     16). A cancellation whose release does not fit, or a live note-off or all-notes-off that
     does not fit, makes the release of its source owed: it is staged first in the next block,
     whose stage is empty then, and the source's events in between wait in the hold behind it,
     so none of them is cut by it. The cost is up to one block of delay for that source's
-    release under that load, and a dropped note-off ends all of its source's notes. At most 8
-    sources are owed at once; a ninth makes the release of every source owed.
+    release under that load, and a dropped note-off ends all of its source's notes. Up to
+    `OWED_RELEASES` (64) sources are owed at once, each under its own source. While the list is
+    full the engine takes no more input in that block (the queues keep it for the next): one
+    input owes at most one release, so the list cannot overflow, and a source-specific
+    cancellation is never widened. The first version turned the ninth owed release into a
+    release of every source, which cut an unrelated held note (review 6121081952).
   - **The recorder gets what played (review 6108327766).** Live events used to be echoed to
     the recorder when they were staged, so a cancellation later in the drain could drop a
     note that was already recorded (a take held a note that never sounded), and the
@@ -140,7 +151,7 @@ backend's output latency.
 ## Real-time safety
 
 The audio thread gained one `peek`/`pop` loop over a preallocated queue (at most 1024 per
-block), two atomic increments per block, an 8-entry list of owed releases and a preallocated
+block), two atomic increments per block, a 64-entry list of owed releases and a preallocated
 recorder echo of the block (`2 × 1024 + 256 + 8` entries, overflow counted in
 `record_overflows`). Event sorting and the purge of a cancelled source work in
 place: `a_burst_of_direct_input_is_rendered_without_allocating_and_in_bounded_batches` renders a
@@ -162,8 +173,10 @@ real-time threads; they parse, lock briefly and push.
 - `rawdawg_midi`: `poll()` returns `Vec<MidiEvent>` (event, time, `routed`); `MidiMessage` is
   gone; `MidiInputManager::with_tap`.
 - `rawdawg_audio_engine`: `LiveInput` (`Event`, `Cancel`), `LiveInputSender` (`send_event`,
-  `send_cancel`), `EngineCommand::GlobalPanic` (made by `EngineHandle::send` from
-  `Panic { source: None }`; callers keep sending the latter), `EngineStatus::panic_epoch`,
+  `send_cancel`), `EngineCommand::GlobalPanic(PanicEpoch)` (made by `EngineHandle::send` from
+  `Panic { source: None }`; callers keep sending the latter and cannot build a `PanicEpoch`),
+  `EngineHandle::send` no longer returns a panic that did not fit (it keeps it),
+  `engine::OWED_RELEASES`, `EngineStatus::panic_epoch`,
   `EngineHandle::flush_panics`, `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
   `live_input_overflows`. `EngineCommand::LiveAt` is unchanged; `Panic` now also drops the
   source's events staged in its block.

@@ -1980,7 +1980,7 @@ fn a_panic_of_every_source_ends_exactly_the_direct_input_sent_before_it() {
         assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 256));
         assert!(render_peak(&mut engine, 256, 4) > 0.01);
         while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
-        assert!(handle.send(EngineCommand::Panic { source: None }).is_err(), "no room: the panic is owed");
+        assert!(handle.send(EngineCommand::Panic { source: None }).is_ok(), "no room: the handle keeps the panic (nothing to retry)");
         if later {
             assert!(live.send_event(ch, TimedEvent::note_on(0, b, 0, 1, 64, 0.9), 0));
         }
@@ -2088,4 +2088,65 @@ fn the_recorder_gets_the_notes_the_engine_played_and_the_releases_of_a_cancel() 
     assert_eq!(take.notes[0].pitch, 64);
     assert_eq!(take.notes[0].tick.0, on_frame as i64 / 25);
     assert_eq!(take.notes[0].duration_ticks.0, (cancel_frame - on_frame) as i64 / 25, "the note runs to the cancel, not to the end of the take");
+}
+
+#[test]
+fn a_source_cancellation_under_pressure_never_becomes_a_release_of_every_source() {
+    use rawdawg_audio_engine::engine::OWED_RELEASES;
+    use rawdawg_types::events::EventKind;
+    // the review's probe, past the boundary: the smallest valid stage filled by one device,
+    // then more cancellations of other devices than the engine can owe at once. The ninth used
+    // to turn into a release of every source and cut device 0's held note
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    // devices the synth tells apart from device 0 (it folds device numbers into a few voice
+    // source slots; a device sharing device 0's slot would release its note by design)
+    let slot = rawdawg_synthesizer::registry::source_slot;
+    let devices: Vec<u16> = (1..).filter(|&d| slot(EventSource::MidiDevice(d)) != slot(EventSource::MidiDevice(0))).take(OWED_RELEASES + 8).collect();
+    let run = |held: u16| {
+        let (mut engine, handle, mut live, ch) = live_rig_with(256, &limits);
+        render_peak(&mut engine, 256, 1);
+        assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(held), 0, 1, 60, 0.9), 256));
+        assert!(render_peak(&mut engine, 256, 10) > 0.01);
+        let filler = EventSource::MidiDevice(u16::MAX);
+        for _ in 0..16 {
+            assert!(live.send_event(ch, TimedEvent::new(0, filler, 0, EventKind::PitchBend { value: 0.0 }), 0));
+        }
+        for &d in &devices {
+            assert!(live.send_cancel(EventSource::MidiDevice(d)), "cancel {d}");
+        }
+        render_peak(&mut engine, 256, 400);
+        let heard = render_peak(&mut engine, 256, 4);
+        assert_eq!(handle.status.dropped_events.get(), 0, "nothing dropped: the input waits");
+        heard
+    };
+    assert!(run(0) > 0.01, "a device nobody cancelled was released");
+    // and the cancellations past the boundary still happen, in later blocks
+    assert!(run(*devices.last().unwrap()) < 1e-4, "the last cancellation was lost");
+}
+
+#[test]
+fn a_panic_that_did_not_fit_is_kept_not_handed_back() {
+    // the review's probe: a full command queue, Escape, a direct note after it, one block of
+    // room. The returned (already numbered) panic used to be retried by the caller and applied
+    // twice, the second time erasing the note
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    let sent = handle.send(EngineCommand::Panic { source: None });
+    assert_eq!(sent, Ok(()), "nothing to retry: the handle keeps the panic");
+    assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9), 0));
+    render_peak(&mut engine, 256, 1);
+    // what a caller does with a refused command: send it again (here, nothing came back)
+    if let Err(back) = sent {
+        let _ = handle.send(back);
+    }
+    let mut heard = 0.0f32;
+    for _ in 0..40 {
+        handle.flush_panics();
+        heard = heard.max(render_peak(&mut engine, 256, 1));
+    }
+    assert!(heard > 0.01, "the note sent after the panic was erased");
+    // a source's panic is kept the same way
+    while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    assert_eq!(handle.send(EngineCommand::Panic { source: Some(EventSource::MidiDevice(0)) }), Ok(()));
 }

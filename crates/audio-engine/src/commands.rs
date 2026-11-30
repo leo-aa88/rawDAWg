@@ -55,12 +55,11 @@ pub enum EngineCommand {
         source: Option<rawdawg_types::events::EventSource>,
     },
     /// A panic of every source, numbered: what [`crate::engine::EngineHandle::send`] makes of
-    /// `Panic { source: None }` (send that, not this). Live input sent after it carries its
-    /// number, so the engine orders the panic against the live input queue as well as against
-    /// the commands queued before it.
-    GlobalPanic {
-        epoch: u64,
-    },
+    /// `Panic { source: None }`. Only the handle can number one ([`PanicEpoch`] has no public
+    /// constructor); live input sent after it carries its number, so the engine orders the
+    /// panic against the live input queue as well as against the commands queued before it,
+    /// and applies each number once.
+    GlobalPanic(PanicEpoch),
     /// Enable/disable the master protection limiter (explicit user choice).
     SetMasterProtection(bool),
     SetMetronome(bool),
@@ -77,6 +76,12 @@ pub enum EngineCommand {
         value: f32,
     },
 }
+
+/// The number of a panic of every source ([`EngineCommand::GlobalPanic`]). Made only by
+/// [`crate::engine::EngineHandle::send`], so a number on the command queue always matches the
+/// numbers live input was sent under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PanicEpoch(pub(crate) u64);
 
 /// What travels on the engine's live input queue ([`crate::engine::LiveInputSender`]). One
 /// queue carries a source's events and its cancellation, so a cancellation can never overtake

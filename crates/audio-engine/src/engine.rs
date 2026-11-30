@@ -1,7 +1,7 @@
 //! Real-time engine core. Owns the live plan; renders blocks; applies commands
 //! at block boundaries; publishes status through atomics.
 
-use crate::commands::{EngineCommand, LiveInput, RecordedEvent, TransportMode};
+use crate::commands::{EngineCommand, LiveInput, PanicEpoch, RecordedEvent, TransportMode};
 use crate::plan::Plan;
 use crate::schedule::{Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
@@ -239,18 +239,20 @@ impl EngineHandle {
         self.record.pop()
     }
 
-    /// Queue a command. On a full queue it is returned (counted). A lost live event or panic
-    /// makes a panic of its source owed: queued (by this call or [`Self::flush_panics`]) as soon
-    /// as there is room, after everything the source sent before; its live events in between
-    /// are dropped (counted), so no note of it is left sounding because its release was the
-    /// one that did not fit, and none sent after the panic is cut by it.
+    /// Queue a command. On a full queue it is returned (counted), except a panic: a panic is
+    /// never returned, it is kept and queued (by a later call or [`Self::flush_panics`]) as
+    /// soon as there is room, so a caller has nothing to retry and no panic is queued twice. A
+    /// lost live event makes a panic of its source owed the same way, after everything the
+    /// source sent before; its live events in between are dropped (counted), so no note of it
+    /// is left sounding because its release was the one that did not fit, and none sent after
+    /// the panic is cut by it.
     ///
     /// A panic of every source is numbered here ([`EngineCommand::GlobalPanic`]), before it is
     /// queued: live input queued from then on carries its number, and the engine applies the
     /// panic to exactly the live input queued before it, whichever queue it drains first.
     pub fn send(&mut self, cmd: EngineCommand) -> Result<(), EngineCommand> {
         let cmd = match cmd {
-            EngineCommand::Panic { source: None } => EngineCommand::GlobalPanic { epoch: self.status.panic_epoch.fetch_add(1, Ordering::AcqRel) + 1 },
+            EngineCommand::Panic { source: None } => EngineCommand::GlobalPanic(PanicEpoch(self.status.panic_epoch.fetch_add(1, Ordering::AcqRel) + 1)),
             other => other,
         };
         self.flush_panics();
@@ -264,16 +266,20 @@ impl EngineHandle {
             self.status.command_overflows.incr();
             return Err(cmd);
         }
-        let r = self.commands.push(cmd);
-        if let Err(lost) = &r {
-            self.status.command_overflows.incr();
-            match lost {
-                EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => self.owe_panic(EngineCommand::Panic { source: Some(event.source) }),
-                EngineCommand::Panic { .. } | EngineCommand::GlobalPanic { .. } => self.owe_panic(lost.clone()),
-                _ => {}
+        let Err(lost) = self.commands.push(cmd) else { return Ok(()) };
+        self.status.command_overflows.incr();
+        match lost {
+            EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => {
+                self.owe_panic(EngineCommand::Panic { source: Some(event.source) });
+                Err(lost)
             }
+            // kept, not returned: a returned panic retried by the caller would be queued twice
+            EngineCommand::Panic { .. } | EngineCommand::GlobalPanic(_) => {
+                self.owe_panic(lost);
+                Ok(())
+            }
+            other => Err(other),
         }
-        r
     }
 
     fn owes_panic(&self, source: EventSource) -> bool {
@@ -373,9 +379,11 @@ type HeldLive = (rawdawg_types::ChannelId, TimedEvent, u64, u64);
 /// Sources whose live events are ordered separately within a block.
 const LIVE_ORDER_SOURCES: usize = 32;
 
-/// Releases an engine keeps owed at once (sources whose release did not fit in a full block);
-/// one more makes it owe a release of every source instead.
-const OWED_RELEASES: usize = 8;
+/// Sources an engine keeps a release owed for at once (their release did not fit in a full
+/// block). While that many are owed the engine takes no more input in the block: each input
+/// owes at most one release, so the list never overflows and every owed release keeps its
+/// source; the rest of the input waits in its queue for the next block.
+pub const OWED_RELEASES: usize = 64;
 
 /// Live events (and releases) one block can place: the bound of its recorder echo.
 const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_RELEASES;
@@ -662,16 +670,28 @@ impl Engine {
         self.echo_event(ECHO_ALL_CHANNELS, ev);
     }
 
+    /// Owe the release of `source` (every source when `None`). Never more than
+    /// [`OWED_RELEASES`]: the callers take no input while the list is full
+    /// ([`Self::takes_input`]), and one input owes at most one release.
     fn owe_release(&mut self, source: Option<EventSource>) {
         if self.owed_releases.iter().any(|o| o.is_none() || *o == source) {
             return;
         }
-        if source.is_none() || self.owed_releases.len() == OWED_RELEASES {
+        if source.is_none() {
             self.owed_releases.clear();
-            self.owed_releases.push(None);
-        } else {
-            self.owed_releases.push(source);
         }
+        debug_assert!(self.owed_releases.len() < OWED_RELEASES, "input taken while the owed releases were full");
+        if self.owed_releases.len() < OWED_RELEASES {
+            self.owed_releases.push(source);
+        } else {
+            self.status.dropped_events.incr();
+        }
+    }
+
+    /// Whether the engine can take another input in this block: not while the list of owed
+    /// releases is full (the input could owe one more).
+    fn takes_input(&self) -> bool {
+        self.owed_releases.len() < OWED_RELEASES
     }
 
     fn owes_release(&self, source: EventSource) -> bool {
@@ -890,10 +910,12 @@ impl Engine {
             }
             EngineCommand::LiveAt { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame),
             EngineCommand::Panic { source } => self.cancel(source),
-            EngineCommand::GlobalPanic { epoch } => {
+            // each number applies once: a second copy would cut the live input sent after it
+            EngineCommand::GlobalPanic(PanicEpoch(epoch)) if epoch > self.epoch_seen => {
                 self.cancel(None);
-                self.epoch_seen = self.epoch_seen.max(epoch);
+                self.epoch_seen = epoch;
             }
+            EngineCommand::GlobalPanic(_) => {}
             EngineCommand::SetMasterProtection(b) => self.plan.master_protection = b,
             EngineCommand::SetMonitor(target) => {
                 self.monitor_target = target;
@@ -1417,6 +1439,11 @@ impl Engine {
         self.deliver_owed_releases();
         for i in 0..self.due_live.len() {
             let (channel, event, at, seq) = self.due_live[i];
+            if !self.takes_input() {
+                // back into the hold at their place (they came from it: there is room)
+                self.hold_live(channel, event, at, seq);
+                continue;
+            }
             let offset = at.saturating_sub(self.rendered) as u32;
             self.place_live(channel, event, offset, seq);
         }
@@ -1430,7 +1457,7 @@ impl Engine {
         let mut live_budget = self.live_in.len().min(MAX_INPUTS_PER_BLOCK);
         let mut command_budget = self.commands.len().min(MAX_INPUTS_PER_BLOCK);
         loop {
-            while live_budget > 0 {
+            while live_budget > 0 && self.takes_input() {
                 match self.live_in.peek() {
                     Some(q) if q.epoch <= self.epoch_seen => {}
                     _ => break,
@@ -1446,7 +1473,7 @@ impl Engine {
                 }
             }
             let epoch = self.epoch_seen;
-            while command_budget > 0 {
+            while command_budget > 0 && self.takes_input() {
                 let Some(cmd) = self.commands.pop() else { break };
                 command_budget -= 1;
                 self.handle_command(cmd);
@@ -1729,5 +1756,40 @@ impl Engine {
     }
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peak(engine: &mut Engine, blocks: usize) -> f32 {
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut peak = 0.0f32;
+        for _ in 0..blocks {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            peak = l.iter().chain(&r).fold(peak, |m, s| m.max(s.abs()));
+        }
+        peak
+    }
+
+    #[test]
+    fn a_numbered_panic_applies_once() {
+        let p = rawdawg_project::Project::new_default("t", serde_json::json!({}));
+        let ch = p.channels[0].id;
+        let limits = EngineLimits::DEFAULT;
+        let plan = crate::plan::compile(&p, 1, 256, &limits, &Default::default(), &crate::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        let mut live = handle.take_live_input().unwrap();
+        peak(&mut engine, 1);
+        handle.send(EngineCommand::Panic { source: None }).unwrap();
+        assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9), 256 + 10));
+        // a second copy of the same number (what a panic retried by its caller used to be):
+        // applied again it would cut the note sent after the first
+        assert!(handle.commands.push(EngineCommand::GlobalPanic(PanicEpoch(1))).is_ok());
+        assert!(peak(&mut engine, 40) > 0.01, "the copy of the panic erased the note sent after it");
     }
 }
