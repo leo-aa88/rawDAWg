@@ -6279,6 +6279,80 @@ fn while_a_save_as_writes_the_project_is_held_as_it_is() {
 }
 
 #[test]
+fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() {
+    let music = save_as_fixture("leave-after-save");
+    let old = music.join("Old.rawdawg");
+    let attack = rawdawg_types::ParamId(rawdawg_synthesizer::params::AMP_ATTACK);
+    // "Save and open" on a never-saved project: a controller moves while Save As writes it
+    let mut h = Harness::new(None);
+    add_note(&mut h, 0);
+    let synth = *h.app.synth_mirrors.keys().next().expect("the synth channel");
+    let before = h.app.project.instance(synth).unwrap().state.clone();
+    h.app.request_open(old.clone());
+    click(&mut h, "Save and open");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    h.settle_save_as();
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, &music.join("First").display().to_string());
+    h.app.synth_mirrors.get_mut(&synth).unwrap().set_param(attack, 0.3);
+    h.app.midi_dirty.insert(synth, std::time::Instant::now());
+    let depth = h.app.history.undo_len();
+    release.send(()).unwrap();
+    h.settle_workers();
+    let first = music.join("First.rawdawg");
+    assert!(first.join("project.json").is_file());
+    assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()), "the project is not left with the change unsaved");
+    assert_eq!(h.app.history.undo_len(), depth + 1, "the controller's change is in it");
+    assert!(h.app.midi_dirty.is_empty() && h.app.history.is_dirty());
+    assert_eq!(h.app.files.open_prompt.as_deref(), Some(old.as_path()), "asked again");
+    assert!(h.drawn_texts().iter().any(|t| t.starts_with("Changes came in while saving")));
+    click(&mut h, "Save and open");
+    assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
+    let saved = rawdawg_project::load_project_dir(&first).unwrap();
+    assert_ne!(saved.instance(synth).unwrap().state, before, "saved with the change");
+    // a change the controller made last counts even when nothing else is unsaved
+    assert!(!h.app.history.is_dirty());
+    let synth = *h.app.synth_mirrors.keys().next().unwrap();
+    h.app.synth_mirrors.get_mut(&synth).unwrap().set_param(attack, 0.6);
+    h.app.midi_dirty.insert(synth, std::time::Instant::now());
+    h.app.request_open(first.clone());
+    assert_eq!(h.app.files.open_prompt.as_deref(), Some(first.as_path()), "asked first");
+    assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
+    // "Save and close": a plugin window edits while Save As writes the project
+    let mut h = Harness::new(None);
+    let hosted = hosted_reverb_on_master(&mut h);
+    add_note(&mut h, 0);
+    h.app.files.close_prompt = true;
+    click(&mut h, "Save and close");
+    assert!(h.app.files.close_after_save);
+    h.settle_save_as();
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, &music.join("Second").display().to_string());
+    let param = *h.app.other_mirrors[&hosted].descriptors().iter().find(|d| !d.flags.is_bypass).unwrap();
+    assert!(h.app.other_mirrors.get_mut(&hosted).unwrap().set_param(param.id, 0.123));
+    h.app.plugin_editor_edits.insert(hosted, std::time::Instant::now());
+    h.take_commands(egui::ViewportId::ROOT);
+    release.send(()).unwrap();
+    h.settle_workers();
+    assert!(!h.app.files.closing && !h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close), "not closed");
+    assert!(h.app.files.close_prompt && h.app.history.is_dirty() && h.app.plugin_editor_edits.is_empty(), "asked again, with the edit in the project");
+    click(&mut h, "Save and close");
+    assert!(h.app.files.closing && !h.app.history.is_dirty());
+    let saved = rawdawg_project::load_project_dir(&music.join("Second.rawdawg")).unwrap();
+    assert_eq!(saved.instance(hosted).unwrap().state, h.app.project.instance(hosted).unwrap().state, "saved with the edit");
+    // closing with only a plugin window's last edit unsaved asks too
+    let mut h = Harness::new(None);
+    let hosted = hosted_reverb_on_master(&mut h);
+    h.app.save_project_as(music.join("Third"));
+    assert!(!h.app.history.is_dirty());
+    assert!(h.app.other_mirrors.get_mut(&hosted).unwrap().set_param(param.id, 0.456));
+    h.app.plugin_editor_edits.insert(hosted, std::time::Instant::now());
+    h.close_main_window();
+    assert!(h.app.files.close_prompt && !h.app.files.closing, "asked first");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
 fn edits_still_in_flight_wait_for_a_save_as_instead_of_being_lost() {
     use rawdawg_project::{AutomationMode, Command};
     let music = save_as_fixture("in-flight");

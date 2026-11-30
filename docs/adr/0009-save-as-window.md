@@ -81,7 +81,8 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   the old one goes to the trash only once authorized and the folder in place is the copy (its
   mark), its manifest reads, and every file that manifest refers to now (samples and out-of-line
   plugin states, each named by its content hash) is there with that content, except one already
-  missing when the copy was staged (not on the list: the source used a stand-in for it too).
+  missing when the copy was staged: the journal records those references (path and hash) as
+  `missing`, and only a reference on that list may be absent; any other read failure keeps both.
   Ordinary loading accepts a missing state with a stand-in, so it is not proof; later saves may
   change the references. Otherwise both are kept and reported (`dispose_replaced`, the one
   disposal path: the trash step right after a live save goes through it too); target in place +
@@ -116,6 +117,12 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   delete for good on a drive without a Recycle Bin; hence the fixed-drive check
   (`GetDriveTypeW`). Linux uses the freedesktop trash (the drive's own trash, else the home
   trash; across drives it copies, then deletes the original).
+
+Deferred edits and leaving the project: edits that arrive while a save holds the project (a
+MIDI controller, a plugin window outside the modal main window) are committed when the hold ends.
+Every decision that leaves or saves the project (Save, Save As, opening another project,
+closing, and the open or close that follows a "Save and …" Save As) first commits them, so an
+unsaved change is either saved or asked about, never carried into the next project.
 
 ## Alternatives
 

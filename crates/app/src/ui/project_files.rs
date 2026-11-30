@@ -169,6 +169,8 @@ impl App {
         if self.saving_blocks() {
             return;
         }
+        // a controller's or a plugin window's last change counts as unsaved work too
+        self.commit_deferred_edits();
         if self.history.is_dirty() {
             self.files.open_prompt = Some(path);
         } else {
@@ -511,6 +513,8 @@ impl App {
             self.status_line = format!("Read-only: {r} — take over the lock to save");
             return;
         }
+        // what a controller or a plugin window changed last is saved too
+        self.commit_deferred_edits();
         // a never-saved project (also one with media in its per-user folder) asks where to go
         let Some(path) = self.project_path.clone().filter(|_| !self.is_never_saved()) else {
             // never the per-user folder, nor a path typed for something else
@@ -556,6 +560,8 @@ impl App {
             self.files.error = Some("Finish the edit first: Save As writes the project as it is".into());
             return;
         }
+        // what a controller or a plugin window changed last goes into this copy
+        self.commit_deferred_edits();
         if let Err(e) = self.history.hold() {
             self.files.error = Some(format!("Finish the edit first ({e})"));
             return;
@@ -678,13 +684,30 @@ impl App {
         // the project can change again
         self.history.release();
         match self.finish_save(job.plan, outcome) {
-            Ok(()) if !self.history.is_dirty() => {
-                if self.files.close_after_save {
+            Ok(()) => {
+                // edits held while it wrote (a controller, a plugin window) go into this project
+                // before anything leaves it; then it is left only if nothing is unsaved
+                let leaving = self.files.close_after_save || self.files.open_after_save.is_some();
+                if leaving {
+                    self.commit_deferred_edits();
+                }
+                let note = "Changes came in while saving (a controller or a plugin window); save them too?";
+                if !self.history.is_dirty() {
+                    if self.files.close_after_save {
+                        self.files.close_after_save = false;
+                        self.files.closing = true;
+                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                    } else if let Some(next) = self.files.open_after_save.take() {
+                        self.open_project_checked(next);
+                    }
+                } else if self.files.close_after_save {
+                    // the question again, for the changes saved nowhere yet
                     self.files.close_after_save = false;
-                    self.files.closing = true;
-                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                    self.files.close_prompt = true;
+                    self.files.prompt_note = Some(note.into());
                 } else if let Some(next) = self.files.open_after_save.take() {
-                    self.open_project_checked(next);
+                    self.files.open_prompt = Some(next);
+                    self.files.prompt_note = Some(note.into());
                 }
             }
             // changed or taken at the swap itself: nothing was replaced, ask again
@@ -773,6 +796,9 @@ impl App {
         if close_requested && self.files.dialog == Some(FileDialog::SaveAs) {
             self.close_file_dialog();
         }
+        if close_requested && !self.files.closing {
+            self.commit_deferred_edits();
+        }
         if close_requested && self.history.is_dirty() && !self.files.close_prompt {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.files.close_prompt = true;
@@ -789,6 +815,17 @@ impl App {
         self.files.dialog = None;
         self.files.close_after_save = false;
         self.files.open_after_save = None;
+    }
+
+    /// Commit what was held back while the project was held (controller changes, plugin windows'
+    /// edits), now, instead of after their quiet time.
+    pub(crate) fn commit_deferred_edits(&mut self) {
+        self.commit_midi_changes(true);
+        let pending: Vec<rawdawg_types::InstanceId> = self.plugin_editor_edits.keys().copied().collect();
+        for id in pending {
+            self.plugin_editor_edits.remove(&id);
+            self.commit_plugin_state(id, "plugin window edit");
+        }
     }
 
     /// A Save As is writing: closing it or switching projects waits until it is done (it copies
