@@ -193,31 +193,110 @@ pub struct PresetFile {
 /// Write a preset archive atomically (temp file + rename).
 pub fn write_preset(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
     manifest.validate()?;
+    create_parent(path)?;
+    let tmp = path.with_extension("rawdawgpreset.tmp");
+    write_archive(&tmp, manifest, assets)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Write a preset archive at `path` only if nothing is there yet. The archive is completed in
+/// a temporary file of its own and then linked into place, which fails with
+/// [`std::io::ErrorKind::AlreadyExists`] (as `PresetError::Io`) instead of replacing a file
+/// that appeared meanwhile, also one another process wrote. Where the file system has no hard
+/// links, the file is created exclusively and filled from the finished archive.
+pub fn write_preset_new(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    manifest.validate()?;
+    create_parent(path)?;
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    // a hidden name with another extension: preset listings never pick it up
+    let tmp = path.with_file_name(format!(".{file_name}.{}-{n}.tmp", std::process::id()));
+    let result = write_archive(&tmp, manifest, assets).and_then(|()| match std::fs::hard_link(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        Err(_) => {
+            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            std::io::copy(&mut std::fs::File::open(&tmp)?, &mut out)?;
+            out.sync_all()?;
+            Ok(())
+        }
+    });
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+fn create_parent(path: &Path) -> Result<(), PresetError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("rawdawgpreset.tmp");
-    {
-        let file = std::fs::File::create(&tmp)?;
-        let mut zip = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        zip.start_file("manifest.json", opts).map_err(|e| PresetError::Zip(e.to_string()))?;
-        zip.write_all(&serde_json::to_vec_pretty(manifest).map_err(|e| PresetError::Invalid(e.to_string()))?)?;
-        for (name, bytes) in assets {
-            if !is_safe_entry_name(name) || name.contains('/') {
-                return Err(PresetError::UnsafeEntry(name.clone()));
-            }
-            zip.start_file(format!("assets/{name}"), opts).map_err(|e| PresetError::Zip(e.to_string()))?;
-            zip.write_all(bytes)?;
-        }
-        let mut file = zip.finish().map_err(|e| PresetError::Zip(e.to_string()))?;
-        file.flush()?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn write_archive(tmp: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
+    let file = std::fs::File::create(tmp)?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file("manifest.json", opts).map_err(|e| PresetError::Zip(e.to_string()))?;
+    zip.write_all(&serde_json::to_vec_pretty(manifest).map_err(|e| PresetError::Invalid(e.to_string()))?)?;
+    for (name, bytes) in assets {
+        if !is_safe_entry_name(name) || name.contains('/') {
+            return Err(PresetError::UnsafeEntry(name.clone()));
+        }
+        zip.start_file(format!("assets/{name}"), opts).map_err(|e| PresetError::Zip(e.to_string()))?;
+        zip.write_all(bytes)?;
+    }
+    let mut file = zip.finish().map_err(|e| PresetError::Zip(e.to_string()))?;
+    file.flush()?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Take the exclusive lock of a preset folder (`.library.lock` in it), waiting while another
+/// thread or process holds it. Whoever adds a preset under a name that must stay unique holds
+/// it from the name check to the publication. The operating system releases it when the
+/// returned file is dropped, also when the process dies.
+pub fn lock_preset_dir(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".library.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Read and validate only a preset's manifest: the entry table is checked as in
+/// [`read_preset`] and the manifest inflated within its bound, but no asset is decompressed or
+/// hashed. For listing a preset library; an import reads the whole preset with `read_preset`.
+pub fn read_preset_manifest(path: &Path) -> Result<PresetManifest, PresetError> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(|e| PresetError::Zip(e.to_string()))?;
+    if archive.len() > MAX_ENTRIES {
+        return Err(PresetError::TooLarge { what: "entry count".into(), limit: MAX_ENTRIES as u64 });
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index_raw(i).map_err(|e| PresetError::Zip(e.to_string()))?;
+        let raw_name = entry.name().map_err(|e| PresetError::Zip(e.to_string()))?.to_string();
+        if entry.is_symlink() || entry.enclosed_name().is_none() || !is_safe_entry_name(&raw_name) {
+            return Err(PresetError::UnsafeEntry(raw_name));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        if seen.contains(&raw_name) {
+            return Err(PresetError::UnsafeEntry(raw_name));
+        }
+        seen.push(raw_name);
+    }
+    let mut entry = archive.by_name("manifest.json").map_err(|_| PresetError::Invalid("manifest.json missing".into()))?;
+    if entry.size() > MAX_MANIFEST_BYTES {
+        return Err(PresetError::TooLarge { what: "manifest".into(), limit: MAX_MANIFEST_BYTES });
+    }
+    let bytes = read_bounded(&mut entry, MAX_MANIFEST_BYTES)?;
+    let manifest: PresetManifest = serde_json::from_slice(&bytes).map_err(|e| PresetError::Invalid(format!("manifest JSON: {e}")))?;
+    manifest.validate()?;
+    Ok(manifest)
 }
 
 /// Read and validate a preset archive with bounded decompression.
@@ -387,5 +466,51 @@ mod tests {
         let z = archive_with(&[("manifest.json", &big)]);
         assert!(matches!(read_preset_from(Cursor::new(z)), Err(PresetError::TooLarge { .. })));
         assert!(read_preset_from(Cursor::new(b"not a zip".to_vec())).is_err());
+    }
+
+    #[test]
+    fn manifest_read_skips_the_assets_but_not_the_entry_checks() {
+        let dir = tmp("manifest-only").parent().unwrap().to_owned();
+        // an asset that does not match the manifest: the full read refuses it, the manifest
+        // read never inflates or hashes it
+        let mut m = manifest();
+        m.assets.push(PresetAssetRef { name: "a.bin".into(), sha256: "0".repeat(64), bytes: 1 });
+        let path = dir.join("bad-asset.rawdawgpreset");
+        std::fs::write(&path, archive_with(&[("manifest.json", &serde_json::to_vec(&m).unwrap()), ("assets/a.bin", b"not this")])).unwrap();
+        assert!(matches!(read_preset(&path), Err(PresetError::Invalid(_))));
+        assert_eq!(read_preset_manifest(&path).unwrap(), m);
+        // unsafe entries, a missing or oversized manifest are still refused
+        let ok = serde_json::to_vec(&manifest()).unwrap();
+        let big = vec![b' '; (MAX_MANIFEST_BYTES + 10) as usize];
+        for (case, z) in [
+            ("traversal", archive_with(&[("manifest.json", &ok), ("../evil.json", b"x")])),
+            ("missing", archive_with(&[("assets/a.bin", b"x")])),
+            ("oversized", archive_with(&[("manifest.json", &big)])),
+        ] {
+            let p = dir.join(format!("{case}.rawdawgpreset"));
+            std::fs::write(&p, z).unwrap();
+            assert!(read_preset_manifest(&p).is_err(), "{case}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_write_never_replaces_a_preset() {
+        let path = tmp("exclusive");
+        let dir = path.parent().unwrap().to_owned();
+        let first = manifest();
+        write_preset_new(&path, &first, &[]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut second = manifest();
+        second.name = "Other Sound".into();
+        match write_preset_new(&path, &second, &[]) {
+            Err(PresetError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists),
+            other => panic!("the second write must refuse the taken path: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the first preset is unchanged");
+        assert_eq!(read_preset(&path).unwrap().manifest, first);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("exclusive.rawdawgpreset")], "no temporary file is left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

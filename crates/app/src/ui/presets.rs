@@ -11,15 +11,26 @@ use rawdawg_synthesizer::presets::{Character, factory_presets};
 use rawdawg_types::InstanceId;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 pub(crate) struct UserPreset {
     pub path: PathBuf,
     pub name: String,
-    /// What the browser shows: the name, plus the file name when another user preset has the
-    /// same name (saved before names had to be unique, or copied into the folder).
-    pub label: String,
+    /// The file name, shown as a badge beside the name when another user preset has the same
+    /// name (saved before names had to be unique, or copied into the folder). Kept apart from
+    /// the name, so no preset name can look like a name with its badge.
+    pub file_badge: Option<String>,
     pub character: String,
     pub patch: Patch,
+}
+
+/// What a save on the library thread came to.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SaveOutcome {
+    Saved(PathBuf),
+    /// A factory preset or a preset in the folder already has the name; nothing was written.
+    Taken,
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -39,6 +50,10 @@ pub(crate) struct PresetBrowserState {
     pub import_path: String,
     pub export_path: String,
     pub preview_backup: Option<(InstanceId, Vec<u8>)>,
+    /// The library read in progress (off the UI thread); the list shown is the previous one.
+    pub scan_rx: Option<Receiver<Vec<UserPreset>>>,
+    /// The save in progress (off the UI thread); the save row is held until it answers.
+    pub save_rx: Option<Receiver<SaveOutcome>>,
 }
 
 /// Shown when a save would give a second preset the same name.
@@ -59,41 +74,134 @@ fn name_key(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-/// Whether a factory preset or one of the `user` presets already has this name.
-fn name_taken(name: &str, user: &[UserPreset]) -> bool {
-    let key = name_key(name);
-    factory_presets().iter().any(|p| name_key(p.name) == key) || user.iter().any(|p| name_key(&p.name) == key)
-}
-
-fn scan_user_presets(st: &mut PresetBrowserState) {
-    st.user.clear();
-    st.scanned = true;
-    let Some(dir) = &st.dir else { return };
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+/// The synth presets in `dir` with their manifests (no asset is inflated), sorted by file.
+fn synth_manifests(dir: &Path) -> Vec<(PathBuf, rawdawg_project::preset::PresetManifest)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "rawdawgpreset")).collect();
     entries.sort();
+    let mut out = Vec::new();
     for path in entries {
-        match rawdawg_project::preset::read_preset(&path) {
-            Ok(p) if p.manifest.type_id == rawdawg_synthesizer::TYPE_ID => {
-                if let Ok(patch) = Patch::from_json(&serde_json::to_vec(&p.manifest.state).unwrap_or_default()) {
-                    let name = p.manifest.name.clone();
-                    st.user.push(UserPreset { path, label: name.clone(), name, character: p.manifest.tags.first().cloned().unwrap_or_default(), patch });
-                }
-            }
+        match rawdawg_project::preset::read_preset_manifest(&path) {
+            Ok(m) if m.type_id == rawdawg_synthesizer::TYPE_ID => out.push((path, m)),
             Ok(_) => {}
             Err(e) => log::warn!("skipping preset {}: {e}", path.display()),
         }
     }
-    // presets that share a name are told apart by their file name (the files always differ)
+    out
+}
+
+/// Read the user preset library (runs on the library thread).
+fn read_library(dir: &Path) -> Vec<UserPreset> {
+    let mut user: Vec<UserPreset> = synth_manifests(dir)
+        .into_iter()
+        .filter_map(|(path, m)| {
+            let patch = Patch::from_json(&serde_json::to_vec(&m.state).unwrap_or_default()).ok()?;
+            Some(UserPreset { path, name: m.name, file_badge: None, character: m.tags.first().cloned().unwrap_or_default(), patch })
+        })
+        .collect();
+    // presets that share a name are told apart by their file names (the files always differ)
     let mut uses: HashMap<String, usize> = HashMap::new();
-    for p in &st.user {
+    for p in &user {
         *uses.entry(name_key(&p.name)).or_default() += 1;
     }
-    for p in &mut st.user {
-        let stem = p.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        if uses[&name_key(&p.name)] > 1 && stem != p.name {
-            p.label = format!("{} ({stem})", p.name);
+    for p in &mut user {
+        if uses[&name_key(&p.name)] > 1 {
+            p.file_badge = p.path.file_name().map(|f| f.to_string_lossy().into_owned());
         }
+    }
+    user
+}
+
+/// Reread the library on a thread of its own; `poll_library` takes the result.
+fn scan_user_presets(st: &mut PresetBrowserState) {
+    st.scanned = true;
+    let Some(dir) = st.dir.clone() else {
+        st.user.clear();
+        return;
+    };
+    let (tx, rx) = channel();
+    match std::thread::Builder::new().name("preset-library".into()).spawn(move || {
+        let _ = tx.send(read_library(&dir));
+    }) {
+        Ok(_) => st.scan_rx = Some(rx),
+        Err(e) => log::warn!("could not start the preset library reader: {e}"),
+    }
+}
+
+/// Save `patch` as a user preset named `name` in `dir`, unless a factory preset or a synth
+/// preset in `dir` already has that name. The check and the publication happen under the
+/// folder's lock, so two saves (also from two rawDAWg windows) cannot both claim one name, and
+/// the file is published without replacing any other. Different names that make the same file
+/// name ("A/B", "A_B") get numbered files. `checked` runs between the check and the
+/// publication (tests interleave a second save there).
+pub(crate) fn save_unique(dir: &Path, patch: &Patch, name: &str, character: &str, checked: impl FnOnce()) -> SaveOutcome {
+    let key = name_key(name);
+    if factory_presets().iter().any(|p| name_key(p.name) == key) {
+        return SaveOutcome::Taken;
+    }
+    let _lock = match rawdawg_project::preset::lock_preset_dir(dir) {
+        Ok(l) => l,
+        Err(e) => return SaveOutcome::Failed(e.to_string()),
+    };
+    if synth_manifests(dir).iter().any(|(_, m)| name_key(&m.name) == key) {
+        return SaveOutcome::Taken;
+    }
+    checked();
+    let mut p = patch.clone();
+    p.name = name.to_owned();
+    let manifest = rawdawg_project::preset::PresetManifest::new_synth(name, &p, &[character.to_owned()]);
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect();
+    let stem = safe.trim();
+    for n in 1..=1000 {
+        let path = if n == 1 { dir.join(format!("{stem}.rawdawgpreset")) } else { dir.join(format!("{stem} {n}.rawdawgpreset")) };
+        match rawdawg_project::preset::write_preset_new(&path, &manifest, &[]) {
+            Ok(()) => return SaveOutcome::Saved(path),
+            Err(rawdawg_project::preset::PresetError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return SaveOutcome::Failed(e.to_string()),
+        }
+    }
+    SaveOutcome::Failed(format!("too many presets named like “{name}” in {}", dir.display()))
+}
+
+/// Take what the library thread finished: a new list, or the answer to a save.
+fn poll_library(app: &mut App, ctx: &egui::Context) {
+    let st = &mut app.synth_panel.presets;
+    if let Some(rx) = &st.scan_rx {
+        match rx.try_recv() {
+            Ok(list) => {
+                st.user = list;
+                st.scan_rx = None;
+            }
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(30)),
+            Err(TryRecvError::Disconnected) => st.scan_rx = None,
+        }
+    }
+    let outcome = match &st.save_rx {
+        None => return,
+        Some(rx) => match rx.try_recv() {
+            Ok(o) => o,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => SaveOutcome::Failed("the save stopped unexpectedly".into()),
+        },
+    };
+    st.save_rx = None;
+    match outcome {
+        SaveOutcome::Saved(path) => {
+            app.status_line = format!("Saved preset to {}", path.display());
+            st.show_save = false;
+            st.save_error = None;
+            scan_user_presets(st);
+        }
+        SaveOutcome::Taken => {
+            st.save_error = Some(DUPLICATE_NAME.to_owned());
+            app.status_line = DUPLICATE_NAME.to_owned();
+            // the click took the keyboard from the name: give it back for the new name
+            ctx.memory_mut(|m| m.request_focus(save_name_id()));
+        }
+        SaveOutcome::Failed(e) => app.status_line = format!("Could not save preset: {e}"),
     }
 }
 
@@ -139,50 +247,28 @@ fn cancel_preview(app: &mut App) {
     }
 }
 
-fn write_user_preset(dir: &Path, patch: &Patch, name: &str, character: &str) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect();
-    // The name is unique (checked before), but different names can still make the same file
-    // name ("A/B" and "A_B"): number the file, never overwrite another preset.
-    let mut path = dir.join(format!("{}.rawdawgpreset", safe.trim()));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("{} {n}.rawdawgpreset", safe.trim()));
-        n += 1;
-    }
-    let mut p = patch.clone();
-    p.name = name.to_owned();
-    let manifest = rawdawg_project::preset::PresetManifest::new_synth(name, &p, &[character.to_owned()]);
-    rawdawg_project::preset::write_preset(&path, &manifest, &[]).map_err(|e| e.to_string())?;
-    Ok(path)
-}
-
-/// The save row's Save button: write the current sound as a user preset under the typed name,
-/// or, when a preset already has that name, write nothing and say so with the row still open.
-fn save_user_preset(app: &mut App, ctx: &egui::Context, instance: InstanceId) {
+/// The save row's Save button: save the current sound under the typed name on the library
+/// thread; the row is held until it answers (`poll_library`).
+fn save_user_preset(app: &mut App, instance: InstanceId) {
     let st = &mut app.synth_panel.presets;
     let name = st.save_name.trim().to_owned();
-    // the folder may have changed since the last scan (another window, a copied file)
-    scan_user_presets(st);
-    if name_taken(&name, &st.user) {
-        st.save_error = Some(DUPLICATE_NAME.to_owned());
-        app.status_line = DUPLICATE_NAME.to_owned();
-        // the click took the keyboard from the name: give it back for the new name
-        ctx.memory_mut(|m| m.request_focus(save_name_id()));
-        return;
-    }
     let Some(dir) = st.dir.clone() else {
         app.status_line = "Could not save preset: this system has no user data folder".to_owned();
         return;
     };
     let patch = app.synth_mirrors[&instance].patch().clone();
-    let ch = Character::ALL[st.save_character].key().to_owned();
-    match write_user_preset(&dir, &patch, &name, &ch) {
-        Ok(path) => {
-            app.status_line = format!("Saved preset to {}", path.display());
-            st.show_save = false;
-            st.save_error = None;
-            scan_user_presets(st);
+    let character = Character::ALL[st.save_character].key().to_owned();
+    let (tx, rx) = channel();
+    let spawned = std::thread::Builder::new().name("preset-save".into()).spawn({
+        let name = name.clone();
+        move || {
+            let _ = tx.send(save_unique(&dir, &patch, &name, &character, || {}));
+        }
+    });
+    match spawned {
+        Ok(_) => {
+            st.save_rx = Some(rx);
+            app.status_line = format!("Saving preset “{name}”…");
         }
         Err(e) => app.status_line = format!("Could not save preset: {e}"),
     }
@@ -192,6 +278,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
     if !app.synth_panel.presets.scanned {
         scan_user_presets(&mut app.synth_panel.presets);
     }
+    poll_library(app, ui.ctx());
+    let saving = app.synth_panel.presets.save_rx.is_some();
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Presets").strong());
         ui.add(egui::TextEdit::singleline(&mut app.synth_panel.presets.search).hint_text("search").desired_width(120.0));
@@ -203,7 +291,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             }
         });
         ui.checkbox(&mut st.favorites_only, "★ only");
-        if ui.button("Save as preset…").clicked() {
+        if ui.add_enabled(!saving, egui::Button::new("Save as preset…")).clicked() {
             st.show_save = !st.show_save;
             st.save_name = app.synth_mirrors[&instance].patch().name.clone();
             st.save_error = None;
@@ -215,6 +303,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
     if app.synth_panel.presets.show_save {
         let mut save = false;
         ui.horizontal(|ui| {
+            // held while the save runs: the answer is about the name as it was sent
+            if saving {
+                ui.disable();
+            }
             let st = &mut app.synth_panel.presets;
             ui.label("Name");
             if ui.add(egui::TextEdit::singleline(&mut st.save_name).id(save_name_id())).changed() {
@@ -228,7 +320,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             save = ui.add_enabled(!st.save_name.trim().is_empty(), egui::Button::new("Save")).clicked();
         });
         if save {
-            save_user_preset(app, ui.ctx(), instance);
+            save_user_preset(app, instance);
         }
         if let Some(e) = &app.synth_panel.presets.save_error {
             ui.colored_label(theme::ERROR, e);
@@ -298,7 +390,15 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 if character.is_some_and(|c| c.key() != up.character) {
                     continue;
                 }
-                let r = ui.button(format!("👤 {}", up.label)).on_hover_text(format!("User preset {}\nClick: preview · Double-click: load", up.path.display()));
+                let r = ui
+                    .horizontal(|ui| {
+                        let r = ui.button(format!("👤 {}", up.name)).on_hover_text(format!("User preset {}\nClick: preview · Double-click: load", up.path.display()));
+                        if let Some(file) = &up.file_badge {
+                            ui.label(egui::RichText::new(file).small().color(theme::TEXT_SECONDARY)).on_hover_text("Another preset has the same name: this is its file");
+                        }
+                        r
+                    })
+                    .inner;
                 if r.double_clicked() {
                     to_load = Some(up.patch.clone());
                 } else if r.clicked() {
