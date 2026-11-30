@@ -1549,13 +1549,14 @@ fn timed_live_events_land_on_their_stream_frame_or_are_counted_late() {
     assert_eq!(late, 1);
     let d = (0..8000).map(|k| (late_out[1024 + k] - reference[1024 + k]).abs()).fold(0.0f32, f32::max);
     assert!(d < 1e-6, "late = as soon as possible (max diff {d})");
-    // the hold is bounded: beyond its capacity events play at once and count as late
+    // the hold is bounded: the event that does not fit is dropped and its source cancelled
+    // (which empties the source's part of the hold, so the rest fits again), counted late
     let many: Vec<EngineCommand> = (0..rawdawg_audio_engine::engine::MAX_PENDING_LIVE as u64 + 10)
         .map(|k| EngineCommand::LiveAt { channel: ch, event: TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, 1, 69), stream_frame: 100_000 + k })
         .collect();
     let many = std::cell::RefCell::new(Some(many));
     let (_, late) = run(&|b| if b == 1 { many.borrow_mut().take().unwrap() } else { vec![] }, 3);
-    assert_eq!(late, 10);
+    assert_eq!(late, 1);
 }
 
 #[test]
@@ -1762,28 +1763,28 @@ fn a_cancel_on_the_live_queue_ends_every_note_sent_before_it_staged_held_or_soun
     let (mut engine, _h, mut live, ch) = live_rig(256);
     render_peak(&mut engine, 256, 1);
     assert!(live.send_event(ch, on(1), 256 + 100));
-    live.send_cancel(src);
+    assert!(live.send_cancel(src));
     assert_eq!(render_peak(&mut engine, 256, 40), 0.0, "a note staged before the cancel must not start after it");
     // held for a later block, then cancelled
     let (mut engine, _h, mut live, ch) = live_rig(256);
     render_peak(&mut engine, 256, 1);
     assert!(live.send_event(ch, on(1), 256 * 4));
     render_peak(&mut engine, 256, 1);
-    live.send_cancel(src);
+    assert!(live.send_cancel(src));
     assert_eq!(render_peak(&mut engine, 256, 40), 0.0, "a held note must not start after the cancel");
     // sounding, then cancelled: released
     let (mut engine, _h, mut live, ch) = live_rig(256);
     render_peak(&mut engine, 256, 1);
     assert!(live.send_event(ch, on(1), 256));
     assert!(render_peak(&mut engine, 256, 10) > 0.01);
-    live.send_cancel(src);
+    assert!(live.send_cancel(src));
     render_peak(&mut engine, 256, 400);
     assert!(render_peak(&mut engine, 256, 4) < 1e-4, "released");
     // only that source: another device's note plays on
     let (mut engine, _h, mut live, ch) = live_rig(256);
     render_peak(&mut engine, 256, 1);
     assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(1), 0, 1, 60, 0.9), 256 + 100));
-    live.send_cancel(src);
+    assert!(live.send_cancel(src));
     assert!(render_peak(&mut engine, 256, 40) > 0.01, "another source is not cancelled");
 }
 
@@ -1801,35 +1802,52 @@ fn a_panic_also_drops_direct_notes_already_staged_in_its_block() {
 }
 
 #[test]
-fn a_cancel_is_never_lost_even_when_the_queue_is_completely_full() {
+fn a_cancel_is_an_exact_position_in_the_live_queue() {
     use rawdawg_audio_engine::engine::LIVE_CANCEL_RESERVE;
-    let (mut engine, handle, mut live, ch) = live_rig(256);
+    let (mut engine, _handle, mut live, ch) = live_rig(256);
     render_peak(&mut engine, 256, 1);
     let noisy = EventSource::MidiDevice(1);
-    let stopped = EventSource::MidiDevice(0);
-    // a noisy device fills the queue, the stopped device's note comes last (four batches
-    // from now), then the reserve fills up too
-    let mut k = 0;
+    let src = EventSource::MidiDevice(0);
+    // a note of `src` four batches deep, then the queue fills completely
     while live.free_slots() > LIVE_CANCEL_RESERVE + 1 {
         assert!(live.send_event(ch, TimedEvent::new(0, noisy, 0, rawdawg_types::events::EventKind::PitchBend { value: 0.0 }), 256 + 100));
-        k += 1;
     }
-    assert!(k > 3 * rawdawg_audio_engine::engine::MAX_INPUTS_PER_BLOCK as u32);
-    assert!(live.send_event(ch, TimedEvent::note_on(0, stopped, 0, 1, 60, 0.9), 256 + 100));
-    for _ in 0..LIVE_CANCEL_RESERVE {
-        live.send_cancel(noisy);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 100));
+    while live.send_cancel(noisy) {}
+    assert!(!live.send_cancel(src), "no room: the caller keeps it (the route owes it)");
+    // a batch later there is room: queued now, behind the note
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_cancel(src));
+    // and a key sent after it plays, though the queue is still full of other traffic
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 2, 64, 0.9), 0));
+    let mut heard = 0.0f32;
+    for _ in 0..40 {
+        heard = heard.max(render_peak(&mut engine, 256, 1));
     }
-    assert_eq!(live.free_slots(), 0, "completely full");
-    // the stopped device is cancelled now: no room, so it becomes a request
-    live.send_cancel(stopped);
-    assert_ne!(handle.status.live_cancel_requests.load(std::sync::atomic::Ordering::SeqCst), 0);
-    // nothing else is ever sent by it; the queue drains, the request is carried out after
-    // every block that still held its events, and it ends its note
+    assert!(heard > 0.01, "the key after the cancellation was erased");
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 2, 64), 0));
     render_peak(&mut engine, 256, 400);
-    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "the stopped device is still sounding");
-    assert_eq!(handle.status.live_cancel_requests.load(std::sync::atomic::Ordering::SeqCst), 0, "let go once the queue was empty");
-    // the reserve still means what it did: an event never takes it
-    assert_eq!(live.free_slots(), live.capacity());
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "the note before the cancellation still sounds");
+}
+
+#[test]
+fn an_event_that_spills_over_twice_keeps_its_place_before_its_sources_later_events() {
+    // the review's probe: 32-frame blocks, 64 late bends, then a note-on and its note-off of
+    // the same source on later frames. The note-on spills into two later blocks; it used to be
+    // appended behind its own held release and sound for good
+    let (mut engine, handle, mut live, ch) = live_rig(32);
+    render_peak(&mut engine, 32, 8);
+    let src = EventSource::MidiDevice(0);
+    for k in 0..64u64 {
+        assert!(live.send_event(ch, TimedEvent::new(0, src, 0, rawdawg_types::events::EventKind::PitchBend { value: 0.0 }), 10 + k));
+    }
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 200));
+    // due in the block after the next one (320..352): still held while the note-on spills
+    // the second time
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 330));
+    render_peak(&mut engine, 32, 6000);
+    assert!(render_peak(&mut engine, 32, 20) < 1e-4, "the note-on was put behind its release");
+    assert_eq!(handle.status.dropped_events.get(), 0, "nothing was dropped");
 }
 
 #[test]
@@ -1881,7 +1899,15 @@ fn a_release_never_overtakes_its_note_inside_the_engine() {
     handle.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.9) }).unwrap();
     while handle.send(EngineCommand::Param { instance, id: rawdawg_types::ParamId(u32::MAX), value: 0.5 }).is_ok() {}
     assert!(handle.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 1, 60) }).is_err());
-    assert!(sounding_after(&mut engine) < 1e-4, "the note whose release did not fit is still sounding");
+    // its panic is owed: queued by the UI's next frame that finds room
+    for _ in 0..400 {
+        render_peak(&mut engine, 256, 1);
+        handle.flush_panics();
+    }
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "the note whose release did not fit is still sounding");
+    // and a key typed after that panic plays
+    handle.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 2, 64, 0.9) }).unwrap();
+    assert!(render_peak(&mut engine, 256, 20) > 0.01, "the key after the owed panic was cut");
 }
 
 #[test]

@@ -37,6 +37,10 @@ struct RouteState {
     /// their events fits again, the rest are dropped without another cancellation (one per
     /// overflow, so a noisy device cannot use up the reserve).
     overflowed: Vec<EventSource>,
+    /// Cancellations owed but not queued yet (the queue was completely full), in order. Each
+    /// is an exact position in its source's stream: until it is queued, that source's events
+    /// are dropped, so it covers everything the source sent before and nothing after.
+    owed: Vec<EventSource>,
     /// Counts the engines the route was connected to: a device's timing belongs to one
     /// engine's stream clock and starts over with the next.
     generation: u64,
@@ -88,6 +92,7 @@ impl LiveRoute {
         // to cancel
         st.generation += 1;
         st.overflowed.clear();
+        st.owed.clear();
     }
 
     /// End everything from `source` in the engine, ordered after every event the source sent
@@ -95,13 +100,33 @@ impl LiveRoute {
     /// has stopped). `false` when no engine is connected: the caller cancels another way.
     pub fn cancel(&self, source: EventSource) -> bool {
         let mut st = self.lock();
-        let RouteState { target, overflowed, .. } = &mut *st;
+        let RouteState { target, overflowed, owed, .. } = &mut *st;
         let Some((sender, _)) = target.as_mut() else { return false };
         overflowed.retain(|s| *s != source);
-        // on the queue, or (no room at all) as a request the engine keeps until the queue is
-        // empty: delivered either way, with nothing more needed from the stopped device
-        sender.send_cancel(source);
+        if !owed.contains(&source) {
+            owed.push(source);
+        }
+        Self::queue_owed(sender, owed);
         true
+    }
+
+    /// Queue the cancellations still owed, as far as there is room. The UI thread calls it
+    /// every frame, so a stopped device's cancellation goes out without any event from it.
+    pub fn flush(&self) {
+        let mut st = self.lock();
+        let RouteState { target, owed, .. } = &mut *st;
+        if let Some((sender, _)) = target.as_mut() {
+            Self::queue_owed(sender, owed);
+        }
+    }
+
+    fn queue_owed(sender: &mut LiveInputSender, owed: &mut Vec<EventSource>) {
+        while let Some(&source) = owed.first() {
+            if !sender.send_cancel(source) {
+                return;
+            }
+            owed.remove(0);
+        }
     }
 
     /// No engine runs: events go back to the UI thread (which plays nothing either, but shows
@@ -163,9 +188,16 @@ impl LiveRoute {
             return false;
         }
         let Some(channel) = st.channel else { return false };
-        let RouteState { target, overflowed, generation, .. } = &mut *st;
+        let RouteState { target, overflowed, owed, generation, .. } = &mut *st;
         let Some((sender, sample_rate)) = target.as_mut() else { return false };
         let source = event.source;
+        // a cancellation owed to this source comes first; until it is queued its events wait
+        // behind it by being dropped (counted), never ahead of it
+        Self::queue_owed(sender, owed);
+        if owed.contains(&source) {
+            sender.status().live_input_overflows.incr();
+            return true;
+        }
         if timing.generation != *generation {
             // this device last played into another engine: its frames meant that stream
             timing.generation = *generation;
@@ -183,8 +215,11 @@ impl LiveRoute {
             overflowed.retain(|s| *s != source);
         } else if !overflowed.contains(&source) {
             // dropped (counted): cancel the source after everything it sent, once per overflow
+            // (while it stays overflowed none of its events is accepted, so the cancellation
+            // already queued is still the boundary after all of them)
             overflowed.push(source);
-            sender.send_cancel(source);
+            owed.push(source);
+            Self::queue_owed(sender, owed);
         }
         true
     }
@@ -355,15 +390,70 @@ mod tests {
         }
         assert_eq!(before - free(), 1, "the reserve is not used up by repeated overflows");
         // the reserve filled by other means: the quiet device is disabled with no room at all
-        while route.lock().target.as_mut().is_some_and(|(s, _)| s.free_slots() > 0) {
-            route.lock().target.as_mut().unwrap().0.send_cancel(EventSource::MidiDevice(7));
-        }
+        while route.lock().target.as_mut().is_some_and(|(s, _)| s.send_cancel(EventSource::MidiDevice(7))) {}
         drop(quiet_tap);
-        assert!(route.cancel(quiet), "taken: delivered as a request");
-        // the queue drains with nothing more from the stopped device; its note ends anyway
-        render(&mut engine, 4000);
+        assert!(route.cancel(quiet), "taken: owed until there is room");
+        // the queue drains with nothing more from the stopped device; the UI's frames queue
+        // the cancellation as soon as there is room, and its note ends
+        for _ in 0..4000 {
+            render(&mut engine, 1);
+            route.flush();
+        }
         assert!(render(&mut engine, 20) < 1e-3, "the stopped device is still sounding");
         assert!(handle.status.live_input_overflows.get() >= 100);
+    }
+
+    #[test]
+    fn an_owed_cancellation_ends_what_came_before_and_spares_what_comes_after() {
+        // the review's case: the queue completely full, a cancellation asked for, one batch
+        // drains, then a fresh key on that source. It must play: the cancellation is a
+        // position in the stream, not a flag cleared when the queue happens to be empty
+        let (mut engine, _handle, route, channel) = rig();
+        render(&mut engine, 1);
+        route.set_destination(Some(channel), 0);
+        let mut tap = route.tap();
+        let src = EventSource::MidiDevice(0);
+        // a note of the source that is cancelled, queued behind four batches of other traffic,
+        // then the queue fills up completely
+        let reserve = rawdawg_audio_engine::engine::LIVE_CANCEL_RESERVE;
+        let free = |route: &LiveRoute| route.lock().target.as_ref().map_or(0, |(s, _)| s.free_slots());
+        let mut other = SourceTiming::default();
+        while free(&route) > reserve + 1 {
+            assert!(route.deliver(&mut other, &TimedEvent::new(0, EventSource::MidiDevice(9), 0, EventKind::PitchBend { value: 0.1 }), now()));
+        }
+        assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
+        assert_eq!(free(&route), reserve, "the note was queued");
+        while route.lock().target.as_mut().is_some_and(|(s, _)| s.send_cancel(EventSource::MidiDevice(7))) {}
+        assert!(route.cancel(src));
+        assert_eq!(route.lock().owed, vec![src], "no room left: owed");
+        // one batch drains; the next UI frame queues the cancellation behind everything before
+        render(&mut engine, 1);
+        route.flush();
+        assert!(route.lock().owed.is_empty());
+        // a fresh key on that source, with plenty of other traffic still queued
+        assert!(tap(&TimedEvent::note_on(0, src, 0, 2, 64, 0.9), now()));
+        let mut heard = 0.0f32;
+        for _ in 0..40 {
+            heard = heard.max(render(&mut engine, 1));
+        }
+        assert!(heard > 0.01, "the key sent after the cancellation was erased");
+        assert!(tap(&TimedEvent::note_off(0, src, 0, 2, 64), now()));
+        render(&mut engine, 4000);
+        assert!(render(&mut engine, 20) < 1e-3, "note 1, sent before the cancellation, still sounds");
+        // while a cancellation is owed the source's events are dropped, not sent ahead of it
+        let (mut engine, handle, route, channel) = rig();
+        render(&mut engine, 1);
+        route.set_destination(Some(channel), 0);
+        let mut tap = route.tap();
+        stall(&route);
+        while route.lock().target.as_mut().is_some_and(|(s, _)| s.send_cancel(EventSource::MidiDevice(7))) {}
+        assert!(route.cancel(src));
+        let dropped = handle.status.live_input_overflows.get();
+        render(&mut engine, 1);
+        // room now, but the cancellation goes first, then the event
+        assert!(tap(&TimedEvent::note_on(0, src, 0, 3, 67, 0.9), now()));
+        assert!(route.lock().owed.is_empty(), "queued by the event's own delivery, before it");
+        assert_eq!(handle.status.live_input_overflows.get(), dropped, "the event itself was sent");
     }
 
     #[test]

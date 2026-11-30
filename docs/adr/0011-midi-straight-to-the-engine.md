@@ -58,13 +58,16 @@ The rest of the audit (no change needed):
     cancels that source once per overflow (further drops of it add no cancellation, so a noisy
     device cannot use up the reserve): everything it sent before is released, and it resumes
     with its next event that fits.
-  - A cancellation is never lost (revised after review 6107470861). When not even the reserve
-    has room, it becomes a bit in `EngineStatus::live_cancel_requests` (one per source,
-    wait-free, coalesced). The engine carries such requests out after its drains, every block,
-    until the live queue is empty, so everything the source had queued is cancelled, with
-    nothing more needed from the stopped device. A live event or `Panic` lost to a full command
-    queue becomes the same kind of request on the command queue's side
-    (`command_cancel_requests`), as ARCHITECTURE §3 asks ("reserved atomic flag").
+  - A cancellation is an exact position in its source's stream (revised after reviews
+    6107470861 and 6107949953). It is queued after everything the source sent. When not even
+    the reserve has room, the route keeps it as owed and drops the source's events until it
+    is queued (counted), so it covers everything before and nothing after. The UI thread
+    queues owed cancellations every frame, so a stopped device needs to send nothing more.
+    `EngineHandle` does the same for the command queue: a live event or `Panic` that does not
+    fit makes a `Panic` of its source owed (`flush_panics`, each UI frame), with the source's
+    live commands dropped until it is queued. An intermediate design used per-source atomic
+    flags the engine cleared when the queue was empty; it had no position in the stream and
+    could miss an earlier note or erase a later one.
   - Ending a device closes its midir connection first (`close` returns only
     once no callback can run: ALSA joins the thread, WinMM holds the callback's lock through
     `midiInStop`/`midiInReset`), then queues the cancellation on the same queue, after every
@@ -84,10 +87,12 @@ The rest of the audit (no change needed):
   - **The engine keeps that order too.** Within a block each source's live events take
     strictly increasing offsets (`ordered_offset`, up to 32 sources tracked apart, the rest as
     one): two late events no longer share frame 0, and an event placed on time after a late one
-    of its source comes after it. One past the block's end is held for the next block. Held
-    events are drained in arrival order (a preallocated list, not `swap_remove`). A full hold
-    no longer plays an event at once (its release could pass the note the hold still has): the
-    event is dropped, counted, and its source cancelled. One source gets at most one event per
+    of its source comes after it. One past the block's end is held for the next block. Every
+    live event gets an arrival number when it enters the engine; the hold is kept in that
+    order, and an event that spills over again goes back to its place, before its source's
+    later events (review 6107949953). Held events drain in that order (a preallocated list).
+    A full hold no longer plays an event at once (its release could pass the note the hold
+    still has): the event is dropped, counted, and its source cancelled at that point. One source gets at most one event per
     frame, which no MIDI device approaches (64 events in 1.3 ms at a 64-frame block).
 - **Bounded work per block.** The engine takes at most what each queue held when the block
   began, and never more than `MAX_INPUTS_PER_BLOCK` (1024), from the live queue and from the
@@ -127,8 +132,7 @@ real-time threads; they parse, lock briefly and push.
 - `rawdawg_midi`: `poll()` returns `Vec<MidiEvent>` (event, time, `routed`); `MidiMessage` is
   gone; `MidiInputManager::with_tap`.
 - `rawdawg_audio_engine`: `LiveInput` (`Event`, `Cancel`), `LiveInputSender` (`send_event`,
-  `send_cancel`, which cannot fail), `EngineStatus::request_live_cancel` /
-  `request_command_cancel`, `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
+  `send_cancel`), `EngineHandle::flush_panics`, `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
   `live_input_overflows`. `EngineCommand::LiveAt` is unchanged; `Panic` now also drops the
   source's events staged in its block.
 - `rawdawg_types::events::sort_events_with` (stable, allocation-free); `sort_events` and

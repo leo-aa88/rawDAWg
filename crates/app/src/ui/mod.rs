@@ -1071,6 +1071,12 @@ impl App {
             self.midi.rescan();
         }
         self.sync_live_route();
+        // cancellations still owed (a stopped device's, a full queue's) go out as soon as
+        // there is room, without waiting for an event of theirs
+        self.live_route.flush();
+        if let AudioState::Running(sys) = &mut self.audio {
+            sys.handle.flush_panics();
+        }
         let events = self.midi.poll();
         if !events.is_empty() {
             self.midi_activity = self.midi_activity.wrapping_add(events.len() as u64);

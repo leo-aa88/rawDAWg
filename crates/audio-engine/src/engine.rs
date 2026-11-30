@@ -68,12 +68,6 @@ pub struct EngineStatus {
     pub late_events: Counter,
     /// Live input events (the direct MIDI route) refused because their queue was full.
     pub live_input_overflows: Counter,
-    /// Sources to cancel that could not be told through a queue (it was full), one bit per
-    /// source ([`cancel_bit`]): set by any thread, taken by the engine after its drains. A
-    /// request on the live queue's side stays until that queue has been emptied, so everything
-    /// the source had queued before it is cancelled too; the same for the command queue.
-    pub live_cancel_requests: AtomicU64,
-    pub command_cancel_requests: AtomicU64,
     /// Master output (mono sum) for the live scope.
     pub scope: rawdawg_rt::ScopeBuffer,
 }
@@ -114,8 +108,6 @@ impl Default for EngineStatus {
             stamp_seq: std::sync::atomic::AtomicU32::new(0),
             late_events: Counter::new(),
             live_input_overflows: Counter::new(),
-            live_cancel_requests: AtomicU64::new(0),
-            command_cancel_requests: AtomicU64::new(0),
             metronome: AtomicBool::new(false),
             scope: rawdawg_rt::ScopeBuffer::new(4096),
         }
@@ -158,44 +150,6 @@ impl EngineStatus {
     }
 }
 
-/// The request bit of a source: one per live source and MIDI device up to 54; the last bit
-/// stands for every source (a device beyond that, or a request for all).
-pub fn cancel_bit(source: Option<EventSource>) -> u32 {
-    match source {
-        Some(EventSource::Transport) => 0,
-        Some(EventSource::TypingKeyboard) => 1,
-        Some(EventSource::Mouse) => 2,
-        Some(EventSource::Preview) => 3,
-        Some(EventSource::Host) => 4,
-        Some(EventSource::MidiDevice(i)) if i < 54 => 8 + u32::from(i),
-        _ => 63,
-    }
-}
-
-fn bit_source(bit: u32) -> Option<EventSource> {
-    match bit {
-        0 => Some(EventSource::Transport),
-        1 => Some(EventSource::TypingKeyboard),
-        2 => Some(EventSource::Mouse),
-        3 => Some(EventSource::Preview),
-        4 => Some(EventSource::Host),
-        8..=61 => Some(EventSource::MidiDevice((bit - 8) as u16)),
-        _ => None,
-    }
-}
-
-impl EngineStatus {
-    /// Ask the engine to cancel `source` (all when `None`) after everything it queued on the
-    /// live input queue. Wait-free; never lost; repeated requests coalesce.
-    pub fn request_live_cancel(&self, source: Option<EventSource>) {
-        self.live_cancel_requests.fetch_or(1 << cancel_bit(source), Ordering::AcqRel);
-    }
-    /// The same for what the source queued as commands.
-    pub fn request_command_cancel(&self, source: Option<EventSource>) {
-        self.command_cancel_requests.fetch_or(1 << cancel_bit(source), Ordering::AcqRel);
-    }
-}
-
 /// Tries a reader makes at a consistent block stamp (the writer holds it odd for a few stores).
 const STAMP_READ_TRIES: u32 = 64;
 
@@ -215,6 +169,10 @@ pub struct EngineHandle {
     plans: HandoffProducer<Plan>,
     record: QueueConsumer<RecordedEvent>,
     live_input: Option<LiveInputSender>,
+    /// Sources whose live event or panic did not fit in the command queue: a `Panic` of each is
+    /// owed, at the queue position after everything they sent; until it is queued their live
+    /// events are dropped, so nothing of theirs can come before it. Off the audio thread.
+    owed_panics: Vec<Option<EventSource>>,
     pub status: Arc<EngineStatus>,
 }
 
@@ -239,13 +197,12 @@ impl LiveInputSender {
         self.queue.push(LiveInput::Event { channel, event, stream_frame }).is_ok()
     }
 
-    /// Cancel everything from `source`, after every event sent before it. On the queue when
-    /// there is room (the reserve is for this); otherwise as a request the engine takes after
-    /// its drains for as long as anything is left in this queue. Never lost.
-    pub fn send_cancel(&mut self, source: EventSource) {
-        if self.queue.push(LiveInput::Cancel { source }).is_err() {
-            self.status.request_live_cancel(Some(source));
-        }
+    /// Queue the cancellation of everything from `source` sent before it: an exact position
+    /// in the stream (it may use the reserve). `false` only when the queue is completely full;
+    /// the caller then keeps the cancellation, sends none of the source's events until it is
+    /// queued, and tries again (`crate::engine` docs on ordering).
+    pub fn send_cancel(&mut self, source: EventSource) -> bool {
+        self.queue.push(LiveInput::Cancel { source }).is_ok()
     }
     pub fn status(&self) -> &Arc<EngineStatus> {
         &self.status
@@ -270,20 +227,49 @@ impl EngineHandle {
         self.record.pop()
     }
 
-    /// Queue a command. On a full queue it is returned (counted), and a lost live event or
-    /// panic becomes a cancellation request of its source, so no note of it can be left
-    /// sounding because its release was the one that did not fit.
+    /// Queue a command. On a full queue it is returned (counted). A lost live event or panic
+    /// makes a panic of its source owed: queued (by this call or [`Self::flush_panics`]) as soon
+    /// as there is room, after everything the source sent before; its live events in between
+    /// are dropped (counted), so no note of it is left sounding because its release was the
+    /// one that did not fit, and none sent after the panic is cut by it.
     pub fn send(&mut self, cmd: EngineCommand) -> Result<(), EngineCommand> {
+        self.flush_panics();
+        let source = match &cmd {
+            EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => Some(event.source),
+            _ => None,
+        };
+        if let Some(src) = source
+            && self.owed_panics.iter().any(|o| o.is_none_or(|s| s == src))
+        {
+            self.status.command_overflows.incr();
+            return Err(cmd);
+        }
         let r = self.commands.push(cmd);
         if let Err(lost) = &r {
             self.status.command_overflows.incr();
-            match lost {
-                EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => self.status.request_command_cancel(Some(event.source)),
-                EngineCommand::Panic { source } => self.status.request_command_cancel(*source),
-                _ => {}
+            let owed = match lost {
+                EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => Some(Some(event.source)),
+                EngineCommand::Panic { source } => Some(*source),
+                _ => None,
+            };
+            if let Some(o) = owed
+                && !self.owed_panics.contains(&o)
+            {
+                self.owed_panics.push(o);
             }
         }
         r
+    }
+
+    /// Queue the panics owed for lost live events, in order, as far as there is room. Call it
+    /// regularly (the UI does each frame): a source that sends nothing more still gets its own.
+    pub fn flush_panics(&mut self) {
+        while let Some(&source) = self.owed_panics.first() {
+            if self.commands.push(EngineCommand::Panic { source }).is_err() {
+                return;
+            }
+            self.owed_panics.remove(0);
+        }
     }
     /// Publish a new plan; returns it back (boxed) if the handoff is full (retry later).
     pub fn publish_plan(&mut self, plan: Plan) -> Result<u64, Box<Plan>> {
@@ -353,6 +339,9 @@ const MAX_ACTIVE_SCHEDULED: usize = 2048;
 /// plays); beyond this they play at once and count as late.
 pub const MAX_PENDING_LIVE: usize = 256;
 
+/// A held live event: channel, event, stream frame it is due at, arrival number.
+type HeldLive = (rawdawg_types::ChannelId, TimedEvent, u64, u64);
+
 /// Sources whose live events are ordered separately within a block.
 const LIVE_ORDER_SOURCES: usize = 32;
 
@@ -369,7 +358,7 @@ pub struct Engine {
     /// Last offset of the sources that did not fit in `live_order` (treated as one source).
     live_order_rest: Option<u32>,
     /// Held events due in this block, in arrival order (preallocated, for the FIFO drain).
-    due_live: Vec<(rawdawg_types::ChannelId, TimedEvent, u64)>,
+    due_live: Vec<HeldLive>,
     plans: HandoffConsumer<Plan>,
     status: Arc<EngineStatus>,
     stage: EventStage,
@@ -390,7 +379,11 @@ pub struct Engine {
     /// Length of the block being rendered.
     block_frames: usize,
     /// Timed live events due in a later block (bounded; capacity reserved in `new`).
-    pending_live: Vec<(rawdawg_types::ChannelId, TimedEvent, u64)>,
+    /// Live events held for later blocks: (channel, event, stream frame, arrival number), in
+    /// arrival order, so a source's events leave the hold in the order they came.
+    pending_live: Vec<HeldLive>,
+    /// Arrival number of the next live event.
+    live_seq: u64,
     sample_rate: SampleRate,
     max_frames: usize,
     metronome_enabled: bool,
@@ -490,6 +483,7 @@ impl Engine {
             rendered: 0,
             block_frames: 0,
             pending_live: Vec::with_capacity(MAX_PENDING_LIVE),
+            live_seq: 0,
             live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
             live_order_len: 0,
             live_order_rest: None,
@@ -516,7 +510,7 @@ impl Engine {
             monitor_fill: 0,
         };
         let live_input = Some(LiveInputSender { queue: live_p, status: status.clone() });
-        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, live_input, status })
+        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, live_input, owed_panics: Vec::new(), status })
     }
 
     pub fn status(&self) -> &Arc<EngineStatus> {
@@ -575,7 +569,7 @@ impl Engine {
     /// echo it to the recorder with the project frame it lands on).
     /// Drop held timed events from `source` (all when `None`); bounded, no allocation.
     fn purge_pending(&mut self, source: Option<EventSource>) {
-        self.pending_live.retain(|(_, e, _)| source.is_some_and(|s| e.source != s));
+        self.pending_live.retain(|(_, e, _, _)| source.is_some_and(|s| e.source != s));
     }
 
     /// End everything from `source` (all when `None`) on every channel: its events held for
@@ -592,25 +586,6 @@ impl Engine {
         }
         if source.is_none() {
             self.active.clear();
-        }
-    }
-
-    /// Carry out the cancellation requests of one queue's side; they are let go once that
-    /// queue is empty (everything the source had queued before the request was cancelled).
-    fn take_cancel_requests(&mut self, live: bool, queue_empty: bool) {
-        let flags = if live { &self.status.live_cancel_requests } else { &self.status.command_cancel_requests };
-        let requests = flags.load(Ordering::Acquire);
-        if requests == 0 {
-            return;
-        }
-        if queue_empty {
-            flags.fetch_and(!requests, Ordering::AcqRel);
-        }
-        let mut bits = requests;
-        while bits != 0 {
-            let bit = bits.trailing_zeros();
-            bits &= bits - 1;
-            self.cancel(bit_source(bit));
         }
     }
 
@@ -637,20 +612,29 @@ impl Engine {
         Some(offset)
     }
 
-    /// Hold a live event for a later block; when the hold is full the source is cancelled
-    /// (after the drains) and the event dropped, both counted. Playing it at once instead
-    /// could put a release before the note it ends, which the hold still has.
-    fn hold_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64) {
+    /// Hold a live event for a later block, at its place by arrival: an event held a second
+    /// time (it did not fit in its block) goes back before the later events of its source, not
+    /// behind them. When the hold is full the event is dropped and its source cancelled here,
+    /// at this point of its stream (both counted): playing it at once instead could put a
+    /// release before the note it ends, which the hold still has.
+    fn hold_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64, seq: u64) {
         if self.pending_live.len() < MAX_PENDING_LIVE {
-            self.pending_live.push((channel, event, stream_frame));
+            let at = self.pending_live.partition_point(|h| h.3 < seq);
+            self.pending_live.insert(at, (channel, event, stream_frame, seq));
         } else {
             self.status.late_events.incr();
             self.status.dropped_events.incr();
-            self.status.request_live_cancel(Some(event.source));
+            self.cancel(Some(event.source));
         }
     }
 
-    fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32) {
+    /// The arrival number of a live event entering the engine now.
+    fn next_seq(&mut self) -> u64 {
+        self.live_seq += 1;
+        self.live_seq
+    }
+
+    fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32, seq: u64) {
         // an all-notes-off (a disconnected device's release, focus loss) also cancels that
         // source's notes still waiting for a later block, or they would start after it
         if let EventKind::AllNotesOff { source } = event.kind {
@@ -670,7 +654,7 @@ impl Engine {
         // after the source's previous event in this block, or the next block when it is full
         let Some(offset) = self.ordered_offset(event.source, offset) else {
             let next_block = self.rendered + self.block_frames as u64;
-            return self.hold_live(channel, event, next_block);
+            return self.hold_live(channel, event, next_block, seq);
         };
         let mut ev = event;
         ev.frame = offset;
@@ -685,14 +669,15 @@ impl Engine {
     /// later, played at once and counted as late when its frame has passed.
     fn place_timed(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64) {
         let start = self.rendered;
+        let seq = self.next_seq();
         if stream_frame < start {
             // already past: as soon as possible, and counted
             self.status.late_events.incr();
-            self.place_live(channel, event, 0);
+            self.place_live(channel, event, 0, seq);
         } else if stream_frame < start + self.block_frames as u64 {
-            self.place_live(channel, event, (stream_frame - start) as u32);
+            self.place_live(channel, event, (stream_frame - start) as u32, seq);
         } else {
-            self.hold_live(channel, event, stream_frame);
+            self.hold_live(channel, event, stream_frame, seq);
         }
     }
 
@@ -755,7 +740,10 @@ impl Engine {
                     }
                 }
             }
-            EngineCommand::Live { channel, event } => self.place_live(channel, event, 0),
+            EngineCommand::Live { channel, event } => {
+                let seq = self.next_seq();
+                self.place_live(channel, event, 0, seq)
+            }
             EngineCommand::LiveAt { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame),
             EngineCommand::Panic { source } => self.cancel(source),
             EngineCommand::SetMasterProtection(b) => self.plan.master_protection = b,
@@ -1278,9 +1266,9 @@ impl Engine {
         }
         self.pending_live.truncate(keep);
         for i in 0..self.due_live.len() {
-            let (channel, event, at) = self.due_live[i];
+            let (channel, event, at, seq) = self.due_live[i];
             let offset = at.saturating_sub(self.rendered) as u32;
-            self.place_live(channel, event, offset);
+            self.place_live(channel, event, offset, seq);
         }
         self.due_live.clear();
         // timed input sent by the threads that received it, before the UI's commands so a panic
@@ -1300,12 +1288,6 @@ impl Engine {
                 None => break,
             }
         }
-        // cancellations that could not be queued: after the drains, so they come after what
-        // the source had queued, and again every block until its queue has been emptied
-        let live_empty = self.live_in.is_empty();
-        let commands_empty = self.commands.is_empty();
-        self.take_cancel_requests(true, live_empty);
-        self.take_cancel_requests(false, commands_empty);
         if self.pending_stop_release {
             self.pending_stop_release = false;
             self.release_all_scheduled();
