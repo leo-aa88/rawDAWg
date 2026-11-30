@@ -95,6 +95,25 @@ impl AudioSystem {
     }
 }
 
+#[cfg(test)]
+impl AudioSystem {
+    /// The real engine behind a stream with no device (UI tests): the caller renders the
+    /// returned engine as a device would, so tests hear exactly what the app plays.
+    pub fn without_device(rate: SampleRate, limits: &EngineLimits) -> (Self, Engine) {
+        let (engine, handle) = Engine::new(rate, rawdawg_audio_io::stream::MAX_CHUNK_FRAMES, limits);
+        let config = rawdawg_audio_io::stream::ActualConfig {
+            device_id: "test".into(),
+            device_name: "Test engine (no device)".into(),
+            backend: rawdawg_audio_io::AudioBackend::Other,
+            sample_rate_hz: rate.0,
+            channels: 2,
+            sample_format: "F32".into(),
+            requested_buffer_frames: Some(256),
+        };
+        (Self { stream: OutputStream::without_device(config), handle, sample_rate: rate, note: None, input: None, input_error: None }, engine)
+    }
+}
+
 /// `--audio-smoke`: play a 1 s A4 tone from the default synth through the real device.
 pub fn smoke_test(device: Option<String>, buffer: Option<u32>) -> anyhow::Result<i32> {
     use rawdawg_audio_engine::commands::EngineCommand;

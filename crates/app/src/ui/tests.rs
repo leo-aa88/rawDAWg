@@ -11,7 +11,13 @@ struct Harness {
     parts: u8,
     /// Window size in points (W × H unless a test resizes it).
     size: egui::Vec2,
+    /// The engine the app plays through, rendered here as a device would ([`Harness::with_engine`]).
+    engine: Option<rawdawg_audio_engine::engine::Engine>,
 }
+
+/// Frames per audio callback of the test engine, and callbacks per UI frame (about 60 fps).
+const BLOCK: usize = 256;
+const BLOCKS_PER_FRAME: usize = 3;
 
 const W: f32 = 1400.0;
 const H: f32 = 900.0;
@@ -51,7 +57,7 @@ impl Harness {
             recovery_dir: Some(recovery),
         };
         let app = App::build(&ctx, opts, Preferences::default(), false);
-        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H) };
+        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), engine: None };
         // fixed randomize seeds, so a test that randomizes can be reproduced (the app draws
         // them from launch entropy; `randomize_starts_from_a_different_seed_every_launch` checks that)
         h.app.synth_panel.evolve.seed_counter = 0x5EED_1234;
@@ -72,6 +78,55 @@ impl Harness {
         });
         // no renderer here: acknowledge the font texture deltas explicitly
         out.textures_delta.clear();
+        self.play_frame();
+    }
+
+    /// A test app playing through the real engine, with no device: every UI frame is followed by
+    /// the audio callbacks a device would make meanwhile, and [`Self::listen_loop`] records them.
+    fn with_engine() -> Self {
+        let mut h = Self::new(None);
+        let (sys, engine) = crate::audio::AudioSystem::without_device(rawdawg_types::units::SampleRate(48_000), &h.app.limits);
+        h.app.audio = AudioState::Running(Box::new(sys));
+        h.engine = Some(engine);
+        h.app.recompile();
+        assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+        h.frame(vec![]);
+        h
+    }
+
+    /// Render `blocks` audio callbacks (left then right per block); nothing without an engine.
+    fn play_blocks(&mut self, blocks: usize) -> Vec<f32> {
+        let Some(engine) = self.engine.as_mut() else { return Vec::new() };
+        let mut out = Vec::with_capacity(blocks * 2 * BLOCK);
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        for _ in 0..blocks {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+            out.extend_from_slice(&r);
+        }
+        out
+    }
+
+    /// The audio callbacks that pass during one UI frame.
+    fn play_frame(&mut self) {
+        self.play_blocks(BLOCKS_PER_FRAME);
+    }
+
+    /// Play on to the next start of the pattern loop, then return one whole loop (left then
+    /// right per block), so every edit made before has settled.
+    fn listen_loop(&mut self) -> Vec<f32> {
+        assert!(self.app.is_playing(), "the transport plays");
+        let pattern = self.app.project.selected_pattern.and_then(|id| self.app.project.pattern(id)).expect("a pattern");
+        let tempo = self.app.project.tempo_map().unwrap();
+        let loop_frames = tempo.tick_to_frame(pattern.length_ticks, rawdawg_types::units::SampleRate(48_000)) as usize;
+        assert_eq!(loop_frames % BLOCK, 0, "loops start on a callback");
+        let position = |h: &Harness| h.engine.as_ref().unwrap().position_frame();
+        while position(self) != 0 {
+            self.play_blocks(1);
+        }
+        self.play_blocks(loop_frames / BLOCK)
     }
 
     /// The shapes one frame paints.
@@ -84,6 +139,7 @@ impl Harness {
             app.draw_parts(ui, parts);
         });
         out.textures_delta.clear();
+        self.play_frame();
         out.shapes
     }
 
@@ -137,6 +193,7 @@ impl Harness {
             app.draw_parts(ui, parts);
         });
         out.textures_delta.clear();
+        self.play_frame();
         out.platform_output.accesskit_update.expect("accessibility tree").nodes.into_iter().map(|(_, node)| node).collect()
     }
 
@@ -5069,4 +5126,103 @@ fn the_file_menus_autosave_line_is_short_and_fits() {
     let export = nodes.iter().find(|(t, _)| t == "Export…").map(|(_, r)| *r).unwrap();
     assert!(line.1.right() <= export.right() + 1.0 && line.1.height() < 20.0, "one line inside the menu: {:?} vs {export:?}", line.1);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The live level matches `want` within 1 %.
+fn assert_level(what: &str, got: f32, want: f32) {
+    assert!((got / want - 1.0).abs() < 0.01, "{what}: level {got:.5}, expected {want:.5} (ratio {:.4})", got / want);
+}
+
+/// Every slider drawn, with its bounds and value range.
+fn sliders(h: &mut Harness) -> Vec<(egui::Rect, f64, f64)> {
+    h.accessibility_nodes()
+        .iter()
+        .filter(|n| n.role() == egui::Role::Slider)
+        .filter_map(|n| Some((Harness::node_rect(n), n.min_numeric_value()?, n.max_numeric_value()?)))
+        .collect()
+}
+
+/// The slider in the grid row labelled `label` (between the label and its readout in dB).
+fn slider_in_row(h: &mut Harness, label: &str) -> Option<(egui::Rect, f64, f64)> {
+    let nodes = h.drawn_nodes();
+    let row = nodes.iter().filter(|(t, _)| t == label).find_map(|(_, l)| {
+        let readout =
+            nodes.iter().filter(|(t, r)| t != label && (r.center().y - l.center().y).abs() < 4.0 && r.left() > l.right()).min_by(|a, b| a.1.left().total_cmp(&b.1.left()))?;
+        readout.0.ends_with("dB").then(|| egui::Rect::from_min_max(egui::pos2(l.right(), l.top()), egui::pos2(readout.1.left(), l.bottom())))
+    })?;
+    sliders(h).into_iter().find(|(r, _, _)| row.contains(r.center()))
+}
+
+/// Drag a linear slider (bounds, range) to `value`: pressed anywhere, it follows the pointer.
+fn drag_slider_to(h: &mut Harness, (rect, min, max): (egui::Rect, f64, f64), value: f64, vertical: bool) {
+    let t = ((value - min) / (max - min)) as f32;
+    let to = if vertical { egui::pos2(rect.center().x, rect.bottom() - t * rect.height()) } else { egui::pos2(rect.left() + t * rect.width(), rect.center().y) };
+    h.drag(rect.center(), to, egui::PointerButton::Primary);
+}
+
+/// Issue 38: Master in the synth panel, the strip's fader in the Mixer and the channel volume
+/// in the rack, moved with the mouse while the pattern plays, are heard at once (not after a
+/// restart of the audio engine), and what is heard is what the export holds.
+#[test]
+fn volume_changes_made_while_playing_are_heard_at_once_and_exported_as_heard() {
+    use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let pid = h.app.project.selected_pattern.unwrap();
+    let ch = h.app.project.channels[0].clone();
+    // a note held for most of the bar: every loop starts and ends in silence
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch.id, notes: vec![note] });
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    let exported = |h: &Harness| {
+        let (l, r, _) = render_project(&h.app.project, &OfflineOptions { tail_seconds: 0.0, ..Default::default() }).unwrap();
+        rms(&[l, r].concat())
+    };
+    let base = rms(&h.listen_loop());
+    assert!(base > 0.01, "the note plays ({base})");
+    assert_level("before any edit, against the export", base, exported(&h));
+
+    // the synth's Master, dragged in the synth panel
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let master_db = |h: &Harness| serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap().master_db;
+    let db_before = master_db(&h);
+    h.scroll_into_view("Master", |h| slider_in_row(h, "Master").map(|s| s.0));
+    let slider = slider_in_row(&mut h, "Master").unwrap();
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    drag_slider_to(&mut h, slider, f64::from(d.to_normalized(f64::from(db_before) - 12.0)), false);
+    let db_after = master_db(&h);
+    assert!(db_after < db_before - 6.0, "Master moved down ({db_before} → {db_after} dB)");
+    let level = rms(&h.listen_loop());
+    assert_level("synth Master", level, base * 10f32.powf((db_after - db_before) / 20.0));
+    assert_level("synth Master, against the export", level, exported(&h));
+
+    // the channel's fader in the Mixer
+    let before = level;
+    h.key(egui::Key::F9, egui::Modifiers::NONE);
+    let strip = h.drawn_nodes().into_iter().filter(|(t, r)| t == "Insert 1" && h.app.editor_clip.contains(r.center())).map(|(_, r)| r).next().expect("the channel's strip");
+    let fader = sliders(&mut h)
+        .into_iter()
+        .filter(|(r, min, max)| (*min, *max) == (-60.0, 12.0) && r.height() > r.width())
+        .min_by(|a, b| (a.0.center().x - strip.center().x).abs().total_cmp(&(b.0.center().x - strip.center().x).abs()))
+        .expect("the channel's fader");
+    drag_slider_to(&mut h, fader, -10.0, true);
+    let fader_db = h.app.project.mixer_channel(ch.mixer_id).unwrap().gain_db.0 as f32;
+    assert!(fader_db < -4.0, "the fader moved down ({fader_db} dB)");
+    assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+    let level = rms(&h.listen_loop());
+    assert_level("mixer fader", level, before * 10f32.powf(fader_db / 20.0));
+    assert_level("mixer fader, against the export", level, exported(&h));
+
+    // the channel's volume in the rack
+    let before = level;
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    let clip = h.app.editor_clip;
+    let volume = sliders(&mut h).into_iter().find(|(r, min, max)| (*min, *max) == (-60.0, 12.0) && clip.contains(r.center())).expect("the channel's volume");
+    drag_slider_to(&mut h, volume, -8.0, false);
+    let volume_db = h.app.project.channels[0].gain_db.0 as f32;
+    assert!(volume_db < -4.0, "the volume moved down ({volume_db} dB)");
+    let level = rms(&h.listen_loop());
+    assert_level("channel volume", level, before * 10f32.powf(volume_db / 20.0));
+    assert_level("channel volume, against the export", level, exported(&h));
 }

@@ -1406,6 +1406,151 @@ fn recompiling_unchanged_processors_is_sample_exact_through_tails_latency_and_th
     assert_eq!(diff, 0.0, "an unrelated edit changed the output (max diff {diff})");
 }
 
+/// Two synths, each holding a note for most of the bar on a strip of its own. Strip A plays
+/// into the master and sends post-fader into a plain bus; strip B runs a distortion at full mix.
+/// Every gain the mixer smooths has an audible path: channel volume, fader, send level and
+/// insert wet/dry.
+fn gain_test_project() -> Project {
+    use rawdawg_project::{Instance, Lane, MixerChannel, Send, SendTap};
+    let mut p = project_with_notes(&[(0, 3600, 48)]);
+    let master = p.mixer.master_id;
+    let bus = rawdawg_types::MixerChannelId::new();
+    let strip_b = rawdawg_types::MixerChannelId::new();
+    let strip = |id, name: &str, inserts: Vec<Instance>| MixerChannel {
+        id,
+        name: name.into(),
+        color: None,
+        gain_db: rawdawg_types::units::Db(0.0),
+        pan: rawdawg_types::units::Pan::CENTER,
+        mute: false,
+        solo: false,
+        inserts,
+        sends: vec![],
+        output_id: Some(master),
+    };
+    p.mixer.channels.push(strip(bus, "Bus", vec![]));
+    p.mixer.channels.push(strip(strip_b, "Strip B", vec![Instance::native(rawdawg_effects::distortion::single::TYPE_ID, serde_json::Value::Null)]));
+    let a = p.channels[0].mixer_id;
+    p.mixer.channels.iter_mut().find(|m| m.id == a).unwrap().sends.push(Send {
+        target_id: bus,
+        level_db: rawdawg_types::units::Db(0.0),
+        tap: SendTap::PostFader,
+        sidechain: false,
+    });
+    let mut second = p.channels[0].clone();
+    second.id = rawdawg_types::ChannelId::new();
+    second.instrument.id = rawdawg_types::InstanceId::new();
+    second.name = "Second".into();
+    second.mixer_id = strip_b;
+    let note = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3600), pitch: 55, velocity: 0.8, channel: 0 };
+    p.patterns[0].lanes.push(Lane { channel_id: second.id, notes: vec![note], controllers: vec![] });
+    p.channels.push(second);
+    rawdawg_project::validate(&p).unwrap();
+    p
+}
+
+/// Render `blocks` blocks of `project` (interleaved per block: 256 left, then 256 right),
+/// publishing each `(edit, block)` before that block as the app does after an edit: compiled
+/// against the fingerprints of the plan that is playing, retired plans collected.
+fn render_with_swaps(project: &Project, swaps: &[(&Project, usize)], blocks: usize) -> Vec<f32> {
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    let first = compile(project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+    let mut live = first.fingerprints.clone();
+    engine.install_plan(first.plan);
+    assert!(handle.send(EngineCommand::Play).is_ok());
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut out = Vec::with_capacity(blocks * 512);
+    let mut revision = 1;
+    for b in 0..blocks {
+        for (next, _) in swaps.iter().filter(|(_, at)| *at == b) {
+            revision += 1;
+            let compiled = compile(next, revision, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap();
+            assert!(compiled.plan.channels.iter().all(|c| c.carry_over), "the synths keep playing (only mixer values changed)");
+            live = compiled.fingerprints;
+            assert!(handle.publish_plan(compiled.plan).is_ok());
+        }
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        out.extend_from_slice(&l);
+        out.extend_from_slice(&r);
+        handle.collect_retired();
+    }
+    out
+}
+
+/// The first `blocks` blocks of the project's export, laid out like [`render_with_swaps`].
+fn export_blocks(project: &Project, blocks: usize) -> Vec<f32> {
+    let (l, r, _) = render_project(project, &OfflineOptions { block_frames: 256, ..Default::default() }).unwrap();
+    assert!(l.len() >= blocks * 256);
+    (0..blocks).flat_map(|b| l[b * 256..(b + 1) * 256].iter().chain(&r[b * 256..(b + 1) * 256]).copied()).collect()
+}
+
+/// The edited mix is what plays after recompiles while playing: from `settled` blocks on, the
+/// output equals the export of `result`, and at the first swap the level glides from where it
+/// was instead of jumping.
+fn assert_heard(what: &str, base: &Project, swaps: &[(&Project, usize)], result: &Project) {
+    const BLOCKS: usize = 300; // 1.6 s, inside the held notes
+    let first = swaps[0].1;
+    let settled = swaps.iter().map(|s| s.1).max().unwrap() + 60; // 0.32 s: every smoother at its target
+    let before = render_with_swaps(base, &[], BLOCKS);
+    assert_eq!(before, export_blocks(base, BLOCKS), "{what}: playing the project unedited is its export");
+    let after = export_blocks(result, BLOCKS);
+    let live = render_with_swaps(base, swaps, BLOCKS);
+    let window = settled * 512..BLOCKS * 512;
+    let max_diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff(&before[window.clone()], &after[window.clone()]) > 0.01, "{what}: the edit is audible in a fresh render");
+    let diff = max_diff(&live[window.clone()], &after[window.clone()]);
+    assert_eq!(
+        diff,
+        0.0,
+        "{what}: the live engine does not play the edited mix (max diff {diff}, level {:.4}, edited {:.4}, before {:.4})",
+        rms(&live[window.clone()]),
+        rms(&after[window.clone()]),
+        rms(&before[window])
+    );
+    // no step at the swap: where the edit reaches the output (after latency compensation), its
+    // first frames move only a little of the way from the old mix to the new one (a 10 ms glide
+    // covers about 6 % in 32 frames; a jump covers all of it)
+    let reached = (first * 512..settled * 512).find(|&i| live[i] != before[i]).expect("the edit reaches the output");
+    let w = reached..reached + 32;
+    let (moved, whole) = (max_diff(&live[w.clone()], &before[w.clone()]), max_diff(&after[w.clone()], &before[w]));
+    assert!(whole > 1e-3, "{what}: the edit is audible where it arrives");
+    assert!(moved <= 0.25 * whole, "{what}: the level jumps at the swap (moved {moved} of {whole} in 32 frames)");
+}
+
+fn strip(p: &mut Project, id: rawdawg_types::MixerChannelId) -> &mut rawdawg_project::MixerChannel {
+    p.mixer.channels.iter_mut().find(|m| m.id == id).unwrap()
+}
+
+#[test]
+fn mixer_volumes_changed_while_playing_are_heard_at_once_and_match_the_export() {
+    use rawdawg_types::units::Db;
+    let p = gain_test_project();
+    let strip_a = p.channels[0].mixer_id;
+    let strip_b = p.channels[1].mixer_id;
+    let edit = |f: &dyn Fn(&mut Project)| {
+        let mut e = p.clone();
+        f(&mut e);
+        rawdawg_project::validate(&e).unwrap();
+        e
+    };
+    let channel_volume = edit(&|e| e.channels[0].gain_db = Db(-20.0));
+    assert_heard("channel volume", &p, &[(&channel_volume, 100)], &channel_volume);
+    let fader = edit(&|e| strip(e, strip_a).gain_db = Db(-20.0));
+    assert_heard("mixer fader", &p, &[(&fader, 100)], &fader);
+    let send = edit(&|e| strip(e, strip_a).sends[0].level_db = Db(-30.0));
+    assert_heard("send level", &p, &[(&send, 100)], &send);
+    let dry = edit(&|e| strip(e, strip_b).inserts[0].mix = 0.0);
+    assert_heard("insert wet/dry", &p, &[(&dry, 100)], &dry);
+    // later recompiles (unchanged values) keep the new level
+    assert_heard("fader, then two more recompiles", &p, &[(&fader, 100), (&fader, 130), (&fader, 160)], &fader);
+    // a second move before the first one has settled ends at the newest value
+    let fader_back = edit(&|e| strip(e, strip_a).gain_db = Db(-6.0));
+    assert_heard("fader moved twice mid-glide", &p, &[(&fader, 100), (&fader_back, 101)], &fader_back);
+}
+
 /// A one-bar pattern holding a note for the whole bar, with a pattern curve on the synth's
 /// master gain: quiet for the first half, loud for the second.
 fn pattern_automation_project() -> (Project, rawdawg_types::CurveId) {

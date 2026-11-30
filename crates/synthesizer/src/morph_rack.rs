@@ -187,10 +187,8 @@ impl Processor for MorphRack {
         for (n, o) in self.synths.iter_mut().zip(old.synths.iter_mut()) {
             n.migrate_from(o);
         }
-        self.x.snap(old.x.current());
-        self.y.snap(old.y.current());
-        self.x.set_target(self.state.x);
-        self.y.set_target(self.state.y);
+        self.x.continue_from(&old.x);
+        self.y.continue_from(&old.y);
     }
 
     fn descriptors(&self) -> &'static [ParamDescriptor] {

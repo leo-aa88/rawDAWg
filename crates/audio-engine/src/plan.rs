@@ -848,11 +848,14 @@ impl Plan {
     ///   processors are swapped in whole (voices, delay lines, reverb tails, envelopes and
     ///   smoothers continue sample for sample); hosted plugins move their running audio half
     ///   through `migrate_from`.
-    /// - Latency compensation and dry lines, gain and mix smoothers of channels, mixer nodes,
-    ///   inserts and sends that still exist carry their contents when their lengths match.
+    /// - Latency compensation and dry lines of channels, mixer nodes, inserts and sends that
+    ///   still exist carry their contents when their lengths match.
+    /// - Their gain and mix smoothers continue from the level that is playing toward the value
+    ///   this plan was compiled with: an edited volume glides to the new value, an unchanged
+    ///   one stays where it is.
     /// - The master limiter keeps its envelope and lookahead.
     ///
-    /// Only pointer swaps and smoother snaps; `old` ends up holding the fresh state and is
+    /// Only pointer swaps and smoother hand-overs; `old` ends up holding the fresh state and is
     /// retired off the audio thread.
     pub fn migrate_from(&mut self, old: &mut Plan) {
         if old.sample_rate != self.sample_rate || old.max_frames != self.max_frames {
@@ -863,7 +866,7 @@ impl Plan {
             if node.carry_over {
                 carry_processor(&mut node.processor, &mut prev.processor);
             }
-            node.gain.snap(prev.gain.current());
+            node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
             }
@@ -875,7 +878,7 @@ impl Plan {
             let targets: [Option<MixerChannelId>; MAX_SENDS_MATCHED] = std::array::from_fn(|k| self.mixer[mi].sends.get(k).map(|s| self.mixer[s.target_index].id));
             let prev_targets: [Option<MixerChannelId>; MAX_SENDS_MATCHED] = std::array::from_fn(|k| old.mixer[pi].sends.get(k).map(|s| old.mixer[s.target_index].id));
             let (node, prev) = (&mut self.mixer[mi], &mut old.mixer[pi]);
-            node.gain.snap(prev.gain.current());
+            node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
             }
@@ -884,7 +887,7 @@ impl Plan {
                 if ins.carry_over {
                     carry_processor(&mut ins.processor, &mut p.processor);
                 }
-                ins.mix.snap(p.mix.current());
+                ins.mix.continue_from(&p.mix);
                 if ins.latency == p.latency {
                     std::mem::swap(&mut ins.dry, &mut p.dry);
                 }
@@ -896,7 +899,7 @@ impl Plan {
                 if let Some(j) = found {
                     used[j] = true;
                     let p = &mut prev.sends[j];
-                    send.gain.snap(p.gain.current());
+                    send.gain.continue_from(&p.gain);
                     if send.comp_frames == p.comp_frames {
                         std::mem::swap(&mut send.comp, &mut p.comp);
                     }

@@ -95,7 +95,8 @@ pub struct ActualConfig {
 }
 
 pub struct OutputStream {
-    _stream: cpal::Stream,
+    /// `None` for a stream without a device ([`OutputStream::without_device`]).
+    _stream: Option<cpal::Stream>,
     pub status: Arc<StreamStatus>,
     pub config: ActualConfig,
 }
@@ -345,7 +346,7 @@ impl OutputStream {
         }
         .map_err(|e| StreamError::Build(e.to_string()))?;
         stream.play().map_err(|e| StreamError::Play(e.to_string()))?;
-        let out = Self { _stream: stream, status, config: actual };
+        let out = Self { _stream: Some(stream), status, config: actual };
         // Some backends accept a configuration and only fail once running (e.g. a
         // fixed period size the server rejects). Give the stream a short window to
         // either call back or report an error so callers can fall back explicitly.
@@ -371,6 +372,13 @@ impl OutputStream {
 
     pub fn is_failed(&self) -> bool {
         self.status.failed.load(Ordering::SeqCst)
+    }
+
+    /// A stream with no device behind it, for deterministic tests only: nothing calls back,
+    /// so whoever holds the render source renders it. `config` says what it is (its device
+    /// name is shown where a device's would be).
+    pub fn without_device(config: ActualConfig) -> Self {
+        Self { _stream: None, status: Arc::new(StreamStatus::default()), config }
     }
 }
 
