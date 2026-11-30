@@ -52,6 +52,8 @@ pub struct Limits {
     pub max_assets: usize,
     pub max_mixer_channels: usize,
     pub max_inserts: usize,
+    /// Sends across the whole mixer: the audio thread runs and re-matches each one per block.
+    pub max_sends: usize,
     pub max_automation_points: usize,
 }
 
@@ -65,6 +67,7 @@ impl Default for Limits {
             max_assets: 10_000,
             max_mixer_channels: 128,
             max_inserts: 32,
+            max_sends: 512,
             max_automation_points: 1_000_000,
         }
     }
@@ -115,6 +118,10 @@ pub fn validate_with(p: &Project, lim: &Limits) -> Result<(), ValidationError> {
     }
     if p.mixer.channels.len() > lim.max_mixer_channels {
         return Err(ValidationError::LimitExceeded("mixer channels".into()));
+    }
+    let sends: usize = p.mixer.channels.iter().map(|m| m.sends.len()).sum();
+    if sends > lim.max_sends {
+        return Err(ValidationError::LimitExceeded(format!("sends ({sends}, at most {})", lim.max_sends)));
     }
     for t in &p.tempo {
         if !tick_ok(t.tick) {
@@ -492,6 +499,20 @@ mod tests {
         assert!(!is_safe_relative_path("C:/x"));
         assert!(!is_safe_relative_path("a//b"));
         assert!(!is_safe_relative_path("a/./b"));
+    }
+
+    #[test]
+    fn the_mixer_has_a_send_budget() {
+        let mut p = base();
+        let lim = Limits { max_sends: 2, ..Limits::default() };
+        let master = p.mixer.master_id;
+        let strip = p.mixer.channels.iter_mut().find(|m| m.id != master).unwrap();
+        let send = crate::Send { target_id: master, level_db: rawdawg_types::units::Db(0.0), tap: crate::SendTap::PreFader, sidechain: false };
+        strip.sends = vec![send.clone(), send.clone()];
+        validate_with(&p, &lim).unwrap();
+        p.mixer.channels.iter_mut().find(|m| m.id != master).unwrap().sends.push(send);
+        assert!(matches!(validate_with(&p, &lim), Err(ValidationError::LimitExceeded(m)) if m.contains("sends")));
+        assert_eq!(Limits::default().max_sends, 512);
     }
 
     #[test]

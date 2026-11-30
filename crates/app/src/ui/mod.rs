@@ -155,9 +155,10 @@ pub(crate) struct App {
     /// The engine does not play the project as edited yet (its plan handoff was full, or a
     /// processor missed a parameter change): rebuild from the project once a plan fits.
     pub recompile_pending: bool,
-    /// Instances that missed a parameter change because the engine's command queue was full:
-    /// their running processor no longer holds what the controls show.
-    pub undelivered: std::collections::HashSet<rawdawg_types::InstanceId>,
+    /// Parameters whose latest change the engine's command queue refused, in the order they were
+    /// refused, with that value: sent again as soon as there is room, after everything already
+    /// queued, so the running processor ends at what its control shows and keeps its notes.
+    pub undelivered: Vec<(rawdawg_types::InstanceId, rawdawg_types::ParamId, f32)>,
     pub prefs: Preferences,
     pub typing_enabled: bool,
     /// Held typing notes: key → (note id, pitch) so release uses the original pitch.
@@ -306,7 +307,7 @@ impl App {
             plan_revision: 0,
             plan_error: None,
             recompile_pending: false,
-            undelivered: std::collections::HashSet::new(),
+            undelivered: Vec::new(),
             typing_enabled: true,
             held: HashMap::new(),
             next_note_id: 1,
@@ -585,12 +586,6 @@ impl App {
     }
 
     pub(crate) fn mark_live_state(&mut self, instance_id: rawdawg_types::InstanceId, type_id: &str, state: &serde_json::Value) {
-        if self.undelivered.remove(&instance_id) {
-            // part of the edit never reached the running processor: build it from the state instead
-            self.live_fingerprints.remove(&instance_id);
-            self.recompile_pending = true;
-            return;
-        }
         self.live_fingerprints.insert(instance_id, rawdawg_audio_engine::fingerprint_state(type_id, state));
     }
 
@@ -609,20 +604,48 @@ impl App {
             EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } if event.source == EventSource::Mouse => self.held_notes.track(event),
             _ => {}
         }
-        if let AudioState::Running(sys) = &mut self.audio
-            && let Err(cmd) = sys.handle.send(cmd)
-        {
-            // a lost parameter change leaves the processor behind its controls (see `mark_live_state`)
-            let instance = match &cmd {
-                EngineCommand::Param { instance, .. } => Some(*instance),
-                EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } if matches!(event.kind, rawdawg_types::events::EventKind::Param { .. }) => {
-                    self.project.channel(*channel).map(|c| c.instrument.id)
-                }
-                _ => None,
-            };
-            if let Some(i) = instance {
-                self.undelivered.insert(i);
+        let param = self.param_of(&cmd);
+        let AudioState::Running(sys) = &mut self.audio else { return };
+        let delivered = sys.handle.send(cmd).is_ok();
+        if let Some((instance, id, value)) = param {
+            // a delivered change supersedes a refused older one; a refused one waits for room
+            self.undelivered.retain(|(i, p, _)| (*i, *p) != (instance, id));
+            if !delivered {
+                self.undelivered.push((instance, id, value));
             }
+        }
+    }
+
+    /// The instance, parameter and value a command changes, if it changes one.
+    fn param_of(&self, cmd: &EngineCommand) -> Option<(rawdawg_types::InstanceId, rawdawg_types::ParamId, f32)> {
+        match cmd {
+            EngineCommand::Param { instance, id, value } => Some((*instance, *id, *value)),
+            EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } => match event.kind {
+                rawdawg_types::events::EventKind::Param { id, value } => self.project.channel(*channel).map(|c| (c.instrument.id, id, value)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Send the refused parameter changes again, oldest first, with the value each control shows
+    /// now (once per UI frame; stops when the queue is full again).
+    fn redeliver(&mut self) {
+        if self.undelivered.is_empty() {
+            return;
+        }
+        let project = &self.project;
+        self.undelivered.retain(|(i, _, _)| project.instance(*i).is_some());
+        while let Some(&(instance, id, sent)) = self.undelivered.first() {
+            let shown = self.synth_mirrors.get(&instance).and_then(|m| m.param(id)).or_else(|| self.other_mirrors.get(&instance).and_then(|m| m.param(id)));
+            let AudioState::Running(sys) = &mut self.audio else {
+                self.undelivered.clear();
+                return;
+            };
+            if sys.handle.send(EngineCommand::Param { instance, id, value: shown.unwrap_or(sent) }).is_err() {
+                return;
+            }
+            self.undelivered.remove(0);
         }
     }
 
@@ -2039,7 +2062,9 @@ impl App {
         self.sample_input_meter();
         self.commit_quiet_midi_changes();
         automation::poll_capture(self);
+        // a waiting plan first: changes sent after it reach the processors it plays
         self.retry_recompile();
+        self.redeliver();
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let drop_target = self.playlist.drop_target.take();
         for p in dropped {

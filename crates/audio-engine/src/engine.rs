@@ -2,7 +2,7 @@
 //! at block boundaries; publishes status through atomics.
 
 use crate::commands::{EngineCommand, RecordedEvent, TransportMode};
-use crate::plan::Plan;
+use crate::plan::{Plan, Slot};
 use crate::schedule::{Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
 use rawdawg_dsp::AudioBuffer;
@@ -132,8 +132,12 @@ impl EngineHandle {
     pub fn can_publish_plan(&self) -> bool {
         self.plans.has_room()
     }
-    /// Publish a new plan; returns it back (boxed) if the handoff is full (retry later).
-    pub fn publish_plan(&mut self, plan: Plan) -> Result<u64, Box<Plan>> {
+    /// Publish a new plan; returns it back (boxed) if the handoff is full (retry later). The plan
+    /// records how many commands were sent before it, so the engine applies those to processors
+    /// it carries over and drops their parameter events for processors it built fresh from the
+    /// project (whose state already supersedes them).
+    pub fn publish_plan(&mut self, mut plan: Plan) -> Result<u64, Box<Plan>> {
+        plan.commands_before = self.commands.stats().pushed();
         self.plans.publish(plan).map_err(|rawdawg_rt::handoff::PublishError::Full(p)| Box::new(p))
     }
     /// Collect and drop retired plans (deallocation happens here, off RT).
@@ -189,6 +193,11 @@ pub const MAX_PENDING_LIVE: usize = 256;
 pub struct Engine {
     plan: Plan,
     commands: QueueConsumer<EngineCommand>,
+    /// Sequence number of the command being handled: commands taken from the queue before it
+    /// (the app's producer counts the same sequence; see [`Plan::commands_before`]).
+    command_seq: u64,
+    /// Whether the command being handled was sent before the playing plan was published.
+    command_predates_plan: bool,
     plans: HandoffConsumer<Plan>,
     status: Arc<EngineStatus>,
     stage: EventStage,
@@ -291,6 +300,8 @@ impl Engine {
         let engine = Engine {
             plan: Plan::empty(rate, max_frames),
             commands: cmd_c,
+            command_seq: 0,
+            command_predates_plan: false,
             plans: plan_c,
             status: status.clone(),
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
@@ -390,6 +401,27 @@ impl Engine {
         self.pending_live.retain(|(_, e, _)| source.is_some_and(|s| e.source != s));
     }
 
+    /// RT: handle every queued command, numbering them as the app's producer counted them.
+    fn drain_commands(&mut self) {
+        while let Some(cmd) = self.commands.pop() {
+            self.command_predates_plan = self.command_seq < self.plan.commands_before;
+            self.command_seq += 1;
+            self.handle_command(cmd);
+        }
+        self.command_predates_plan = false;
+    }
+
+    /// RT, bounded: a parameter event from the command being handled is superseded when it was
+    /// sent before the playing plan and that plan built the slot's processor fresh.
+    fn param_superseded(&self, slot: usize) -> bool {
+        self.command_predates_plan
+            && match self.plan.slots.get(slot) {
+                Some(Slot::Channel(ci)) => self.plan.channels.get(*ci).is_some_and(|c| !c.carried),
+                Some(Slot::Insert { mixer, insert }) => self.plan.mixer.get(*mixer).and_then(|m| m.inserts.get(*insert)).is_some_and(|i| !i.carried),
+                None => false,
+            }
+    }
+
     fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32) {
         // an all-notes-off (a disconnected device's release, focus loss) also cancels that
         // source's notes still waiting for a later block, or they would start after it
@@ -402,6 +434,9 @@ impl Engine {
             self.status.dropped_events.incr();
             return;
         };
+        if matches!(event.kind, EventKind::Param { .. }) && self.param_superseded(ci) {
+            return;
+        }
         let mut ev = event;
         ev.frame = offset.min(self.block_frames.saturating_sub(1) as u32);
         if !self.stage.push(ci, ev) {
@@ -443,6 +478,9 @@ impl Engine {
             EngineCommand::SetLoopEnabled(b) => self.loop_enabled_override = Some(b),
             EngineCommand::Param { instance, id, value } => {
                 if let Some(slot) = self.plan.slot_of(instance) {
+                    if self.param_superseded(slot) {
+                        return;
+                    }
                     let ev = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id, value });
                     if !self.stage.push(slot, ev) {
                         self.status.dropped_events.incr();
@@ -662,9 +700,7 @@ impl Engine {
     /// the rendering thread, not from an audio callback.
     pub fn streams_ready(&mut self, frames: usize) -> bool {
         // apply queued transport commands first so the position/mode are current
-        while let Some(cmd) = self.commands.pop() {
-            self.handle_command(cmd);
-        }
+        self.drain_commands();
         if !self.playing || self.mode != TransportMode::Song {
             return true;
         }
@@ -1001,6 +1037,8 @@ impl Engine {
         self.status.block_frames.store(frames as u32, Ordering::Relaxed);
         self.status.block_start_frame.store(self.rendered, Ordering::Release);
         let block_end = self.rendered + frames as u64;
+        // held timed events are not commands of this block
+        self.command_predates_plan = false;
         let mut i = 0;
         while i < self.pending_live.len() {
             if self.pending_live[i].2 < block_end {
@@ -1011,9 +1049,7 @@ impl Engine {
                 i += 1;
             }
         }
-        while let Some(cmd) = self.commands.pop() {
-            self.handle_command(cmd);
-        }
+        self.drain_commands();
         if self.pending_stop_release {
             self.pending_stop_release = false;
             self.release_all_scheduled();

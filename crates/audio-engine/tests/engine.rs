@@ -1549,6 +1549,52 @@ fn every_send_of_a_strip_glides_to_its_new_level_not_only_the_first_32() {
     assert_heard("the 33rd send", &p, &[(&edited, 100)], &edited);
 }
 
+/// Issue 38 review: commands and plans keep one order. A parameter change sent before a plan is
+/// published reaches a processor that plan carries over, and is dropped for one it builds fresh
+/// from the project (that state supersedes it).
+#[test]
+fn parameter_changes_sent_before_a_plan_apply_only_to_processors_it_carries_over() {
+    use rawdawg_types::events::EventKind;
+    // the note starts after the swap, so a rebuilt synth plays it too
+    let p = project_with_notes(&[(960, 2400, 48)]);
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+    let level_after = |rebuild: bool| {
+        let limits = EngineLimits::DEFAULT;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        let first = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+        let live = first.fingerprints.clone();
+        assert!(handle.publish_plan(first.plan).is_ok());
+        assert!(handle.send(EngineCommand::Play).is_ok());
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut block = |engine: &mut Engine| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            l.clone()
+        };
+        for _ in 0..20 {
+            block(&mut engine);
+        }
+        // queued for the synth that is playing, then a plan arrives in the same block
+        let ev = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: master, value: d.to_normalized(-60.0) });
+        assert!(handle.send(EngineCommand::Live { channel: p.channels[0].id, event: ev }).is_ok());
+        let mut next = p.clone();
+        if rebuild {
+            next.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { name: "rebuilt".into(), ..Default::default() }).unwrap();
+        }
+        let second = compile(&next, 2, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap();
+        assert_eq!(second.plan.channels[0].carry_over, !rebuild);
+        assert!(handle.publish_plan(second.plan).is_ok());
+        let out: Vec<f32> = (0..200).flat_map(|_| block(&mut engine)).collect();
+        rms(&out[100 * 256..])
+    };
+    let carried = level_after(false);
+    let rebuilt = level_after(true);
+    assert!(carried < 1e-3, "the carried synth took the queued Master (−60 dB): {carried}");
+    assert!(rebuilt > 0.02, "the rebuilt synth plays its own patch, not the queued Master: {rebuilt}");
+}
+
 fn strip(p: &mut Project, id: rawdawg_types::MixerChannelId) -> &mut rawdawg_project::MixerChannel {
     p.mixer.channels.iter_mut().find(|m| m.id == id).unwrap()
 }

@@ -5274,29 +5274,53 @@ fn the_last_of_a_burst_of_fader_edits_is_heard_after_the_engine_catches_up() {
     assert_level("after a burst of fader edits", heard, exported);
 }
 
-/// Issue 38 review: a Master gesture whose parameter events found the engine's command queue
-/// full is not recorded as played; the synth is rebuilt from the committed patch instead.
+/// Issue 38 review: a Master gesture whose final value found the engine's command queue full,
+/// after an earlier value was accepted, ends at the final value once the queue drains, on the
+/// synth that is playing: the sounding note goes on, only quieter.
 #[test]
-fn a_master_move_the_engine_never_received_is_heard_once_the_queue_drains() {
+fn a_master_move_the_engine_refused_is_redelivered_without_cutting_the_note() {
     let mut h = playing_note();
-    let (base, _) = heard_and_exported(&mut h);
+    let reference = h.listen_loop(); // a whole loop at the patch's Master
     h.app.editor_view = EditorView::Synth;
     h.frame(vec![]);
     h.scroll_into_view("Master", |h| slider_in_row(h, "Master").map(|s| s.0));
     let slider = slider_in_row(&mut h, "Master").unwrap();
-    // the device stalls and the command queue fills up
+    let position = |h: &Harness| h.engine.as_ref().unwrap().position_frame() as usize;
+    while position(&h) < 20_000 {
+        h.play_blocks(1);
+    }
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    let master = |db: f64| rawdawg_types::events::EventKind::Param { id: d.id, value: d.to_normalized(db) };
+    let ch = h.app.project.channels[0].id;
+    // the device stalls; an earlier Master value is queued, then the queue fills up
     h.audio_held = true;
+    h.app.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, EventSource::Mouse, 0, master(-6.0)) });
     let AudioState::Running(sys) = &mut h.app.audio else { unreachable!() };
     while sys.handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
-    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    let overflows = |h: &Harness| match &h.app.audio {
+        AudioState::Running(sys) => sys.handle.status.command_overflows.get(),
+        _ => unreachable!(),
+    };
+    let refused = overflows(&h);
     drag_slider_to(&mut h, slider, f64::from(d.to_normalized(-30.0)), false);
-    let master_db = serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap().master_db;
+    let patch = |h: &Harness| serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap();
+    let master_db = patch(&h).master_db;
     assert!(master_db < -20.0, "Master was committed ({master_db} dB)");
+    assert!(overflows(&h) > refused, "the gesture's values were refused");
     h.audio_held = false;
     for _ in 0..4 {
         h.frame(vec![]);
     }
+    // still inside the held note (it ends at frame 84 000)
+    let start = position(&h);
+    let after = h.play_blocks(60);
+    assert!(start + 60 * BLOCK < 84_000);
+    assert!(h.engine.as_ref().unwrap().status().active_voices.load(std::sync::atomic::Ordering::Relaxed) > 0, "the note still sounds");
+    let block = start / BLOCK;
+    let (now, then) = (rawdawg_dsp::math::rms(&after[30 * 2 * BLOCK..]), rawdawg_dsp::math::rms(&reference[(block + 30) * 2 * BLOCK..(block + 60) * 2 * BLOCK]));
+    let want = then * 10f32.powf((master_db + 10.0) / 20.0);
+    assert!((now / want - 1.0).abs() < 0.05, "the sounding note plays at the final Master: {now} against {want} ({then} before)");
     let (heard, exported) = heard_and_exported(&mut h);
-    assert!(heard < base * 0.5, "Master is heard ({heard} against {base})");
     assert_level("Master after the queue drained", heard, exported);
+    assert!(h.app.undelivered.is_empty(), "nothing left to redeliver");
 }
