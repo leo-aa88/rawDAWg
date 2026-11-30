@@ -296,6 +296,13 @@ Merged `feat/save-as-window` (Save As follow-up 12); the `PROGRESS.md` conflict 
 
 Commands on the merged code (this machine, 2026-11-30, load average 15–24 from other sessions): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (670 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0 (GUI-02 PASS; PL-03/04/05 and the clean-machine install BLOCKED as before).
 
+### Review 6121823619 on PR #43 (2026-11-30, IO-01, CORE-02, ADR 0011 revised)
+
+1. **Stop could wait as long as MIDI cancellations kept coming.** While the owed releases were full no input was taken, and the live queue refilled the list each block before the commands were looked at. Live input now stops `COMMAND_OWED_RESERVE` (16) entries short of full; the rest is for the UI's commands. Test: `stop_moves_while_midi_cancellations_keep_the_owed_releases_full` (the review's probe: Stop taken within the first callback with 16 new cancellations every callback; it waited 65 callbacks).
+2. **A sequenced note's release could be dropped with its entry.** `release_all_scheduled` (and the span, loop-end and same-span note-offs) dropped a note-off that did not fit and forgot the note. The note is now kept (`releasing`) and its release staged first in the next block, before the owed MIDI releases. Test: `stop_releases_a_sequenced_note_when_owed_midi_releases_fill_the_block` (15 and 16 owed releases carried over into Stop's block, and 16 with 16 more cancellations every callback after Stop: the note ends each time, nothing dropped).
+
+Mutation checks (each alone, restored after): no command reserve, a kept release dropped, a kept release never retried, kept transport releases retried after the owed MIDI releases: each failed its test (the last after the test gained the sustained-traffic case).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1009,7 +1016,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, stacked on PR #37, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fixes for review 6121081952 are pushed, check their CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
+Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, stacked on PR #37, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fixes for review 6121823619 are pushed, check their CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
 
 Save As window (PR #37, branch `feat/save-as-window`): review follow-up 12 is pushed; check its CI run, then the owner's re-review and the desktop checks in "Open gates" (Save As window on desktops) during the next GUI-01 pass.
 

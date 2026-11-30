@@ -110,6 +110,15 @@ The rest of the audit (no change needed):
     input owes at most one release, so the list cannot overflow, and a source-specific
     cancellation is never widened. The first version turned the ninth owed release into a
     release of every source, which cut an unrelated held note (review 6121081952).
+  - **MIDI pressure never holds up the transport (review 6121823619).** Live input stops
+    `COMMAND_OWED_RESERVE` (16) entries short of a full list of owed releases; only the UI's
+    commands use the rest, so Stop, Play or a panic is taken within a block however many
+    cancellations arrive (before, the live queue refilled the list each block ahead of the
+    commands, and Stop waited as long as the traffic lasted). A sequenced note's release
+    that does not fit in its block (Stop, a seek, the loop's end or its own end) is no longer
+    dropped with the note's entry: the note is kept and its release staged first in the next
+    block, before the owed MIDI releases, so a stage filled by those cannot keep a transport
+    note sounding.
   - **The recorder gets what played (review 6108327766).** Live events used to be echoed to
     the recorder when they were staged, so a cancellation later in the drain could drop a
     note that was already recorded (a take held a note that never sounded), and the
@@ -151,7 +160,8 @@ backend's output latency.
 ## Real-time safety
 
 The audio thread gained one `peek`/`pop` loop over a preallocated queue (at most 1024 per
-block), two atomic increments per block, a 64-entry list of owed releases and a preallocated
+block), two atomic increments per block, a 64-entry list of owed releases, a preallocated list of sequenced notes whose release
+waits a block and a preallocated
 recorder echo of the block (`2 × 1024 + 256 + 8` entries, overflow counted in
 `record_overflows`). Event sorting and the purge of a cancelled source work in
 place: `a_burst_of_direct_input_is_rendered_without_allocating_and_in_bounded_batches` renders a
@@ -176,7 +186,7 @@ real-time threads; they parse, lock briefly and push.
   `send_cancel`), `EngineCommand::GlobalPanic(PanicEpoch)` (made by `EngineHandle::send` from
   `Panic { source: None }`; callers keep sending the latter and cannot build a `PanicEpoch`),
   `EngineHandle::send` no longer returns a panic that did not fit (it keeps it),
-  `engine::OWED_RELEASES`, `EngineStatus::panic_epoch`,
+  `engine::OWED_RELEASES`, `engine::COMMAND_OWED_RESERVE`, `EngineStatus::panic_epoch`,
   `EngineHandle::flush_panics`, `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
   `live_input_overflows`. `EngineCommand::LiveAt` is unchanged; `Panic` now also drops the
   source's events staged in its block.

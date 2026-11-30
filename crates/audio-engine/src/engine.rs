@@ -385,6 +385,12 @@ const LIVE_ORDER_SOURCES: usize = 32;
 /// source; the rest of the input waits in its queue for the next block.
 pub const OWED_RELEASES: usize = 64;
 
+/// Room in the owed releases kept for the UI's commands: live input stops this much short of a
+/// full list, so the command queue (Stop, Play, a panic) is never starved by MIDI traffic, and
+/// takes at least this many commands that could owe a release per block (any number that
+/// cannot).
+pub const COMMAND_OWED_RESERVE: usize = 16;
+
 /// Live events (and releases) one block can place: the bound of its recorder echo.
 const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_RELEASES;
 
@@ -426,6 +432,9 @@ pub struct Engine {
     stage: EventStage,
     /// Scheduled notes currently sounding: (note, channel) for note-off generation.
     active: Vec<ScheduledNote>,
+    /// Scheduled notes whose release did not fit in its block's stage: staged first in the
+    /// next block, before anything else can take the room. Preallocated, bounded.
+    releasing: Vec<ScheduledNote>,
     cursor: usize,
     param_cursor: usize,
     /// Emit the automation values in force at the playhead on the next block (after seek/start/swap).
@@ -536,6 +545,7 @@ impl Engine {
             status: status.clone(),
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
             active: Vec::with_capacity(MAX_ACTIVE_SCHEDULED),
+            releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
             cursor: 0,
             param_cursor: 0,
             chase_params: false,
@@ -646,6 +656,7 @@ impl Engine {
         self.echo.retain(|(_, e)| source.is_some_and(|s| e.source != s));
         if source.is_none() {
             self.active.clear();
+            self.releasing.clear();
         }
         self.release(source);
     }
@@ -672,7 +683,7 @@ impl Engine {
 
     /// Owe the release of `source` (every source when `None`). Never more than
     /// [`OWED_RELEASES`]: the callers take no input while the list is full
-    /// ([`Self::takes_input`]), and one input owes at most one release.
+    /// ([`Self::takes_live_input`], [`Self::takes_command`]), and one input owes at most one release.
     fn owe_release(&mut self, source: Option<EventSource>) {
         if self.owed_releases.iter().any(|o| o.is_none() || *o == source) {
             return;
@@ -688,9 +699,17 @@ impl Engine {
         }
     }
 
-    /// Whether the engine can take another input in this block: not while the list of owed
-    /// releases is full (the input could owe one more).
-    fn takes_input(&self) -> bool {
+    /// Whether the engine can take another live input (direct or held) in this block: not
+    /// within [`COMMAND_OWED_RESERVE`] of a full list of owed releases (it could owe one more).
+    fn takes_live_input(&self) -> bool {
+        self.owed_releases.len() < OWED_RELEASES - COMMAND_OWED_RESERVE
+    }
+
+    /// Whether the engine can take another command in this block: not while the list of owed
+    /// releases is full (it could owe one more). Only commands fill the last
+    /// [`COMMAND_OWED_RESERVE`] entries, and every block begins by staging owed releases into
+    /// an empty stage, so MIDI traffic cannot keep the commands waiting.
+    fn takes_command(&self) -> bool {
         self.owed_releases.len() < OWED_RELEASES
     }
 
@@ -944,11 +963,37 @@ impl Engine {
     fn release_all_scheduled(&mut self) {
         // note-offs for every active scheduled note at frame 0
         while let Some(n) = self.active.pop() {
+            self.release_scheduled(n, 0);
+        }
+    }
+
+    /// Stage a scheduled note's release at `at`. When its channel's stage is full the note is
+    /// kept (`releasing`) and its release staged first in the next block, where the stage is
+    /// still empty: a transport note is never left sounding for lack of room.
+    fn release_scheduled(&mut self, n: ScheduledNote, at: u32) {
+        let ev = TimedEvent::note_off(at, EventSource::Transport, n.midi_channel, n.id, n.pitch);
+        if self.stage.push(n.channel_index as usize, ev) {
+            return;
+        }
+        if self.releasing.len() < self.releasing.capacity() {
+            self.releasing.push(n);
+        } else {
+            self.status.dropped_events.incr();
+        }
+    }
+
+    /// Stage the releases kept from the last block. Call first in a block.
+    fn retry_scheduled_releases(&mut self) {
+        let mut keep = 0;
+        for i in 0..self.releasing.len() {
+            let n = self.releasing[i];
             let ev = TimedEvent::note_off(0, EventSource::Transport, n.midi_channel, n.id, n.pitch);
             if !self.stage.push(n.channel_index as usize, ev) {
-                self.status.dropped_events.incr();
+                self.releasing[keep] = n;
+                keep += 1;
             }
         }
+        self.releasing.truncate(keep);
     }
 
     /// Schedule transport note events for `[self.position, self.position + frames)`.
@@ -972,10 +1017,7 @@ impl Engine {
                 let n = self.active[i];
                 if n.off_frame < end {
                     let off_at = (n.off_frame - start).max(0) as u32 + block_offset as u32;
-                    let ev = TimedEvent::note_off(off_at, EventSource::Transport, n.midi_channel, n.id, n.pitch);
-                    if !self.stage.push(n.channel_index as usize, ev) {
-                        self.status.dropped_events.incr();
-                    }
+                    self.release_scheduled(n, off_at);
                     self.active.swap_remove(i);
                 } else {
                     i += 1;
@@ -1035,10 +1077,7 @@ impl Engine {
                 if n.off_frame < end {
                     // note ends within this span as well
                     let off_at = (n.off_frame - start) as u32 + block_offset as u32;
-                    let off = TimedEvent::note_off(off_at.max(on_at), EventSource::Transport, n.midi_channel, n.id, n.pitch);
-                    if !self.stage.push(n.channel_index as usize, off) {
-                        self.status.dropped_events.incr();
-                    }
+                    self.release_scheduled(n, off_at.max(on_at));
                 } else if self.active.len() < self.active.capacity() {
                     self.active.push(n);
                 } else {
@@ -1060,10 +1099,7 @@ impl Engine {
                 // loop boundary: truncate everything still active, wrap
                 let at = block_offset as u32;
                 while let Some(n) = self.active.pop() {
-                    let ev = TimedEvent::note_off(at.saturating_sub(1), EventSource::Transport, n.midi_channel, n.id, n.pitch);
-                    if !self.stage.push(n.channel_index as usize, ev) {
-                        self.status.dropped_events.incr();
-                    }
+                    self.release_scheduled(n, at.saturating_sub(1));
                 }
                 self.position = self.schedule().loop_start_frame;
                 self.reseek_cursor();
@@ -1435,11 +1471,13 @@ impl Engine {
             }
         }
         self.pending_live.truncate(keep);
-        // releases owed from the last block first, then what their sources sent after them
+        // releases kept from the last block first (transport notes, then live sources), then
+        // what the live sources sent after theirs
+        self.retry_scheduled_releases();
         self.deliver_owed_releases();
         for i in 0..self.due_live.len() {
             let (channel, event, at, seq) = self.due_live[i];
-            if !self.takes_input() {
+            if !self.takes_live_input() {
                 // back into the hold at their place (they came from it: there is room)
                 self.hold_live(channel, event, at, seq);
                 continue;
@@ -1457,7 +1495,7 @@ impl Engine {
         let mut live_budget = self.live_in.len().min(MAX_INPUTS_PER_BLOCK);
         let mut command_budget = self.commands.len().min(MAX_INPUTS_PER_BLOCK);
         loop {
-            while live_budget > 0 && self.takes_input() {
+            while live_budget > 0 && self.takes_live_input() {
                 match self.live_in.peek() {
                     Some(q) if q.epoch <= self.epoch_seen => {}
                     _ => break,
@@ -1473,7 +1511,7 @@ impl Engine {
                 }
             }
             let epoch = self.epoch_seen;
-            while command_budget > 0 && self.takes_input() {
+            while command_budget > 0 && self.takes_command() {
                 let Some(cmd) = self.commands.pop() else { break };
                 command_budget -= 1;
                 self.handle_command(cmd);

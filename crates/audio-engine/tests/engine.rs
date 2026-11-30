@@ -1694,8 +1694,17 @@ fn live_rig(block: usize) -> (Engine, rawdawg_audio_engine::EngineHandle, rawdaw
 
 /// [`live_rig`] with other limits.
 fn live_rig_with(block: usize, limits: &EngineLimits) -> (Engine, rawdawg_audio_engine::EngineHandle, rawdawg_audio_engine::LiveInputSender, rawdawg_types::ChannelId) {
+    live_rig_notes(block, limits, &[])
+}
+
+/// [`live_rig_with`] on a pattern with these notes.
+fn live_rig_notes(
+    block: usize,
+    limits: &EngineLimits,
+    notes: &[(i64, i64, u8)],
+) -> (Engine, rawdawg_audio_engine::EngineHandle, rawdawg_audio_engine::LiveInputSender, rawdawg_types::ChannelId) {
     assert!(limits.is_valid());
-    let p = project_with_notes(&[]);
+    let p = project_with_notes(notes);
     let ch = p.channels[0].id;
     let plan = compile(&p, 1, block, limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
     let (mut engine, mut handle) = Engine::new(SampleRate(48_000), block, limits);
@@ -2149,4 +2158,86 @@ fn a_panic_that_did_not_fit_is_kept_not_handed_back() {
     // a source's panic is kept the same way
     while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
     assert_eq!(handle.send(EngineCommand::Panic { source: Some(EventSource::MidiDevice(0)) }), Ok(()));
+}
+
+#[test]
+fn stop_moves_while_midi_cancellations_keep_the_owed_releases_full() {
+    use rawdawg_audio_engine::engine::OWED_RELEASES;
+    use rawdawg_types::events::EventKind;
+    // the review's probe: the smallest valid stage, the owed releases filled, Stop queued, then
+    // a new group of 16 cancellations every callback. The live queue refilled the list before
+    // the commands were looked at, and Stop waited for as long as the MIDI traffic lasted
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle, mut live, ch) = live_rig_with(256, &limits);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(engine.is_playing());
+    for _ in 0..16 {
+        assert!(live.send_event(ch, TimedEvent::new(0, EventSource::MidiDevice(u16::MAX), 0, EventKind::PitchBend { value: 0.0 }), 0));
+    }
+    let mut next = 0u16;
+    let mut cancel_group = |live: &mut rawdawg_audio_engine::LiveInputSender, n: usize| {
+        for _ in 0..n {
+            // five groups of 16 sources in rotation: a group is no longer owed when it comes back
+            assert!(live.send_cancel(EventSource::MidiDevice(next % 80)));
+            next += 1;
+        }
+    };
+    cancel_group(&mut live, OWED_RELEASES);
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Stop).unwrap();
+    let mut blocks = 0;
+    while engine.is_playing() {
+        assert!(blocks < 3, "Stop still waiting after {blocks} callbacks of MIDI cancellations");
+        cancel_group(&mut live, 16);
+        render_peak(&mut engine, 256, 1);
+        blocks += 1;
+    }
+    assert_eq!(handle.status.dropped_events.get(), 0);
+}
+
+#[test]
+fn stop_releases_a_sequenced_note_when_owed_midi_releases_fill_the_block() {
+    use rawdawg_types::events::EventKind;
+    // the review's probe: a sequenced note sounding, 16 MIDI releases owed from the previous
+    // block, then Stop. The carried-over releases filled the 16-event stage, Stop dropped the
+    // note's release with its entry, and the note sustained after the transport stopped
+    // With `traffic`, 16 more cancellations arrive every callback after Stop: their releases
+    // then fill each block's stage too, and the note's kept release must still come first
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    for (owed, traffic) in [(15u16, false), (16, false), (16, true)] {
+        let (mut engine, mut handle, mut live, ch) = live_rig_notes(256, &limits, &[(0, 3840, 60)]);
+        handle.send(EngineCommand::Play).unwrap();
+        assert!(render_peak(&mut engine, 256, 10) > 0.01, "the sequenced note plays");
+        // this block: another device fills the stage, so the cancellations' releases are owed
+        for _ in 0..16 {
+            assert!(live.send_event(ch, TimedEvent::new(0, EventSource::MidiDevice(u16::MAX), 0, EventKind::PitchBend { value: 0.0 }), 0));
+        }
+        for d in 0..owed {
+            assert!(live.send_cancel(EventSource::MidiDevice(d)));
+        }
+        render_peak(&mut engine, 256, 1);
+        // next block: the owed releases come first and fill its stage; Stop is handled after
+        handle.send(EngineCommand::Stop).unwrap();
+        let mut next = 0u16;
+        let mut heard = 0.0f32;
+        for k in 0..405 {
+            if traffic {
+                for _ in 0..16 {
+                    // five groups of 16 sources in rotation: a group is no longer owed when it comes back
+                    assert!(live.send_cancel(EventSource::MidiDevice(100 + next % 80)));
+                    next += 1;
+                }
+            }
+            let peak = render_peak(&mut engine, 256, 1);
+            if k == 0 {
+                assert!(!engine.is_playing());
+            }
+            if k >= 401 {
+                heard = heard.max(peak);
+            }
+        }
+        assert!(heard < 1e-4, "{owed} owed releases, traffic {traffic}: the sequenced note sustained after Stop (peak {heard})");
+        assert_eq!(handle.status.dropped_events.get(), 0, "{owed} owed releases: nothing dropped");
+    }
 }
