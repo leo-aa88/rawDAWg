@@ -5677,6 +5677,39 @@ fn closing_the_main_window_gives_up_save_as_first() {
 }
 
 #[test]
+fn a_double_click_on_save_asks_the_replace_question_and_does_not_answer_it() {
+    let music = save_as_fixture("replace-double-click");
+    let old = music.join("Old.rawdawg");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    let current = h.app.project_path.clone();
+    let id = super::save_as::viewport_id();
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Old.rawdawg");
+    // Save, clicked twice in a row (a habit, or a bouncing mouse button): the question appears
+    // after the first click, with Replace where Save was, a few frames before the second click
+    let save = h.window_node(id, "Save").expect("Save");
+    h.window_click_at(id, save.center(), 1);
+    for _ in 0..4 {
+        h.in_window(id, vec![]);
+    }
+    let replace = h.window_node(id, "Replace").expect("the question is asked");
+    assert!(replace.contains(save.center()), "Replace is drawn where Save was clicked: {replace:?} / {save:?}");
+    let b = |pressed| egui::Event::PointerButton { pos: save.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.in_window(id, vec![b(true)]);
+    h.in_window(id, vec![b(false)]);
+    h.settle_workers();
+    assert!(h.app.files.save_as.confirm.is_some() && h.app.files.save_job.is_none(), "the second click answered nothing");
+    assert_eq!(h.app.project_path, current, "nothing was replaced");
+    assert!(h.trash.contents().is_empty(), "{:?}", h.trash.contents());
+    // a click made once the question has been there to read replaces
+    h.window_click(id, "Replace");
+    assert_eq!(h.app.project_path, Some(old), "replaced by the later click");
+    assert_eq!(h.trash.contents().len(), 1);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
 fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_trash() {
     let music = save_as_fixture("replace");
     let old = music.join("Old.rawdawg");

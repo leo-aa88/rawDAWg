@@ -582,15 +582,16 @@ impl OldProject {
     /// To the OS trash, once the folder in its place is still the copy this replace installed
     /// (its mark, with this replace's token) and still a whole project (checked again: the trash
     /// step runs after the save). Otherwise, or if the trash refuses, it is kept where it is and
-    /// the error says so. The mark goes once the old project is decided about.
+    /// the error says so. The mark is removed once the trash was tried (kept before that, the
+    /// old project leaves the mark where it is).
     pub fn trash(self, trash: &dyn Trash) -> Result<String, (PathBuf, String)> {
         self.trash_hooked(trash, &|| {})
     }
 
     /// `trash` with a test hook run between the first identity check and the integrity check.
     /// The identity is checked on both sides of the integrity check, so both are of one copy:
-    /// the lock share keeps cooperating rawDAWg away meanwhile, and anything else that swaps the
-    /// folder between the checks is caught by the second one.
+    /// the save holds the new project's lock meanwhile (`save`), and anything else that swaps
+    /// the folder between the checks is caught by the second one.
     ///
     /// Before it goes, it is renamed beside the project to a name the user can find in the trash,
     /// `<name> (replaced).rawdawg` (on a name that is free): that name is returned. Kept, it is

@@ -1,7 +1,8 @@
 //! Advisory single-writer project lock (`recovery/lock.json`): pid, host and time. A
 //! second opener sees the holder and opens read-only unless it takes the lock over; a
-//! stale lock (dead or reused pid on this host, written before the last boot, or older than
-//! `STALE_AFTER`) is reclaimed.
+//! stale lock is reclaimed: on this host one whose process is gone, whose pid was reused or
+//! that was written before the last boot (however old or young it is); from another host one
+//! older than `STALE_AFTER`.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -30,9 +31,22 @@ pub struct ProjectLock {
     pub info: LockInfo,
 }
 
-/// This machine's name as the lock records it.
+/// This machine's name as the lock records it, read from the system and not from a shell
+/// variable: `HOSTNAME` is exported to some windows of a desktop session and not to others, and
+/// a lock is judged by its process only when both name the machine alike (`is_live`). Read once.
 pub fn hostname() -> String {
-    std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "local".into())
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Ok(n) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            && !n.trim().is_empty()
+        {
+            return n.trim().to_owned();
+        }
+        // (Windows sets COMPUTERNAME for every process)
+        std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "unknown host".into())
+    })
+    .clone()
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -261,8 +275,8 @@ mod tests {
         assert!(!is_live(&reused), "a process started after the lock is not its holder");
         // another machine's lock is honoured until it is stale
         assert!(is_live(&LockInfo { host: format!("{}-elsewhere", hostname()), ..reused.clone() }));
-        let old = LockInfo { acquired_unix_ms: now_ms() - STALE_AFTER.as_millis() as u64 - 1000, ..lock.clone() };
-        assert!(!is_live(&old), "older than STALE_AFTER");
+        let old = LockInfo { host: format!("{}-elsewhere", hostname()), acquired_unix_ms: now_ms() - STALE_AFTER.as_millis() as u64 - 1000, ..lock.clone() };
+        assert!(!is_live(&old), "another machine's lock older than STALE_AFTER");
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!is_live(&lock), "the process is gone");
@@ -279,6 +293,13 @@ mod tests {
         assert!(!is_live(&lock));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_host_is_the_machine_name_not_a_shell_variable() {
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        assert_eq!(hostname(), name.trim());
     }
 
     #[test]

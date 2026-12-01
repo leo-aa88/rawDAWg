@@ -60,7 +60,10 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   window, and only if `replace::check_replace` (run on a worker thread) finds a readable rawDAWg
   project that is not the open one, not nested with it either way, not locked by a live rawDAWg,
   and (Windows) on a fixed drive. Cancel has the keyboard; Enter and Escape answer no; only a click
-  on Replace replaces; while the question is open it owns the window's input. **The question**
+  on Replace replaces, and Replace takes a click only 0.7 s after the question appeared
+  (`REPLACE_READY_AFTER`; it is drawn where Save was, so the second click of a double click on
+  Save would otherwise answer a question nobody has read); while the question is open it owns
+  the window's input. **The question**
   takes the target's lock first, then reads `project.json` once: its facts and the fingerprint
   (SHA-256 of the manifest's bytes and of each autosave) come from the same bytes; the lock is held
   from then to the swap (a copy open in another rawDAWg is read-only and neither saves nor
@@ -77,7 +80,7 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   project at that name, however whole, is no proof) and still checks out as a whole project then;
   the identity is read on both sides of the integrity check, so both are of one copy. Otherwise,
   or if the trash refuses, it is kept where it is and the user is told where
-  (`replace::Disposal::Kept`). The mark is removed once the old project is decided about. Before
+  (`replace::Disposal::Kept`). The mark is removed once the trash was tried. Before
   it goes, the old project is renamed beside it to `<name> (replaced).rawdawg` (on a free name),
   so it can be found in the trash under that name (the status line says it), or, kept, as an
   ordinary visible project folder. A trash implementation that panics is caught and reported as
@@ -127,7 +130,10 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   long as its process runs and started before it, **however old the record is** (`is_live`;
   before, a project open for more than six hours read as free, and could then have been
   replaced under its writer). Another machine's record is still judged by its age
-  (`STALE_AFTER`, 6 h). Startup takes the lock first and reads the project under it, as
+  (`STALE_AFTER`, 6 h). For that rule every window on a computer has to name the computer
+  alike, so the host name is read from the system (`/proc/sys/kernel/hostname` on Linux,
+  `COMPUTERNAME` on Windows) and not from `HOSTNAME`, which only some windows of a desktop
+  session inherit. Startup takes the lock first and reads the project under it, as
   File › Open does. A never-saved project's working folder is locked before anything is
   written into it, and its autosaves need that lock too. The lock's own hardening is not part
   of this change (see "Scope").
@@ -191,11 +197,11 @@ rounds 19–22, ten were about `lock.rs`, the session check or the order of lock
 (the last round also failed Windows CI on a new lock test), and those ten concerned behaviour
 `main` has had since before this PR: how a lock is taken, taken over and released, and what an
 ordinary Save checks. That work is removed from this PR and kept
-on `feat/project-lock-protocol`; the "Scope" section above records what Save As answers and
+on `feat/project-lock-protocol`; the "Scope" section below records what Save As answers and
 what it accepts. Kept from those rounds, because they belong to Save As or do not depend on the
 protocol: Save As as one held operation through the trash step; the close decisions (a kept old
 project or `BothKept` is said before rawDAWg closes); startup locking before reading; the
-same-machine liveness rule; the visible `(replaced)` name in the trash; a panicking trash; a
+same-machine liveness rule and the host name read from the system; the visible `(replaced)` name in the trash; a panicking trash; a
 missing sample kept from the replaced project; no Save As into the project being saved;
 project switches waiting for a recording; takes recovered only by the window that holds the
 project; a save worker that stops unexpectedly listing its folders.
@@ -221,12 +227,15 @@ against it.
 **Must hold** (a counter-example is a defect):
 
 - *One person, one computer, any number of rawDAWg windows, every action the UI offers.* The
-  open project is never replaced; a project open in another running rawDAWg on this computer
-  is read-only in the second window and is refused as a Replace target, however long it has
-  been open; nothing is replaced without the question, and only by a click on Replace.
+  open project is never replaced; a project that another running rawDAWg on this computer
+  holds (has open for saving) is read-only in a second window and is refused as a Replace
+  target, however long it has been held; nothing is replaced without the question, only by a
+  click on Replace, and not by a click that was on its way before the question could be read.
 - *rawDAWg, the computer or the power stops at any point of a Save As.* Every project that
-  existed before is whole on disk afterwards: at its name, or in a folder the leftover notice
-  lists. Nothing is finished, undone or thrown away without the user.
+  existed before is whole on disk afterwards: at its name, in a folder the leftover notice
+  lists, or (a stop during the trash step itself) beside the new project under the visible
+  name `<name> (replaced).rawdawg`. Nothing is finished, undone or thrown away without the
+  user.
 - *A file operation fails* (a full disk, a permission, a refused rename, a trash that refuses
   or panics). The old project is back at its name, or both are kept and the error says where
   each is. A failed save never removes anything it did not make.
@@ -249,13 +258,19 @@ against it.
   way. The cost stays bounded: the replaced project is in the trash, not gone.
 - *Two computers working in one folder on a shared drive.* The lock is advisory there and a
   record older than six hours reads as free, as before this change.
+- *A window that shows a project read-only holds no lock.* Once the window that held the
+  project lets go, the project can be replaced while the read-only window still shows it. That
+  window writes nothing unless the user takes the lock over (next item).
 - *The project lock's own guarantees*, unchanged by this change and tracked on their own:
   taking it is a read followed by a write (two windows opening the same project in the same
   instant can both get it); **Take over** makes this window the writer by the user's choice,
   and its next Save writes this window's version over whatever is in the folder then, also
   when the other copy saved since or the project was replaced meanwhile (the manifest it
   replaces is kept as `recovery/project.previous.json`); a lock write that fails or is cut
-  short can leave a partial record (read as free) or one naming a window that did not get it. A redesign that answers these
+  short can leave a partial record (read as free) or one naming a window that did not get it;
+  on one computer a lock is judged by comparing its time with its process's start time, so a
+  system clock set forward by more than that margin while a project is held makes its lock
+  read as free. A redesign that answers these
   (an owner record published by a rename under an OS file lock, a session bound to the
   manifest it read, lock refresh for other machines) was built in this PR's rounds 19–22 and
   is kept on the branch `feat/project-lock-protocol` (commit `7c93f7a`) for a change of its

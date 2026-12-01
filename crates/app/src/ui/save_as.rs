@@ -88,7 +88,15 @@ pub(crate) struct Confirm {
     pub changed: bool,
     /// Give Cancel the keyboard once, when the question appears.
     focus: bool,
+    /// When the question was first drawn (the window's clock): Replace takes a click only
+    /// `REPLACE_READY_AFTER` later.
+    shown_at: Option<f64>,
 }
+
+/// How long the replace question is shown before its Replace button takes a click. Replace is
+/// drawn where Save was, so the second click of a double click on Save (a habit, a bouncing
+/// button) would otherwise answer a question nobody has read. Longer than a double click.
+const REPLACE_READY_AFTER: f64 = 0.7;
 
 impl Default for SaveAsState {
     fn default() -> Self {
@@ -414,7 +422,7 @@ fn poll_replace_check(st: &mut SaveAsState) {
     match answer {
         Ok((check, free)) => {
             st.refusal = None;
-            st.confirm = Some(Confirm { check, free, changed, focus: true });
+            st.confirm = Some(Confirm { check, free, changed, focus: true, shown_at: None });
         }
         Err(r) => st.refusal = Some((target, r)),
     }
@@ -857,6 +865,13 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
     }
     let focus = std::mem::take(&mut c.focus);
     let free = c.free.clone();
+    // Replace is ready a moment after the question appeared (see `REPLACE_READY_AFTER`)
+    let now = ui.input(|i| i.time);
+    let waited = now - *c.shown_at.get_or_insert(now);
+    let ready = waited >= REPLACE_READY_AFTER;
+    if !ready {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(REPLACE_READY_AFTER - waited));
+    }
     ui.horizontal(|ui| {
         if ui.button(format!("Use “{}”", free.label)).clicked() {
             st.confirm = None;
@@ -864,8 +879,9 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
             st.save_when_checked = false;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // a click replaces; Enter answers Cancel, which has the keyboard
-            if ui.button("Replace").clicked() {
+            // a click replaces, once the question has been there to read; Enter answers
+            // Cancel, which has the keyboard
+            if ui.add_enabled(ready, egui::Button::new("Replace")).clicked() {
                 action = Some(Action::Replace);
             }
             let cancel = ui.button("Cancel");
