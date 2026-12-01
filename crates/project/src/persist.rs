@@ -38,10 +38,10 @@ pub enum PersistError {
     ReplaceTargetChanged(PathBuf),
     #[error("another rawDAWg is saving into {0}")]
     Reserved(PathBuf),
-    /// The replace stopped halfway and could not be settled now: what happens next is recorded
-    /// and done by the next tidy-up (both projects are kept meanwhile).
+    /// A replace failed halfway and the old project could not be put back: both projects are
+    /// kept, and the message says where each one is. Nothing is moved or deleted later on its own.
     #[error("{0}")]
-    ReplacePending(String),
+    BothKept(String),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> PersistError + '_ {
@@ -335,12 +335,14 @@ pub fn clear_autosaves(dir: &Path) {
 /// What a Save As target holds (a few file-system reads; nothing is parsed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveTarget {
-    /// Missing, or an empty folder: Save As can write there.
+    /// Missing, or (on Ubuntu) an empty folder: Save As can put a project there in one rename.
+    /// On Windows, where nothing is renamed onto a folder, only a missing name is free.
     Free,
     /// A folder with a `project.json`: a project Save As may replace only after confirmation
     /// (`replace::check_replace` reads it before anything is done).
     Project,
-    /// A folder with other things in it: never written into, never replaced.
+    /// A folder that is not a project (on Windows also an empty one): never written into,
+    /// never replaced, never removed.
     Occupied,
     /// A file (or something unreadable) where the folder would go.
     NotAFolder,
@@ -354,6 +356,9 @@ pub fn classify_save_target(dst: &Path) -> SaveTarget {
         Ok(m) if !m.is_dir() => SaveTarget::NotAFolder,
         Ok(_) => match fs::read_dir(dst).map(|mut d| d.next().is_none()) {
             Err(_) => SaveTarget::NotAFolder,
+            // (an empty folder is taken by the publishing rename only where the system renames
+            // onto one; elsewhere taking it would mean removing the user's folder first)
+            Ok(true) if cfg!(windows) => SaveTarget::Occupied,
             Ok(true) => SaveTarget::Free,
             Ok(false) if dst.join(PROJECT_FILE).is_file() => SaveTarget::Project,
             Ok(false) => SaveTarget::Occupied,
@@ -370,7 +375,7 @@ pub fn save_as_target_is_free(dst: &Path) -> bool {
 /// manifest and every referenced asset and plugin-state file copied from `src`. The source
 /// is never modified. Returns the project as saved (same ids; the name is kept).
 pub fn save_as(src: Option<&Path>, dst: &Path, p: &Project) -> Result<(), PersistError> {
-    // the same staged, reservation-checked publication as every Save As (the lock is not needed)
+    // the same staged, checked publication as every Save As (the lock is not needed)
     save_as_locked(src, dst, p).map(drop)
 }
 
@@ -383,14 +388,47 @@ pub fn save_as_locked(src: Option<&Path>, dst: &Path, p: &Project) -> Result<cra
 }
 
 pub(crate) fn check_save_as_target(src: Option<&Path>, dst: &Path) -> Result<(), PersistError> {
+    check_save_as_target_with(src, dst, &|p| fs::canonicalize(p))
+}
+
+fn check_save_as_target_with(src: Option<&Path>, dst: &Path, canonicalize: &dyn Fn(&Path) -> std::io::Result<PathBuf>) -> Result<(), PersistError> {
     if !save_as_target_is_free(dst) {
         return Err(PersistError::Collision(dst.to_path_buf()));
     }
-    if let Some(s) = src
-        && fs::canonicalize(s).ok() == fs::canonicalize(dst).ok()
-        && dst.exists()
-    {
-        return Err(PersistError::Collision(dst.to_path_buf()));
+    // never inside the project being saved (its folder may go once the save is done: a
+    // never-saved project's working folder does); if the source exists on disk, refuse when
+    // either path cannot be resolved rather than assuming they are separate. Whether it exists
+    // follows a link (an open path reached through a folder link whose folder went away is a
+    // missing source: Save As elsewhere is how the user rescues its edits)
+    if let Some(s) = src {
+        let src_real = match fs::metadata(s) {
+            Ok(_) => Some(
+                canonicalize(s)
+                    .map_err(|e| PersistError::Replace(format!("could not confirm the path of {} ({e}); cannot check whether {} is inside it", s.display(), dst.display())))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(PersistError::Replace(format!("could not inspect {} ({e}); cannot check whether {} is inside it", s.display(), dst.display()))),
+        };
+        if let Some(src_real) = src_real {
+            let existing_ancestor = dst.ancestors().map(|a| if a.as_os_str().is_empty() { Path::new(".") } else { a }).find(|a| match fs::symlink_metadata(a) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            });
+            let Some(ancestor) = existing_ancestor else {
+                return Err(PersistError::Replace(format!("could not confirm the path of {}; cannot check whether it is inside the project being saved", dst.display())));
+            };
+            let ancestor_real = canonicalize(ancestor).map_err(|e| {
+                PersistError::Replace(format!(
+                    "could not confirm the path of {} ({e}); cannot check whether {} is inside the project being saved",
+                    ancestor.display(),
+                    dst.display()
+                ))
+            })?;
+            if ancestor_real.starts_with(&src_real) {
+                return Err(PersistError::Replace(format!("{} is inside the project being saved; choose a folder outside it", dst.display())));
+            }
+        }
     }
     Ok(())
 }
@@ -501,7 +539,8 @@ mod tests {
         // a file arrives in an empty target (a sync client) before the save publishes: refused, kept
         let shared = root.join("Shared.rawdawg");
         fs::create_dir_all(&shared).unwrap();
-        check_save_as_target(None, &shared).unwrap();
+        // (an empty folder is a target only where a rename takes one: not on Windows)
+        assert_eq!(check_save_as_target(None, &shared).is_ok(), !cfg!(windows));
         fs::write(shared.join("notes.txt"), "keep").unwrap();
         assert!(matches!(crate::replace::save_as_new(None, &shared, &b, &[]), Err(PersistError::Collision(_))));
         assert_eq!(fs::read_to_string(shared.join("notes.txt")).unwrap(), "keep");
@@ -520,10 +559,21 @@ mod tests {
         assert!(crate::replace::save_as_new(None, &empty, &a, &[crate::replace::Step::Publish]).is_err());
         assert!(empty.is_dir() && fs::read_dir(&empty).unwrap().next().is_none());
         assert!(nothing_beside(&root));
-        // an empty folder there is taken
-        let lock = save_as_locked(None, &empty, &a).unwrap();
-        assert_eq!(load_project_dir(&empty).unwrap().name, "A");
-        assert_eq!(crate::lock::ProjectLock::read(&empty).as_ref(), Some(&lock.info));
+        // an empty folder there is taken by the publishing rename where the system renames onto
+        // one; on Windows it is refused and stays as it is (it would have to be removed first)
+        let taken = save_as_locked(None, &empty, &a);
+        assert_eq!(taken.is_ok(), !cfg!(windows), "{:?}", taken.as_ref().err());
+        match taken {
+            Ok(lock) => {
+                assert_eq!(load_project_dir(&empty).unwrap().name, "A");
+                assert_eq!(crate::lock::ProjectLock::read(&empty).as_ref(), Some(&lock.info));
+            }
+            Err(e) => {
+                assert!(matches!(e, PersistError::Collision(_)), "{e}");
+                assert!(empty.is_dir() && fs::read_dir(&empty).unwrap().next().is_none());
+                assert!(nothing_beside(&root));
+            }
+        }
     }
 
     #[test]
@@ -532,7 +582,7 @@ mod tests {
         assert_eq!(classify_save_target(&root.join("missing.rawdawg")), SaveTarget::Free);
         let empty = root.join("Empty.rawdawg");
         fs::create_dir_all(&empty).unwrap();
-        assert_eq!(classify_save_target(&empty), SaveTarget::Free);
+        assert_eq!(classify_save_target(&empty), if cfg!(windows) { SaveTarget::Occupied } else { SaveTarget::Free });
         let docs = root.join("Docs.rawdawg");
         fs::create_dir_all(&docs).unwrap();
         fs::write(docs.join("letter.txt"), "x").unwrap();
@@ -544,7 +594,8 @@ mod tests {
         fs::create_dir_all(&song).unwrap();
         fs::write(song.join(PROJECT_FILE), "not even json").unwrap();
         assert_eq!(classify_save_target(&song), SaveTarget::Project, "classified by its project.json, read only when replacing");
-        assert!(save_as_target_is_free(&empty) && !save_as_target_is_free(&song) && !save_as_target_is_free(&docs) && !save_as_target_is_free(&file));
+        assert_eq!(save_as_target_is_free(&empty), !cfg!(windows));
+        assert!(!save_as_target_is_free(&song) && !save_as_target_is_free(&docs) && !save_as_target_is_free(&file));
     }
 
     #[test]
@@ -596,6 +647,56 @@ mod tests {
         p.ppq = 1;
         assert!(save_project_dir(&dir, &p).is_err());
         assert_eq!(load_project_dir(&dir).unwrap().ppq, 960);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_as_target_refuses_when_existing_source_or_target_ancestor_cannot_be_resolved() {
+        let root = tmpdir("unresolved-save-as");
+        let src = root.join("Song.rawdawg");
+        save_project_dir(&src, &Project::new_default("Song", serde_json::json!({}))).unwrap();
+        let inside = src.join("Inner.rawdawg");
+        let sibling = root.join("Copy.rawdawg");
+        let fail = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+
+        // Existing source whose path cannot be canonicalized (e.g. a driveless Windows volume):
+        // refused rather than skipping the inside-source check.
+        let r = check_save_as_target_with(Some(&src), &inside, &fail);
+        assert!(matches!(&r, Err(PersistError::Replace(m)) if m.contains("could not confirm")), "{r:?}");
+
+        // Source resolves, target's existing ancestor fails to canonicalize: refused.
+        let ancestor_fails = |p: &Path| {
+            if p == root { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) } else { fs::canonicalize(p) }
+        };
+        let r = check_save_as_target_with(Some(&src), &sibling, &ancestor_fails);
+        assert!(matches!(&r, Err(PersistError::Replace(m)) if m.contains("could not confirm")), "{r:?}");
+
+        // Source genuinely gone from disk: rescue Save As to a new folder is still allowed.
+        let gone = root.join("Gone.rawdawg");
+        check_save_as_target_with(Some(&gone), &sibling, &fail).unwrap();
+
+        // Real paths still distinguish inside-source from a valid sibling.
+        assert!(matches!(check_save_as_target(Some(&src), &inside), Err(PersistError::Replace(m)) if m.contains("inside the project being saved")));
+        check_save_as_target(Some(&src), &sibling).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_reached_through_a_link_whose_folder_is_gone_can_still_be_saved_elsewhere() {
+        let root = tmpdir("dangling-source-link");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &Project::new_default("Song", serde_json::json!({}))).unwrap();
+        let alias = root.join("Alias.rawdawg");
+        std::os::unix::fs::symlink(&song, &alias).unwrap();
+        // the folder behind the open path goes away: the link stays, pointing at nothing
+        fs::rename(&song, root.join("Moved.rawdawg")).unwrap();
+        assert!(fs::symlink_metadata(&alias).is_ok() && fs::metadata(&alias).is_err());
+        // rescue Save As to a fresh folder: the source is missing, not unresolvable
+        check_save_as_target(Some(&alias), &root.join("Rescued.rawdawg")).unwrap();
+        // a link to a folder that is there still has to resolve, and still counts as the source
+        fs::rename(root.join("Moved.rawdawg"), &song).unwrap();
+        assert!(matches!(check_save_as_target(Some(&alias), &alias.join("Inner.rawdawg")), Err(PersistError::Replace(m)) if m.contains("inside the project being saved")));
         let _ = fs::remove_dir_all(&root);
     }
 

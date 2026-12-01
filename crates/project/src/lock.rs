@@ -1,7 +1,8 @@
 //! Advisory single-writer project lock (`recovery/lock.json`): pid, host and time. A
 //! second opener sees the holder and opens read-only unless it takes the lock over; a
-//! stale lock (dead or reused pid on this host, written before the last boot, or older than
-//! `STALE_AFTER`) is reclaimed.
+//! stale lock is reclaimed: on this host one whose process is gone, whose pid was reused or
+//! that was written before the last boot (however old or young it is); from another host one
+//! older than `STALE_AFTER`.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -9,8 +10,6 @@ use std::time::Duration;
 
 pub const LOCK_FILE: &str = "recovery/lock.json";
 pub const STALE_AFTER: Duration = Duration::from_secs(6 * 3600);
-/// How long taking a project's lock waits for another rawDAWg moving projects in its folder.
-pub const CLAIM_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockInfo {
@@ -32,8 +31,22 @@ pub struct ProjectLock {
     pub info: LockInfo,
 }
 
-pub(crate) fn hostname() -> String {
-    std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "local".into())
+/// This machine's name as the lock records it, read from the system and not from a shell
+/// variable: `HOSTNAME` is exported to some windows of a desktop session and not to others, and
+/// a lock is judged by its process only when both name the machine alike (`is_live`). Read once.
+pub fn hostname() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Ok(n) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            && !n.trim().is_empty()
+        {
+            return n.trim().to_owned();
+        }
+        // (Windows sets COMPUTERNAME for every process)
+        std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "unknown host".into())
+    })
+    .clone()
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -44,14 +57,20 @@ pub(crate) fn now_ms() -> u64 {
 /// wall-clock adjustments) before a pid counts as reused.
 const CLOCK_MARGIN_MS: u64 = 30_000;
 
-/// Whether `info` still plausibly guards a live process.
+/// Whether `info` still plausibly guards a live process. On this machine the process itself
+/// decides (whether it runs and started before the record), however old the record is: a
+/// project open all day stays held. Another machine's record can only be judged by its age: it
+/// counts as live until it is older than `STALE_AFTER`.
 pub fn is_live(info: &LockInfo) -> bool {
-    let age = now_ms().saturating_sub(info.acquired_unix_ms);
-    if age > STALE_AFTER.as_millis() as u64 {
-        return false;
-    }
+    is_live_at(info, now_ms())
+}
+
+/// `is_live` at the time `now` (unix ms): only the record's age is measured against it; when
+/// this machine and its processes started is always read from the system.
+fn is_live_at(info: &LockInfo, now: u64) -> bool {
+    let fresh = now.saturating_sub(info.acquired_unix_ms) <= STALE_AFTER.as_millis() as u64;
     if info.host != hostname() {
-        return true; // another machine: nothing to check here, the age rule decides
+        return fresh; // another machine: nothing to check here, the age rule decides
     }
     if info.pid == std::process::id() {
         return false; // our own earlier lock (crash in this process id is not possible)
@@ -64,7 +83,7 @@ pub fn is_live(info: &LockInfo) -> bool {
         ProcessState::Gone => false,
         // started after the lock was written: the pid was reused by another program
         ProcessState::StartedAt(ms) => ms <= info.acquired_unix_ms.saturating_add(CLOCK_MARGIN_MS),
-        ProcessState::Unknown => true, // running, start unknown (or not ours to query): the safe side
+        ProcessState::Unknown => fresh, // running, start unknown (or not ours to query): the age tells
     }
 }
 
@@ -156,24 +175,11 @@ impl ProjectLock {
     }
 
     /// Take the lock of the project in `dir`; `force` takes over a live holder (the user's
-    /// explicit choice). Under the claim on the names in its folder (see `replace::claim`), so
-    /// never while a Save As, a replace or recovery there is between its check and its renames:
-    /// it waits for them (up to `CLAIM_WAIT`, then fails). The project is checked to be there
-    /// before anything is written, and nothing is made outside it: a project folder that is gone
-    /// (moved aside by a replace, renamed, deleted) is never made again at its name.
+    /// explicit choice). Only of a project that is there: it is checked before anything is
+    /// written, and nothing is made outside it, so a project folder that is gone (moved aside by
+    /// a replace, renamed, deleted) is never made again at its name. Writing inside the project
+    /// is all it needs (nothing is made beside it).
     pub fn acquire(dir: &Path, force: bool) -> Result<Self, LockError> {
-        Self::acquire_within(dir, force, CLAIM_WAIT)
-    }
-
-    pub(crate) fn acquire_within(dir: &Path, force: bool, wait: Duration) -> Result<Self, LockError> {
-        let folder = crate::replace::folder_of(dir);
-        let _claim = crate::replace::claim_within(folder, wait).map_err(|e| {
-            LockError::Io(if e.kind() == std::io::ErrorKind::WouldBlock {
-                format!("another rawDAWg is moving projects in {}; try again in a moment", folder.display())
-            } else {
-                format!("{}: {e}", folder.join(crate::replace::CLAIM_FILE).display())
-            })
-        })?;
         if !dir.join(crate::persist::PROJECT_FILE).is_file() {
             return Err(LockError::Io(format!("{} is not a project folder (any more)", dir.display())));
         }
@@ -269,8 +275,8 @@ mod tests {
         assert!(!is_live(&reused), "a process started after the lock is not its holder");
         // another machine's lock is honoured until it is stale
         assert!(is_live(&LockInfo { host: format!("{}-elsewhere", hostname()), ..reused.clone() }));
-        let old = LockInfo { acquired_unix_ms: now_ms() - STALE_AFTER.as_millis() as u64 - 1000, ..lock.clone() };
-        assert!(!is_live(&old), "older than STALE_AFTER");
+        let old = LockInfo { host: format!("{}-elsewhere", hostname()), acquired_unix_ms: now_ms() - STALE_AFTER.as_millis() as u64 - 1000, ..lock.clone() };
+        assert!(!is_live(&old), "another machine's lock older than STALE_AFTER");
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!is_live(&lock), "the process is gone");
@@ -287,6 +293,31 @@ mod tests {
         assert!(!is_live(&lock));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_host_is_the_machine_name_not_a_shell_variable() {
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        assert_eq!(hostname(), name.trim());
+    }
+
+    #[test]
+    fn a_running_holder_on_this_machine_keeps_its_lock_however_old_its_record() {
+        let mut child = sleeper();
+        std::thread::sleep(Duration::from_millis(50));
+        let record = LockInfo { pid: child.id(), host: hostname(), acquired_unix_ms: now_ms() };
+        // seven hours later (the session ran all day): only the record's age moves on, the
+        // machine's and the process's start times are the real ones
+        let later = record.acquired_unix_ms + 7 * 3_600_000;
+        let here = is_live_at(&record, later);
+        // another machine's record of that age is stale
+        let elsewhere = is_live_at(&LockInfo { host: format!("{}-elsewhere", hostname()), ..record.clone() }, later);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(here, "this machine's running holder keeps it");
+        assert!(!elsewhere);
+        assert!(!is_live_at(&record, later), "and lets go once its process is gone");
     }
 
     #[test]
