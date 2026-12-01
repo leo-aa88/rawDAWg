@@ -95,6 +95,10 @@ pub struct StreamStatus {
     /// `StreamInvalidated`; WASAPI reports it when Windows' default output changes for a
     /// default-device stream, which it never moves). Set with `failed`.
     pub invalidated: AtomicBool,
+    /// The backend ended the stream because its device is gone (CPAL's `DeviceNotAvailable`;
+    /// WASAPI reports it for a default-device stream when the system has no default output
+    /// left). Set with `failed`.
+    pub device_gone: AtomicBool,
     pub failed: AtomicBool,
     pub errors: Counter,
     pub error: Mutex<Option<String>>,
@@ -165,8 +169,10 @@ pub fn record_stream_error(status: &StreamStatus, e: &cpal::Error) {
             if n == 0 || n.is_multiple_of(1000) {
                 log::error!("audio stream error (#{n}): {e}");
             }
-            if e.kind() == cpal::ErrorKind::StreamInvalidated {
-                status.invalidated.store(true, Ordering::SeqCst);
+            match e.kind() {
+                cpal::ErrorKind::StreamInvalidated => status.invalidated.store(true, Ordering::SeqCst),
+                cpal::ErrorKind::DeviceNotAvailable => status.device_gone.store(true, Ordering::SeqCst),
+                _ => {}
             }
             status.failed.store(true, Ordering::SeqCst);
             if n == 0
@@ -783,6 +789,7 @@ mod tests {
         assert_eq!(st.errors.get(), 1);
         assert!(st.error_message().is_some_and(|m| m.contains("unplugged")), "{:?}", st.error_message());
         assert!(!st.invalidated.load(Ordering::SeqCst), "a lost device is not a moved default");
+        assert!(st.device_gone.load(Ordering::SeqCst), "but it is gone");
         // the default output changed under a default-device stream (WASAPI): ended, and said
         // so, for the app to reopen the system default
         let moved = StreamStatus::default();

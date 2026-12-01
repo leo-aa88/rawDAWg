@@ -224,6 +224,13 @@ pub(crate) struct App {
     pub audio_opens: Option<Vec<StreamConfigRequest>>,
     /// Set after the one automatic retry with the device-default buffer.
     buffer_fallback_tried: bool,
+    /// Waiting for the system's default output to come back: a stream applied as "System
+    /// default" ended with no output to follow (the request to open, and when to try next).
+    /// Ends with a stream, or when the user opens audio themselves.
+    pub(crate) follow_default: Option<(StreamConfigRequest, std::time::Instant)>,
+    /// The Loop toggle was changed by the user (a new engine then gets it; until then it plays
+    /// its schedule's own setting, as at start).
+    loop_set_by_user: bool,
     screenshot: Option<(PathBuf, std::time::Duration)>,
     started: std::time::Instant,
     screenshot_requested: bool,
@@ -358,6 +365,8 @@ impl App {
             #[cfg(test)]
             audio_opens: None,
             buffer_fallback_tried: false,
+            follow_default: None,
+            loop_set_by_user: false,
             screenshot: opts.screenshot.clone(),
             started: std::time::Instant::now(),
             screenshot_requested: false,
@@ -1200,6 +1209,8 @@ impl App {
     /// request as the user's preference.
     pub(crate) fn restart_audio(&mut self, req: &StreamConfigRequest) {
         self.buffer_fallback_tried = false;
+        // the user's own choice ends any wait for the system default to come back
+        self.follow_default = None;
         self.restart_audio_with(req, true);
     }
 
@@ -1224,8 +1235,15 @@ impl App {
         self.held.clear();
         self.held_notes.clear();
         // the playhead survives the device change: keep where the old engine was
+        // an audio take ends with the stream it records from: finished (and placed) now, while
+        // its capture queue still belongs to that stream's input, never handed to the new one
+        if self.record.audio.is_some() {
+            self.finish_audio_take();
+        }
+        let mut metronome = false;
         if let AudioState::Running(sys) = &self.audio {
             self.offline_playhead = sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0);
+            metronome = sys.handle.status.metronome.load(std::sync::atomic::Ordering::Relaxed);
         }
         self.live_route.disconnect(); // the old engine's input ends with it
         self.audio = AudioState::Disabled; // drops the old stream first
@@ -1257,14 +1275,72 @@ impl App {
                     self.save_prefs();
                 }
                 self.recompile();
-                // the new engine starts where the playhead is (set while audio was off, too)
+                // the new engine starts where the playhead is (set while audio was off, too),
+                // with the controls the old one had (it starts in Pattern mode, stopped)
                 self.send(EngineCommand::SeekTick(self.offline_playhead));
+                for cmd in self.engine_controls(metronome) {
+                    self.send(cmd);
+                }
             }
             Err(e) => {
                 self.status_line = format!("Audio unavailable: {e:#}");
                 self.audio = AudioState::Failed(format!("{e:#}"));
             }
         }
+    }
+
+    /// What a new engine is told so it plays as the old one did: the transport mode the toolbar
+    /// shows, the Loop toggle when the user set it, the metronome, the record arm and input
+    /// monitoring. (It starts stopped: playback does not resume on its own.)
+    pub(crate) fn engine_controls(&self, metronome: bool) -> Vec<EngineCommand> {
+        let mut cmds = vec![EngineCommand::SetMode(self.transport_mode)];
+        if self.loop_set_by_user {
+            cmds.push(EngineCommand::SetLoopEnabled(self.loop_enabled));
+        }
+        cmds.push(EngineCommand::SetMetronome(metronome));
+        cmds.push(EngineCommand::SetRecording(self.record.armed));
+        if self.prefs.monitor_input {
+            let master = self.project.mixer.channels.iter().position(|m| m.id == self.project.mixer.master_id).unwrap_or(0);
+            cmds.push(EngineCommand::SetMonitor(Some(master)));
+        }
+        cmds
+    }
+
+    /// Open the system default for a "System default" stream that ended with its device
+    /// (`why`): on success audio is there again; with no output to open, wait and try again
+    /// every [`FOLLOW_DEFAULT_EVERY`] ([`Self::poll_default_follow`]).
+    fn follow_default_output(&mut self, req: StreamConfigRequest, why: &str, now: std::time::Instant) {
+        self.restart_audio_with(&req, false);
+        match &self.audio {
+            AudioState::Running(sys) => {
+                self.follow_default = None;
+                self.status_line = match sys.note() {
+                    Some(note) => format!("The system's default output changed: audio moved to {} ({note})", sys.stream.config.device_name),
+                    None => format!("The system's default output changed: audio moved to {}", sys.stream.config.device_name),
+                };
+            }
+            AudioState::Failed(e) => {
+                self.status_line = format!("The system's default output changed ({why}); no output to play on yet ({e}). rawDAWg opens the next one, or use Retry audio.");
+                self.follow_default = Some((req, now + FOLLOW_DEFAULT_EVERY));
+            }
+            AudioState::Disabled => self.follow_default = None,
+        }
+    }
+
+    /// Every frame: while waiting for the system's default output to come back, try it again
+    /// once [`FOLLOW_DEFAULT_EVERY`] has passed (a closed default leaves no notification to wait
+    /// for: CPAL's monitor ended with the stream).
+    pub(crate) fn poll_default_follow(&mut self, now: std::time::Instant) {
+        let Some((req, at)) = &self.follow_default else { return };
+        if matches!(self.audio, AudioState::Running(_)) {
+            self.follow_default = None;
+            return;
+        }
+        if now < *at {
+            return;
+        }
+        let req = req.clone();
+        self.follow_default_output(req, "waiting for an output", now);
     }
 
     /// A running stream failed with the backend's error `msg`; `applied` is the configuration
@@ -1275,22 +1351,16 @@ impl App {
     /// them, and the backend's error stays in what the user reads.
     ///
     /// A stream applied as "System default" that the backend ended because the system's default
-    /// output changed (`invalidated`: WASAPI never moves a running stream to the new default)
-    /// is reopened on the system default, with the same buffer request, every time: that is
-    /// how "System default" follows Windows' default device (ADR 0010, Scope). It is no buffer
-    /// retry and leaves the one-shot one alone.
-    pub(crate) fn after_stream_failure(&mut self, msg: &str, applied: &rawdawg_audio_io::stream::ActualConfig, invalidated: bool) {
-        if applied.system_default && invalidated {
+    /// output changed or went away (`device_changed`: WASAPI never moves a running stream to
+    /// the new default, and with no default left it ends the stream) is reopened on the system
+    /// default, with the same buffer request, every time, and while there is no output rawDAWg
+    /// keeps trying ([`Self::poll_default_follow`]): that is how "System default" follows
+    /// Windows' default device (ADR 0010, Scope). It is no buffer retry and leaves the one-shot
+    /// one alone.
+    pub(crate) fn after_stream_failure(&mut self, msg: &str, applied: &rawdawg_audio_io::stream::ActualConfig, device_changed: bool) {
+        if applied.system_default && device_changed {
             let req = StreamConfigRequest { device_id: None, sample_rate_hz: Some(applied.sample_rate_hz), buffer_frames: applied.buffer.requested_frames };
-            self.restart_audio_with(&req, false);
-            self.status_line = match &self.audio {
-                AudioState::Running(sys) => match sys.note() {
-                    Some(note) => format!("The system's default output changed: audio moved to {} ({note})", sys.stream.config.device_name),
-                    None => format!("The system's default output changed: audio moved to {}", sys.stream.config.device_name),
-                },
-                AudioState::Failed(e) => format!("The system's default output changed ({msg}); opening the new default failed: {e}. Use Retry audio."),
-                AudioState::Disabled => self.status_line.clone(),
-            };
+            self.follow_default_output(req, msg, std::time::Instant::now());
             return;
         }
         let attempt = applied.buffer.asked_frames.zip(crate::audio::automatic_recovery(applied));
@@ -1339,6 +1409,7 @@ impl App {
             let mut lp = self.loop_enabled;
             if ui.toggle_value(&mut lp, "Loop").on_hover_text("Repeat the pattern (or the loop range / song)").changed() {
                 self.loop_enabled = lp;
+                self.loop_set_by_user = true;
                 self.send(EngineCommand::SetLoopEnabled(lp));
             }
             let mut cmds = Vec::new();
@@ -2103,6 +2174,9 @@ impl App {
 /// Room for the held keys in the toolbar ("C4 Eb4 G4 Bb4 · Cm7" fits).
 const HELD_LABEL_W: f32 = 210.0;
 
+/// How often rawDAWg tries the system's default output again while it waits for one.
+const FOLLOW_DEFAULT_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The running audio's status, most important first: voices, then the limiter, dropped and
 /// late events, and a plan error, with their colours.
 fn running_status(voices: u64, limiter_db: f32, dropped: u64, late: u64, plan_error: Option<&str>) -> Vec<(String, egui::Color32)> {
@@ -2276,7 +2350,9 @@ impl App {
             if sys.stream.is_failed() {
                 let msg = sys.stream.status.error_message().unwrap_or_else(|| "stream lost".into());
                 let applied = sys.stream.config.clone();
-                let invalidated = sys.stream.status.invalidated.load(std::sync::atomic::Ordering::SeqCst);
+                // the device changed or went away under it (a moved or lost default output)
+                let invalidated =
+                    sys.stream.status.invalidated.load(std::sync::atomic::Ordering::SeqCst) || sys.stream.status.device_gone.load(std::sync::atomic::Ordering::SeqCst);
                 self.offline_playhead = sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0);
                 self.audio = AudioState::Failed(msg.clone());
                 self.held.clear();
@@ -2284,6 +2360,7 @@ impl App {
                 self.after_stream_failure(&msg, &applied, invalidated);
             }
         }
+        self.poll_default_follow(std::time::Instant::now());
         self.handle_screenshot(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }

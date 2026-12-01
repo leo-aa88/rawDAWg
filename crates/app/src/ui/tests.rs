@@ -7579,3 +7579,100 @@ fn a_system_default_stream_follows_every_change_of_the_systems_default_output() 
     h.app.after_stream_failure("stream invalidated", &chosen, true);
     assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(3), "a chosen device is not replaced by the default");
 }
+
+#[test]
+fn following_the_default_waits_for_an_output_and_gives_way_to_the_users_choice() {
+    use rawdawg_audio_io::stream::{ActualConfig, StreamConfigRequest};
+    use rawdawg_audio_io::{AudioBackend, BufferReport};
+    // the review's case: the only output is unplugged (WASAPI ends the default stream with no
+    // default left), another is connected later. Nothing told rawDAWg, which stayed off until
+    // Retry audio. No device is opened here: the test records the requests
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    let speakers = ActualConfig {
+        device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(),
+        device_name: "Speakers".into(),
+        backend: AudioBackend::Wasapi,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "f32".into(),
+        buffer: BufferReport::default(),
+        system_default: true,
+    };
+    let opens = |h: &Harness| h.app.audio_opens.as_ref().map_or(0, Vec::len);
+    h.app.after_stream_failure("no default output", &speakers, true);
+    assert_eq!(opens(&h), 1, "the system default tried at once");
+    assert!(h.app.follow_default.is_some(), "no output yet: rawDAWg waits for one");
+    assert!(h.app.status_line.contains("opens the next one"), "{}", h.app.status_line);
+    let start = std::time::Instant::now();
+    h.app.poll_default_follow(start + std::time::Duration::from_millis(500));
+    assert_eq!(opens(&h), 1, "not more often than every two seconds");
+    h.app.poll_default_follow(start + std::time::Duration::from_secs(3));
+    assert_eq!(opens(&h), 2, "tried again: an output that appears is opened");
+    assert_eq!(h.app.audio_opens.as_ref().unwrap()[1], StreamConfigRequest { device_id: None, sample_rate_hz: Some(48_000), buffer_frames: None });
+    h.app.poll_default_follow(start + std::time::Duration::from_secs(6));
+    assert_eq!(opens(&h), 3, "and keeps trying while there is none");
+    // the user's own choice (Apply, Retry audio, Start audio) ends the wait
+    let chosen = StreamConfigRequest { device_id: Some("wasapi:{0.0.0.00000000}.{headphones}".into()), sample_rate_hz: None, buffer_frames: None };
+    h.app.restart_audio(&chosen);
+    assert!(h.app.follow_default.is_none());
+    h.app.poll_default_follow(start + std::time::Duration::from_secs(60));
+    assert_eq!(opens(&h), 4, "only the user's open; the default is not tried over it");
+    // a chosen device that went away is not replaced by the default, and not waited for
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    h.app.after_stream_failure("device gone", &ActualConfig { system_default: false, ..speakers }, true);
+    assert_eq!(opens(&h), 0);
+    assert!(h.app.follow_default.is_none());
+}
+
+#[test]
+fn reopening_audio_finishes_the_audio_take_while_its_input_still_exists() {
+    // a take records from the input of the stream being replaced. It used to finish only once
+    // the new engine reported stopped, and then handed the old capture queue to the new input,
+    // whose own queue was lost: the next take read nothing
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    let dir = std::env::temp_dir().join(format!("rawdawg-take-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_producer, queue) = rawdawg_rt::ControlQueue::create::<rawdawg_audio_io::capture::CaptureBlock>(64);
+    let writer = rawdawg_audio_io::capture_writer::CaptureWriter::start(&dir, queue, 48_000, 0).expect("writer");
+    let track = rawdawg_types::TrackId::new(); // nothing is captured: nothing is placed
+    h.app.record.audio = Some(super::recording::AudioTake { writer, track, start_frame: 0, sample_rate: 48_000 });
+    h.app.restart_audio(&rawdawg_audio_io::stream::StreamConfigRequest::default());
+    assert!(h.app.record.audio.is_none(), "the take ended with its stream, before the new one was opened");
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_engine_gets_the_controls_the_old_one_had() {
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    // a reopened engine starts in Pattern mode, stopped, without metronome or record arm: the
+    // toolbar showed Song while the engine played the pattern
+    let mut h = Harness::new(None);
+    assert_eq!(
+        h.app.engine_controls(false).iter().filter(|c| matches!(c, EngineCommand::SetLoopEnabled(_))).count(),
+        0,
+        "the Loop toggle untouched: the schedule's own setting, as at start"
+    );
+    h.app.transport_mode = TransportMode::Song;
+    h.app.record.armed = true;
+    h.app.loop_enabled = false;
+    h.app.loop_set_by_user = true;
+    let cmds = h.app.engine_controls(true);
+    assert!(cmds.contains(&EngineCommand::SetLoopEnabled(false)));
+    // applied to a real engine, it plays as the old one did
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    for cmd in cmds {
+        handle.send(cmd).unwrap();
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    engine.render_block(&mut l, &mut r);
+    let st = &handle.status;
+    assert_eq!(st.mode.load(std::sync::atomic::Ordering::Relaxed), TransportMode::Song as u8, "Song, as the toolbar shows");
+    assert!(st.metronome.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(st.recording.load(std::sync::atomic::Ordering::Relaxed));
+}

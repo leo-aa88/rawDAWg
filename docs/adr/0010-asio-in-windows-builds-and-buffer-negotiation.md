@@ -192,10 +192,20 @@ contains the selected channels, and a device without them is refused with what i
   default-device stream (`StreamInvalidated`, recorded as `StreamStatus::invalidated`), and
   rawDAWg reopens the system default with the same buffer request, every time, whatever the
   buffer setting (`App::after_stream_failure`; review 6139792767: it used to wait for Retry
-  audio unless a fixed buffer was set). A buffer retry of a "System default" stream opens the
+  audio unless a fixed buffer was set). When the system has no default output left (WASAPI
+  ends the stream with `DeviceNotAvailable`, `StreamStatus::device_gone`), rawDAWg tries the
+  system default again every 2 s until an output appears (`App::poll_default_follow`; CPAL's
+  notification ended with the stream, so there is none to wait for); the user's own Apply,
+  Retry audio or Start audio ends that wait (review 6140546936). A buffer retry of a "System default" stream opens the
   system default again and says so. It is never pinned to the endpoint it had at one moment,
   and it never leaves the system's own audio system (the default host). A chosen device is
   never replaced by the default.
+- *A reopened stream keeps the session* (Apply, a buffer retry, following the default): an
+  audio take ends with the stream it records from and is placed, before the new stream's
+  input exists, so the next take records from the new input; the new engine gets the
+  transport mode the toolbar shows, the Loop toggle when the user set it, the metronome, the
+  record arm and input monitoring (`App::engine_controls`). Playback does not resume on its
+  own (review 6140546936).
 - *Requested, negotiated and observed buffer sizes stay apart*, and an unknown value is shown
   as unknown, never as zero or as the request.
 - *ASIO's one-driver rule holds*: devices are resolved before any stream opens, drivers are

@@ -275,7 +275,7 @@ impl App {
         }
     }
 
-    fn finish_audio_take(&mut self) {
+    pub(crate) fn finish_audio_take(&mut self) {
         let Some(take) = self.record.audio.take() else { return };
         let AudioTake { writer, track, start_frame, sample_rate } = take;
         let wav_path = writer.wav_path.clone();
