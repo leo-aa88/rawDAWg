@@ -180,8 +180,11 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   `coinit_apartmentthreaded`); new crates in the lock file: `trash`, `urlencoding` 2.1.3 (MIT).
   On Linux `crates/project` uses `libc` (already in the workspace) for the local date in the
   trash's info file, `renameat2(RENAME_NOREPLACE)` and `geteuid`. Windows uses `IFileOperation` with allow-undo and no UI, which may
-  delete for good on a drive without a Recycle Bin; hence the fixed-drive check
-  (`GetDriveTypeW`). **On Ubuntu rawDAWg moves the
+  delete for good on a drive without a Recycle Bin; hence the fixed-volume check
+  (`GetVolumePathNameW` on the full absolute path — plus `GetFinalPathNameByHandleW` with
+  `VOLUME_NAME_GUID` when DOS canonicalization fails, so nested driveless mount points and
+  symlinks to them are checked against the target volume rather than the host drive letter —
+  followed by `GetDriveTypeW`, refusing Replace if the target volume cannot be identified). **On Ubuntu rawDAWg moves the
   folder into the freedesktop home trash itself, by one no-overwrite rename**
   (`replace::move_into_trash`, as the trash specification asks: the name reserved by its
   `info/….trashinfo` file with the original path and the local date, then `renameat2` with
