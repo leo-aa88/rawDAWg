@@ -179,22 +179,31 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   `crates/project`; default features off except `freedesktop`, which is unused now, and
   `coinit_apartmentthreaded`); new crates in the lock file: `trash`, `urlencoding` 2.1.3 (MIT).
   On Linux `crates/project` uses `libc` (already in the workspace) for the local date in the
-  trash's info file. Windows uses `IFileOperation` with allow-undo and no UI, which may
+  trash's info file, `renameat2(RENAME_NOREPLACE)` and `geteuid`. Windows uses `IFileOperation` with allow-undo and no UI, which may
   delete for good on a drive without a Recycle Bin; hence the fixed-drive check
   (`GetDriveTypeW`). **On Ubuntu rawDAWg moves the
-  folder into the freedesktop home trash itself, by one rename** (`replace::move_into_trash`,
-  as the trash specification asks: the name reserved by its `info/….trashinfo` file with the
-  original path and the local date, an empty placeholder at `files/<name>`, then the rename
-  onto it). The `trash` crate is not used there, because it answers a rename across file
+  folder into the freedesktop home trash itself, by one no-overwrite rename**
+  (`replace::move_into_trash`, as the trash specification asks: the name reserved by its
+  `info/….trashinfo` file with the original path and the local date, then `renameat2` with
+  `RENAME_NOREPLACE` straight to `files/<name>`, never creating an empty placeholder folder
+  in `files/` that an interrupted move could leave looking like a trashed project with no
+  `project.json`). The `trash` crate is not used there, because it answers a rename across file
   systems by copying the folder and deleting the original entry by entry, and a deletion that
   fails half-way leaves the project rawDAWg reports as kept incomplete, with its whole copy
   unlisted in the trash. No check beforehand can rule that out for every layout (another
   drive, a `Trash/files` redirected by a link, Btrfs subvolumes in one mount), so the
-  guarantee is in the operation: a rename that fails, for whatever reason, has moved nothing;
-  the placeholder and the info file are removed again and the old project is kept beside the
+  guarantee is in the operation: a rename that fails, for whatever reason (another file system,
+  or a file system that does not support `RENAME_NOREPLACE`), has moved nothing;
+  the info file is removed again and the old project is kept beside the
   new one as `<name> (replaced).rawdawg`, said to the user (`Disposal::Kept`). A project on
   another drive or file system than the home trash is therefore replaced but not trashed
   (drives' own trash folders are not used).
+  Privacy is preserved across the move: every trash directory rawDAWg creates is made with mode
+  `0700` from its first syscall (and `.trashinfo` with `0600`), and before writing or moving
+  anything both `Trash/files` and `Trash/info` (with symlinks resolved) must sit behind an
+  effective owner-only (`0700` or stricter, owned by this account, on the same file system)
+  boundary (and `Trash` itself owned by this account and not group/world-writable without a
+  sticky bit); otherwise the old project is kept beside the new one (`Disposal::Kept`).
   What a power cut finds is part of the guarantee: the info file, its entry in `info/` and
   every trash folder the step made are flushed (`fsync` of the file and of each parent folder)
   before the rename, so a rename that reaches the disk never leaves the project in

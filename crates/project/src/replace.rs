@@ -259,18 +259,30 @@ struct TrashOps<'a> {
 #[cfg(target_os = "linux")]
 impl TrashOps<'static> {
     fn real() -> Self {
-        Self { rename: &|from, to| fs::rename(from, to), sync_file: &fs::File::sync_all, sync_dir: &fsync_dir }
+        Self { rename: &rename_noreplace, sync_file: &fs::File::sync_all, sync_dir: &fsync_dir }
     }
 }
 
-/// Move the folder `path` into the freedesktop trash folder `trash` by **one rename**, so that a
-/// trash step that fails has changed nothing: the folder is whole where it was.
+/// Move the folder `path` into the freedesktop trash folder `trash` by **one no-overwrite rename**
+/// (`renameat2` with `RENAME_NOREPLACE`), so that a trash step that fails or is interrupted has
+/// never overwritten anything and never left a fake empty entry in `Trash/files`: the folder is
+/// whole where it was.
 ///
 /// As the specification asks: the item's name in the trash is reserved by its `info/….trashinfo`
-/// file (made only if none is there, written before anything moves; `Name.2`, `Name.3`, … when
-/// taken), an empty placeholder takes `files/<name>` (made only if nothing is there), and the
-/// rename puts the folder in the placeholder's place. If the rename fails, the placeholder and
-/// the info file are removed again and the error says why.
+/// file (made with `create_new` and mode `0600`, written before anything moves; `Name.2`,
+/// `Name.3`, … when taken), and `renameat2(RENAME_NOREPLACE)` moves the folder straight to
+/// `files/<name>` only if nothing is there yet (never creating an empty placeholder folder in
+/// `files/`). If `files/<name>` already appeared meanwhile, the info file is removed and the next
+/// name is tried; if the rename fails for any other reason (another drive/file system, or a file
+/// system that does not support `RENAME_NOREPLACE`), the info file is removed and the folder is
+/// kept beside the replacement.
+///
+/// Privacy: every trash directory this call creates is made with mode `0700` from its first
+/// syscall (never briefly `0755`), and `.trashinfo` with `0600`. Before writing or moving
+/// anything, both `files/` and `info/` (after following symlinks) must sit behind an effective
+/// owner-only (`0700` or stricter, owned by this account, on the same file system) boundary;
+/// otherwise the old project is kept where it is instead of moving a private project into an
+/// open trash.
 ///
 /// What a stop of the computer finds (ADR 0009: an interrupted Save As leaves the old project
 /// whole and discoverable): the info file and its entry in `info/`, and every trash folder this
@@ -289,6 +301,7 @@ impl TrashOps<'static> {
 #[cfg(target_os = "linux")]
 fn move_into_trash(path: &Path, trash: &Path, ops: &TrashOps<'_>) -> Result<(), TrashFailure> {
     use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::OpenOptionsExt;
     let said = |what: &str, at: &Path, e: std::io::Error| format!("{what} {}: {e}", at.display());
     // where it is, absolutely (its folder resolved; the item itself is not followed)
     let (Some(parent), Some(name)) = (path.parent().filter(|p| !p.as_os_str().is_empty()), path.file_name()) else {
@@ -300,7 +313,7 @@ fn move_into_trash(path: &Path, trash: &Path, ops: &TrashOps<'_>) -> Result<(), 
     let (files, info) = (trash.join("files"), trash.join("info"));
     let mut made_subdirs = Vec::new();
     for dir in [&files, &info] {
-        match fs::create_dir(dir) {
+        match create_private_dir(dir) {
             Ok(()) => made_subdirs.push(dir),
             Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
             Err(e) => {
@@ -310,6 +323,16 @@ fn move_into_trash(path: &Path, trash: &Path, ops: &TrashOps<'_>) -> Result<(), 
                 return Err(said("cannot make", dir, e).into());
             }
         }
+    }
+    // require an effective owner-only boundary on both destination and restore record (including
+    // existing Trash dirs, redirected subdirs and file systems that ignore Unix modes), and that
+    // `trash` itself is not owned by someone else or world-writable outside a private boundary
+    let boundary = check_trash_root_safe(trash).and_then(|()| check_owner_only_boundary(&files)).and_then(|()| check_owner_only_boundary(&info));
+    if let Err(why) = boundary {
+        for prev in made_subdirs {
+            let _ = fs::remove_dir(prev);
+        }
+        return Err(why.into());
     }
     // `files` and `info` entries in `trash` on disk before anything uses them
     if let Err(e) = (ops.sync_dir)(trash) {
@@ -328,10 +351,17 @@ fn move_into_trash(path: &Path, trash: &Path, ops: &TrashOps<'_>) -> Result<(), 
         if n > 1 {
             in_trash.push(format!(".{n}"));
         }
+        let to = files.join(&in_trash);
+        // skip any orphaned payload already at `to` before writing a restore record for it
+        match fs::symlink_metadata(&to) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(said("cannot check", &to, e).into()),
+        }
         let mut info_name = in_trash.clone();
         info_name.push(".trashinfo");
         let info_file = info.join(info_name);
-        let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&info_file) {
+        let mut f = match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_file) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(said("cannot write", &info_file, e).into()),
@@ -343,25 +373,20 @@ fn move_into_trash(path: &Path, trash: &Path, ops: &TrashOps<'_>) -> Result<(), 
             return Err(said("cannot write", &info_file, e).into());
         }
         drop(f);
-        let to = files.join(&in_trash);
-        match fs::create_dir(&to) {
-            Ok(()) => {}
-            Err(e) => {
-                let _ = fs::remove_file(&info_file);
-                if e.kind() == ErrorKind::AlreadyExists {
-                    continue;
-                }
-                return Err(said("cannot use", &to, e).into());
-            }
-        }
+        // publish the actual payload directly without overwriting anything that arrived at `to`
         if let Err(e) = (ops.rename)(&folder, &to) {
-            // (only what this call made: `remove_dir` removes nothing but the empty placeholder)
-            let _ = fs::remove_dir(&to);
             let _ = fs::remove_file(&info_file);
-            return Err(if e.kind() == ErrorKind::CrossesDevices {
-                "your trash is on another drive or file system than this folder; moving it there would copy it and then delete the original, so it is kept".into()
-            } else {
-                said("cannot move to the trash", &folder, e).into()
+            if e.kind() == ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(match e.kind() {
+                ErrorKind::CrossesDevices => {
+                    "your trash is on another drive or file system than this folder; moving it there would copy it and then delete the original, so it is kept".into()
+                }
+                ErrorKind::InvalidInput | ErrorKind::Unsupported => {
+                    format!("this file system cannot safely move {} into the trash without risking overwriting an existing entry ({e}), so it is kept", folder.display()).into()
+                }
+                _ => said("cannot move to the trash", &folder, e).into(),
             });
         }
         // moved: both folders the rename changed on disk before it counts as trashed (each is
@@ -378,26 +403,100 @@ fn move_into_trash(path: &Path, trash: &Path, ops: &TrashOps<'_>) -> Result<(), 
     Err(format!("the trash has no free name left for {}", folder.display()).into())
 }
 
+/// Atomically rename `from` to `to`, failing with `AlreadyExists` if anything already exists at
+/// `to` (never overwriting it) and with `InvalidInput`/`Unsupported` if the file system does not
+/// support `RENAME_NOREPLACE`.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"));
+    let from = c_path(from)?;
+    let to = c_path(to)?;
+    // SAFETY: `from` and `to` are NUL-terminated C strings that live across the syscall, and
+    // `renameat2` only reads them.
+    let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Create `dir` with owner-only permissions (`0700`) from the first syscall.
+#[cfg(target_os = "linux")]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+/// Require that `trash` itself is owned by this account and (unless already behind an owner-only
+/// boundary) not world-writable without the sticky bit.
+#[cfg(target_os = "linux")]
+fn check_trash_root_safe(trash: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if check_owner_only_boundary(trash).is_ok() {
+        return Ok(());
+    }
+    let real = fs::canonicalize(trash).map_err(|e| format!("cannot read {}: {e}", trash.display()))?;
+    let meta = fs::symlink_metadata(&real).map_err(|e| format!("cannot check {}: {e}", real.display()))?;
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and always returns the process's
+    // effective user id.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!("{} is owned by another account, so the old project is kept private", trash.display()));
+    }
+    if (meta.mode() & 0o022) != 0 && (meta.mode() & 0o1000) == 0 {
+        return Err(format!("{} is writable by other accounts, so the old project is kept private", trash.display()));
+    }
+    Ok(())
+}
+
+/// Require that `dir` (with symlinks resolved) is a directory owned by this account protected by
+/// an owner-only (`mode & 0o077 == 0`) directory owned by this account on the same file system.
+#[cfg(target_os = "linux")]
+fn check_owner_only_boundary(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let real = fs::canonicalize(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let meta = fs::symlink_metadata(&real).map_err(|e| format!("cannot check {}: {e}", real.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and always returns the process's
+    // effective user id.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!("{} is owned by another account, so the old project is kept private", dir.display()));
+    }
+    let dev = meta.dev();
+    for anc in real.ancestors() {
+        let m = fs::symlink_metadata(anc).map_err(|e| format!("cannot check {}: {e}", anc.display()))?;
+        if m.dev() != dev || m.uid() != euid {
+            break;
+        }
+        if (m.mode() & 0o077) == 0 {
+            return Ok(());
+        }
+    }
+    Err(format!("{} is not restricted to your account (needs an owner-only 0700 folder), so the old project is kept", dir.display()))
+}
+
 /// A folder's entries on disk (an fsync of the folder).
 #[cfg(target_os = "linux")]
 fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
-/// `fs::create_dir_all` that also puts every folder it makes on disk: each new folder's entry in
-/// its parent (`sync_dir` of the parent), so a trash folder made here survives a power cut. If a
-/// parent cannot be synced, the empty folder just made is removed again so a later try does not
-/// skip syncing it.
+/// `fs::create_dir_all` with owner-only permissions (`0700`) that also puts every folder it makes
+/// on disk: each new folder's entry in its parent (`sync_dir` of the parent), so a trash folder
+/// made here survives a power cut. If a parent cannot be synced, the empty folder just made is
+/// removed again so a later try does not skip syncing it.
 #[cfg(target_os = "linux")]
 fn make_dir_on_disk(dir: &Path, sync_dir: &dyn Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     use std::io::ErrorKind;
-    let made = match fs::create_dir(dir) {
+    let made = match create_private_dir(dir) {
         Ok(()) => true,
         Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => false,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) else { return Err(e) };
             make_dir_on_disk(parent, sync_dir)?;
-            match fs::create_dir(dir) {
+            match create_private_dir(dir) {
                 Ok(()) => true,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => false,
                 Err(e) => return Err(e),
@@ -1783,6 +1882,14 @@ mod tests {
         assert_eq!(whole(&old).as_deref(), Some("Kept"));
         assert_eq!(walk(&old), kept_files, "every file of it still there");
         assert_eq!((listed("files"), listed("info")), (before_files.clone(), before_info.clone()), "no placeholder, no info file left");
+        // a file system that cannot do a no-overwrite rename (`RENAME_NOREPLACE`): refused, nothing
+        // left in the trash, project kept whole
+        for kind in [std::io::ErrorKind::InvalidInput, std::io::ErrorKind::Unsupported] {
+            let unsup = move_into_trash(&old, &trash, &TrashOps { rename: &|_, _| Err(kind.into()), ..TrashOps::real() }).unwrap_err();
+            assert!(unsup.why.contains("without risking overwriting") && unsup.why.contains("it is kept") && unsup.moved_to.is_none(), "{kind:?}: {unsup:?}");
+            assert_eq!(whole(&old).as_deref(), Some("Kept"));
+            assert_eq!((listed("files"), listed("info")), (before_files.clone(), before_info.clone()));
+        }
         // any other failure of the rename ends the same way, with its reason
         let denied = move_into_trash(&old, &trash, &TrashOps { rename: &|_, _| Err(std::io::ErrorKind::PermissionDenied.into()), ..TrashOps::real() }).unwrap_err();
         assert!(denied.why.starts_with("cannot move to the trash") && denied.moved_to.is_none(), "{denied:?}");
@@ -1790,13 +1897,15 @@ mod tests {
         assert_eq!((listed("files"), listed("info")), (before_files, before_info));
 
         // the real thing: a trash whose `files` folder is redirected to another file system (here
-        // the memory file system, where there is one). The system's own rename refuses.
-        use std::os::unix::fs::MetadataExt;
+        // the memory file system, where there is one, owner-only so the privacy check passes and
+        // the system's own rename refuses with EXDEV).
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let shm = Path::new("/dev/shm").join(format!("rawdawg-trash-files-{}", std::process::id()));
         let elsewhere = fs::create_dir_all(&shm).is_ok() && fs::metadata(&shm).unwrap().dev() != fs::metadata(&root).unwrap().dev();
         if elsewhere {
+            fs::set_permissions(&shm, fs::Permissions::from_mode(0o700)).unwrap();
             let redirected = root.join("Redirected");
-            fs::create_dir_all(&redirected).unwrap();
+            create_private_dir(&redirected).unwrap();
             std::os::unix::fs::symlink(&shm, redirected.join("files")).unwrap();
             let said = move_into_trash(&old, &redirected, &TrashOps::real());
             let left: Vec<String> = names(&shm);
@@ -1837,7 +1946,7 @@ mod tests {
         let rename = |a: &Path, b: &Path| {
             at_rename();
             steps.lock().unwrap().push(TrashStep::Rename);
-            fs::rename(a, b)
+            rename_noreplace(a, b)
         };
         let sync_file = |f: &fs::File| {
             steps.lock().unwrap().push(TrashStep::SyncFile);
@@ -1854,6 +1963,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_restore_record_and_new_trash_folders_are_on_disk_before_the_folder_moves_and_both_folders_after() {
+        use std::os::unix::fs::PermissionsExt;
         let root = tmp("trash-on-disk");
         let real_root = fs::canonicalize(&root).unwrap();
         // a trash that does not exist yet, in a folder that does not exist yet
@@ -1862,11 +1972,18 @@ mod tests {
         let old = root.join("Song (replaced).rawdawg");
         save_project_dir(&old, &project("Old")).unwrap();
         let info_file = trash.join("info/Song (replaced).rawdawg.trashinfo");
+        let dest = trash.join("files/Song (replaced).rawdawg");
         let steps = Steps::default();
-        // when the folder moves, its restore record is already there, whole
+        // when the folder moves, its restore record is already there (whole, owner-only), every
+        // trash folder is owner-only, and no placeholder exists at the destination yet
         let at_rename = || {
             let text = fs::read_to_string(&info_file).expect("the restore record before the move");
             assert!(text.contains("Path=") && text.contains("Song%20%28replaced%29.rawdawg"), "{text}");
+            assert!(fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound), "no destination payload or placeholder before the rename");
+            for dir in [&trash, &trash.join("files"), &trash.join("info")] {
+                assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700, "{}", dir.display());
+            }
+            assert_eq!(fs::metadata(&info_file).unwrap().permissions().mode() & 0o777, 0o600);
         };
         trash_logged(&old, &trash, None, &steps, &at_rename).unwrap();
         let steps = steps.into_inner().unwrap();
@@ -1887,7 +2004,7 @@ mod tests {
                 d(&real_root),
             ]
         );
-        assert_eq!(load_project_dir(&trash.join("files/Song (replaced).rawdawg")).unwrap().name, "Old");
+        assert_eq!(load_project_dir(&dest).unwrap().name, "Old");
         assert!(!old.exists());
     }
 
@@ -1938,12 +2055,13 @@ mod tests {
         let old = root.join("Song (replaced).rawdawg");
         let moved = trash.join("files/Song (replaced).rawdawg");
         let record = trash.join("info/Song (replaced).rawdawg.trashinfo");
-        // where it went, or where it left, not put on disk (the trash is there already: nothing
-        // before the move syncs those folders)
+        // where it went, or where it left, not put on disk (the trash is there already, owner-only:
+        // nothing before the move syncs those folders)
         for fail_at in [TrashStep::SyncDir(trash.join("files")), TrashStep::SyncDir(real_root.clone())] {
             let _ = fs::remove_dir_all(&trash);
-            fs::create_dir_all(trash.join("files")).unwrap();
-            fs::create_dir_all(trash.join("info")).unwrap();
+            create_private_dir(&trash).unwrap();
+            create_private_dir(&trash.join("files")).unwrap();
+            create_private_dir(&trash.join("info")).unwrap();
             save_project_dir(&old, &project("Old")).unwrap();
             let f = trash_logged(&old, &trash, Some(&fail_at), &Steps::default(), &|| {}).expect_err("not confirmed: not trashed");
             assert_eq!(f.moved_to.as_deref(), Some(moved.as_path()), "{fail_at:?}: {f:?}");
@@ -1963,6 +2081,199 @@ mod tests {
         assert!(f.why.contains(&record_2.display().to_string()), "{}", f.why);
         assert_eq!(load_project_dir(&moved_2).unwrap().name, "Second");
         assert!(record_2.is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_newly_created_or_existing_trash_keeps_a_private_project_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let chmod = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+
+        let mut root = tmp("trash-privacy");
+        chmod(&root, 0o755);
+        // if TMPDIR itself is an owner-only folder owned by this account, place the fixture directly
+        // in /tmp so the open-trash negative cases have no hidden owner-only ancestor above `root`
+        if check_owner_only_boundary(&root).is_ok() {
+            let _ = fs::remove_dir_all(&root);
+            root = Path::new("/tmp").join(format!("rawdawg-replace-trash-privacy-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            chmod(&root, 0o755);
+        }
+        // a private project (ordinary file modes inside an 0700 parent folder)
+        let private_parent = root.join("Private");
+        create_private_dir(&private_parent).unwrap();
+        let old = private_parent.join("Secret (replaced).rawdawg");
+        let make_old = || {
+            let _ = fs::remove_dir_all(&old);
+            save_project_dir(&old, &project("Secret")).unwrap();
+            chmod(&old, 0o755);
+            chmod(&old.join(PROJECT_FILE), 0o644);
+        };
+
+        // 1. Traversable XDG_DATA_HOME (0755) with no existing Trash: Trash, files and info are
+        //    created 0700 and the restore record 0600 (never exposing the moved project)
+        let data = root.join("Data");
+        fs::create_dir(&data).unwrap();
+        chmod(&data, 0o755);
+        let trash = data.join("Trash");
+        make_old();
+        move_into_trash(&old, &trash, &TrashOps::real()).unwrap();
+        assert_eq!(mode(&data), 0o755, "existing data dir stays traversable");
+        assert_eq!(mode(&trash), 0o700, "Trash created owner-only");
+        assert_eq!(mode(&trash.join("files")), 0o700, "Trash/files created owner-only");
+        assert_eq!(mode(&trash.join("info")), 0o700, "Trash/info created owner-only");
+        assert_eq!(mode(&trash.join("info/Secret (replaced).rawdawg.trashinfo")), 0o600, ".trashinfo owner-only");
+        assert!(!old.exists());
+        assert_eq!(load_project_dir(&trash.join("files/Secret (replaced).rawdawg")).unwrap().name, "Secret");
+
+        // 2. Existing Trash with non-owner-only permissions (0755 or 0750) under traversable Data:
+        //    refused, nothing written or moved, project stays in its 0700 parent
+        for open_mode in [0o755, 0o750] {
+            let open_trash = data.join(format!("OpenTrash-{open_mode:o}"));
+            fs::create_dir_all(open_trash.join("files")).unwrap();
+            fs::create_dir_all(open_trash.join("info")).unwrap();
+            chmod(&open_trash, open_mode);
+            chmod(&open_trash.join("files"), open_mode);
+            chmod(&open_trash.join("info"), open_mode);
+            make_old();
+            let steps = Steps::default();
+            let f = trash_logged(&old, &open_trash, None, &steps, &|| {}).expect_err("open trash refused");
+            assert!(f.moved_to.is_none() && f.why.contains("0700"), "{open_mode:o}: {f:?}");
+            assert!(!steps.into_inner().unwrap().contains(&TrashStep::Rename));
+            assert_eq!(load_project_dir(&old).unwrap().name, "Secret");
+            assert!(names(&open_trash.join("files")).is_empty() && names(&open_trash.join("info")).is_empty());
+        }
+
+        // 3. Existing 0700 Trash whose files/ or info/ is symlinked to an open 0755 dir outside it:
+        //    refused in both cases
+        let open_outside = root.join("Public");
+        fs::create_dir(&open_outside).unwrap();
+        chmod(&open_outside, 0o755);
+        for redirected_sub in ["files", "info"] {
+            let t = data.join(format!("Redir-{redirected_sub}"));
+            create_private_dir(&t).unwrap();
+            std::os::unix::fs::symlink(&open_outside, t.join(redirected_sub)).unwrap();
+            make_old();
+            let f = move_into_trash(&old, &t, &TrashOps::real()).expect_err("redirected open subdir refused");
+            assert!(f.moved_to.is_none() && f.why.contains("0700"), "{redirected_sub}: {f:?}");
+            assert_eq!(load_project_dir(&old).unwrap().name, "Secret");
+            assert!(names(&open_outside).is_empty(), "nothing leaked into redirected {redirected_sub}");
+            // any sibling subdir created during the failed attempt was cleaned up
+            let other = if redirected_sub == "files" { "info" } else { "files" };
+            assert!(!t.join(other).exists(), "failed privacy check cleans up new sibling subdir");
+        }
+
+        // 4. Existing 0755 Trash where only one of files/ or info/ is 0700: refused
+        for (fm, im) in [(0o700, 0o755), (0o755, 0o700)] {
+            let t = data.join(format!("Half-{fm:o}-{im:o}"));
+            fs::create_dir_all(t.join("files")).unwrap();
+            fs::create_dir_all(t.join("info")).unwrap();
+            chmod(&t, 0o755);
+            chmod(&t.join("files"), fm);
+            chmod(&t.join("info"), im);
+            make_old();
+            let f = move_into_trash(&old, &t, &TrashOps::real()).expect_err("unprotected half refused");
+            assert!(f.moved_to.is_none(), "{fm:o}/{im:o}: {f:?}");
+            assert_eq!(load_project_dir(&old).unwrap().name, "Secret");
+        }
+
+        // 5. World-writable (non-sticky) 0777 Trash even with 0700 subdirs: refused
+        {
+            let t = data.join("WorldWritableTrash");
+            fs::create_dir(&t).unwrap();
+            create_private_dir(&t.join("files")).unwrap();
+            create_private_dir(&t.join("info")).unwrap();
+            chmod(&t, 0o777);
+            make_old();
+            let f = move_into_trash(&old, &t, &TrashOps::real()).expect_err("world-writable Trash refused");
+            assert!(f.moved_to.is_none() && f.why.contains("writable by other accounts"), "{f:?}");
+            assert_eq!(load_project_dir(&old).unwrap().name, "Secret");
+        }
+
+        // 6. Existing 0700 Trash with ordinary 0755 real subdirs inside it: allowed (Trash is the
+        //    effective owner-only boundary)
+        {
+            let t = data.join("PrivateParentTrash");
+            create_private_dir(&t).unwrap();
+            fs::create_dir(t.join("files")).unwrap();
+            fs::create_dir(t.join("info")).unwrap();
+            chmod(&t.join("files"), 0o755);
+            chmod(&t.join("info"), 0o755);
+            make_old();
+            move_into_trash(&old, &t, &TrashOps::real()).unwrap();
+            assert_eq!(load_project_dir(&t.join("files/Secret (replaced).rawdawg")).unwrap().name, "Secret");
+            assert_eq!(mode(&t.join("info/Secret (replaced).rawdawg.trashinfo")), 0o600);
+        }
+
+        // 7. End-to-end through `replace::save`: an open Trash yields `Disposal::Kept` beside the
+        //    replacement rather than exposing the replaced project
+        struct DirTrash(PathBuf);
+        impl Trash for DirTrash {
+            fn trash(&self, path: &Path) -> Result<(), TrashFailure> {
+                move_into_trash(path, &self.0, &TrashOps::real())
+            }
+        }
+        let open_trash = data.join("SaveOpenTrash");
+        fs::create_dir_all(open_trash.join("files")).unwrap();
+        fs::create_dir_all(open_trash.join("info")).unwrap();
+        chmod(&open_trash, 0o755);
+        chmod(&open_trash.join("files"), 0o755);
+        chmod(&open_trash.join("info"), 0o755);
+        let song = private_parent.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let Saved { lock: _lock, old: disposal } = save(None, &song, &project("New"), Some(check_replace(None, &song).unwrap()), &DirTrash(open_trash)).unwrap();
+        let Some(Disposal::Kept { path, why }) = disposal else { panic!("{disposal:?}") };
+        assert_eq!(path, private_parent.join("Song (replaced).rawdawg"));
+        assert!(why.contains("0700"), "{why}");
+        assert_eq!(load_project_dir(&path).unwrap().name, "Old");
+        assert_eq!(load_project_dir(&song).unwrap().name, "New");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moving_to_the_trash_never_creates_a_placeholder_or_overwrites_an_existing_entry() {
+        let root = tmp("trash-noreplace");
+        let trash = root.join("Trash");
+        create_private_dir(&trash).unwrap();
+        create_private_dir(&trash.join("files")).unwrap();
+        create_private_dir(&trash.join("info")).unwrap();
+
+        // 1. An orphaned entry already in Trash/files (no .trashinfo): untouched, no .trashinfo
+        //    attached to it, and our project lands under .2
+        let orphan = trash.join("files/Song (replaced).rawdawg");
+        fs::create_dir(&orphan).unwrap();
+        fs::write(orphan.join("keep.txt"), "existing orphan").unwrap();
+        let old = root.join("Song (replaced).rawdawg");
+        save_project_dir(&old, &project("Mine")).unwrap();
+        move_into_trash(&old, &trash, &TrashOps::real()).unwrap();
+        assert_eq!(fs::read_to_string(orphan.join("keep.txt")).unwrap(), "existing orphan");
+        assert!(!trash.join("info/Song (replaced).rawdawg.trashinfo").exists(), "no restore record for the orphan");
+        assert_eq!(load_project_dir(&trash.join("files/Song (replaced).rawdawg.2")).unwrap().name, "Mine");
+        assert!(trash.join("info/Song (replaced).rawdawg.2.trashinfo").is_file());
+
+        // 2. A concurrent arrival at Trash/files/<name> right before `renameat2(RENAME_NOREPLACE)`
+        //    — even an *empty* directory, which plain `fs::rename` would silently overwrite —
+        //    is not overwritten, its .trashinfo is removed, and our project moves to the next name
+        use std::os::unix::fs::MetadataExt;
+        save_project_dir(&old, &project("Second")).unwrap();
+        let raced = trash.join("files/Song (replaced).rawdawg.3");
+        let raced_ino = Mutex::new(None);
+        let at_rename = || {
+            let mut slot = raced_ino.lock().unwrap();
+            if slot.is_none() {
+                assert!(fs::symlink_metadata(&raced).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound), "no placeholder before rename");
+                fs::create_dir(&raced).unwrap();
+                *slot = Some(fs::metadata(&raced).unwrap().ino());
+            }
+        };
+        trash_logged(&old, &trash, None, &Steps::default(), &at_rename).unwrap();
+        assert_eq!(Some(fs::metadata(&raced).unwrap().ino()), *raced_ino.lock().unwrap(), "RENAME_NOREPLACE never overwrote the empty directory");
+        assert!(fs::read_dir(&raced).unwrap().next().is_none(), "raced empty directory stayed empty");
+        assert!(!trash.join("info/Song (replaced).rawdawg.3.trashinfo").exists(), "raced attempt's .trashinfo removed");
+        assert_eq!(load_project_dir(&trash.join("files/Song (replaced).rawdawg.4")).unwrap().name, "Second");
+        assert!(trash.join("info/Song (replaced).rawdawg.4.trashinfo").is_file());
     }
 
     /// A trash that moves the folder into its bin but cannot confirm that on disk.
