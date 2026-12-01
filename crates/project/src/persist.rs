@@ -388,22 +388,45 @@ pub fn save_as_locked(src: Option<&Path>, dst: &Path, p: &Project) -> Result<cra
 }
 
 pub(crate) fn check_save_as_target(src: Option<&Path>, dst: &Path) -> Result<(), PersistError> {
+    check_save_as_target_with(src, dst, &|p| fs::canonicalize(p))
+}
+
+fn check_save_as_target_with(src: Option<&Path>, dst: &Path, canonicalize: &dyn Fn(&Path) -> std::io::Result<PathBuf>) -> Result<(), PersistError> {
     if !save_as_target_is_free(dst) {
         return Err(PersistError::Collision(dst.to_path_buf()));
     }
     // never inside the project being saved (its folder may go once the save is done: a
-    // never-saved project's working folder does)
-    if let Some(s) = src
-        && let Ok(s) = fs::canonicalize(s)
-        && dst.ancestors().find_map(|a| fs::canonicalize(a).ok()).is_some_and(|a| a.starts_with(&s))
-    {
-        return Err(PersistError::Replace(format!("{} is inside the project being saved; choose a folder outside it", dst.display())));
-    }
-    if let Some(s) = src
-        && fs::canonicalize(s).ok() == fs::canonicalize(dst).ok()
-        && dst.exists()
-    {
-        return Err(PersistError::Collision(dst.to_path_buf()));
+    // never-saved project's working folder does); if the source exists on disk, refuse when
+    // either path cannot be resolved rather than assuming they are separate
+    if let Some(s) = src {
+        let src_real = match fs::symlink_metadata(s) {
+            Ok(_) => Some(
+                canonicalize(s)
+                    .map_err(|e| PersistError::Replace(format!("could not confirm the path of {} ({e}); cannot check whether {} is inside it", s.display(), dst.display())))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(PersistError::Replace(format!("could not inspect {} ({e}); cannot check whether {} is inside it", s.display(), dst.display()))),
+        };
+        if let Some(src_real) = src_real {
+            let existing_ancestor = dst.ancestors().map(|a| if a.as_os_str().is_empty() { Path::new(".") } else { a }).find(|a| match fs::symlink_metadata(a) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            });
+            let Some(ancestor) = existing_ancestor else {
+                return Err(PersistError::Replace(format!("could not confirm the path of {}; cannot check whether it is inside the project being saved", dst.display())));
+            };
+            let ancestor_real = canonicalize(ancestor).map_err(|e| {
+                PersistError::Replace(format!(
+                    "could not confirm the path of {} ({e}); cannot check whether {} is inside the project being saved",
+                    ancestor.display(),
+                    dst.display()
+                ))
+            })?;
+            if ancestor_real.starts_with(&src_real) {
+                return Err(PersistError::Replace(format!("{} is inside the project being saved; choose a folder outside it", dst.display())));
+            }
+        }
     }
     Ok(())
 }
@@ -622,6 +645,37 @@ mod tests {
         p.ppq = 1;
         assert!(save_project_dir(&dir, &p).is_err());
         assert_eq!(load_project_dir(&dir).unwrap().ppq, 960);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_as_target_refuses_when_existing_source_or_target_ancestor_cannot_be_resolved() {
+        let root = tmpdir("unresolved-save-as");
+        let src = root.join("Song.rawdawg");
+        save_project_dir(&src, &Project::new_default("Song", serde_json::json!({}))).unwrap();
+        let inside = src.join("Inner.rawdawg");
+        let sibling = root.join("Copy.rawdawg");
+        let fail = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+
+        // Existing source whose path cannot be canonicalized (e.g. a driveless Windows volume):
+        // refused rather than skipping the inside-source check.
+        let r = check_save_as_target_with(Some(&src), &inside, &fail);
+        assert!(matches!(&r, Err(PersistError::Replace(m)) if m.contains("could not confirm")), "{r:?}");
+
+        // Source resolves, target's existing ancestor fails to canonicalize: refused.
+        let ancestor_fails = |p: &Path| {
+            if p == root { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) } else { fs::canonicalize(p) }
+        };
+        let r = check_save_as_target_with(Some(&src), &sibling, &ancestor_fails);
+        assert!(matches!(&r, Err(PersistError::Replace(m)) if m.contains("could not confirm")), "{r:?}");
+
+        // Source genuinely gone from disk: rescue Save As to a new folder is still allowed.
+        let gone = root.join("Gone.rawdawg");
+        check_save_as_target_with(Some(&gone), &sibling, &fail).unwrap();
+
+        // Real paths still distinguish inside-source from a valid sibling.
+        assert!(matches!(check_save_as_target(Some(&src), &inside), Err(PersistError::Replace(m)) if m.contains("inside the project being saved")));
+        check_save_as_target(Some(&src), &sibling).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 

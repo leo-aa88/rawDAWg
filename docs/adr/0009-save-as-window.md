@@ -62,9 +62,12 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   different folder back. The new
   project's lock moves with it and is handed to the app.
 - **Replacing.** A target with a `project.json` may be replaced only after a question in the
-  window, and only if `replace::check_replace` (run on a worker thread) finds a readable rawDAWg
-  project that is not the open one, not nested with it either way, not locked by a live rawDAWg,
-  and (Windows) on a fixed drive. Cancel has the keyboard when the question appears, so Enter answers
+  window, and only if `replace::check_replace` (run on a worker thread) resolves the canonical
+  paths of the target, its parent folder and (when saved) the open project before taking the
+  target's lock — refusing if any path cannot be resolved (such as a Windows volume mounted
+  without a DOS drive letter) rather than assuming they are separate — and finds a readable
+  rawDAWg project that is not the open one, not nested with it either way (directly or through
+  a symbolic link), not locked by a live rawDAWg, and (Windows) on a fixed drive. Cancel has the keyboard when the question appears, so Enter answers
   no, as Escape does; Replace is chosen only by a deliberate act on Replace itself: a pointer click,
   Space pressed anew while Replace has the keyboard (not the repeats of a Space held from before),
   or an accessibility tool's click (UI_UX.md: keyboard navigation, accessible controls). Enter
@@ -181,10 +184,11 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   On Linux `crates/project` uses `libc` (already in the workspace) for the local date in the
   trash's info file, `renameat2(RENAME_NOREPLACE)` and `geteuid`. Windows uses `IFileOperation` with allow-undo and no UI, which may
   delete for good on a drive without a Recycle Bin; hence the fixed-volume check
-  (`GetVolumePathNameW` on the full absolute path — plus `GetFinalPathNameByHandleW` with
-  `VOLUME_NAME_GUID` when DOS canonicalization fails, so nested driveless mount points and
-  symlinks to them are checked against the target volume rather than the host drive letter —
-  followed by `GetDriveTypeW`, refusing Replace if the target volume cannot be identified). **On Ubuntu rawDAWg moves the
+  (requiring `fs::canonicalize` — matching `trash` 5.4.0's `parent.canonicalize()`, so volumes
+  mounted without a DOS drive letter are refused rather than falling back to a host drive letter
+  or admitting a target `trash` cannot recycle — then `GetVolumePathNameW` on the canonical path
+  followed by `GetDriveTypeW`, checked for both the target and its parent folder and refusing
+  network paths or any unidentifiable volume). **On Ubuntu rawDAWg moves the
   folder into the freedesktop home trash itself, by one no-overwrite rename**
   (`replace::move_into_trash`, as the trash specification asks: the name reserved by its
   `info/….trashinfo` file with the original path and the local date, then `renameat2` with

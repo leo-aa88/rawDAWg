@@ -35,6 +35,8 @@ pub enum ReplaceRefusal {
     IsOpenProject,
     #[error("the open project is inside it, or it is inside the open project")]
     Nested,
+    #[error("could not confirm the path of {0} ({1})")]
+    UnresolvedPath(PathBuf, String),
     #[error("it is open in another rawDAWg (pid {} on {})", .0.pid, .0.host)]
     OpenElsewhere(LockInfo),
     #[error("could not lock it: {0}")]
@@ -95,33 +97,54 @@ fn fingerprint(dir: &Path) -> Fingerprint {
     fingerprint_with(dir, manifest.as_deref())
 }
 
-fn same_place(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
-}
-
-fn nested(a: &Path, b: &Path) -> bool {
-    let (Ok(a), Ok(b)) = (fs::canonicalize(a), fs::canonicalize(b)) else { return false };
-    a.starts_with(&b) || b.starts_with(&a)
+fn entry_parent(path: &Path) -> Option<&Path> {
+    path.file_name()?;
+    Some(match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    })
 }
 
 /// Whether `dst` may be replaced by the project open from `src` (None: never saved). Takes the
 /// target's lock on success; the confirmation keeps it.
 pub fn check_replace(src: Option<&Path>, dst: &Path) -> Result<ReplaceCheck, ReplaceRefusal> {
+    check_replace_with(src, dst, &|p| fs::canonicalize(p), &volume_has_trash)
+}
+
+fn check_replace_with(
+    src: Option<&Path>,
+    dst: &Path,
+    canonicalize: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+    volume_check: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<ReplaceCheck, ReplaceRefusal> {
     if classify_save_target(dst) != SaveTarget::Project {
         return Err(ReplaceRefusal::NotAProject(dst.to_path_buf()));
     }
+    // Establish real path identity and ancestry before touching the target lock: a target, its
+    // parent folder (where staging, renaming and `trash` 5.4.0's `parent.canonicalize()` operate),
+    // or an open source whose path cannot be canonicalized (such as a Windows volume mounted
+    // without a DOS drive letter) cannot be proven disjoint from the open project.
+    let dst_real = canonicalize(dst).map_err(|e| ReplaceRefusal::UnresolvedPath(dst.to_path_buf(), e.to_string()))?;
+    let dst_parent = entry_parent(dst);
+    if let Some(parent) = dst_parent {
+        canonicalize(parent).map_err(|e| ReplaceRefusal::UnresolvedPath(parent.to_path_buf(), e.to_string()))?;
+    }
     if let Some(src) = src {
-        if same_place(src, dst) {
+        let src_real = canonicalize(src).map_err(|e| ReplaceRefusal::UnresolvedPath(src.to_path_buf(), e.to_string()))?;
+        if src_real == dst_real {
             return Err(ReplaceRefusal::IsOpenProject);
         }
-        if nested(src, dst) {
+        let under = |path: &Path, root: &Path| {
+            path.ancestors().skip(1).map(|a| if a.as_os_str().is_empty() { Path::new(".") } else { a }).any(|a| canonicalize(a).is_ok_and(|ar| ar.starts_with(root)))
+        };
+        if src_real.starts_with(&dst_real) || dst_real.starts_with(&src_real) || under(src, &dst_real) || under(dst, &src_real) {
             return Err(ReplaceRefusal::Nested);
         }
     }
-    volume_has_trash(dst).map_err(ReplaceRefusal::NoTrash)?;
+    volume_check(dst).map_err(ReplaceRefusal::NoTrash)?;
+    if let Some(parent) = dst_parent {
+        volume_check(parent).map_err(ReplaceRefusal::NoTrash)?;
+    }
     // the lock first, then one read of the manifest: what the question shows and what the swap
     // later checks against are the same bytes
     let lock = ProjectLock::acquire(dst, false).map_err(|e| match e {
@@ -161,21 +184,13 @@ impl ReplaceCheck {
 }
 
 /// Whether a replaced project can go to the OS trash on the drive of `path`. Windows recycles
-/// only on fixed local drives (elsewhere the shell deletes for good), so others — and any path
-/// whose target volume cannot be identified — are refused.
+/// only on fixed local drives with a resolvable DOS path (elsewhere the shell deletes for good or
+/// `trash` 5.4.0's `parent.canonicalize()` fails), so others — and any path whose canonical path
+/// or target volume cannot be identified — are refused.
 pub fn volume_has_trash(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        check_windows_volume(
-            path,
-            &WindowsVolumeOps {
-                canonicalize: &|p| fs::canonicalize(p),
-                absolute: &|p| std::path::absolute(p),
-                final_path_guid: &win_final_path_guid,
-                volume_path_name: &win_volume_path_name,
-                drive_type: &win_drive_type,
-            },
-        )
+        check_windows_volume(path, &WindowsVolumeOps { canonicalize: &|p| fs::canonicalize(p), volume_path_name: &win_volume_path_name, drive_type: &win_drive_type })
     }
     #[cfg(not(windows))]
     {
@@ -195,23 +210,21 @@ const _: () = assert!(WIN_DRIVE_FIXED == windows_sys::Win32::System::WindowsProg
 #[cfg(any(windows, test))]
 struct WindowsVolumeOps<'a> {
     canonicalize: &'a dyn Fn(&Path) -> std::io::Result<PathBuf>,
-    absolute: &'a dyn Fn(&Path) -> std::io::Result<PathBuf>,
-    final_path_guid: &'a dyn Fn(&Path) -> std::io::Result<PathBuf>,
     volume_path_name: &'a dyn Fn(&Path) -> std::io::Result<String>,
     drive_type: &'a dyn Fn(&str) -> u32,
 }
 
-/// Resolve the actual volume containing `path` on Windows (`GetVolumePathNameW`, plus the
-/// handle's `VOLUME_NAME_GUID` root when DOS canonicalization fails) and require `DRIVE_FIXED`.
-/// Never reconstructs a host drive letter when volume resolution fails.
+/// Resolve the canonical path and actual volume containing `path` on Windows (`GetVolumePathNameW`)
+/// and require `DRIVE_FIXED`. Never reconstructs a host drive letter or admits driveless volumes
+/// whose canonical DOS path cannot be established (and which `trash` 5.4.0 cannot recycle).
 #[cfg(any(windows, test))]
 fn check_windows_volume(path: &Path, ops: &WindowsVolumeOps<'_>) -> Result<(), String> {
     let unknown = || "Could not identify the drive or volume for this folder: the old project could not be kept in the Recycle Bin".to_owned();
     let network = || "This is a network location, which has no Recycle Bin: the old project could not be kept there".to_owned();
-    let (full, canonicalized) = match (ops.canonicalize)(path) {
-        Ok(p) => (p, true),
-        Err(_) => ((ops.absolute)(path).map_err(|_| unknown())?, false),
-    };
+    if is_windows_unc(&path.to_string_lossy()) {
+        return Err(network());
+    }
+    let full = (ops.canonicalize)(path).map_err(|_| unknown())?;
     if is_windows_unc(&full.to_string_lossy()) {
         return Err(network());
     }
@@ -230,21 +243,6 @@ fn check_windows_volume(path: &Path, ops: &WindowsVolumeOps<'_>) -> Result<(), S
         let label = query.strip_prefix(r"\\?\").unwrap_or(query);
         return Err(format!("Drive {label} has no Recycle Bin (removable or network drive): the old project could not be kept there"));
     }
-    // When `canonicalize` failed (e.g. a driveless mounted volume reached through a symlink or
-    // junction where `GetVolumePathNameW` may report the link's host drive), also check the
-    // handle's own Volume GUID root if it can be opened.
-    if !canonicalized && let Ok(guid_path) = (ops.final_path_guid)(path) {
-        let s = guid_path.to_string_lossy();
-        if is_windows_unc(&s) {
-            return Err(network());
-        }
-        if let Some(root) = volume_guid_root(&s)
-            && (ops.drive_type)(root) != WIN_DRIVE_FIXED
-        {
-            let label = root.strip_prefix(r"\\?\").unwrap_or(root);
-            return Err(format!("Drive {label} has no Recycle Bin (removable or network drive): the old project could not be kept there"));
-        }
-    }
     Ok(())
 }
 
@@ -253,7 +251,7 @@ fn is_windows_unc(s: &str) -> bool {
     if let Some(rest) = s.strip_prefix(r"\\?\") { rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(br"UNC\") } else { s.starts_with(r"\\") && !s.starts_with(r"\\.\") }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn volume_guid_root(s: &str) -> Option<&str> {
     let prefix = r"\\?\Volume{";
     let rest = s.strip_prefix(prefix)?;
@@ -306,34 +304,6 @@ fn win_volume_path_name(path: &Path) -> std::io::Result<String> {
             continue;
         }
         return Err(err);
-    }
-}
-
-#[cfg(windows)]
-fn win_final_path_guid(path: &Path) -> std::io::Result<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
-    let file = fs::OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
-    let handle = file.as_raw_handle();
-    let mut buf = vec![0u16; 261];
-    loop {
-        // SAFETY: `handle` is a live handle owned by `file` across the call; `buf` is a writable
-        // buffer of `buf.len()` UTF-16 code units.
-        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_GUID) } as usize;
-        if n == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if n >= buf.len() {
-            if n >= 32_768 {
-                return Err(std::io::Error::other("volume GUID path exceeds Windows extended-length limit"));
-            }
-            buf.resize(n + 1, 0);
-            continue;
-        }
-        return Ok(PathBuf::from(OsString::from_wide(&buf[..n])));
     }
 }
 
@@ -2632,19 +2602,102 @@ mod tests {
     }
 
     #[test]
+    fn check_replace_refuses_without_locking_when_paths_cannot_be_resolved_and_keeps_nested_projects_intact() {
+        let root = tmp("unresolved-nested");
+        let outer = root.join("Outer.rawdawg");
+        let inner = outer.join("Inner.rawdawg");
+        let sibling = root.join("Sibling.rawdawg");
+        save_project_dir(&outer, &project("Outer")).unwrap();
+        save_project_dir(&inner, &project("Inner")).unwrap();
+        save_project_dir(&sibling, &project("Sibling")).unwrap();
+        let allow_volume = |_: &Path| Ok(());
+        let not_found = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+
+        // 1. Nested source (Inner open, Outer targeted) when DOS canonicalization fails on both
+        //    (e.g. a Windows fixed volume mounted only at C:\Mount\Data\ with no drive letter,
+        //    where GetFinalPathNameByHandleW returns ERROR_PATH_NOT_FOUND): refused before taking
+        //    the target lock, and both projects stay intact on disk.
+        let r = check_replace_with(Some(&inner), &outer, &not_found, &allow_volume);
+        assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &outer), "{:?}", r.err());
+        assert!(ProjectLock::read(&outer).is_none(), "target lock not taken before resolving paths");
+        assert!(ProjectLock::read(&inner).is_none());
+        assert_eq!(load_project_dir(&outer).unwrap().name, "Outer");
+        assert_eq!(load_project_dir(&inner).unwrap().name, "Inner");
+
+        // 2. Target resolves, open source fails to canonicalize: refused before taking the lock.
+        let src_fails = |p: &Path| {
+            if p == inner { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) } else { fs::canonicalize(p) }
+        };
+        let r = check_replace_with(Some(&inner), &outer, &src_fails, &allow_volume);
+        assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &inner), "{:?}", r.err());
+        assert!(ProjectLock::read(&outer).is_none());
+        assert_eq!(load_project_dir(&outer).unwrap().name, "Outer");
+        assert_eq!(load_project_dir(&inner).unwrap().name, "Inner");
+
+        // 3. Reverse nesting (Outer open, Inner targeted) and never-saved (src = None) when
+        //    canonicalization fails: both refused before taking any lock.
+        let r = check_replace_with(Some(&outer), &inner, &not_found, &allow_volume);
+        assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &inner), "{:?}", r.err());
+        assert!(ProjectLock::read(&inner).is_none());
+        let r = check_replace_with(None, &outer, &not_found, &allow_volume);
+        assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &outer), "{:?}", r.err());
+        assert!(ProjectLock::read(&outer).is_none());
+
+        // 4. Target resolves, its parent folder fails to canonicalize (e.g. a symlink inside a
+        //    driveless volume pointing to a project on C:\): refused before taking the lock.
+        let parent_fails = |p: &Path| {
+            if p == root { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) } else { fs::canonicalize(p) }
+        };
+        let r = check_replace_with(None, &sibling, &parent_fails, &allow_volume);
+        assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &root), "{:?}", r.err());
+        assert!(ProjectLock::read(&sibling).is_none());
+
+        // 5. Volume check rejects target's parent even if target itself passes (e.g. a symlink on
+        //    a removable drive pointing to a project on a fixed drive): refused before locking.
+        let parent_removable = |p: &Path| {
+            if p == root { Err(r"Drive E:\ has no Recycle Bin (removable or network drive)".into()) } else { Ok(()) }
+        };
+        let r = check_replace_with(None, &sibling, &|p| fs::canonicalize(p), &parent_removable);
+        assert!(matches!(&r, Err(ReplaceRefusal::NoTrash(m)) if m.contains(r"E:\")), "{:?}", r.err());
+        assert!(ProjectLock::read(&sibling).is_none());
+
+        // 6. Symlink nesting both ways: a symlink project inside Outer pointing to Sibling, and a
+        //    real project reached through a directory symlink inside Outer: both refused.
+        #[cfg(unix)]
+        {
+            let link = outer.join("LinkToSibling.rawdawg");
+            std::os::unix::fs::symlink(&sibling, &link).unwrap();
+            assert!(matches!(check_replace(Some(&link), &outer), Err(ReplaceRefusal::Nested)));
+            assert!(ProjectLock::read(&outer).is_none());
+            let elsewhere = root.join("Elsewhere");
+            let real_other = elsewhere.join("Real.rawdawg");
+            save_project_dir(&real_other, &project("Real")).unwrap();
+            let link_dir = outer.join("LinkToDir");
+            std::os::unix::fs::symlink(&elsewhere, &link_dir).unwrap();
+            assert!(matches!(check_replace(Some(&outer), &link_dir.join("Real.rawdawg")), Err(ReplaceRefusal::Nested)));
+            assert!(ProjectLock::read(&real_other).is_none());
+        }
+
+        // 7. Unrelated projects with resolvable paths still pass and lock normally.
+        let check = check_replace_with(Some(&outer), &sibling, &|p| fs::canonicalize(p), &allow_volume).unwrap();
+        assert_eq!(check.name, "Sibling");
+        drop(check);
+        assert_eq!(load_project_dir(&outer).unwrap().name, "Outer");
+        assert_eq!(load_project_dir(&inner).unwrap().name, "Inner");
+        assert_eq!(load_project_dir(&sibling).unwrap().name, "Sibling");
+    }
+
+    #[test]
     fn windows_volume_check_resolves_nested_mount_points_and_refuses_unknown_volumes() {
         const DRIVE_REMOVABLE: u32 = 2;
         const DRIVE_REMOTE: u32 = 4;
         let err = |msg: &str| std::io::Error::other(msg);
-        let no_guid = |_: &Path| Err(err("no guid"));
 
         // 1. Ordinary fixed local drive: canonicalize returns \\?\C:\..., GetVolumePathNameW
         //    returns \\?\C:\, normalized to C:\ for GetDriveTypeW
         let queried = Mutex::new(Vec::<String>::new());
         let fixed_ops = WindowsVolumeOps {
             canonicalize: &|_| Ok(PathBuf::from(r"\\?\C:\Users\me\Song.rawdawg")),
-            absolute: &|_| unreachable!("canonicalize succeeded"),
-            final_path_guid: &no_guid,
             volume_path_name: &|p| {
                 assert_eq!(p, Path::new(r"\\?\C:\Users\me\Song.rawdawg"));
                 Ok(r"\\?\C:\".into())
@@ -2657,18 +2710,15 @@ mod tests {
         check_windows_volume(Path::new(r"C:\Users\me\Song.rawdawg"), &fixed_ops).unwrap();
         assert_eq!(*queried.lock().unwrap(), vec![r"C:\"]);
 
-        // 2. Nested removable NTFS volume mounted at C:\Mount\USB\ (no drive letter):
-        //    canonicalize fails with ERROR_PATH_NOT_FOUND, absolute returns full path,
-        //    GetVolumePathNameW resolves C:\Mount\USB\ (also tested without trailing backslash),
-        //    and GetDriveTypeW queries C:\Mount\USB\ (DRIVE_REMOVABLE), never C:\ (DRIVE_FIXED)
-        for returned_vol in [r"C:\Mount\USB\", r"C:\Mount\USB"] {
+        // 2. Nested removable mount point: GetVolumePathNameW resolves the mount point
+        //    (with or without trailing backslash) and GetDriveTypeW queries it (DRIVE_REMOVABLE),
+        //    never reconstructing host drive C:\ (DRIVE_FIXED)
+        for returned_vol in [r"\\?\C:\Mount\USB\", r"C:\Mount\USB\", r"C:\Mount\USB"] {
             let queried = Mutex::new(Vec::<String>::new());
             let nested_usb = WindowsVolumeOps {
-                canonicalize: &|_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-                absolute: &|_| Ok(PathBuf::from(r"C:\Mount\USB\Song.rawdawg")),
-                final_path_guid: &no_guid,
+                canonicalize: &|_| Ok(PathBuf::from(r"\\?\C:\Mount\USB\Song.rawdawg")),
                 volume_path_name: &|p| {
-                    assert_eq!(p, Path::new(r"C:\Mount\USB\Song.rawdawg"), "full absolute path passed");
+                    assert_eq!(p, Path::new(r"\\?\C:\Mount\USB\Song.rawdawg"), "full canonical path passed");
                     Ok(returned_vol.into())
                 },
                 drive_type: &|root| {
@@ -2685,46 +2735,23 @@ mod tests {
             assert_eq!(*queried.lock().unwrap(), vec![r"C:\Mount\USB\"]);
         }
 
-        // 3. Nested fixed volume mounted at C:\Mount\Data\: allowed when both volume checks report
-        //    DRIVE_FIXED
-        let fixed_guid = r"\\?\Volume{11111111-1111-1111-1111-111111111111}\";
-        let nested_fixed = WindowsVolumeOps {
+        // 3. Driveless mounted volume (fixed or removable, direct or via symlink) where Windows
+        //    DOS canonicalization fails with ERROR_PATH_NOT_FOUND: refused immediately rather
+        //    than reconstructing C:\ or admitting a volume `trash` 5.4.0 cannot recycle
+        let driveless = WindowsVolumeOps {
             canonicalize: &|_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-            absolute: &|_| Ok(PathBuf::from(r"C:\Mount\Data\Song.rawdawg")),
-            final_path_guid: &|_| Ok(PathBuf::from(format!(r"{fixed_guid}Song.rawdawg"))),
-            volume_path_name: &|_| Ok(r"C:\Mount\Data\".into()),
-            drive_type: &|root| match root {
-                r"C:\Mount\Data\" => WIN_DRIVE_FIXED,
-                r if r == fixed_guid => WIN_DRIVE_FIXED,
-                _ => 0,
-            },
+            volume_path_name: &|_| panic!("must refuse when canonicalize fails"),
+            drive_type: &|_| panic!("must not query drive_type when canonicalize fails"),
         };
-        check_windows_volume(Path::new(r"C:\Mount\Data\Song.rawdawg"), &nested_fixed).unwrap();
+        for p in [r"C:\Mount\USB\Song.rawdawg", r"C:\Mount\Data\Song.rawdawg", r"C:\Link\Song.rawdawg"] {
+            let refused = check_windows_volume(Path::new(p), &driveless).unwrap_err();
+            assert!(refused.contains("Could not identify"), "{p}: {refused}");
+        }
 
-        // 4. Symlink or junction on C:\ pointing into a driveless removable volume where
-        //    GetVolumePathNameW reports the link's host drive C:\: handle VOLUME_NAME_GUID
-        //    exposes the removable volume and refuses Replace
-        let usb_guid = r"\\?\Volume{22222222-2222-2222-2222-222222222222}\";
-        let link_to_usb = WindowsVolumeOps {
-            canonicalize: &|_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-            absolute: &|_| Ok(PathBuf::from(r"C:\Link\Song.rawdawg")),
-            final_path_guid: &|_| Ok(PathBuf::from(format!(r"{usb_guid}Songs\Song.rawdawg"))),
-            volume_path_name: &|_| Ok(r"C:\".into()),
-            drive_type: &|root| match root {
-                r"C:\" => WIN_DRIVE_FIXED,
-                r if r == usb_guid => DRIVE_REMOVABLE,
-                _ => 0,
-            },
-        };
-        let refused = check_windows_volume(Path::new(r"C:\Link\Song.rawdawg"), &link_to_usb).unwrap_err();
-        assert!(refused.contains("no Recycle Bin") && refused.contains("Volume{22222222"), "{refused}");
-
-        // 5. Volume cannot be identified: GetVolumePathNameW fails, returns empty, or absolute
-        //    fails — all refuse rather than reconstructing C:\ from the path
+        // 4. Volume cannot be identified: GetVolumePathNameW fails or returns empty — refused
+        //    rather than reconstructing C:\ from the path
         let vpn_fails = WindowsVolumeOps {
-            canonicalize: &|_| Err(err("no dos name")),
-            absolute: &|_| Ok(PathBuf::from(r"C:\Mount\USB\Song.rawdawg")),
-            final_path_guid: &no_guid,
+            canonicalize: &|_| Ok(PathBuf::from(r"\\?\C:\Mount\USB\Song.rawdawg")),
             volume_path_name: &|_| Err(err("GetVolumePathNameW failed")),
             drive_type: &|_| panic!("must not query drive_type when volume is unknown"),
         };
@@ -2734,32 +2761,32 @@ mod tests {
         let vpn_empty = WindowsVolumeOps { volume_path_name: &|_| Ok(String::new()), ..vpn_fails };
         assert!(check_windows_volume(Path::new(r"C:\Mount\USB\Song.rawdawg"), &vpn_empty).unwrap_err().contains("Could not identify"));
 
-        let abs_fails = WindowsVolumeOps { absolute: &|_| Err(err("bad path")), ..vpn_fails };
-        assert!(check_windows_volume(Path::new(r"C:\Mount\USB\Song.rawdawg"), &abs_fails).unwrap_err().contains("Could not identify"));
-
-        // 6. Network / UNC paths (canonicalized verbatim UNC, plain UNC, or returned by
-        //    GetVolumePathNameW / DRIVE_REMOTE): refused
-        for unc in [r"\\server\share\Song.rawdawg", r"\\?\UNC\server\share\Song.rawdawg", r"\\?\unc\server\share\Song.rawdawg"] {
-            let unc_ops = WindowsVolumeOps {
+        // 5. Network / UNC paths (unreachable plain UNC, canonicalized verbatim UNC from a mapped
+        //    drive, or returned by GetVolumePathNameW / DRIVE_REMOTE): refused
+        let unreachable_unc = WindowsVolumeOps {
+            canonicalize: &|_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            volume_path_name: &|_| panic!("UNC rejected before GetVolumePathNameW"),
+            drive_type: &|_| DRIVE_REMOTE,
+        };
+        assert!(check_windows_volume(Path::new(r"\\server\share\Song.rawdawg"), &unreachable_unc).unwrap_err().contains("network location"));
+        for unc in [r"\\?\UNC\server\share\Song.rawdawg", r"\\?\unc\server\share\Song.rawdawg"] {
+            let mapped_unc = WindowsVolumeOps {
                 canonicalize: &|_| Ok(PathBuf::from(unc)),
-                absolute: &|_| unreachable!(),
-                final_path_guid: &no_guid,
                 volume_path_name: &|_| panic!("UNC rejected before GetVolumePathNameW"),
                 drive_type: &|_| DRIVE_REMOTE,
             };
-            let refused = check_windows_volume(Path::new(unc), &unc_ops).unwrap_err();
+            let refused = check_windows_volume(Path::new(r"Z:\Song.rawdawg"), &mapped_unc).unwrap_err();
             assert!(refused.contains("network location"), "{unc}: {refused}");
         }
-        let remote_drive = WindowsVolumeOps {
-            canonicalize: &|_| Ok(PathBuf::from(r"\\?\Z:\Song.rawdawg")),
-            absolute: &|_| unreachable!(),
-            final_path_guid: &no_guid,
-            volume_path_name: &|_| Ok(r"\\?\Z:\".into()),
-            drive_type: &|_| DRIVE_REMOTE,
-        };
+        let vpn_unc =
+            WindowsVolumeOps { canonicalize: &|_| Ok(PathBuf::from(r"\\?\Z:\Song.rawdawg")), volume_path_name: &|_| Ok(r"\\server\share\".into()), drive_type: &|_| DRIVE_REMOTE };
+        assert!(check_windows_volume(Path::new(r"Z:\Song.rawdawg"), &vpn_unc).unwrap_err().contains("network location"));
+        let remote_drive =
+            WindowsVolumeOps { canonicalize: &|_| Ok(PathBuf::from(r"\\?\Z:\Song.rawdawg")), volume_path_name: &|_| Ok(r"\\?\Z:\".into()), drive_type: &|_| DRIVE_REMOTE };
         assert!(check_windows_volume(Path::new(r"Z:\Song.rawdawg"), &remote_drive).unwrap_err().contains("no Recycle Bin"));
 
-        // 7. Normalization preserves long mount paths (>= 260) and Volume GUID roots
+        // 6. Normalization preserves long mount paths (>= 260) and Volume GUID roots
+        let usb_guid = r"\\?\Volume{22222222-2222-2222-2222-222222222222}\";
         let long_mount = format!(r"\\?\C:\{}\", "a".repeat(260));
         assert_eq!(normalize_windows_volume_root(&long_mount), long_mount.as_str());
         assert_eq!(normalize_windows_volume_root(usb_guid), usb_guid);
