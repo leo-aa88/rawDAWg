@@ -114,11 +114,21 @@ impl Default for TrashHandle {
 pub(crate) struct SaveJob {
     rx: std::sync::mpsc::Receiver<SaveOutcome>,
     plan: SavePlan,
+    /// The worker thread (dropping it lets the thread run on; tests wait for it to end).
+    #[cfg_attr(not(test), allow(dead_code))]
+    worker: std::thread::JoinHandle<()>,
 }
 
 impl SaveJob {
     pub(crate) fn target(&self) -> &Path {
         &self.plan.dst
+    }
+
+    /// Whether the worker thread has ended: its answer (or, if it stopped unexpectedly, the
+    /// closed channel) is there for the next frame's `poll_save`.
+    #[cfg(test)]
+    pub(crate) fn worker_ended(&self) -> bool {
+        self.worker.is_finished()
     }
 }
 
@@ -597,7 +607,7 @@ impl App {
             let _ = tx.send((runner.0)(src, target, snapshot, replacing, trash));
         });
         match started {
-            Ok(_) => self.files.save_job = Some(SaveJob { rx, plan }),
+            Ok(worker) => self.files.save_job = Some(SaveJob { rx, plan, worker }),
             Err(e) => {
                 self.history.release();
                 self.files.error = Some(format!("Could not start saving: {e}"));
