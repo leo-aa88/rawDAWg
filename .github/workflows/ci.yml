@@ -19,8 +19,11 @@ env:
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
   # no debug info in dev/test builds: with egui/wgpu it is most of target/, and the runners'
-  # disks filled up during the plugin suite (release builds keep their line tables)
+  # disks filled up during the plugin suite (release builds keep their line tables). Both are
+  # needed: Cargo.toml sets `debug` for the dev and the test profile, and the variable for one
+  # profile does not reach the other
   CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 # Actions are pinned to release commits (verified with `gh api repos/<owner>/<repo>/commits/<tag>`):
 #   actions/checkout v7.0.1, Swatinem/rust-cache v2.9.3, actions/upload-artifact v7.0.2,
