@@ -1,7 +1,8 @@
 # ADR 0009 — Save As in a window of its own, and replacing a project after asking
 
-Status: accepted · Date: 2026-11-28 · Implements PROJECT_FORMAT.md ("Save As handles collisions
-with explicit confirmation; never overwrite project blindly"); no specification text changes
+Status: accepted · Date: 2026-11-28 (amended 2026-11-30 and 2026-12-01) · Implements
+PROJECT_FORMAT.md ("Save As handles collisions with explicit confirmation; never overwrite project
+blindly"); no specification text changes
 
 ## Context
 
@@ -117,42 +118,19 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   plugin-state files, both lock paths), and taking a project's lock (`ProjectLock::acquire`)
   checks that `project.json` is there first. Only a per-user working folder of a never-saved
   project is made if missing (`ProjectLock::acquire_working`).
-- **Project lock protocol** (`lock.rs`; owner directive: redesigned on its own, one protocol for
-  taking, taking over, refreshing and letting go). Two files in `recovery/`:
-  - `lock.sync`, made if missing (only inside the project that is there) and never replaced or
-    removed: every opener takes an exclusive OS lock on it (`File::lock`, within `LOCK_WAIT`,
-    2 s) before it reads or changes the owner record, and checks that the file at the project's
-    path is the one it locked (else the folder moved meanwhile: tried again, up to five times);
-  - `lock.json`, the owner record (pid, host, time), only ever replaced whole: a new record is
-    written beside it (`lock.json.new-…`), put on disk and renamed over it. A crash, a power cut
-    or a refused write at any point leaves the old record or the new one, whole, so a take-over
-    that does not finish never erases the owner (tested with a child process that exits just
-    before it publishes); unfinished new records are cleared by the next acquisition.
-  A release removes the record only if it is still its own (so a take-over's successor keeps
-  its claim), under the sync lock; a new record never equals the one it replaces (a take-over
-  in the same millisecond moves its time on by one). If the sync lock cannot be had or the
-  record cannot be read, nothing is written: the project opens read-only and says why. After
-  publishing, the sync file at the path must still be the locked one (else the record is taken
-  back there and it is tried again). **Liveness** (`is_live`): on this machine the process
-  decides (running and started before the record), however old the record; another machine's
-  record counts until it is older than `STALE_AFTER` (6 h), and a holder rewrites its record
-  every `REFRESH_EVERY` (30 min, `ProjectLock::refresh`, only while the record is still its own)
-  so it never looks stale while held. The machine name is the system's (`/proc/sys/kernel/hostname`
-  on Linux, `COMPUTERNAME` on Windows), never an unexported shell variable, so two machines
-  sharing a drive are never both "local". **Take-over** (`ProjectLock::acquire_if`): the
-  condition (the project is still the one the session read) is checked under the sync lock,
-  before anything is published, so a take-over that no longer applies writes nothing. During a
-  replace's swap on Ubuntu the target's sync lock is held (`hold_sync`), so no acquisition is
-  half-way through in a folder that moves; on Windows a folder with an open file cannot be
-  renamed, so the same holds without it. Startup and File › Open take the lock first and read
-  the project under it.
-- **A writable session writes only into the project it read** (`FilesState::on_disk`, the
-  manifest's SHA-256 as read or last written; `still_ours`): before Save, autosave and a
-  take-over it checks that its lock record is still its own and that the manifest on disk is
-  still that one. Otherwise nothing is written, the session becomes read-only and keeps its
-  edits, and "Project changed on disk" offers **Reopen it** or **Save As…**. A never-saved
-  project's working folder is locked before anything is written into it, and its autosaves need
-  that lock too.
+- **The project lock is the one rawDAWg already had** (`lock.rs`: an advisory owner record,
+  `recovery/lock.json`, with pid, host and time; a second opener is read-only until it takes the
+  lock over). Save As adds only what it needs: `ProjectLock::reserve` (a `create_new` lock file
+  in a staging folder this save just made), `moved_to` (the lock follows its folder through a
+  rename), and no lock path makes a project folder (`acquire` checks `project.json` is there
+  first). One rule changed because Replace depends on it: on this machine a record is live as
+  long as its process runs and started before it, **however old the record is** (`is_live`;
+  before, a project open for more than six hours read as free, and could then have been
+  replaced under its writer). Another machine's record is still judged by its age
+  (`STALE_AFTER`, 6 h). Startup takes the lock first and reads the project under it, as
+  File › Open does. A never-saved project's working folder is locked before anything is
+  written into it, and its autosaves need that lock too. The lock's own hardening is not part
+  of this change (see "Scope").
 - **Switching projects waits for a recording** (`recording_blocks`): opening, starting or
   recovering another project while a take is recorded is refused (the take belongs to this
   project's folder). Takes a crash left are recovered only once this window holds the project
@@ -202,6 +180,26 @@ rather than recovering or disposing of anything automatically; the old project g
 only after a successful replace and check. The machinery above was removed with it (`replace.rs`
 from about 2,460 to about 1,250 lines with its tests).
 
+**Amendment (2026-12-01): the lock protocol is not part of this change.** The owner asked for a
+diagnosis of why the review did not converge, and then for whatever the PR needs to be approved;
+this supersedes the directive of the same day that the lock gets one protocol in this PR. After the 2026-11-30 redesign, rounds 15–22 moved from
+Save As to the project lock: a pinned and shared lock, then a new protocol (`lock.sync` held
+under an OS file lock, `lock.json` published by a rename, conditional take-over, refresh), then
+a session fingerprint checked before every Save, autosave and take-over ("Project changed on
+disk"). Each round's findings were again about the newest mechanism: of the eleven findings of
+rounds 19–22, ten were about `lock.rs`, the session check or the order of locking and reading
+(the last round also failed Windows CI on a new lock test), and those ten concerned behaviour
+`main` has had since before this PR: how a lock is taken, taken over and released, and what an
+ordinary Save checks. That work is removed from this PR and kept
+on `feat/project-lock-protocol`; the "Scope" section above records what Save As answers and
+what it accepts. Kept from those rounds, because they belong to Save As or do not depend on the
+protocol: Save As as one held operation through the trash step; the close decisions (a kept old
+project or `BothKept` is said before rawDAWg closes); startup locking before reading; the
+same-machine liveness rule; the visible `(replaced)` name in the trash; a panicking trash; a
+missing sample kept from the replaced project; no Save As into the project being saved;
+project switches waiting for a recording; takes recovered only by the window that holds the
+project; a save worker that stops unexpectedly listing its folders.
+
 Closing: while unsaved changes wait for an answer, every close request is cancelled; the prompt
 being open is not an answer.
 
@@ -210,6 +208,58 @@ MIDI controller, a plugin window outside the modal main window) are committed wh
 Every decision that leaves or saves the project (Save, Save As, opening another project,
 closing, and the open or close that follows a "Save and …" Save As) first commits them, so an
 unsaved change is either saved or asked about, never carried into the next project.
+
+## Scope: what Save As is built and reviewed against
+
+A Save As that replaces a folder is a sequence of file operations by path, on two operating
+systems, with no step that swaps two folders at once. Every check in such a sequence is followed
+by a moment in which another program could change what was checked. Review rounds 1–22 of PR #37
+kept finding such moments, and each fix added a mechanism with moments of its own. This section
+says which of them the design answers and which it accepts, so that a finding can be judged
+against it.
+
+**Must hold** (a counter-example is a defect):
+
+- *One person, one computer, any number of rawDAWg windows, every action the UI offers.* The
+  open project is never replaced; a project open in another running rawDAWg on this computer
+  is read-only in the second window and is refused as a Replace target, however long it has
+  been open; nothing is replaced without the question, and only by a click on Replace.
+- *rawDAWg, the computer or the power stops at any point of a Save As.* Every project that
+  existed before is whole on disk afterwards: at its name, or in a folder the leftover notice
+  lists. Nothing is finished, undone or thrown away without the user.
+- *A file operation fails* (a full disk, a permission, a refused rename, a trash that refuses
+  or panics). The old project is back at its name, or both are kept and the error says where
+  each is. A failed save never removes anything it did not make.
+- *The project being saved is damaged* (a sample or plugin state that is missing, unreadable
+  or does not match its hash). A copy that does not check out never replaces a good project.
+- *Something already is at a new project's name*, also when it appears while the save runs (a
+  sync client, a file manager, another rawDAWg): it is never overwritten or removed
+  (publication is one rename onto a missing name or an empty folder).
+- *The old project is never deleted.* It goes to the system trash, or stays in a folder the
+  user is told about.
+
+**Accepted** (known limits; a finding that needs one of these is recorded, not fixed here):
+
+- *Another process changes the folders between two consecutive file operations of one Save As*
+  (it moves, renames or swaps a project folder, or writes its manifest, in the moment between
+  rawDAWg's check and its next step). The replace checks its target right before the swap and
+  again right after it, and the trash step checks the copy it installed; what can still slip
+  between two system calls is accepted. Closing those windows needs handle-based or
+  transactional file operations that Windows and Ubuntu do not offer for folders in a portable
+  way. The cost stays bounded: the replaced project is in the trash, not gone.
+- *Two computers working in one folder on a shared drive.* The lock is advisory there and a
+  record older than six hours reads as free, as before this change.
+- *The project lock's own guarantees*, unchanged by this change and tracked on their own:
+  taking it is a read followed by a write (two windows opening the same project in the same
+  instant can both get it); **Take over** makes this window the writer by the user's choice,
+  and its next Save writes this window's version over whatever is in the folder then, also
+  when the other copy saved since or the project was replaced meanwhile (the manifest it
+  replaces is kept as `recovery/project.previous.json`); a lock write that fails or is cut
+  short can leave a partial record (read as free) or one naming a window that did not get it. A redesign that answers these
+  (an owner record published by a rename under an OS file lock, a session bound to the
+  manifest it read, lock refresh for other machines) was built in this PR's rounds 19–22 and
+  is kept on the branch `feat/project-lock-protocol` (commit `7c93f7a`) for a change of its
+  own; see the 2026-12-01 amendment.
 
 ## Alternatives
 

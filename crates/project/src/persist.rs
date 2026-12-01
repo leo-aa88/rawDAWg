@@ -189,14 +189,6 @@ pub(crate) fn make_dirs_in(dir: &Path, rel: &str) -> std::io::Result<PathBuf> {
     Ok(at)
 }
 
-/// A fingerprint of the project in `dir` as it is on disk now (the SHA-256 of its manifest):
-/// what a session read or last wrote, to tell whether the project there is still that one.
-/// `None` if there is no manifest to read.
-pub fn manifest_fingerprint(dir: &Path) -> Option<[u8; 32]> {
-    use sha2::Digest;
-    fs::read(dir.join(PROJECT_FILE)).ok().map(|b| sha2::Sha256::digest(&b).into())
-}
-
 /// Path of the previous manifest kept by the last save, if any.
 pub fn previous_manifest_path(dir: &Path) -> PathBuf {
     dir.join(PREVIOUS_MANIFEST)

@@ -27,6 +27,3 @@ rustc-ice-*.txt
 fixtures/*.wav
 fixtures/*.sf2
 fixtures/demo-sampler.rawdawg/assets/
-# A project's lock files (opening a fixture in a test takes its lock; the sync file stays)
-fixtures/*.rawdawg/recovery/lock.json
-fixtures/*.rawdawg/recovery/lock.sync
