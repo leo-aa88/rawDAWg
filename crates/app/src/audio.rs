@@ -39,7 +39,40 @@ pub struct AudioSystem {
     pub input_error: Option<String>,
 }
 
+/// What an engine left when it stopped: where the playhead was, its last project frame and
+/// the events it applied that the recorder had not taken yet, all read after it stopped.
+pub struct EngineEnd {
+    pub playhead_tick: i64,
+    pub frame: i64,
+    pub recorded: Vec<rawdawg_audio_engine::RecordedEvent>,
+}
+
+/// Stop what renders the engine (`renderer`, dropped first), then read what the engine left
+/// through its handle. The order is the recording cutoff: the engine echoes a block's events
+/// to the recorder before it publishes the block's end, so read while it still renders, the
+/// last frame could come before an echoed event, or an event could follow the drain and be
+/// lost. Dropping a CPAL stream waits for a callback in progress (ALSA and WASAPI join their
+/// thread; ASIO's driver takes the callback lock the running callback holds), and no
+/// callback follows: what is read is the engine's last whole block.
+pub fn stop_and_read<R>(renderer: R, handle: &mut EngineHandle) -> EngineEnd {
+    drop(renderer);
+    let status = &handle.status;
+    let playhead_tick = status.position_tick.load(std::sync::atomic::Ordering::Acquire).max(0);
+    let frame = status.position_frame.load(std::sync::atomic::Ordering::Acquire);
+    let recorded = std::iter::from_fn(|| handle.poll_recorded()).collect();
+    EngineEnd { playhead_tick, frame, recorded }
+}
+
 impl AudioSystem {
+    /// Stop this audio system (output and input streams) and read what its engine left
+    /// ([`stop_and_read`]); also the configuration the stream ran with and its status.
+    pub fn retire(self) -> (rawdawg_audio_io::stream::ActualConfig, std::sync::Arc<rawdawg_audio_io::StreamStatus>, EngineEnd) {
+        let AudioSystem { stream, mut handle, input, .. } = self;
+        let (applied, status) = (stream.config.clone(), stream.status.clone());
+        let end = stop_and_read((stream, input), &mut handle);
+        (applied, status, end)
+    }
+
     /// Drop captured blocks while no take is recording so the queue never sits full.
     pub fn drain_idle_capture(&mut self) {
         if let Some(input) = self.input.as_mut()
@@ -354,6 +387,70 @@ pub fn capture_smoke(device: Option<String>, channels: rawdawg_audio_io::capture
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine rendering on its own thread, block after block, with one live note-on per
+    /// block (echoed to the recorder), until it is dropped: dropping stops it after the block
+    /// in progress and joins it, as dropping a CPAL stream does.
+    struct Renderer {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Renderer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(t) = self.thread.take() {
+                t.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn the_recorder_is_read_after_the_engine_stopped_so_its_last_frame_covers_every_event() {
+        use rawdawg_audio_engine::commands::EngineCommand;
+        use rawdawg_types::events::{EventSource, TimedEvent};
+        // the review's case: read while the engine still renders, a block's echoed note can
+        // come after the last frame read (the engine publishes a block's end after its echo),
+        // or follow the drain and be lost
+        let p = rawdawg_project::Project::new_default("cutoff", serde_json::json!({}));
+        let ch = p.channels[0].id;
+        let limits = EngineLimits::DEFAULT;
+        for _ in 0..20 {
+            let plan = rawdawg_audio_engine::plan::compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+            let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+            engine.install_plan(plan);
+            handle.send(EngineCommand::SetRecording(true)).unwrap();
+            handle.send(EngineCommand::Play).unwrap();
+            let mut live = handle.take_live_input().unwrap();
+            // one block first: recording and playback are on from the next one
+            let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+            engine.render_block(&mut l, &mut r);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let blocks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (s, b) = (stop.clone(), blocks.clone());
+            let thread = std::thread::spawn(move || {
+                let mut k = 1u64;
+                while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                    // a note due in this very block (it starts at frame k * 256)
+                    assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, k as u32 + 1, 60, 0.9), k * 256));
+                    engine.render_block(&mut l, &mut r);
+                    b.store(k, std::sync::atomic::Ordering::SeqCst);
+                    k += 1;
+                    // keep the record queue from filling while the test waits
+                    if k >= 1000 {
+                        break;
+                    }
+                }
+            });
+            let renderer = Renderer { stop, thread: Some(thread) };
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let end = stop_and_read(renderer, &mut handle);
+            let rendered = blocks.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(end.recorded.len() as u64, rendered, "every block's note read, none after the drain");
+            assert_eq!(end.frame, (rendered as i64 + 1) * 256, "the last frame is the end of the last block");
+            assert!(end.recorded.iter().all(|e| e.frame < end.frame), "no event after the last frame");
+        }
+    }
 
     #[test]
     fn the_open_time_fallback_pins_a_chosen_device_and_follows_the_system_default() {

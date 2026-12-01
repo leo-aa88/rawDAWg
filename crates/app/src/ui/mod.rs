@@ -1238,21 +1238,18 @@ impl App {
         // the old stream's notes end with it: forget the keys (no release will come for them)
         self.held.clear();
         self.held_notes.clear();
-        // the playhead survives the device change: keep where the old engine was
-        // an audio take ends with the stream it records from: finished (and placed) now, while
-        // its capture queue still belongs to that stream's input, never handed to the new one
+        self.live_route.disconnect(); // the old engine's input ends with it
+        // the old streams stop first, then the takes end with what their engine left: the
+        // playhead survives the device change, a MIDI take ends at the engine's last frame,
+        // an audio take with the input that recorded it (its queue never goes to the new one)
+        if let AudioState::Running(sys) = std::mem::replace(&mut self.audio, AudioState::Disabled) {
+            let (_, _, end) = sys.retire();
+            self.offline_playhead = end.playhead_tick;
+            self.end_midi_take(end.recorded, end.frame);
+        }
         if self.record.audio.is_some() {
             self.finish_audio_take();
         }
-        if let AudioState::Running(sys) = &mut self.audio {
-            self.offline_playhead = sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0);
-            // a MIDI take ends with the engine that recorded it, at its last frame
-            let frame = sys.handle.status.position_frame.load(std::sync::atomic::Ordering::Relaxed);
-            let recorded: Vec<_> = std::iter::from_fn(|| sys.handle.poll_recorded()).collect();
-            self.end_midi_take(recorded, frame);
-        }
-        self.live_route.disconnect(); // the old engine's input ends with it
-        self.audio = AudioState::Disabled; // drops the old stream first
         #[cfg(test)]
         if let Some(opens) = self.audio_opens.as_mut() {
             opens.push(req.clone());
@@ -2384,20 +2381,24 @@ impl App {
         waveform::flush_pending(self);
         if let AudioState::Running(sys) = &mut self.audio {
             sys.handle.collect_retired();
-            if sys.stream.is_failed() {
-                let st = &sys.stream.status;
-                // the device changed or went away under it (a moved or lost default output)
-                let device_changed = st.invalidated.load(std::sync::atomic::Ordering::SeqCst) || st.device_gone.load(std::sync::atomic::Ordering::SeqCst);
-                let ended = EndedStream {
-                    msg: st.error_message().unwrap_or_else(|| "stream lost".into()),
-                    applied: sys.stream.config.clone(),
-                    device_changed,
-                    playhead_tick: sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0),
-                    frame: sys.handle.status.position_frame.load(std::sync::atomic::Ordering::Relaxed),
-                    recorded: std::iter::from_fn(|| sys.handle.poll_recorded()).collect(),
-                };
-                self.stream_ended(ended);
-            }
+        }
+        if matches!(&self.audio, AudioState::Running(sys) if sys.stream.is_failed())
+            && let AudioState::Running(sys) = std::mem::replace(&mut self.audio, AudioState::Disabled)
+        {
+            // stopped before anything is read: a failed stream may still call back (WASAPI
+            // reports a default-device change and goes on), and the recorder needs one cutoff
+            let (applied, st, end) = sys.retire();
+            // the device changed or went away under it (a moved or lost default output)
+            let device_changed = st.invalidated.load(std::sync::atomic::Ordering::SeqCst) || st.device_gone.load(std::sync::atomic::Ordering::SeqCst);
+            let ended = EndedStream {
+                msg: st.error_message().unwrap_or_else(|| "stream lost".into()),
+                applied,
+                device_changed,
+                playhead_tick: end.playhead_tick,
+                frame: end.frame,
+                recorded: end.recorded,
+            };
+            self.stream_ended(ended);
         }
         self.poll_default_follow(std::time::Instant::now());
         self.handle_screenshot(ctx);

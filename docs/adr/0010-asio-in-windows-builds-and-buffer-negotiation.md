@@ -205,7 +205,12 @@ contains the selected channels, and a device without them is refused with what i
   when a stream fails (`App::stream_ended`): the MIDI take with the events that engine still
   had for the recorder, at its last frame (review 6141387610: a note held across a failed
   reopen was saved one tick long), the audio take before the new stream's input exists, so
-  the next take records from the new input. The new engine gets the transport mode the
+  the next take records from the new input. What the engine left is read only after its
+  streams stopped (`audio::stop_and_read`, `AudioSystem::retire`): the engine echoes a block's
+  events before it publishes the block's end, so read while it still renders, the last frame
+  could come before an echoed event, or an event could follow the drain (review 6142010769).
+  Dropping a CPAL stream waits for a callback in progress (ALSA and WASAPI join their thread,
+  ASIO's driver takes the callback lock), which gives one cutoff on every backend. The new engine gets the transport mode the
   toolbar shows, the Loop toggle when the user set it, the metronome (kept by the app,
   `App::metronome`, not read back from an engine that may be gone), the record arm and input
   monitoring (`App::engine_controls`). Playback does not resume on its own (review
