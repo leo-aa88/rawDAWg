@@ -101,6 +101,17 @@ impl App {
         }
     }
 
+    /// End the MIDI take with the engine that recorded it: the events it applied and the
+    /// recorder had not taken yet, then the take finished at that engine's last frame (`frame`),
+    /// so a note held when it ended lasts until then.
+    pub(crate) fn end_midi_take(&mut self, recorded: Vec<rawdawg_audio_engine::RecordedEvent>, frame: i64) {
+        let Some(take) = self.record.take.as_mut() else { return };
+        for ev in recorded {
+            take.push(ev);
+        }
+        self.finish_take(frame);
+    }
+
     fn start_take(&mut self, frame: i64) {
         if self.held_for_saving() {
             return;

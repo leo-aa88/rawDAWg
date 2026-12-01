@@ -228,6 +228,9 @@ pub(crate) struct App {
     /// default" ended with no output to follow (the request to open, and when to try next).
     /// Ends with a stream, or when the user opens audio themselves.
     pub(crate) follow_default: Option<(StreamConfigRequest, std::time::Instant)>,
+    /// The metronome as the user set it: kept here, so a new engine gets it even when the old
+    /// one is gone before the new one opens.
+    pub(crate) metronome: bool,
     /// The Loop toggle was changed by the user (a new engine then gets it; until then it plays
     /// its schedule's own setting, as at start).
     loop_set_by_user: bool,
@@ -367,6 +370,7 @@ impl App {
             buffer_fallback_tried: false,
             follow_default: None,
             loop_set_by_user: false,
+            metronome: false,
             screenshot: opts.screenshot.clone(),
             started: std::time::Instant::now(),
             screenshot_requested: false,
@@ -1240,10 +1244,12 @@ impl App {
         if self.record.audio.is_some() {
             self.finish_audio_take();
         }
-        let mut metronome = false;
-        if let AudioState::Running(sys) = &self.audio {
+        if let AudioState::Running(sys) = &mut self.audio {
             self.offline_playhead = sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0);
-            metronome = sys.handle.status.metronome.load(std::sync::atomic::Ordering::Relaxed);
+            // a MIDI take ends with the engine that recorded it, at its last frame
+            let frame = sys.handle.status.position_frame.load(std::sync::atomic::Ordering::Relaxed);
+            let recorded: Vec<_> = std::iter::from_fn(|| sys.handle.poll_recorded()).collect();
+            self.end_midi_take(recorded, frame);
         }
         self.live_route.disconnect(); // the old engine's input ends with it
         self.audio = AudioState::Disabled; // drops the old stream first
@@ -1278,7 +1284,7 @@ impl App {
                 // the new engine starts where the playhead is (set while audio was off, too),
                 // with the controls the old one had (it starts in Pattern mode, stopped)
                 self.send(EngineCommand::SeekTick(self.offline_playhead));
-                for cmd in self.engine_controls(metronome) {
+                for cmd in self.engine_controls() {
                     self.send(cmd);
                 }
             }
@@ -1292,12 +1298,12 @@ impl App {
     /// What a new engine is told so it plays as the old one did: the transport mode the toolbar
     /// shows, the Loop toggle when the user set it, the metronome, the record arm and input
     /// monitoring. (It starts stopped: playback does not resume on its own.)
-    pub(crate) fn engine_controls(&self, metronome: bool) -> Vec<EngineCommand> {
+    pub(crate) fn engine_controls(&self) -> Vec<EngineCommand> {
         let mut cmds = vec![EngineCommand::SetMode(self.transport_mode)];
         if self.loop_set_by_user {
             cmds.push(EngineCommand::SetLoopEnabled(self.loop_enabled));
         }
-        cmds.push(EngineCommand::SetMetronome(metronome));
+        cmds.push(EngineCommand::SetMetronome(self.metronome));
         cmds.push(EngineCommand::SetRecording(self.record.armed));
         if self.prefs.monitor_input {
             let master = self.project.mixer.channels.iter().position(|m| m.id == self.project.mixer.master_id).unwrap_or(0);
@@ -1341,6 +1347,24 @@ impl App {
         }
         let req = req.clone();
         self.follow_default_output(req, "waiting for an output", now);
+    }
+
+    /// A running stream ended (`ended`: what was read from it and its engine before they go).
+    /// The takes end with that engine: the MIDI take with the events it still had for the
+    /// recorder, at its last frame (a note held across the failure ends there, not at frame 0
+    /// once a later poll finds no engine), the audio take with its stream. Then the engine is
+    /// gone and rawDAWg reopens what it may ([`Self::after_stream_failure`]).
+    pub(crate) fn stream_ended(&mut self, ended: EndedStream) {
+        let EndedStream { msg, applied, device_changed, playhead_tick, frame, recorded } = ended;
+        self.offline_playhead = playhead_tick;
+        self.end_midi_take(recorded, frame);
+        if self.record.audio.is_some() {
+            self.finish_audio_take();
+        }
+        self.audio = AudioState::Failed(msg.clone());
+        self.held.clear();
+        self.held_notes.clear();
+        self.after_stream_failure(&msg, &applied, device_changed);
     }
 
     /// A running stream failed with the backend's error `msg`; `applied` is the configuration
@@ -1491,11 +1515,9 @@ impl App {
         let (bar, beat) =
             self.playhead_tick().and_then(|tick| self.project.meter_map().ok().map(|m| m.position(rawdawg_types::units::Tick(tick)))).map_or((1, 1), |p| (p.bar + 1, p.beat + 1));
         ui.label(egui::RichText::new(format!("{bar}:{beat}")).monospace());
-        let mut metro = match &self.audio {
-            AudioState::Running(s) => s.handle.status.metronome.load(std::sync::atomic::Ordering::Relaxed),
-            _ => false,
-        };
+        let mut metro = self.metronome;
         if ui.toggle_value(&mut metro, "Metronome").changed() {
+            self.metronome = metro;
             self.send(EngineCommand::SetMetronome(metro));
         }
         ui.separator();
@@ -2174,6 +2196,21 @@ impl App {
 /// Room for the held keys in the toolbar ("C4 Eb4 G4 Bb4 · Cm7" fits).
 const HELD_LABEL_W: f32 = 210.0;
 
+/// What is read from a stream that ended, and its engine, before both are dropped.
+pub(crate) struct EndedStream {
+    /// The backend's error.
+    pub msg: String,
+    /// The configuration the stream ran with.
+    pub applied: rawdawg_audio_io::stream::ActualConfig,
+    /// The backend ended it because its device changed or went away.
+    pub device_changed: bool,
+    pub playhead_tick: i64,
+    /// The engine's last project frame.
+    pub frame: i64,
+    /// Events the engine applied that the recorder had not taken yet.
+    pub recorded: Vec<rawdawg_audio_engine::RecordedEvent>,
+}
+
 /// How often rawDAWg tries the system's default output again while it waits for one.
 const FOLLOW_DEFAULT_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -2348,16 +2385,18 @@ impl App {
         if let AudioState::Running(sys) = &mut self.audio {
             sys.handle.collect_retired();
             if sys.stream.is_failed() {
-                let msg = sys.stream.status.error_message().unwrap_or_else(|| "stream lost".into());
-                let applied = sys.stream.config.clone();
+                let st = &sys.stream.status;
                 // the device changed or went away under it (a moved or lost default output)
-                let invalidated =
-                    sys.stream.status.invalidated.load(std::sync::atomic::Ordering::SeqCst) || sys.stream.status.device_gone.load(std::sync::atomic::Ordering::SeqCst);
-                self.offline_playhead = sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0);
-                self.audio = AudioState::Failed(msg.clone());
-                self.held.clear();
-                self.held_notes.clear();
-                self.after_stream_failure(&msg, &applied, invalidated);
+                let device_changed = st.invalidated.load(std::sync::atomic::Ordering::SeqCst) || st.device_gone.load(std::sync::atomic::Ordering::SeqCst);
+                let ended = EndedStream {
+                    msg: st.error_message().unwrap_or_else(|| "stream lost".into()),
+                    applied: sys.stream.config.clone(),
+                    device_changed,
+                    playhead_tick: sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0),
+                    frame: sys.handle.status.position_frame.load(std::sync::atomic::Ordering::Relaxed),
+                    recorded: std::iter::from_fn(|| sys.handle.poll_recorded()).collect(),
+                };
+                self.stream_ended(ended);
             }
         }
         self.poll_default_follow(std::time::Instant::now());

@@ -200,12 +200,16 @@ contains the selected channels, and a device without them is refused with what i
   system default again and says so. It is never pinned to the endpoint it had at one moment,
   and it never leaves the system's own audio system (the default host). A chosen device is
   never replaced by the default.
-- *A reopened stream keeps the session* (Apply, a buffer retry, following the default): an
-  audio take ends with the stream it records from and is placed, before the new stream's
-  input exists, so the next take records from the new input; the new engine gets the
-  transport mode the toolbar shows, the Loop toggle when the user set it, the metronome, the
-  record arm and input monitoring (`App::engine_controls`). Playback does not resume on its
-  own (review 6140546936).
+- *A reopened stream keeps the session* (Apply, a buffer retry, following the default): the
+  takes end with the engine and stream that recorded them, before either is dropped, also
+  when a stream fails (`App::stream_ended`): the MIDI take with the events that engine still
+  had for the recorder, at its last frame (review 6141387610: a note held across a failed
+  reopen was saved one tick long), the audio take before the new stream's input exists, so
+  the next take records from the new input. The new engine gets the transport mode the
+  toolbar shows, the Loop toggle when the user set it, the metronome (kept by the app,
+  `App::metronome`, not read back from an engine that may be gone), the record arm and input
+  monitoring (`App::engine_controls`). Playback does not resume on its own (review
+  6140546936).
 - *Requested, negotiated and observed buffer sizes stay apart*, and an unknown value is shown
   as unknown, never as zero or as the request.
 - *ASIO's one-driver rule holds*: devices are resolved before any stream opens, drivers are

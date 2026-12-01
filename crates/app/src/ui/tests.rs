@@ -7653,7 +7653,7 @@ fn a_new_engine_gets_the_controls_the_old_one_had() {
     // toolbar showed Song while the engine played the pattern
     let mut h = Harness::new(None);
     assert_eq!(
-        h.app.engine_controls(false).iter().filter(|c| matches!(c, EngineCommand::SetLoopEnabled(_))).count(),
+        h.app.engine_controls().iter().filter(|c| matches!(c, EngineCommand::SetLoopEnabled(_))).count(),
         0,
         "the Loop toggle untouched: the schedule's own setting, as at start"
     );
@@ -7661,7 +7661,13 @@ fn a_new_engine_gets_the_controls_the_old_one_had() {
     h.app.record.armed = true;
     h.app.loop_enabled = false;
     h.app.loop_set_by_user = true;
-    let cmds = h.app.engine_controls(true);
+    // the metronome as the toolbar sets it (kept by the app, not read back from an engine that
+    // may be gone by the time the new one opens)
+    h.frame(vec![]);
+    let metronome = h.node("Metronome").expect("the toolbar's metronome toggle");
+    h.click_at(metronome.center(), egui::PointerButton::Primary);
+    assert!(h.app.metronome);
+    let cmds = h.app.engine_controls();
     assert!(cmds.contains(&EngineCommand::SetLoopEnabled(false)));
     // applied to a real engine, it plays as the old one did
     let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
@@ -7675,4 +7681,58 @@ fn a_new_engine_gets_the_controls_the_old_one_had() {
     assert_eq!(st.mode.load(std::sync::atomic::Ordering::Relaxed), TransportMode::Song as u8, "Song, as the toolbar shows");
     assert!(st.metronome.load(std::sync::atomic::Ordering::Relaxed));
     assert!(st.recording.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
+fn a_stream_that_ends_finishes_the_midi_take_where_it_ended_and_keeps_the_metronome() {
+    use rawdawg_audio_engine::RecordedEvent;
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_audio_io::stream::ActualConfig;
+    use rawdawg_audio_io::{AudioBackend, BufferReport};
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    // the review's case: a note held in an armed take, then the only default output is
+    // unplugged and the first reopen fails. The take was left open and finished by a later
+    // poll at frame 0: a note held for a beat was saved as one tick. And the metronome was read
+    // back from the dropped engine, so the reopened one always had it off
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    h.app.metronome = true;
+    let pattern = h.app.project.patterns[0].id;
+    let channel = h.app.selected_channel.expect("a channel");
+    let len = h.app.project.patterns[0].length_ticks.0;
+    // 120 BPM at 48 kHz: 24 000 frames are one beat, 960 ticks
+    h.app.record.take = Some(rawdawg_audio_engine::Take::new(
+        pattern,
+        channel,
+        len,
+        0,
+        true,
+        rawdawg_transport::TempoMap::constant(rawdawg_types::units::UsPerQuarter(500_000)),
+        rawdawg_types::units::SampleRate(48_000),
+        0.0,
+    ));
+    let before = h.app.project.patterns[0].lanes.iter().map(|l| l.notes.len()).sum::<usize>();
+    let on = RecordedEvent { frame: 0, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9) };
+    let applied = ActualConfig {
+        device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(),
+        device_name: "Speakers".into(),
+        backend: AudioBackend::Wasapi,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "f32".into(),
+        buffer: BufferReport::default(),
+        system_default: true,
+    };
+    h.app.stream_ended(super::EndedStream { msg: "no default output".into(), applied, device_changed: true, playhead_tick: 960, frame: 24_000, recorded: vec![on] });
+    assert!(h.app.record.take.is_none(), "the take ended with its engine");
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(1), "the first reopen was tried (and failed: no output)");
+    let notes: Vec<_> = h.app.project.patterns[0].lanes.iter().flat_map(|l| l.notes.iter()).cloned().collect();
+    assert_eq!(notes.len(), before + 1, "the held note is in the take");
+    let note = notes.iter().find(|n| n.pitch == 60).expect("the held note");
+    assert_eq!(note.duration_ticks.0, 960, "held for a beat, saved as a beat (not one tick)");
+    // a later poll with no engine finds nothing left to cut short
+    h.app.poll_record();
+    assert_eq!(h.app.project.patterns[0].lanes.iter().map(|l| l.notes.len()).sum::<usize>(), before + 1);
+    // the metronome survives for the engine that opens later
+    assert!(h.app.engine_controls().contains(&EngineCommand::SetMetronome(true)));
 }
