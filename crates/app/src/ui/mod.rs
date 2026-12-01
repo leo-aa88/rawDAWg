@@ -6,6 +6,7 @@ mod channels;
 mod effect_panel;
 mod evolve;
 mod export;
+mod file_browser;
 mod graph_editor;
 mod held;
 mod instrument_panel;
@@ -16,6 +17,7 @@ mod playlist;
 mod presets;
 mod project_files;
 mod recording;
+mod save_as;
 mod sequencer;
 mod settings;
 mod synth_panel;
@@ -229,6 +231,9 @@ pub(crate) struct App {
     close_taken_back: bool,
     /// Layer of the widget that held keyboard focus at the end of the previous pass (for Escape dialog routing).
     focused_layer: Option<egui::LayerId>,
+    /// Which project session this is: counted up whenever another project becomes the open one
+    /// (a Save As that finishes belongs to the session it started in).
+    pub(crate) session: u64,
 }
 
 impl App {
@@ -244,17 +249,15 @@ impl App {
         // a preset file opens the default project and is imported once the app is built
         let preset_to_import = opts.open.clone().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rawdawgpreset")));
         let project_to_open = opts.open.clone().filter(|_| preset_to_import.is_none()).map(|p| crate::prefs::absolute(&p));
-        let (project, project_path, mut status_line) = match &project_to_open {
-            Some(p) => match rawdawg_project::load_project_dir(p) {
-                Ok(proj) => {
-                    // the folder, also when started on its project.json or project.rawdawg marker
-                    let dir = rawdawg_project::persist::resolve_project_dir(p).map_or_else(|_| p.clone(), |d| crate::prefs::absolute(&d));
-                    prefs.remember_project(dir.clone());
-                    (proj, Some(dir.clone()), format!("Opened {}", dir.display()))
-                }
-                Err(e) => (default_project(), None, format!("Could not open {}: {e}", p.display())),
-            },
-            None => (default_project(), None, "Ready — hold Z X C V B N M to play".to_owned()),
+        // locked first, then read under that lock (as File › Open does): what this session edits is
+        // the project in the folder it holds
+        let (project, project_path, mut status_line, startup_lock) = match project_to_open.as_deref().map(|p| open_at_start(p, &|| {})) {
+            Some(StartupOpen { project, dir: Some(dir), status, lock }) => {
+                prefs.remember_project(dir.clone());
+                (project, Some(dir), status, lock)
+            }
+            Some(StartupOpen { project, dir: None, status, .. }) => (project, None, status, None),
+            None => (default_project(), None, "Ready — hold Z X C V B N M to play".to_owned(), None),
         };
         // edits of an opened project are numbered after its saved revision and its autosaves (crash recovery)
         let start_revision = project.revision.max(project_path.as_deref().map_or(0, rawdawg_project::persist::highest_autosave_revision));
@@ -353,6 +356,7 @@ impl App {
             drew_last_frame: false,
             close_taken_back: false,
             focused_layer: None,
+            session: 0,
             prefs,
             piano_roll: Default::default(),
             playlist: Default::default(),
@@ -410,6 +414,7 @@ impl App {
                     app.status_line = format!("Unknown effect {type_id}");
                 }
             }
+            Some("save-as") => app.open_save_as(),
             Some("open-dialog") => {
                 app.files.path_input = app.project_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                 app.files.dialog = Some(project_files::FileDialog::Open);
@@ -443,16 +448,22 @@ impl App {
             Some(other) => app.status_line = format!("Unknown --ui-preset {other}"),
             None => {}
         }
+        if let (None, Some(p)) = (&opened_dir, &project_to_open) {
+            // it did not open: an interrupted Save As may have left it beside its name
+            app.notice_leftovers(p);
+        }
         if let Some(dir) = opened_dir {
-            // the constructor already loaded the project; add the lock and the recovery check
-            match rawdawg_project::lock::ProjectLock::acquire(&dir, false) {
-                Ok(l) => app.files.lock = Some(l),
-                Err(e) => app.files.read_only = Some(e.to_string()),
+            // the lock it was read under (or why it opens read-only), and the recovery check
+            match startup_lock {
+                Some(Ok(l)) => app.files.lock = Some(l),
+                Some(Err(e)) => app.files.read_only = Some(e.to_string()),
+                None => {}
             }
             // a copy open read-only beside a running one: that one's autosaves are not a crash
             if app.files.read_only.is_none() && app.autosave_enabled {
                 app.files.recovery = rawdawg_project::recovery_candidates(&dir);
             }
+            app.notice_leftovers(&dir);
             app.files.last_autosave = Some(std::time::Instant::now());
         }
         // never-saved projects of an earlier session that ended without closing: now, or once
@@ -642,11 +653,18 @@ impl App {
         }
         // a never-saved project keeps its media in its per-user folder (Save still asks where)
         let dir = self.unsaved_dir()?;
+        // locked before anything is written into it (another window may hold it)
+        if self.files.lock.is_none() {
+            match rawdawg_project::lock::ProjectLock::acquire_working(&dir, false) {
+                Ok(l) => self.files.lock = Some(l),
+                Err(e) => {
+                    self.status_line = format!("The working folder {} cannot be used ({e}); use Save As", dir.display());
+                    return None;
+                }
+            }
+        }
         if rawdawg_project::save_project_dir(&dir, &self.project).is_err() {
             return None;
-        }
-        if self.files.lock.is_none() {
-            self.files.lock = rawdawg_project::lock::ProjectLock::acquire(&dir, false).ok();
         }
         self.project_path = Some(dir.clone());
         self.status_line = format!("Working folder {}", dir.display());
@@ -667,6 +685,9 @@ impl App {
     /// the pattern as a clip, and — when the project has no notes yet — its tempo and
     /// meter maps. One undo step. Warnings go to the status line.
     pub(crate) fn import_midi_file(&mut self, path: &std::path::Path) {
+        if self.held_for_saving() {
+            return;
+        }
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) => {
@@ -765,6 +786,9 @@ impl App {
 
     /// Import a file into the project's managed assets (no channel). Returns the asset id.
     pub(crate) fn import_asset_only(&mut self, path: &std::path::Path) -> Result<String, String> {
+        if self.held_for_saving() {
+            return Err(self.status_line.clone());
+        }
         let dir = self.working_dir().ok_or("No writable folder for assets")?;
         let asset = rawdawg_project::assets::import_asset(&dir, path).map_err(|e| format!("Import failed: {e}"))?;
         let id = asset.id.to_string();
@@ -775,6 +799,9 @@ impl App {
     }
 
     pub(crate) fn import_file_as_channel(&mut self, path: &std::path::Path) {
+        if self.held_for_saving() {
+            return;
+        }
         let Some(dir) = self.working_dir() else {
             self.status_line = "No writable folder for assets".into();
             return;
@@ -941,7 +968,7 @@ impl App {
     fn handle_typing(&mut self, ctx: &egui::Context) {
         let text_focused = ctx.memory(|m| m.focused().is_some());
         let modifiers = ctx.input(|i| i.modifiers);
-        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none();
+        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || self.save_as_blocks_main_window(ctx);
         let mut to_send: Vec<TimedEvent> = Vec::new();
         if release_all {
             for (_, (id, pitch)) in self.held.drain() {
@@ -989,6 +1016,10 @@ impl App {
         let gesture = self.piano_roll.gesture_active() || self.playlist.gesture_active() || self.automation.gesture_active();
         if fresh_escape && !gesture && !egui::Popup::is_any_open(ctx) && self.close_top_dialog(ctx) {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            return;
+        }
+        // Save As in its own window: no shortcuts here meanwhile (Escape above closed it)
+        if self.save_as_blocks_main_window(ctx) {
             return;
         }
         let text_focused = ctx.memory(|m| m.focused().is_some());
@@ -1451,9 +1482,13 @@ impl App {
     /// Load the project folder at `path` (no lock, no recovery check: see `open_project_checked`).
     /// Returns whether it opened.
     pub(crate) fn open_project(&mut self, path: PathBuf) -> bool {
+        if self.saving_blocks() {
+            return false;
+        }
         let path = crate::prefs::absolute(&path);
         match rawdawg_project::load_project_dir(&path) {
             Ok(p) => {
+                self.session += 1;
                 self.send(EngineCommand::Panic { source: None });
                 // numbered after the saved revision and every autosave left in the folder
                 self.history = History::continuing_from(p.revision.max(rawdawg_project::persist::highest_autosave_revision(&path)));
@@ -1466,7 +1501,11 @@ impl App {
                 self.status_line = format!("Opened {}", path.display());
                 self.rebuild_mirrors();
                 self.recompile();
-                self.recover_takes();
+                // (takes left by a crash are recovered by `open_project_checked`, only once this
+                // session holds the project: never in a folder another rawDAWg is recording into)
+                // windows that act on the project they were opened for close with it
+                self.files.rename = None;
+                self.files.relink = None;
                 // the next autosave is due a full interval after opening
                 self.files.last_autosave = Some(std::time::Instant::now());
                 // a song opens at its start, not where the previous one's playhead was
@@ -1806,10 +1845,7 @@ impl App {
                     ui.close();
                 }
                 if ui.button("Save As…").clicked() {
-                    self.files.path_input = self.project_path.as_ref().filter(|_| !self.is_never_saved()).map(|p| p.display().to_string()).unwrap_or_default();
-                    self.files.error = None;
-                    self.files.dialog = Some(project_files::FileDialog::SaveAs);
-                    self.files.focus_field = true;
+                    self.open_save_as();
                     ui.close();
                 }
                 if ui.button(format!("Rename project ({})…", self.project.name)).on_hover_text("The name proposes export file names").clicked() {
@@ -1957,6 +1993,34 @@ pub(crate) fn meter(ui: &mut egui::Ui, peak: f32) {
     painter.rect_filled(fill, 2.0, color);
 }
 
+/// A project opened at startup, and the lock it was read under (or why it could not be locked:
+/// it then opens read-only).
+struct StartupOpen {
+    project: Project,
+    /// The project's folder, if it opened.
+    dir: Option<PathBuf>,
+    status: String,
+    lock: Option<Result<rawdawg_project::lock::ProjectLock, rawdawg_project::lock::LockError>>,
+}
+
+/// Open the project at `p` (its folder, `project.json` or marker) at startup: its lock is taken
+/// first and the project read under it, so a writable session edits the project in the folder
+/// it holds (no other rawDAWg can replace it once locked). `before_load` runs in between (tests).
+fn open_at_start(p: &std::path::Path, before_load: &dyn Fn()) -> StartupOpen {
+    let failed = |e: &dyn std::fmt::Display| StartupOpen { project: default_project(), dir: None, status: format!("Could not open {}: {e}", p.display()), lock: None };
+    // the folder, also when started on its project.json or project.rawdawg marker
+    let dir = match rawdawg_project::persist::resolve_project_dir(p) {
+        Ok(d) => crate::prefs::absolute(&d),
+        Err(e) => return failed(&e),
+    };
+    let lock = rawdawg_project::lock::ProjectLock::acquire(&dir, false);
+    before_load();
+    match rawdawg_project::load_project_dir(&dir) {
+        Ok(project) => StartupOpen { project, status: format!("Opened {}", dir.display()), dir: Some(dir), lock: Some(lock) },
+        Err(e) => failed(&e),
+    }
+}
+
 fn default_project() -> Project {
     let synth = rawdawg_synthesizer::Patch::default();
     Project::new_default("Untitled", serde_json::to_value(&synth).unwrap_or(serde_json::Value::Null))
@@ -2008,8 +2072,14 @@ impl App {
         self.close_taken_back = false;
         theme::apply(ctx);
         self.deferred_save = mixer::split_save_around_rename_enter(self, ctx);
-        if !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
+        // while Save As is open in its own window, the main window waits for it
+        let waiting = self.save_as_blocks_main_window(ctx);
+        if !waiting && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
+        }
+        if waiting && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+            // the main window came to the front: Save As goes in front of it again
+            ctx.send_viewport_cmd_to(save_as::viewport_id(), egui::ViewportCommand::Focus);
         }
         presets::poll_library(self, ctx);
         self.poll_project_files(ctx);
@@ -2023,6 +2093,7 @@ impl App {
         self.sample_input_meter();
         self.commit_quiet_midi_changes();
         automation::poll_capture(self);
+        // (each import waits while a Save As writes the project)
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let drop_target = self.playlist.drop_target.take();
         for p in dropped {
@@ -2127,7 +2198,10 @@ impl App {
         }
         project_files::show(self, ui.ctx());
         mixer::rename_window(self, ui.ctx());
-        if std::mem::take(&mut self.deferred_save) && ui.ctx().input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
+        if std::mem::take(&mut self.deferred_save)
+            && !self.save_as_blocks_main_window(ui.ctx())
+            && ui.ctx().input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S)))
+        {
             self.save_project_checked();
         }
         recording::latency_window(self, ui.ctx());
@@ -2168,10 +2242,10 @@ impl App {
             ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = prev);
             layer
         });
-        // the one close decision, after this frame's input: a Save pressed in this frame started
-        // its write after `step` looked at the close request, so hold the close for it too; then
-        // a finished save closes the window only if the close still stands
-        self.guard_close(ui.ctx());
+        // after this frame's input: a Save pressed in this frame started its write after `step`
+        // answered the close request, so hold the close for it too; then a finished preset save
+        // closes the window only if the close still stands
+        self.hold_close_for_new_preset_save(ui.ctx());
         presets::take_save_answer(self, ui.ctx());
         self.drew_last_frame = true;
     }

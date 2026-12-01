@@ -9,13 +9,14 @@ pub mod model;
 pub mod persist;
 pub mod plugin_state;
 pub mod preset;
+pub mod replace;
 pub mod routing;
 pub mod smf;
 pub mod validate;
 
 pub use commands::{Command, CommandError, History};
 pub use model::*;
-pub use persist::{PersistError, autosave, load_project_dir, recovery_candidates, save_as, save_project_dir};
+pub use persist::{PersistError, autosave, load_project_dir, recovery_candidates, save_as, save_as_locked, save_project_dir, save_project_in_place};
 pub use validate::{ValidationError, validate};
 
 /// Current schema version written by this build.

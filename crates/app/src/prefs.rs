@@ -34,6 +34,9 @@ pub struct Preferences {
     /// Browser favorites: asset ids and effect type ids.
     #[serde(default)]
     pub favorites: Vec<String>,
+    /// The folder the last Save As went to (where the next one starts for a new project).
+    #[serde(default)]
+    pub last_save_folder: Option<PathBuf>,
 }
 
 fn default_count_in() -> u32 {
@@ -61,6 +64,7 @@ impl Default for Preferences {
             input_channels: rawdawg_audio_io::capture::InputChannels::default(),
             monitor_input: false,
             favorites: Vec::new(),
+            last_save_folder: None,
         }
     }
 }

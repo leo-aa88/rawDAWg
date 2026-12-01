@@ -24,6 +24,9 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 sha2 = "0.11.1"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 directories = "6.0.0"
+# The OS trash for a project Save As replaced (Recycle Bin / freedesktop trash; ADR 0009). No
+# jiff dates or D-Bus portal: only moving a folder to the trash is used.
+trash = { version = "5.4.0", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded"] }
 indexmap = { version = "2.14.2", features = ["serde"] }
 arrayvec = "0.7.8"
 rand_chacha = "0.10.0"
@@ -72,6 +75,12 @@ codegen-units = 4
 
 [profile.dev]
 opt-level = 1
+debug = 1
+incremental = false
+
+[profile.test]
+debug = 1
+incremental = false
 
 [profile.dev.package."*"]
 opt-level = 2

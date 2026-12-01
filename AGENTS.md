@@ -47,7 +47,8 @@ Living records (keep them current as you work):
 - `PROGRESS.md`: current state, decisions, commands with exit statuses, open gates, next action.
   Read **Current state**, **Open gates** and **Next action** first.
 - `docs/verification/requirements.md`: per-requirement status and evidence.
-- `docs/adr/NNNN-*.md`: architecture decisions (context, decision, alternatives, compatibility).
+- `docs/adr/NNNN-*.md`: architecture decisions (context, decision, alternatives, compatibility;
+  for a feature, also scope, invariants, failure model, accepted limitations and verification).
 - `docs/verification/` also holds benchmarks, robustness, the dependency audit and screenshots.
 - `docs/USER_GUIDE.md`: user-facing help; update it with every user-visible change.
 
@@ -77,18 +78,29 @@ Code (Cargo workspace, toolchain pinned in `rust-toolchain.toml`):
 
 1. **Orient.** Read the relevant docs, `PROGRESS.md`, the branch and the working tree. Inspect
    upstream documentation and the actual dependency APIs (in `~/.cargo/registry`) before coding.
-2. **Work in small vertical slices,** in the dependency order of `docs/ROADMAP.md`: implement the
+2. **Plan nontrivial features before implementing them.** Write an implementation plan and, where
+   the feature involves a decision, an ADR. Either one defines:
+   - **Scope:** what the feature changes and what it leaves untouched.
+   - **Invariants:** properties that must always hold.
+   - **Failure model:** failures the implementation must withstand.
+   - **Accepted limitations:** scenarios deliberately left unsupported.
+   - **Verification criteria:** the evidence required to demonstrate correctness.
+
+   Reviews judge findings against this: a counter-example to an invariant or the failure model
+   is a defect; a scenario listed as an accepted limitation is not. ADR 0009's "Scope" section
+   is an example.
+3. **Work in small vertical slices,** in the dependency order of `docs/ROADMAP.md`: implement the
    behaviour, test it, connect it to the real UI or CLI flow, update the user guide and the
    evidence, then move on. Never build empty crates or scaffolding first. Every milestone has a
    usable checkpoint, even on a headless machine.
-3. **Keep the records.** `PROGRESS.md` holds facts only: milestone, requirement IDs, tasks and
+4. **Keep the records.** `PROGRESS.md` holds facts only: milestone, requirement IDs, tasks and
    their checkboxes, decisions, evidence paths, exact commands with exit statuses, open manual and
    platform gates, blockers, and the next action. Update it, and `docs/verification/requirements.md`
    (requirement IDs with evidence), as you go. Record decisions as ADRs.
-4. **Do not stop at a plan.** Implement, and continue with later work while time and context
+5. **Do not stop at a plan.** Implement, and continue with later work while time and context
    allow. Before your context runs out, write the exact status and the next concrete action to
    `PROGRESS.md`.
-5. **Ask the owner** only for irreversible or product-level decisions; continue independent work
+6. **Ask the owner** only for irreversible or product-level decisions; continue independent work
    meanwhile.
 
 Requirements are not negotiable by implementation convenience:
@@ -210,8 +222,17 @@ packages for Ubuntu and Windows.
     Enter (check `lost_focus()`).
   - A wrapped label inside a menu is justified letter by letter; use `.truncate()`.
   - Widgets scrolled out of view are laid out but take no input; in tests, scroll them into view.
+- **egui immediate viewports (the Save As window):** inside the viewport's closure,
+  `ctx.input` and `ctx.send_viewport_cmd` address that window; send main-window commands with
+  `send_viewport_cmd_to(ViewportId::ROOT, …)`, after the closure returns. eframe 0.37 delivers
+  no screenshots of an immediate viewport. In UI tests the `Harness` renders the app's other
+  windows itself (`in_window`, `window_click`, `window_key`, `window_type`, `window_texts`,
+  `window_close`, `settle_save_as`); clicks sent too close together count as double or triple
+  clicks, so `window_click_at` leaves a second between separate clicks.
 - **File times are coarse:** never order events by file modification times without a margin. In
   tests, set times with `File::set_modified` instead of sleeping.
 - **Display and audio here:** the development machine is WSL2 with WSLg. Its audio device is a
   PulseAudio bridge (not hardware evidence), and the GUI is run with `WAYLAND_DISPLAY` unset
-  (XWayland). Screenshots from it are not GUI-01 evidence.
+  (XWayland). Screenshots from it are not GUI-01 evidence. Injected (XTest) pointer input works
+  there; in the 2026-11-28 run injected keyboard input reached no window, and its window manager
+  ignored raise requests and the "above" window level.
