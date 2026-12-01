@@ -241,17 +241,15 @@ impl App {
         // a preset file opens the default project and is imported once the app is built
         let preset_to_import = opts.open.clone().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rawdawgpreset")));
         let project_to_open = opts.open.clone().filter(|_| preset_to_import.is_none()).map(|p| crate::prefs::absolute(&p));
-        let (project, project_path, mut status_line) = match &project_to_open {
-            Some(p) => match rawdawg_project::load_project_dir(p) {
-                Ok(proj) => {
-                    // the folder, also when started on its project.json or project.rawdawg marker
-                    let dir = rawdawg_project::persist::resolve_project_dir(p).map_or_else(|_| p.clone(), |d| crate::prefs::absolute(&d));
-                    prefs.remember_project(dir.clone());
-                    (proj, Some(dir.clone()), format!("Opened {}", dir.display()))
-                }
-                Err(e) => (default_project(), None, format!("Could not open {}: {e}", p.display())),
-            },
-            None => (default_project(), None, "Ready — hold Z X C V B N M to play".to_owned()),
+        // locked first, then read under that lock (as File › Open does): what this session edits is
+        // the project in the folder it holds
+        let (project, project_path, mut status_line, startup_lock) = match project_to_open.as_deref().map(|p| open_at_start(p, &|| {})) {
+            Some(StartupOpen { project, dir: Some(dir), status, lock }) => {
+                prefs.remember_project(dir.clone());
+                (project, Some(dir), status, lock)
+            }
+            Some(StartupOpen { project, dir: None, status, .. }) => (project, None, status, None),
+            None => (default_project(), None, "Ready — hold Z X C V B N M to play".to_owned(), None),
         };
         // edits of an opened project are numbered after its saved revision and its autosaves (crash recovery)
         let start_revision = project.revision.max(project_path.as_deref().map_or(0, rawdawg_project::persist::highest_autosave_revision));
@@ -444,10 +442,11 @@ impl App {
             app.notice_leftovers(p);
         }
         if let Some(dir) = opened_dir {
-            // the constructor already loaded the project; add the lock and the recovery check
-            match rawdawg_project::lock::ProjectLock::acquire(&dir, false) {
-                Ok(l) => app.files.lock = Some(l),
-                Err(e) => app.files.read_only = Some(e.to_string()),
+            // the lock it was read under (or why it opens read-only), and the recovery check
+            match startup_lock {
+                Some(Ok(l)) => app.files.lock = Some(l),
+                Some(Err(e)) => app.files.read_only = Some(e.to_string()),
+                None => {}
             }
             // a copy open read-only beside a running one: that one's autosaves are not a crash
             if app.files.read_only.is_none() && app.autosave_enabled {
@@ -1970,6 +1969,34 @@ pub(crate) fn meter(ui: &mut egui::Ui, peak: f32) {
         theme::ACCENT
     };
     painter.rect_filled(fill, 2.0, color);
+}
+
+/// A project opened at startup, and the lock it was read under (or why it could not be locked:
+/// it then opens read-only).
+struct StartupOpen {
+    project: Project,
+    /// The project's folder, if it opened.
+    dir: Option<PathBuf>,
+    status: String,
+    lock: Option<Result<rawdawg_project::lock::ProjectLock, rawdawg_project::lock::LockError>>,
+}
+
+/// Open the project at `p` (its folder, `project.json` or marker) at startup: its lock is taken
+/// first and the project read under it, so a writable session edits the project in the folder
+/// it holds (no other rawDAWg can replace it once locked). `before_load` runs in between (tests).
+fn open_at_start(p: &std::path::Path, before_load: &dyn Fn()) -> StartupOpen {
+    let failed = |e: &dyn std::fmt::Display| StartupOpen { project: default_project(), dir: None, status: format!("Could not open {}: {e}", p.display()), lock: None };
+    // the folder, also when started on its project.json or project.rawdawg marker
+    let dir = match rawdawg_project::persist::resolve_project_dir(p) {
+        Ok(d) => crate::prefs::absolute(&d),
+        Err(e) => return failed(&e),
+    };
+    let lock = rawdawg_project::lock::ProjectLock::acquire(&dir, false);
+    before_load();
+    match rawdawg_project::load_project_dir(&dir) {
+        Ok(project) => StartupOpen { project, status: format!("Opened {}", dir.display()), dir: Some(dir), lock: Some(lock) },
+        Err(e) => failed(&e),
+    }
 }
 
 fn default_project() -> Project {

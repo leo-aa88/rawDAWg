@@ -1406,13 +1406,19 @@ mod tests {
             let s1 = song.clone();
             let first = sc.spawn(move || {
                 let once = std::sync::atomic::AtomicBool::new(true);
-                ProjectLock::write_hooked(&s1, false, crate::lock::LOCK_WAIT, &|| {
-                    // (paused only on its first try)
-                    if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                        paused.send(()).unwrap();
-                        resume.recv().unwrap();
-                    }
-                })
+                ProjectLock::write_hooked(
+                    &s1,
+                    false,
+                    crate::lock::LOCK_WAIT,
+                    &|| {
+                        // (paused only on its first try)
+                        if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            paused.send(()).unwrap();
+                            resume.recv().unwrap();
+                        }
+                    },
+                    &|| Ok(()),
+                )
                 .map(|l| l.info.clone())
             });
             wait.recv().unwrap();
@@ -1440,17 +1446,23 @@ mod tests {
         save_project_dir(&song, &project("Song")).unwrap();
         let moved = root.join("Moved.rawdawg");
         let once = std::sync::atomic::AtomicBool::new(true);
-        let lock = ProjectLock::write_hooked(&song, false, crate::lock::LOCK_WAIT, &|| {
-            if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                match fs::rename(&song, &moved) {
-                    Ok(()) => save_project_dir(&song, &project("Another")).unwrap(),
-                    // Windows keeps a folder in place while a file in it is open: it cannot move
-                    // during the acquisition at all
-                    Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {}
-                    Err(e) => panic!("{e}"),
+        let lock = ProjectLock::write_hooked(
+            &song,
+            false,
+            crate::lock::LOCK_WAIT,
+            &|| {
+                if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    match fs::rename(&song, &moved) {
+                        Ok(()) => save_project_dir(&song, &project("Another")).unwrap(),
+                        // Windows keeps a folder in place while a file in it is open: it cannot move
+                        // during the acquisition at all
+                        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        Err(e) => panic!("{e}"),
+                    }
                 }
-            }
-        })
+            },
+            &|| Ok(()),
+        )
         .unwrap();
         assert_eq!(ProjectLock::read(&song).as_ref(), Some(&lock.info), "held at the project's name");
         if moved.exists() {
@@ -1469,6 +1481,7 @@ mod tests {
         let b = ProjectLock::acquire(&song, true).unwrap();
         drop(a);
         assert_eq!(ProjectLock::read(&song).as_ref(), Some(&b.info), "the successor keeps its claim");
+
         // B lets go: the record is emptied, the file stays (every opener meets at that one file)
         drop(b);
         assert!(ProjectLock::read(&song).is_none() && file.is_file());
@@ -1478,10 +1491,31 @@ mod tests {
         let before = fs::read(&file).ok();
         let busy = fs::OpenOptions::new().read(true).write(true).open(&file).unwrap();
         busy.lock().unwrap();
-        let r = ProjectLock::write_hooked(&song, true, std::time::Duration::from_millis(200), &|| {});
+        let r = ProjectLock::write_hooked(&song, true, std::time::Duration::from_millis(200), &|| {}, &|| Ok(()));
         drop(busy);
         assert!(matches!(&r, Err(crate::lock::LockError::Io(m)) if m.contains("opening or closing")), "{:?}", r.as_ref().err());
         assert_eq!(fs::read(&file).ok(), before, "nothing written");
         assert!(ProjectLock::acquire(&song, false).is_ok(), "free once that is done");
+    }
+
+    #[test]
+    fn a_lock_write_that_fails_puts_the_previous_owner_back() {
+        let root = tmp("lock-write-fails");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Song")).unwrap();
+        let file = song.join(crate::lock::LOCK_FILE);
+        let failing = || Err(std::io::Error::other("the disk refused the sync"));
+        // no owner before: a failed acquisition leaves none naming this process
+        let r = ProjectLock::write_hooked(&song, false, crate::lock::LOCK_WAIT, &|| {}, &failing);
+        assert!(r.is_err());
+        assert!(ProjectLock::read(&song).is_none(), "no owner left behind");
+        // a take-over of a live owner (another machine's) that fails: that owner's record stays
+        let theirs = LockInfo { pid: 1, host: "other-machine".into(), acquired_unix_ms: crate::lock::now_ms() };
+        let record = serde_json::to_vec(&theirs).unwrap();
+        fs::write(&file, &record).unwrap();
+        let r = ProjectLock::write_hooked(&song, true, crate::lock::LOCK_WAIT, &|| {}, &failing);
+        assert!(r.is_err());
+        assert_eq!(fs::read(&file).unwrap(), record, "the previous owner, byte for byte");
+        assert!(matches!(ProjectLock::acquire(&song, false), Err(crate::lock::LockError::Held(_))), "and still holding it");
     }
 }

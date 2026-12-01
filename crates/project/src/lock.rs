@@ -40,7 +40,17 @@ pub(crate) fn hostname() -> String {
 }
 
 pub(crate) fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = FIXED_NOW.with(std::cell::Cell::get) {
+        return ms;
+    }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_millis() as u64).unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A clock that stands still on this test thread (two locks taken "in the same millisecond").
+    static FIXED_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// How far process start and boot times may lag a lock's own time stamp (coarse clocks, small
@@ -178,11 +188,12 @@ impl ProjectLock {
     }
 
     fn write(dir: &Path, force: bool) -> Result<Self, LockError> {
-        Self::write_hooked(dir, force, LOCK_WAIT, &|| {})
+        Self::write_hooked(dir, force, LOCK_WAIT, &|| {}, &|| Ok(()))
     }
 
-    /// `write` waiting at most `wait` for the lock file, with a test hook run once the lock was
-    /// read and judged, before it is written.
+    /// `write` waiting at most `wait` for the lock file, with test hooks: one run once the lock
+    /// was read and judged, before it is written, and one run once the new record is written
+    /// (before it is synced), whose error counts as a failed write.
     ///
     /// One protocol for taking and letting go of a lock (see `ProjectLock`'s drop): the lock file stays
     /// where it is (made if missing, only inside the project that is there; never removed, so all
@@ -193,8 +204,12 @@ impl ProjectLock {
     /// taken: the project opens read-only. After writing, the file at the project's path must be
     /// the one written (the folder may have been moved between opening and locking): otherwise
     /// that record is taken back through the same handle and it is tried again.
-    pub(crate) fn write_hooked(dir: &Path, force: bool, wait: Duration, after_check: &dyn Fn()) -> Result<Self, LockError> {
-        use std::io::{Read, Seek, Write};
+    ///
+    /// A failure after the record was changed (the write, the sync) puts the previous record back
+    /// while the OS lock is still held, so a failed acquisition leaves no owner naming this
+    /// process and never loses the owner it was taking over from.
+    pub(crate) fn write_hooked(dir: &Path, force: bool, wait: Duration, after_check: &dyn Fn(), after_write: &dyn Fn() -> std::io::Result<()>) -> Result<Self, LockError> {
+        use std::io::Read;
         let io = |e: std::io::Error| LockError::Io(format!("{}: {e}", dir.display()));
         let path = dir.join(LOCK_FILE);
         for _ in 0..5 {
@@ -209,22 +224,32 @@ impl ProjectLock {
             })?;
             let mut bytes = Vec::new();
             f.read_to_end(&mut bytes).map_err(io)?;
-            if let Ok(existing) = serde_json::from_slice::<LockInfo>(&bytes)
-                && is_live(&existing)
+            let existing = serde_json::from_slice::<LockInfo>(&bytes).ok();
+            if let Some(existing) = &existing
+                && is_live(existing)
                 && !force
             {
-                return Err(LockError::Held(existing));
+                return Err(LockError::Held(existing.clone()));
             }
             after_check();
-            let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
+            let mut info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
+            // never the same record as the one it replaces (a take-over by this process within the
+            // same millisecond): a release checks the record to know whether it is still its own
+            if let Some(existing) = existing.filter(|e| e.pid == info.pid && e.host == info.host && e.acquired_unix_ms >= info.acquired_unix_ms) {
+                info.acquired_unix_ms = existing.acquired_unix_ms + 1;
+            }
             let json = serde_json::to_vec_pretty(&info).map_err(|e| LockError::Io(e.to_string()))?;
-            f.set_len(0).and_then(|()| f.rewind()).and_then(|()| f.write_all(&json)).and_then(|()| f.sync_all()).map_err(io)?;
+            if let Err(e) = put(&mut f, &json, after_write) {
+                let _ = put(&mut f, &bytes, &|| Ok(()));
+                return Err(io(e));
+            }
             // the file at the project's path is the one written (still under our OS lock)
             if std::fs::File::open(&path).is_ok_and(|here| same_file(&f, &here)) {
                 return Ok(Self { path, info });
             }
-            // written where the folder went: that record is taken back, through the same handle
-            let _ = f.set_len(0).and_then(|()| f.sync_all());
+            // written where the folder went: the record that was there is put back, through the
+            // same handle
+            let _ = put(&mut f, &bytes, &|| Ok(()));
         }
         Err(LockError::Io(format!("{}: the lock could not be taken (the folder kept changing)", dir.display())))
     }
@@ -233,6 +258,16 @@ impl ProjectLock {
 /// How long taking or letting go of a project's lock waits for another rawDAWg doing the same
 /// (both take a moment: a read and a write of a small file).
 pub const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Replace the whole content of the (locked) lock file with `record`, on disk.
+fn put(f: &mut std::fs::File, record: &[u8], after_write: &dyn Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    f.set_len(0)?;
+    f.rewind()?;
+    f.write_all(record)?;
+    after_write()?;
+    f.sync_all()
+}
 
 /// Take the OS lock on `f`, waiting at most `wait`; `ErrorKind::WouldBlock` past it.
 fn lock_within(f: &std::fs::File, wait: Duration) -> std::io::Result<()> {
@@ -392,5 +427,23 @@ mod tests {
         drop(taken);
         assert!(ProjectLock::read(&dir).is_none(), "released on drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_take_over_in_the_same_millisecond_still_leaves_the_successor_its_claim() {
+        let dir = std::env::temp_dir().join(format!("rawdawg-lock-same-ms-{}", std::process::id())).join("Song.rawdawg");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("recovery")).unwrap();
+        std::fs::write(dir.join(crate::persist::PROJECT_FILE), "{}").unwrap();
+        FIXED_NOW.with(|n| n.set(Some(now_ms())));
+        let first = ProjectLock::acquire(&dir, false).unwrap();
+        let next = ProjectLock::acquire(&dir, true).unwrap();
+        FIXED_NOW.with(|n| n.set(None));
+        assert_ne!(first.info, next.info, "a record never equals the one it replaces");
+        drop(first);
+        assert_eq!(ProjectLock::read(&dir).as_ref(), Some(&next.info), "the successor keeps its claim");
+        drop(next);
+        assert!(ProjectLock::read(&dir).is_none());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

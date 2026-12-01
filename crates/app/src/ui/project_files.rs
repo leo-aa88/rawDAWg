@@ -690,7 +690,8 @@ impl App {
 
     /// A Save As on its worker thread, once it is done: finish it, then what was waiting for it
     /// ("Save and close", "Save and open", the replace question asked again). Whether it just
-    /// ended with the replaced project kept (this frame's close decision holds that back).
+    /// ended with a copy kept for the user (the replaced project, or both after a failed undo):
+    /// this frame's close decision holds that back.
     fn poll_save(&mut self, ctx: &egui::Context) -> bool {
         let Some(job) = &self.files.save_job else { return false };
         let outcome = match job.rx.try_recv() {
@@ -707,11 +708,13 @@ impl App {
         // the project can change again
         self.history.release();
         let finished = self.finish_save(job.plan, outcome);
-        let kept = matches!(finished, Ok(true));
+        // a copy kept for the user to decide about (the replaced project the trash refused, or
+        // both projects after a replace that could not be undone): said before anything leaves
+        let kept = matches!(finished, Ok(true) | Err(rawdawg_project::PersistError::BothKept(_)));
         match finished {
-            // the old project kept: rawDAWg stays as it is to say where (nothing that waited for
-            // the save leaves the project before the user saw it)
-            Ok(true) => {
+            // rawDAWg stays as it is to say where (nothing that waited for the save leaves the
+            // project before the user saw it)
+            Ok(true) | Err(rawdawg_project::PersistError::BothKept(_)) => {
                 self.files.close_after_save = false;
                 self.files.open_after_save = None;
             }
@@ -803,9 +806,9 @@ impl App {
             self.autosave_now(&dir);
         }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        // a Save As that ended this very frame with the replaced project kept is said before
-        // anything closes: a close request in the same frame is held back (the status line and
-        // the notice say where the project is)
+        // a Save As that ended this very frame with a copy kept for the user is said before
+        // anything closes: a close request in the same frame is held back (the status line, the
+        // error and the notice say where each copy is)
         if close_requested && kept {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;

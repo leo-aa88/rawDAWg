@@ -87,7 +87,8 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   goes on. **Closing** waits for the operation (the close request is held back and rawDAWg closes
   once it answered); "Save and close" closes once it answered, unless the old project had to be
   kept: then rawDAWg stays open and says where it is (also when a close request arrives in the
-  very frame that brings that answer).
+  very frame that brings that answer). The same holds for a replace that failed and could not be
+  undone (`PersistError::BothKept`): both locations are said before anything closes.
 - **No automatic recovery.** rawDAWg never finishes, undoes or disposes of an interrupted Save As
   on its own: after a crash or a failure it cannot undo, the state on disk may be ambiguous, and
   guessing is what risks a project. `replace::leftovers` lists the `.saving` and `.replaced`
@@ -119,7 +120,13 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   read-only and says why. After writing, the file at the project's path must be the very file
   written (compared by file identity: device and inode, or volume and file index on Windows):
   if the folder was moved between opening and locking, the record written there is taken back
-  through the same handle and it is tried again (up to five times). On Windows a folder cannot be
+  through the same handle and it is tried again (up to five times). A failure after the record
+  was changed (the write, the sync) puts the previous record back under the same OS lock, so a
+  failed acquisition leaves no owner naming this process and never loses the owner it was taking
+  over from. A new record never equals the one it replaces (a take-over by the same process in
+  the same millisecond moves its time on by one), since a release recognises its own record by
+  value. Startup takes the lock first and reads the project under it (as File › Open does),
+  so a writable session edits the project in the folder it holds. On Windows a folder cannot be
   renamed while a file in it is open, so it cannot move during an acquisition at all, and a
   replace whose rename meets another rawDAWg's brief acquisition fails like any refused rename
   (nothing moved, or the old project put back); a Windows file lock also keeps other handles from

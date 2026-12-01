@@ -348,7 +348,8 @@ impl Harness {
 
     /// Frames until a running Save As (its trash step included) answered.
     fn settle_trash(&mut self) {
-        for _ in 0..1000 {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < until {
             self.frame(vec![]);
             if self.app.files.save_job.is_none() {
                 return;
@@ -363,7 +364,9 @@ impl Harness {
         // one frame first: a change made outside the window (a test setting the name) starts its
         // check only when the window draws
         self.frame(vec![]);
-        for _ in 0..1000 {
+        // (by time, not by frames: under a full parallel test run a save can take seconds)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < until {
             if !self.app.files.save_as.busy() && self.app.files.save_job.is_none() {
                 return;
             }
@@ -6611,11 +6614,9 @@ fn a_save_as_holds_every_other_save_and_project_switch_until_its_old_project_is_
     h.window_click(id, "Old.rawdawg");
     h.window_click(id, "Save");
     h.window_click_no_wait(id, "Replace");
-    for _ in 0..200 {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < until && !h.trash.waiting.load(std::sync::atomic::Ordering::SeqCst) {
         h.frame(vec![]);
-        if h.trash.calls.load(std::sync::atomic::Ordering::SeqCst) == 0 && h.trash.waiting.load(std::sync::atomic::Ordering::SeqCst) {
-            break;
-        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(h.trash.waiting.load(std::sync::atomic::Ordering::SeqCst), "the save reached its trash step");
@@ -6687,5 +6688,76 @@ fn a_refused_trash_keeps_rawdawg_open_to_say_where_the_old_project_is() {
     assert!(held_back(&mut h), "the close in the frame that brought the refusal is held back");
     assert!(h.app.files.save_job.is_none());
     assert!(kept().iter().any(|o| h.app.status_line.contains(&o.display().to_string())), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn startup_locks_a_project_before_it_reads_it() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-startup-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let song = root.join("Song.rawdawg");
+    rawdawg_project::save_project_dir(&song, &rawdawg_project::Project::new_default("Song", serde_json::json!({}))).unwrap();
+    // what it reads is read under the lock it holds (no other rawDAWg can replace the project
+    // between the two), also when started on its manifest
+    for start in [song.clone(), song.join("project.json")] {
+        let locked_when_read = std::cell::Cell::new(false);
+        let opened = super::open_at_start(&start, &|| locked_when_read.set(rawdawg_project::lock::ProjectLock::read(&song).is_some()));
+        assert!(locked_when_read.get(), "locked before it is read ({})", start.display());
+        assert_eq!(opened.project.name, "Song");
+        assert_eq!(opened.dir.as_deref(), Some(song.as_path()));
+        assert!(matches!(opened.lock, Some(Ok(_))));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_replace_that_kept_both_projects_is_said_before_rawdawg_closes() {
+    // a clean project replaces Old.rawdawg; the replace fails halfway and cannot be undone, so
+    // both projects are kept (the worker's answer is played here, with the folders it leaves)
+    let music = save_as_fixture("both-kept-close");
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    h.settle_trash();
+    assert!(!h.app.history.is_dirty());
+    let aside = music.join(".rawdawg-tx-1-1000-0123abcd.replaced");
+    let copy = music.join(".rawdawg-tx-1-1000-0123abcd.saving");
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (a, c, d) = (aside.clone(), copy.clone(), done.clone());
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |_src, dst, snapshot, check, _trash| {
+        let _ = gate.lock().unwrap().recv();
+        drop(check);
+        std::fs::rename(&dst, &a).unwrap();
+        rawdawg_project::save_project_dir(&c, &snapshot).unwrap();
+        let why = format!(
+            "the new project could not be moved in; the old project could not be moved back. Both projects are kept: the old one in {}, the new one in {}",
+            a.display(),
+            c.display()
+        );
+        let leftovers = rawdawg_project::replace::leftovers(dst.parent().unwrap());
+        d.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::project_files::SaveOutcome { result: Err(rawdawg_project::PersistError::BothKept(why)), leftovers }
+    }));
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click_no_wait(id, "Replace");
+    release.send(()).unwrap();
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _ = h.take_commands(egui::ViewportId::ROOT);
+    // the close comes in the very frame that brings that answer: held back, and both are named
+    h.close_main_window();
+    assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "not closed");
+    assert!(h.app.files.save_job.is_none());
+    let error = h.app.files.error.clone().unwrap_or_default();
+    assert!(error.contains(&aside.display().to_string()) && error.contains(&copy.display().to_string()), "{error}");
+    let mut listed: Vec<PathBuf> = h.app.files.leftovers.iter().map(|l| l.path.clone()).collect();
+    listed.sort();
+    assert_eq!(listed, vec![aside, copy], "and the notice lists both");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
