@@ -554,6 +554,15 @@ Issues #48 and #49 were filed without labels; both now carry `bug`.
 
 Commands (this machine, 2026-12-01, load average 2–4): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0 and the same with `DOCS_RS=1 … --target x86_64-pc-windows-msvc` exit 0 (both after `expect_err` in the new fallback test, which the first run flagged); `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (704 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0 (PL-03/04/05 and the clean-machine install BLOCKED as before).
 
+### Review 6138336766 on PR #43 (2026-12-01, IO-01, PLAT-02), finding 1
+
+CI run 46717609895 on `e5de905`: Ubuntu, Windows and the dependency audit passed.
+
+1. **Two devices on one key were one note in a hosted plugin** (must hold: ADR 0011 "ending a device releases its notes", and only its). Every device numbers its notes from 1 and the adapters dropped the source, so B on A's key, MIDI channel and id retriggered A's voice, and ending A released B. The adapters now give plugins `host_note_id(source, id)` (source in the top 7 of 31 bits; key-only notes unchanged) for note-on, note-off, pressure and expressions. Plugins that take only MIDI cannot tell such notes apart: accepted in ADR 0011 "Scope". Tests: `clap_…`/`vst3_a_device_that_ends_releases_its_notes_and_spares_the_others` now also run with B on A's exact key, channel and id (the hosted synth matches the native one, B stays audible), `a_hosted_plugin_tells_two_sources_notes_apart_and_keeps_key_only_notes`. Mutation check: the old id translation (source dropped) fails both (max diff 0.156 in CLAP and VST3, the review's case).
+2. **The WASAPI default's id can be another endpoint than the one negotiated** (confirmed in CPAL 0.18.2: `DeviceHandle::DefaultOutput` is a logical default whose `id()` asks for the current default endpoint). Pinning "System default" to a concrete endpoint before negotiating, as the review asks, would also stop a WASAPI stream from following Windows' default device: a product decision, asked of the owner; not changed yet.
+
+Commands (this machine, 2026-12-01): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (705 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0 (PL-03/04/05 and the clean-machine install BLOCKED as before).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

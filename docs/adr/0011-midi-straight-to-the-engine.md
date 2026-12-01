@@ -82,7 +82,11 @@ The rest of the audit (no change needed):
     erase those releases and a note-off held for a later block whose note already started. The
     CLAP adapter no longer turns a per-device all-notes-off into CC 123 or a wildcard note-off
     on channel 0, which cut the other devices' notes on that channel and left the ended
-    device's notes on other channels sounding. Without an engine on the route the releases go
+    device's notes on other channels sounding. A plugin is told no source, and every device
+    numbers its notes from 1, so the adapters give a plugin note ids that carry the source
+    (`host_note_id`: the source in the top 7 of 31 bits), the same for a note's note-on,
+    expressions, pressure and release: two keyboards on one key and MIDI channel are two
+    notes in a plugin that takes note ids, and ending one leaves the other (review 6138336766). Without an engine on the route the releases go
     through the UI's commands with a panic of the source.
   - Ending a device closes its midir connection first (`close` returns only
     once no callback can run: ALSA joins the thread, WinMM holds the callback's lock through
@@ -206,6 +210,9 @@ finding can be judged against it.
 
 **Accepted** (known limits; a finding that needs one of these is recorded, not fixed here):
 
+- *Plugins that take only MIDI* (no note ids) cannot tell two devices' notes on the same key
+  and MIDI channel apart; MIDI has no way to say which is which. Plugins that take CLAP notes
+  or VST3 events can (`host_note_id`).
 - *Hosted plugins under overload.* When a device's queue overflows or a block's stage is full,
   the engine ends the device's notes with an all-notes-off for that device. rawDAWg's
   instruments understand it; a CLAP or VST3 plugin cannot be told which device a note came
@@ -261,7 +268,10 @@ real-time threads; they parse, lock briefly and push.
   `EngineHandle::flush_panics`, `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
   `live_input_overflows`. `EngineCommand::LiveAt` is unchanged; `Panic` now also drops the
   source's events staged in its block.
-- `rawdawg_plugin_host`: the CLAP adapter passes on only an all-notes-off of every source.
+- `rawdawg_plugin_host`: the CLAP adapter passes on only an all-notes-off of every source;
+  both adapters give plugins note ids that carry the source
+  (`rawdawg_types::events::host_note_id`), which also changes the ids a plugin sees for
+  live notes (sequenced notes keep theirs).
 - `rawdawg_types::events::sort_events_with` (stable, allocation-free); `sort_events` and
   `schedule_cmp` unchanged.
 - `rawdawg_midi::MidiInputManager::disable` returns the device's source with its releases.

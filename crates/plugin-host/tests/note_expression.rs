@@ -239,32 +239,38 @@ fn vst3_notes_without_ids_are_addressed_by_pitch() {
 
 /// Device A holds notes on MIDI channels 0 and 1 while device B plays on channel 0; then A is
 /// ended the way rawDAWg's MIDI route ends a device: a note-off for each held note, on its
-/// channel, then the all-notes-off of A. B plays on until its own release.
-fn device_end_scenario() -> Vec<(usize, TimedEvent)> {
+/// channel, then the all-notes-off of A. B plays on until its own release. With `same_key`, B
+/// plays A's channel-0 note exactly: the same key, MIDI channel and note id (every device
+/// numbers its notes from 1), so only the source tells them apart.
+fn device_end_scenario(same_key: bool) -> Vec<(usize, TimedEvent)> {
+    let b_pitch = if same_key { 57 } else { 64 };
     let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
     let at = |block: usize, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(7, source, channel, kind));
     vec![
         at(0, a, 0, EventKind::NoteOn { note_id: 1, pitch: 57, velocity: 0.8 }),
         at(0, a, 1, EventKind::NoteOn { note_id: 2, pitch: 60, velocity: 0.8 }),
-        at(0, b, 0, EventKind::NoteOn { note_id: 1, pitch: 64, velocity: 0.7 }),
+        at(0, b, 0, EventKind::NoteOn { note_id: 1, pitch: b_pitch, velocity: 0.7 }),
         at(40, a, 0, EventKind::NoteOff { note_id: 1, pitch: 57 }),
         at(40, a, 1, EventKind::NoteOff { note_id: 2, pitch: 60 }),
         at(40, a, 0, EventKind::AllNotesOff { source: Some(a) }),
-        at(100, b, 0, EventKind::NoteOff { note_id: 1, pitch: 64 }),
+        at(100, b, 0, EventKind::NoteOff { note_id: 1, pitch: b_pitch }),
     ]
 }
 
 fn check_device_end(format: &str, hosted: &mut dyn Processor) {
-    let scenario = device_end_scenario();
-    let reference = render(native().as_mut(), &scenario);
-    let got = render(hosted, &scenario);
-    let d = max_diff(&got, &reference);
-    assert!(d < 1e-5, "{format}: ending one device must release its notes and only its notes (max diff {d})");
-    // B is still heard after A ended (both halves of the rendering hold left then right)
-    let n = got.len() / 2;
-    let b_alone = &got[60 * BLOCK..95 * BLOCK];
-    assert!(rawdawg_dsp::math::rms(b_alone) > 0.01, "{format}: the other device's note was cut");
-    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: released, nothing hangs");
+    for same_key in [false, true] {
+        let scenario = device_end_scenario(same_key);
+        let reference = render(native().as_mut(), &scenario);
+        hosted.reset();
+        let got = render(hosted, &scenario);
+        let d = max_diff(&got, &reference);
+        assert!(d < 1e-5, "{format}, same key {same_key}: ending one device must release its notes and only its notes (max diff {d})");
+        // B is still heard after A ended (both halves of the rendering hold left then right)
+        let n = got.len() / 2;
+        let b_alone = &got[60 * BLOCK..95 * BLOCK];
+        assert!(rawdawg_dsp::math::rms(b_alone) > 0.01, "{format}, same key {same_key}: the other device's note was cut");
+        assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}, same key {same_key}: released, nothing hangs");
+    }
 }
 
 #[test]

@@ -119,6 +119,27 @@ pub fn pitch_note_id(pitch: u8) -> u32 {
     u32::from(pitch & 0x7F) | PITCH_NOTE_ID
 }
 
+/// The id a note of `source` gets in a hosted plugin (31 bits), the same for its note-on, its
+/// expressions and its release. A plugin is told no source, and every MIDI device numbers its
+/// notes from 1: two keyboards playing one key would otherwise give the plugin one note, and
+/// ending one keyboard would release the other's. The source takes the top 7 bits (MIDI
+/// devices beyond 122 share a tag), the note id the low 24 (it wraps after 16 million notes of
+/// one source). A pitch id (a note without an id) is kept as it is: it is addressed by its key.
+pub fn host_note_id(source: EventSource, note_id: u32) -> u32 {
+    if note_id & PITCH_NOTE_ID != 0 {
+        return note_id;
+    }
+    let tag: u32 = match source {
+        EventSource::Transport => 0,
+        EventSource::TypingKeyboard => 1,
+        EventSource::Mouse => 2,
+        EventSource::Preview => 3,
+        EventSource::Host => 4,
+        EventSource::MidiDevice(n) => 5 + u32::from(n) % 123,
+    };
+    (tag << 24) | (note_id & 0x00FF_FFFF)
+}
+
 impl EventKind {
     /// Rank used for deterministic tie-breaking at equal frame offsets.
     pub fn rank(&self) -> u8 {
@@ -320,6 +341,17 @@ pub fn midi_message_to_kind(status: u8, data1: u8, data2: u8, note_id: u32) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hosted_plugin_tells_two_sources_notes_apart_and_keeps_key_only_notes() {
+        let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        assert_ne!(host_note_id(a, 1), host_note_id(b, 1), "two keyboards' first notes are two notes");
+        assert_eq!(host_note_id(a, 1), host_note_id(a, 1), "a note keeps its id from note-on to release");
+        assert_ne!(host_note_id(a, 1), host_note_id(a, 2));
+        assert!(host_note_id(EventSource::MidiDevice(u16::MAX), 0x00FF_FFFF) <= 0x7FFF_FFFF, "31 bits");
+        assert_eq!(host_note_id(EventSource::Transport, 7), 7, "sequenced notes keep their ids");
+        assert_eq!(host_note_id(a, pitch_note_id(60)), pitch_note_id(60), "a note without an id stays addressed by its key");
+    }
 
     /// A block of events with many ties under the schedule order, in a mixed arrival order.
     fn tied_block(n: u32) -> Vec<TimedEvent> {
