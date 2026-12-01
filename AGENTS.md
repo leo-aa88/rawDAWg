@@ -47,7 +47,8 @@ Living records (keep them current as you work):
 - `PROGRESS.md`: current state, decisions, commands with exit statuses, open gates, next action.
   Read **Current state**, **Open gates** and **Next action** first.
 - `docs/verification/requirements.md`: per-requirement status and evidence.
-- `docs/adr/NNNN-*.md`: architecture decisions (context, decision, alternatives, compatibility).
+- `docs/adr/NNNN-*.md`: architecture decisions (context, decision, alternatives, compatibility;
+  for a feature, also scope, invariants, failure model, accepted limitations and verification).
 - `docs/verification/` also holds benchmarks, robustness, the dependency audit and screenshots.
 - `docs/USER_GUIDE.md`: user-facing help; update it with every user-visible change.
 
@@ -77,18 +78,29 @@ Code (Cargo workspace, toolchain pinned in `rust-toolchain.toml`):
 
 1. **Orient.** Read the relevant docs, `PROGRESS.md`, the branch and the working tree. Inspect
    upstream documentation and the actual dependency APIs (in `~/.cargo/registry`) before coding.
-2. **Work in small vertical slices,** in the dependency order of `docs/ROADMAP.md`: implement the
+2. **Plan nontrivial features before implementing them.** Write an implementation plan and, where
+   the feature involves a decision, an ADR. Either one defines:
+   - **Scope:** what the feature changes and what it leaves untouched.
+   - **Invariants:** properties that must always hold.
+   - **Failure model:** failures the implementation must withstand.
+   - **Accepted limitations:** scenarios deliberately left unsupported.
+   - **Verification criteria:** the evidence required to demonstrate correctness.
+
+   Reviews judge findings against this: a counter-example to an invariant or the failure model
+   is a defect; a scenario listed as an accepted limitation is not. ADR 0009's "Scope" section
+   is an example.
+3. **Work in small vertical slices,** in the dependency order of `docs/ROADMAP.md`: implement the
    behaviour, test it, connect it to the real UI or CLI flow, update the user guide and the
    evidence, then move on. Never build empty crates or scaffolding first. Every milestone has a
    usable checkpoint, even on a headless machine.
-3. **Keep the records.** `PROGRESS.md` holds facts only: milestone, requirement IDs, tasks and
+4. **Keep the records.** `PROGRESS.md` holds facts only: milestone, requirement IDs, tasks and
    their checkboxes, decisions, evidence paths, exact commands with exit statuses, open manual and
    platform gates, blockers, and the next action. Update it, and `docs/verification/requirements.md`
    (requirement IDs with evidence), as you go. Record decisions as ADRs.
-4. **Do not stop at a plan.** Implement, and continue with later work while time and context
+5. **Do not stop at a plan.** Implement, and continue with later work while time and context
    allow. Before your context runs out, write the exact status and the next concrete action to
    `PROGRESS.md`.
-5. **Ask the owner** only for irreversible or product-level decisions; continue independent work
+6. **Ask the owner** only for irreversible or product-level decisions; continue independent work
    meanwhile.
 
 Requirements are not negotiable by implementation convenience:
