@@ -397,9 +397,11 @@ fn check_save_as_target_with(src: Option<&Path>, dst: &Path, canonicalize: &dyn 
     }
     // never inside the project being saved (its folder may go once the save is done: a
     // never-saved project's working folder does); if the source exists on disk, refuse when
-    // either path cannot be resolved rather than assuming they are separate
+    // either path cannot be resolved rather than assuming they are separate. Whether it exists
+    // follows a link (an open path reached through a folder link whose folder went away is a
+    // missing source: Save As elsewhere is how the user rescues its edits)
     if let Some(s) = src {
-        let src_real = match fs::symlink_metadata(s) {
+        let src_real = match fs::metadata(s) {
             Ok(_) => Some(
                 canonicalize(s)
                     .map_err(|e| PersistError::Replace(format!("could not confirm the path of {} ({e}); cannot check whether {} is inside it", s.display(), dst.display())))?,
@@ -676,6 +678,25 @@ mod tests {
         // Real paths still distinguish inside-source from a valid sibling.
         assert!(matches!(check_save_as_target(Some(&src), &inside), Err(PersistError::Replace(m)) if m.contains("inside the project being saved")));
         check_save_as_target(Some(&src), &sibling).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_reached_through_a_link_whose_folder_is_gone_can_still_be_saved_elsewhere() {
+        let root = tmpdir("dangling-source-link");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &Project::new_default("Song", serde_json::json!({}))).unwrap();
+        let alias = root.join("Alias.rawdawg");
+        std::os::unix::fs::symlink(&song, &alias).unwrap();
+        // the folder behind the open path goes away: the link stays, pointing at nothing
+        fs::rename(&song, root.join("Moved.rawdawg")).unwrap();
+        assert!(fs::symlink_metadata(&alias).is_ok() && fs::metadata(&alias).is_err());
+        // rescue Save As to a fresh folder: the source is missing, not unresolvable
+        check_save_as_target(Some(&alias), &root.join("Rescued.rawdawg")).unwrap();
+        // a link to a folder that is there still has to resolve, and still counts as the source
+        fs::rename(root.join("Moved.rawdawg"), &song).unwrap();
+        assert!(matches!(check_save_as_target(Some(&alias), &alias.join("Inner.rawdawg")), Err(PersistError::Replace(m)) if m.contains("inside the project being saved")));
         let _ = fs::remove_dir_all(&root);
     }
 

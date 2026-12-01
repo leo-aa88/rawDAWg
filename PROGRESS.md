@@ -405,6 +405,14 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - Commands (WSL2, Rust 1.99.0): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; the same with `--target x86_64-pc-windows-msvc` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exit 0 (636 passed, 0 failed, 5 ignored); `ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite headless` exit 0 (16 checks PASS); `umask 022 && rm -rf target/package && env -u WAYLAND_DISPLAY ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite plugins` exit 0 (PL-01/02, E2E-07/08, QA-01 PASS; GUI-02 BLOCKED in this sandbox with `DISPLAY` unset; PL-03/04/05 and clean-machine install BLOCKED).
 - Not run: Windows execution of `win_volume_path_name`/`win_drive_type` (type-checked here via `--target x86_64-pc-windows-msvc`; unit tests run on Windows 2022 CI, while a real driveless volume mount point requires a Windows machine).
 
+### Review 6136111933 against the written scope (2026-12-01, DATA-01, PR #37, on `ee6a8e2`)
+
+- CI run 46698148936 on `ee6a8e2` was in progress at review time.
+- Review 6136111933 found one blocking defect, in scope (a regression of `ee6a8e2` against the rescue Save As the user guide documents, not an accepted limit): **a project opened through a folder link whose folder went away could not be rescued by Save As.** `check_save_as_target_with` asked `symlink_metadata` whether the source exists; for a dangling link that succeeds (the link is there), so the source counted as existing, `canonicalize` failed with `NotFound`, and every Save As was refused.
+- Fix: whether the source exists is asked with `fs::metadata`, which follows the link: a link whose folder is gone is a missing source (rescue Save As allowed); a source that exists but cannot be resolved is still refused.
+- Tests, each seen failing before the fix: `persist::tests::a_source_reached_through_a_link_whose_folder_is_gone_can_still_be_saved_elsewhere` (Unix: the dangling link allows a fresh target; a link to a folder that is there still resolves and still refuses a target inside it) and the end-to-end UI test `save_as_rescues_the_edits_of_a_project_opened_through_a_link_whose_folder_went_away` (open through the link, edit, move the folder away, Save As, reload the saved edits).
+- Commands (WSL2, Rust 1.99.0): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; the same with `--target x86_64-pc-windows-msvc` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exit 0 (638 passed, 0 failed, 5 ignored); `ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite headless` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite plugins` exit 0 (E2E-08, PL-03/04/05 BLOCKED).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

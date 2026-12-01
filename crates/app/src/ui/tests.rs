@@ -7064,3 +7064,28 @@ fn stay_read_only_puts_the_notice_away_and_project_windows_close_with_their_proj
     assert!(h.app.files.recovery.is_empty());
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn save_as_rescues_the_edits_of_a_project_opened_through_a_link_whose_folder_went_away() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-dangling-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let song = root.join("Song.rawdawg");
+    rawdawg_project::save_project_dir(&song, &rawdawg_project::Project::new_default("Song", serde_json::json!({}))).unwrap();
+    let alias = root.join("Alias.rawdawg");
+    std::os::unix::fs::symlink(&song, &alias).unwrap();
+    let mut h = Harness::new(None);
+    assert!(h.app.open_project_checked(alias.clone()));
+    add_note(&mut h, 0);
+    let notes = h.app.project.patterns[0].lanes[0].notes.len();
+    // the folder behind the open path is moved away while the project is open
+    std::fs::rename(&song, root.join("Moved.rawdawg")).unwrap();
+    // Save As to a fresh folder keeps the edits (as the user guide says to do)
+    h.app.save_project_as(root.join("Rescued"));
+    let rescued = root.join("Rescued.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(rescued.as_path()), "{}", h.app.status_line);
+    let saved = rawdawg_project::load_project_dir(&rescued).unwrap();
+    assert_eq!(saved.patterns[0].lanes[0].notes.len(), notes, "the edits are in the rescued project");
+    assert!(!h.app.history.is_dirty());
+    let _ = std::fs::remove_dir_all(&root);
+}
