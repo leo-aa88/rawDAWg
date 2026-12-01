@@ -2681,6 +2681,8 @@ fn save_and_close_on_a_new_project_closes_after_the_save_as() {
     h.window_click(save_as, "Save");
     assert!(!h.app.history.is_dirty(), "saved");
     assert!(root.join("closetest.rawdawg/project.json").is_file());
+    // (once the save's tidy-up reported: a replaced project would go to the trash first)
+    h.settle_trash();
     assert!(h.app.files.closing, "and rawDAWg closes, as asked");
     let closes = |h: &Harness, id| h.windows.borrow().commands.get(&id).is_some_and(|c| c.iter().any(|c| matches!(c, egui::ViewportCommand::Close)));
     assert!(closes(&h, egui::ViewportId::ROOT), "the main window is the one asked to close");
@@ -6647,10 +6649,10 @@ fn closing_waits_for_a_replaced_project_on_its_way_to_the_trash() {
     h.window_click(id, "Save");
     h.window_click(id, "Replace");
     h.settle_workers();
-    assert!(closes(&mut h), "the save asks to close");
-    // the close that follows waits for the trash step, and says what it waits for
-    h.close_main_window();
-    assert!(held_back(&mut h) && h.app.files.close_after_trash);
+    // the save is done, but nothing asks to close yet: closing waits for the trash step, and says
+    // what it waits for
+    assert!(!closes(&mut h) && h.app.files.close_after_trash, "no close sent before the trash step reported");
+    h.frame(vec![]);
     let texts = h.drawn_texts();
     let old = h.app.files.trash_jobs[0].old_path().unwrap().to_path_buf();
     assert!(texts.iter().any(|t| t.contains(&old.display().to_string())), "{texts:?}");
@@ -6681,6 +6683,24 @@ fn closing_waits_for_a_replaced_project_on_its_way_to_the_trash() {
     assert!(held_back(&mut h), "the close in the frame that found the refusal is held back");
     assert!(h.app.files.trash_jobs.is_empty(), "the refusal was taken in that frame");
     assert!(fourth_old.iter().any(|o| h.app.status_line.contains(&o.display().to_string())), "{}", h.app.status_line);
+    // "Save and close" whose trash refusal is ready before the close would come: never closes
+    let mut h2 = Harness::new(None);
+    h2.app.prefs.last_save_folder = Some(music.clone());
+    rawdawg_project::save_project_dir(&music.join("Fifth.rawdawg"), &rawdawg_project::Project::new_default("Fifth", serde_json::json!({}))).unwrap();
+    add_note(&mut h2, 0);
+    h2.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    h2.close_main_window();
+    click(&mut h2, "Save and close");
+    h2.settle_save_as();
+    h2.window_click(id, "Fifth.rawdawg");
+    h2.window_click(id, "Save");
+    h2.window_click(id, "Replace");
+    h2.settle_workers();
+    h2.settle_trash();
+    h2.frame(vec![]);
+    assert!(!closes(&mut h2) && !h2.app.files.close_after_trash, "refused: stays open");
+    assert!(h2.app.status_line.contains("could not go to the"), "{}", h2.app.status_line);
+    drop(h2);
     // an ordinary close after a replace whose trash step succeeds: closes once it is done
     h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
     rawdawg_project::save_project_dir(&music.join("Other.rawdawg"), &rawdawg_project::Project::new_default("Other", serde_json::json!({}))).unwrap();

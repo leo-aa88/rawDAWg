@@ -82,10 +82,18 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   is pinned (`ProjectLock::pin`): a lock of this process normally counts as stale for its own
   acquisitions, but a pinned one counts as live, so this app's own Open or Save As cannot take it
   over either (only an explicit take-over can); a replace of it is refused with "still being
-  moved to the trash". The mark
+  moved to the trash". **Taking a lock is one step** (`ProjectLock::acquire`): the lock file is
+  opened (made if missing, only inside the project that is there) and held under an exclusive OS
+  lock (`File::lock`) while it is read, judged and rewritten through the same handle, so no
+  acquisition writes between another's check and its write, also when there was no lock yet;
+  afterwards the file at the project's path must hold what was written (else the folder moved
+  meanwhile and it is tried again, up to five times). On a file system without locks only that
+  last check remains. The mark
   is removed once the old project is decided about. Each save's trash step reports on its own (the
   app keeps one result per save until shown; a later save never drops it). **Closing** in the frame that receives a refusal is held back too (the
-  refusal is part of the close decision). **Closing** while one
+  refusal is part of the close decision). "Save and close" sends no close itself: it leaves an
+  intent the app keeps, and rawDAWg closes only after the save's trash step reported without a
+  refusal. **Closing** while one
   is pending waits for it ("Finishing up", naming where each old project is): rawDAWg closes once
   all are done; a refused one keeps it open with the reason and the folder (and the leftover
   notice); **Close anyway** closes at once, the user told where the old project may stay.

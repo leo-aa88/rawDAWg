@@ -721,9 +721,11 @@ impl App {
                 let note = "Changes came in while saving (a controller or a plugin window); save them too?";
                 if !self.history.is_dirty() {
                     if self.files.close_after_save {
+                        // an intent the app keeps, not a close sent now: the save's tidy-up (a
+                        // replaced project to the trash) reports first, and rawDAWg closes only if
+                        // it was not refused (see `poll_project_files`)
                         self.files.close_after_save = false;
-                        self.files.closing = true;
-                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                        self.files.close_after_trash = true;
                     } else if let Some(next) = self.files.open_after_save.take() {
                         self.open_project_checked(next);
                     }

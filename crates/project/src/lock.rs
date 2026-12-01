@@ -213,17 +213,44 @@ impl ProjectLock {
     }
 
     fn write(dir: &Path, force: bool) -> Result<Self, LockError> {
+        Self::write_hooked(dir, force, &|| {})
+    }
+
+    /// `write` with a test hook run once the lock was read and judged, before it is written.
+    ///
+    /// Checking and taking the lock are one step against every other rawDAWg doing the same: the
+    /// lock file is opened (made if missing, only inside the project that is there) and held under
+    /// an exclusive OS lock (`File::lock`) while it is read, judged and rewritten through that
+    /// same handle, so no acquisition can write between another one's check and its write. Then
+    /// the file at the project's path must hold what was written (the folder may have been moved
+    /// between opening and locking: the write then went with it); otherwise it is tried again.
+    pub(crate) fn write_hooked(dir: &Path, force: bool, after_check: &dyn Fn()) -> Result<Self, LockError> {
+        use std::io::{Read, Seek, Write};
+        let io = |e: std::io::Error| LockError::Io(format!("{}: {e}", dir.display()));
         let path = dir.join(LOCK_FILE);
-        if let Some(existing) = Self::read(dir)
-            && is_live(&existing)
-            && !force
-        {
-            return Err(LockError::Held(existing));
+        for _ in 0..5 {
+            crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(io)?;
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(io)?;
+            // (a file system without locks: the check below is all there is)
+            let _ = f.lock();
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).map_err(io)?;
+            if let Ok(existing) = serde_json::from_slice::<LockInfo>(&bytes)
+                && is_live(&existing)
+                && !force
+            {
+                return Err(LockError::Held(existing));
+            }
+            after_check();
+            let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
+            let json = serde_json::to_vec_pretty(&info).map_err(|e| LockError::Io(e.to_string()))?;
+            f.set_len(0).and_then(|()| f.rewind()).and_then(|()| f.write_all(&json)).and_then(|()| f.sync_all()).map_err(io)?;
+            drop(f);
+            if Self::read(dir).as_ref() == Some(&info) {
+                return Ok(Self { held: Held::new(path, info.clone()), info });
+            }
         }
-        crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(|e| LockError::Io(format!("{}: {e}", dir.display())))?;
-        let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
-        std::fs::write(&path, serde_json::to_vec_pretty(&info).map_err(|e| LockError::Io(e.to_string()))?).map_err(|e| LockError::Io(e.to_string()))?;
-        Ok(Self { held: Held::new(path, info.clone()), info })
+        Err(LockError::Io(format!("{}: the lock could not be taken (the folder kept changing)", dir.display())))
     }
 }
 

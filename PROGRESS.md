@@ -240,6 +240,16 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - Mutation checks: 4 run, all caught (own-pid locks never live; `pin` not registering; the same-frame close not held back; the refusal not reported to the close decision).
 - Commands: `cargo fmt --all -- --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; the same with `--target x86_64-pc-windows-msvc` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exit 0 (608 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `cargo xtask verify --suite plugins` exit 0 on the WSLg display (E2E-08, PL-03/04/05 BLOCKED). CI run 46543561060 on `490a9e1` then passed.
 
+### Save As redesign review 4 (2026-12-01, DATA-01, PR #37, review 6123074443 on `fff73d1`)
+
+- CI run 46545768049 on `fff73d1` was in progress at review time.
+- Findings: (1) `ProjectLock::write` read the lock, then wrote it by path: an acquisition that had read "no lock" could later overwrite a lock (also a pinned one) written meanwhile; (2) "Save and close" sent the viewport close in the save-completion frame, so a trash refusal taken in that frame was gone when the generated close event arrived the next frame.
+- Fixes: (1) `ProjectLock::write_hooked`: open the lock file (made if missing inside the existing project), hold `File::lock` while reading, judging and rewriting through that handle; then the path must hold what was written, else retry (at most five times). (2) `poll_save` turns "Save and close" into `close_after_trash` (an app-owned intent); the close is sent only after the save's trash step reported without a refusal.
+- Tests: `replace::tests::taking_a_lock_is_one_step_that_holds_off_every_other_acquisition` (an acquisition paused between check and write holds off a replace, which neither locks nor swaps meanwhile; the folder moved during the pause: the lock is taken again at the project's name); `closing_waits_for_a_replaced_project_on_its_way_to_the_trash` updated (no close sent before the trash step reported) and extended ("Save and close" with an immediate refusal never closes).
+- Mutation checks: 3 run, all caught (no file lock during the check and write; no check of the path after writing; "Save and close" sending the close itself). The first test was made to resume its paused acquisition before asserting, and to pause only on the first try, so a broken lock fails instead of hanging.
+- Also updated: UI `save_and_close_on_a_new_project_closes_after_the_save_as` lets the save's tidy-up report before it expects the close.
+- Commands: `cargo fmt --all -- --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; the same with `--target x86_64-pc-windows-msvc` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exit 0 (609 passed, 0 failed, 5 ignored; a first run failed only that UI test, before its update); `cargo xtask verify --suite headless` exit 0; `cargo xtask verify --suite plugins` exit 0 on the WSLg display (E2E-08, PL-03/04/05 BLOCKED). CI run 46545768049 on `fff73d1` then passed.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

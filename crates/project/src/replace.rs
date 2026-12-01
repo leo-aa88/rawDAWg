@@ -1390,4 +1390,62 @@ mod tests {
         let check = check_replace(None, &song).unwrap();
         drop(check);
     }
+
+    #[test]
+    fn taking_a_lock_is_one_step_that_holds_off_every_other_acquisition() {
+        // one rawDAWg has read the lock (none there) and not written yet: a replace by another
+        // cannot take the project, nor swap it, in between
+        let root = tmp("lock-atomic");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let (paused, wait) = std::sync::mpsc::channel();
+        let (go, resume) = std::sync::mpsc::channel::<()>();
+        let replaced = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let s1 = song.clone();
+            let first = sc.spawn(move || {
+                let once = std::sync::atomic::AtomicBool::new(true);
+                ProjectLock::write_hooked(&s1, false, &|| {
+                    // (paused only on its first try)
+                    if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        paused.send(()).unwrap();
+                        resume.recv().unwrap();
+                    }
+                })
+                .map(|l| l.info.clone())
+            });
+            wait.recv().unwrap();
+            let (s2, replaced) = (song.clone(), &replaced);
+            let second = sc.spawn(move || {
+                let r = check_replace(None, &s2).map(|c| replace_with(None, c, &project("Replacement")));
+                replaced.store(true, std::sync::atomic::Ordering::SeqCst);
+                r.map(|r| r.map(|r| r.old.path().to_path_buf()).is_ok())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            // (seen first, then the first acquisition let go, so a failure never leaves it waiting)
+            let seen = (replaced.load(std::sync::atomic::Ordering::SeqCst), load_project_dir(&song).map(|p| p.name).ok(), names(&root));
+            go.send(()).unwrap();
+            assert!(!seen.0, "the replace waits for that acquisition");
+            assert_eq!(seen.1.as_deref(), Some("Old"));
+            assert_eq!(seen.2, vec!["Song.rawdawg"], "nothing moved");
+            assert!(first.join().unwrap().is_ok());
+            // (in one process its lock is not live for the replace, which may then go on)
+            let _ = second.join().unwrap();
+        });
+        // the folder is moved between opening the lock file and writing it: the write went with
+        // the folder, so it is taken again at the project's name
+        let root = tmp("lock-moved");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Song")).unwrap();
+        let moved = root.join("Moved.rawdawg");
+        let once = std::sync::atomic::AtomicBool::new(true);
+        let lock = ProjectLock::write_hooked(&song, false, &|| {
+            if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                fs::rename(&song, &moved).unwrap();
+                save_project_dir(&song, &project("Another")).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(ProjectLock::read(&song).as_ref(), Some(&lock.info), "held at the project's name");
+    }
 }
