@@ -241,11 +241,17 @@ impl Trash for SystemTrash {
     }
 }
 
-/// The home trash folder, as the freedesktop trash specification has it.
+/// The home trash folder, as the freedesktop trash specification and GLib's `g_get_user_data_dir`
+/// resolve it (a relative `XDG_DATA_HOME` is ignored per the XDG Base Directory specification).
 #[cfg(target_os = "linux")]
 fn home_trash() -> Option<PathBuf> {
-    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    var("XDG_DATA_HOME").map(|d| d.join("Trash")).or_else(|| var("HOME").map(|h| h.join(".local/share/Trash")))
+    home_trash_from(std::env::var_os("XDG_DATA_HOME").as_deref(), std::env::var_os("HOME").as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn home_trash_from(xdg_data_home: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let abs = |v: Option<&std::ffi::OsStr>| v.filter(|s| !s.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+    abs(xdg_data_home).map(|d| d.join("Trash")).or_else(|| abs(home).map(|h| h.join(".local/share/Trash")))
 }
 
 /// The file-system operations `move_into_trash` relies on (tests record or fail each one).
@@ -277,12 +283,14 @@ impl TrashOps<'static> {
 /// system that does not support `RENAME_NOREPLACE`), the info file is removed and the folder is
 /// kept beside the replacement.
 ///
-/// Privacy: every trash directory this call creates is made with mode `0700` from its first
-/// syscall (never briefly `0755`), and `.trashinfo` with `0600`. Before writing or moving
-/// anything, both `files/` and `info/` (after following symlinks) must sit behind an effective
-/// owner-only (`0700` or stricter, owned by this account, on the same file system) boundary;
-/// otherwise the old project is kept where it is instead of moving a private project into an
-/// open trash.
+/// Desktop discoverability and privacy: `Trash`, `Trash/files` and `Trash/info` must be real
+/// directories, never symbolic links (GVfs checks `Trash/files` with `lstat` and omits symlinked
+/// layouts from Ubuntu's Trash, and GIO rejects a symlink at `Trash`). Every trash directory this
+/// call creates is made with mode `0700` from its first syscall (never briefly `0755`), and
+/// `.trashinfo` with `0600`. Before writing or moving anything, both `files/` and `info/` (after
+/// following symlinks above `Trash`) must sit behind an effective owner-only (`0700` or stricter,
+/// owned by this account, on the same file system) boundary; otherwise the old project is kept
+/// where it is instead of moving a private project into an open or non-enumerable trash.
 ///
 /// What a stop of the computer finds (ADR 0009: an interrupted Save As leaves the old project
 /// whole and discoverable): the info file and its entry in `info/`, and every trash folder this
@@ -310,12 +318,22 @@ fn move_into_trash(path: &Path, trash: &Path, ops: &TrashOps<'_>) -> Result<(), 
     let parent = fs::canonicalize(parent).map_err(|e| said("cannot read", parent, e))?;
     let folder = parent.join(name);
     make_dir_on_disk(trash, ops.sync_dir).map_err(|e| said("cannot make", trash, e))?;
+    // GVfs checks `Trash/files` with `lstat` (and GIO `Trash`), skipping symlinked layouts: keep
+    // the project beside the replacement rather than moving it somewhere the desktop omits
+    require_real_dir(trash)?;
     let (files, info) = (trash.join("files"), trash.join("info"));
     let mut made_subdirs = Vec::new();
     for dir in [&files, &info] {
         match create_private_dir(dir) {
             Ok(()) => made_subdirs.push(dir),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if let Err(why) = require_real_dir(dir) {
+                    for prev in made_subdirs {
+                        let _ = fs::remove_dir(prev);
+                    }
+                    return Err(why.into());
+                }
+            }
             Err(e) => {
                 for prev in made_subdirs {
                     let _ = fs::remove_dir(prev);
@@ -325,8 +343,9 @@ fn move_into_trash(path: &Path, trash: &Path, ops: &TrashOps<'_>) -> Result<(), 
         }
     }
     // require an effective owner-only boundary on both destination and restore record (including
-    // existing Trash dirs, redirected subdirs and file systems that ignore Unix modes), and that
-    // `trash` itself is not owned by someone else or world-writable outside a private boundary
+    // existing Trash dirs, symlinked ancestors above Trash and file systems that ignore Unix
+    // modes), and that `trash` itself is not owned by someone else or group/world-writable outside
+    // a private boundary
     let boundary = check_trash_root_safe(trash).and_then(|()| check_owner_only_boundary(&files)).and_then(|()| check_owner_only_boundary(&info));
     if let Err(why) = boundary {
         for prev in made_subdirs {
@@ -417,6 +436,23 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     // `renameat2` only reads them.
     let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
     if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Require that `dir` itself (without following a symlink at its final component) is a real
+/// directory, not a symbolic link: GVfs checks `Trash/files` with `lstat` and omits symlinked
+/// trash directories from the desktop Trash.
+#[cfg(target_os = "linux")]
+fn require_real_dir(dir: &Path) -> Result<(), String> {
+    // strip any trailing slash so `lstat` never follows a symlink at `dir`
+    let clean: PathBuf = dir.components().collect();
+    let meta = fs::symlink_metadata(&clean).map_err(|e| format!("cannot check {}: {e}", dir.display()))?;
+    if meta.is_symlink() {
+        return Err(format!("{} is a symbolic link rather than a real folder, so the desktop trash would not show it; the old project is kept", dir.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    Ok(())
 }
 
 /// Create `dir` with owner-only permissions (`0700`) from the first syscall.
@@ -1896,26 +1932,24 @@ mod tests {
         assert_eq!(whole(&old).as_deref(), Some("Kept"));
         assert_eq!((listed("files"), listed("info")), (before_files, before_info));
 
-        // the real thing: a trash whose `files` folder is redirected to another file system (here
-        // the memory file system, where there is one, owner-only so the privacy check passes and
-        // the system's own rename refuses with EXDEV).
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let shm = Path::new("/dev/shm").join(format!("rawdawg-trash-files-{}", std::process::id()));
-        let elsewhere = fs::create_dir_all(&shm).is_ok() && fs::metadata(&shm).unwrap().dev() != fs::metadata(&root).unwrap().dev();
+        // the real thing: a trash on another file system (here the memory file system, where there
+        // is one, using real owner-only folders so layout and privacy checks pass and the kernel's
+        // own `renameat2(RENAME_NOREPLACE)` refuses with EXDEV).
+        use std::os::unix::fs::MetadataExt;
+        let shm_trash = Path::new("/dev/shm").join(format!("rawdawg-trash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&shm_trash);
+        let elsewhere = create_private_dir(&shm_trash).is_ok() && fs::metadata(&shm_trash).unwrap().dev() != fs::metadata(&root).unwrap().dev();
         if elsewhere {
-            fs::set_permissions(&shm, fs::Permissions::from_mode(0o700)).unwrap();
-            let redirected = root.join("Redirected");
-            create_private_dir(&redirected).unwrap();
-            std::os::unix::fs::symlink(&shm, redirected.join("files")).unwrap();
-            let said = move_into_trash(&old, &redirected, &TrashOps::real());
-            let left: Vec<String> = names(&shm);
-            let _ = fs::remove_dir_all(&shm);
+            let said = move_into_trash(&old, &shm_trash, &TrashOps::real());
+            let left_files = names(&shm_trash.join("files"));
+            let left_info = names(&shm_trash.join("info"));
+            let _ = fs::remove_dir_all(&shm_trash);
             assert!(matches!(&said, Err(f) if f.why.contains("another drive or file system") && f.moved_to.is_none()), "{said:?}");
             assert_eq!(whole(&old).as_deref(), Some("Kept"));
             assert_eq!(walk(&old), kept_files);
-            assert!(left.is_empty() && names(&redirected.join("info")).is_empty(), "{left:?}");
+            assert!(left_files.is_empty() && left_info.is_empty(), "{left_files:?} {left_info:?}");
         } else {
-            let _ = fs::remove_dir_all(&shm);
+            let _ = fs::remove_dir_all(&shm_trash);
         }
     }
 
@@ -2146,24 +2180,22 @@ mod tests {
             assert!(names(&open_trash.join("files")).is_empty() && names(&open_trash.join("info")).is_empty());
         }
 
-        // 3. Existing 0700 Trash whose files/ or info/ is symlinked to an open 0755 dir outside it:
-        //    refused in both cases
+        // 3. A symlinked ancestor above Trash pointing out of an 0700 parent into an open 0755
+        //    location (where Trash, files and info are real 0755 folders): refused by canonical
+        //    path, and a failed boundary check removes any sibling subdir it just created
         let open_outside = root.join("Public");
-        fs::create_dir(&open_outside).unwrap();
+        fs::create_dir_all(open_outside.join("Trash/files")).unwrap();
         chmod(&open_outside, 0o755);
-        for redirected_sub in ["files", "info"] {
-            let t = data.join(format!("Redir-{redirected_sub}"));
-            create_private_dir(&t).unwrap();
-            std::os::unix::fs::symlink(&open_outside, t.join(redirected_sub)).unwrap();
-            make_old();
-            let f = move_into_trash(&old, &t, &TrashOps::real()).expect_err("redirected open subdir refused");
-            assert!(f.moved_to.is_none() && f.why.contains("0700"), "{redirected_sub}: {f:?}");
-            assert_eq!(load_project_dir(&old).unwrap().name, "Secret");
-            assert!(names(&open_outside).is_empty(), "nothing leaked into redirected {redirected_sub}");
-            // any sibling subdir created during the failed attempt was cleaned up
-            let other = if redirected_sub == "files" { "info" } else { "files" };
-            assert!(!t.join(other).exists(), "failed privacy check cleans up new sibling subdir");
-        }
+        chmod(&open_outside.join("Trash"), 0o755);
+        chmod(&open_outside.join("Trash/files"), 0o755);
+        let data_link = private_parent.join("DataLink");
+        std::os::unix::fs::symlink(&open_outside, &data_link).unwrap();
+        make_old();
+        let f = move_into_trash(&old, &data_link.join("Trash"), &TrashOps::real()).expect_err("open canonical path refused");
+        assert!(f.moved_to.is_none() && f.why.contains("0700"), "{f:?}");
+        assert_eq!(load_project_dir(&old).unwrap().name, "Secret");
+        assert!(names(&open_outside.join("Trash/files")).is_empty());
+        assert!(!open_outside.join("Trash/info").exists(), "failed privacy check cleans up new sibling subdir");
 
         // 4. Existing 0755 Trash where only one of files/ or info/ is 0700: refused
         for (fm, im) in [(0o700, 0o755), (0o755, 0o700)] {
@@ -2274,6 +2306,100 @@ mod tests {
         assert!(!trash.join("info/Song (replaced).rawdawg.3.trashinfo").exists(), "raced attempt's .trashinfo removed");
         assert_eq!(load_project_dir(&trash.join("files/Song (replaced).rawdawg.4")).unwrap().name, "Second");
         assert!(trash.join("info/Song (replaced).rawdawg.4.trashinfo").is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_symlinked_trash_layout_is_refused_and_keeps_the_project_beside_the_replacement() {
+        let root = tmp("trash-symlinks");
+        let target_dir = root.join("PrivateTarget");
+        create_private_dir(&target_dir).unwrap();
+
+        // 1. Same-filesystem symlink at Trash/files pointing to an owner-only 0700 folder (the
+        //    exact layout GVfs skips because it checks Trash/files with `lstat`): refused, no
+        //    rename, no restore record published, project stays whole
+        let trash_files_link = root.join("TrashFilesLink");
+        create_private_dir(&trash_files_link).unwrap();
+        create_private_dir(&trash_files_link.join("info")).unwrap();
+        std::os::unix::fs::symlink(&target_dir, trash_files_link.join("files")).unwrap();
+        let old = root.join("Song (replaced).rawdawg");
+        save_project_dir(&old, &project("Old")).unwrap();
+        let steps = Steps::default();
+        let f = trash_logged(&old, &trash_files_link, None, &steps, &|| {}).expect_err("symlinked Trash/files refused");
+        assert!(f.moved_to.is_none() && f.why.contains("symbolic link"), "{f:?}");
+        assert!(!steps.into_inner().unwrap().contains(&TrashStep::Rename), "never renamed");
+        assert_eq!(load_project_dir(&old).unwrap().name, "Old");
+        assert!(names(&trash_files_link.join("info")).is_empty(), "no restore record published");
+        assert!(names(&target_dir).is_empty(), "nothing moved into symlink target");
+
+        // End-to-end through `replace::save`: the old project stays beside the replacement under
+        // `<name> (replaced).rawdawg` with no restore record published
+        struct DirTrash(PathBuf);
+        impl Trash for DirTrash {
+            fn trash(&self, path: &Path) -> Result<(), TrashFailure> {
+                move_into_trash(path, &self.0, &TrashOps::real())
+            }
+        }
+        let work = root.join("Work");
+        create_private_dir(&work).unwrap();
+        let song = work.join("Song.rawdawg");
+        save_project_dir(&song, &project("Original")).unwrap();
+        let Saved { lock: _lock, old: disposal } =
+            save(None, &song, &project("Replacement"), Some(check_replace(None, &song).unwrap()), &DirTrash(trash_files_link.clone())).unwrap();
+        let Some(Disposal::Kept { path, why }) = disposal else { panic!("{disposal:?}") };
+        assert_eq!(path, work.join("Song (replaced).rawdawg"));
+        assert!(why.contains("symbolic link"), "{why}");
+        assert_eq!(load_project_dir(&path).unwrap().name, "Original");
+        assert_eq!(load_project_dir(&song).unwrap().name, "Replacement");
+        assert!(names(&trash_files_link.join("info")).is_empty(), "no restore record published");
+        assert!(names(&target_dir).is_empty(), "nothing moved into symlink target");
+
+        // 2. Same-filesystem symlink at Trash/info pointing to an owner-only 0700 folder (with
+        //    files/ absent): refused, newly created files/ cleaned up, no restore record
+        let trash_info_link = root.join("TrashInfoLink");
+        create_private_dir(&trash_info_link).unwrap();
+        std::os::unix::fs::symlink(&target_dir, trash_info_link.join("info")).unwrap();
+        let f = move_into_trash(&old, &trash_info_link, &TrashOps::real()).expect_err("symlinked Trash/info refused");
+        assert!(f.moved_to.is_none() && f.why.contains("symbolic link"), "{f:?}");
+        assert!(!trash_info_link.join("files").exists(), "newly created files/ cleaned up on refusal");
+        assert!(names(&target_dir).is_empty());
+        assert_eq!(load_project_dir(&old).unwrap().name, "Old");
+
+        // 3. Same-filesystem symlink at Trash itself (with and without a trailing slash): refused
+        let trash_root_link = root.join("TrashRootLink");
+        std::os::unix::fs::symlink(&target_dir, &trash_root_link).unwrap();
+        let with_slash = PathBuf::from(format!("{}/", trash_root_link.display()));
+        for candidate in [&trash_root_link, &with_slash] {
+            let f = move_into_trash(&old, candidate, &TrashOps::real()).expect_err("symlinked Trash refused");
+            assert!(f.moved_to.is_none() && f.why.contains("symbolic link"), "{}: {f:?}", candidate.display());
+            assert!(names(&target_dir).is_empty(), "nothing created inside symlinked Trash");
+            assert_eq!(load_project_dir(&old).unwrap().name, "Old");
+        }
+
+        // 4. Regular file at Trash/files: refused as not a folder
+        let trash_file = root.join("TrashWithFile");
+        create_private_dir(&trash_file).unwrap();
+        fs::write(trash_file.join("files"), "not a dir").unwrap();
+        let f = move_into_trash(&old, &trash_file, &TrashOps::real()).expect_err("regular file at Trash/files refused");
+        assert!(f.moved_to.is_none() && f.why.contains("not a folder"), "{f:?}");
+        assert_eq!(load_project_dir(&old).unwrap().name, "Old");
+
+        // 5. Symlinked ancestor ABOVE Trash (e.g. a symlinked XDG_DATA_HOME): Trash, files and
+        //    info are real 0700 directories inside it, so GVfs watches it and the move succeeds
+        let real_data = root.join("RealData");
+        create_private_dir(&real_data).unwrap();
+        let linked_data = root.join("LinkedData");
+        std::os::unix::fs::symlink(&real_data, &linked_data).unwrap();
+        move_into_trash(&old, &linked_data.join("Trash"), &TrashOps::real()).unwrap();
+        assert!(!old.exists());
+        assert_eq!(load_project_dir(&real_data.join("Trash/files/Song (replaced).rawdawg")).unwrap().name, "Old");
+
+        // 6. Relative XDG_DATA_HOME is ignored per XDG spec / GLib `g_get_user_data_dir`
+        use std::ffi::OsStr;
+        assert_eq!(home_trash_from(Some(OsStr::new("/data")), Some(OsStr::new("/home/u"))), Some(PathBuf::from("/data/Trash")));
+        assert_eq!(home_trash_from(Some(OsStr::new("rel/data")), Some(OsStr::new("/home/u"))), Some(PathBuf::from("/home/u/.local/share/Trash")));
+        assert_eq!(home_trash_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))), Some(PathBuf::from("/home/u/.local/share/Trash")));
+        assert_eq!(home_trash_from(Some(OsStr::new("rel/data")), Some(OsStr::new("rel/home"))), None);
     }
 
     /// A trash that moves the folder into its bin but cannot confirm that on disk.

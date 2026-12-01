@@ -198,12 +198,16 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   new one as `<name> (replaced).rawdawg`, said to the user (`Disposal::Kept`). A project on
   another drive or file system than the home trash is therefore replaced but not trashed
   (drives' own trash folders are not used).
-  Privacy is preserved across the move: every trash directory rawDAWg creates is made with mode
-  `0700` from its first syscall (and `.trashinfo` with `0600`), and before writing or moving
-  anything both `Trash/files` and `Trash/info` (with symlinks resolved) must sit behind an
-  effective owner-only (`0700` or stricter, owned by this account, on the same file system)
-  boundary (and `Trash` itself owned by this account and not group/world-writable without a
-  sticky bit); otherwise the old project is kept beside the new one (`Disposal::Kept`).
+  Desktop discoverability and privacy are preserved across the move: `XDG_DATA_HOME` is used
+  only when absolute (matching GLib `g_get_user_data_dir`), and `Trash`, `Trash/files` and
+  `Trash/info` must be real directories rather than symbolic links (`lstat` check, since GVfs
+  1.54 checks `Trash/files` with `lstat` and omits symlinked layouts from Ubuntu's Trash);
+  every trash directory rawDAWg creates is made with mode `0700` from its first syscall (and
+  `.trashinfo` with `0600`), and before writing or moving anything both `Trash/files` and
+  `Trash/info` (with ancestors above `Trash` resolved) must sit behind an effective owner-only
+  (`0700` or stricter, owned by this account, on the same file system) boundary (and `Trash`
+  itself owned by this account and not group/world-writable without a sticky bit); otherwise
+  the old project is kept beside the new one (`Disposal::Kept`).
   What a power cut finds is part of the guarantee: the info file, its entry in `info/` and
   every trash folder the step made are flushed (`fsync` of the file and of each parent folder)
   before the rename, so a rename that reaches the disk never leaves the project in
