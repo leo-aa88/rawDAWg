@@ -85,8 +85,11 @@ use); the ASIO logo is not used.
 a size outside it moved to the **nearest size the device offers**, with the reason in
 `BufferReport::note`; "device default" stays "device default". If the device then refuses the
 size as the stream opens or just after it starts (an ASIO driver's step between sizes, a fixed
-period an ALSA bridge rejects), the stream is opened once more with the device's own buffer and
-the note says which size was refused and quotes the driver's reason. The note is shown in the
+period an ALSA bridge rejects), the device the first attempt resolved is opened once more, at
+the rate it resolved, with its own buffer, and the note says which size the backend was asked
+for and quotes the driver's reason (`audio::open_with_fallback`). With "System default" the
+second attempt does not ask for the default again: the default may be another device by then
+(review 6137408530); if the device is gone, both errors are reported. The note is shown in the
 status line and in Settings, outside the collapsed diagnostics. Preferences are never rewritten
 by a fallback.
 

@@ -7108,7 +7108,7 @@ fn midi_the_device_thread_already_played_is_shown_and_not_played_again() {
     let (_engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
     h.app.live_route.connect(handle.take_live_input().unwrap(), 48_000);
     assert!(h.app.selected_channel.is_some());
-    h.app.live_route.set_destination(h.app.selected_channel, 0);
+    h.app.live_route.set_destination(h.app.selected_channel, &crate::live_route::UiControls::default());
     h.app.midi_event(MidiEvent { event: TimedEvent::note_on(0, src, 0, 2, 62, 0.8), time, routed: true });
     h.app.midi_event(MidiEvent { event: TimedEvent::note_off(0, src, 0, 2, 62), time: MidiTime::UNTIMED, routed: false });
     assert_eq!(h.app.live_route.queued(), 0, "a per-note release waits for the device's end");
@@ -7118,9 +7118,9 @@ fn midi_the_device_thread_already_played_is_shown_and_not_played_again() {
     h.app.live_route.disconnect();
     // the route follows the UI: the selected channel, and the controllers the UI keeps
     h.app.sync_live_route();
-    let (channel, mask) = h.app.live_route.destination();
+    let (channel, controls) = h.app.live_route.destination();
     assert_eq!(channel, h.app.selected_channel);
-    assert_eq!(mask, 0, "no mapped controller: every CC travels with the notes");
+    assert_eq!(controls, crate::live_route::UiControls::default(), "no mapped controller: every CC travels with the notes");
     assert!(!h.app.live_route.is_connected(), "audio is off in this test: nothing to route to");
     // a controller mapped to a parameter stays with the UI, and only that one
     let mut h = Harness::with_preset(Some("../../fixtures/demo-song.rawdawg"), Some(&format!("effect:{}", rawdawg_effects::reverb::TYPE_ID)));
@@ -7128,12 +7128,14 @@ fn midi_the_device_thread_already_played_is_shown_and_not_played_again() {
     super::effect_panel::ensure_mirror(&mut h.app, iid).unwrap();
     h.app.arm_midi_learn(iid, rawdawg_effects::reverb::P_DECAY);
     h.app.sync_live_route();
-    assert_eq!(h.app.live_route.destination().1, u128::MAX, "while learning, the next controller is the UI's whichever it is");
+    assert!(h.app.live_route.destination().1.takes(Some("any device"), 9, 1), "while learning, the next controller is the UI's whichever it is");
     let cc = TimedEvent::new(0, src, 0, EventKind::Control { cc: 74, value: 0.3 });
     h.app.midi_event(MidiEvent { event: cc, time, routed: false });
     assert_eq!(h.app.midi_mapping_for(iid, rawdawg_effects::reverb::P_DECAY).map(|m| m.cc), Some(74), "the UI learned it");
     h.app.sync_live_route();
-    assert_eq!(h.app.live_route.destination().1, 1u128 << 74, "CC 74 moves a parameter now; the pedal and the wheel go straight to the engine");
+    let controls = h.app.live_route.destination().1;
+    assert!(!controls.learn && controls.takes(Some("any device"), 0, 74), "CC 74 moves a parameter now");
+    assert!(!controls.takes(Some("any device"), 0, 64) && !controls.takes(Some("any device"), 0, 1), "the pedal and the wheel go straight to the engine");
 }
 
 #[test]
@@ -7415,7 +7417,14 @@ fn a_save_worker_that_stops_unexpectedly_says_where_its_folders_are_before_closi
     while !done.load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    // until the worker has gone (its channel closes once the panic has unwound, which with a
+    // backtrace on a loaded CI runner takes longer than any fixed sleep), without running a
+    // frame: the close below must come in the frame that sees the save end
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !h.app.files.save_job.as_ref().expect("still running").ended_without_answer() {
+        assert!(std::time::Instant::now() < until, "the save worker never ended");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     let _ = h.take_commands(egui::ViewportId::ROOT);
     h.close_main_window();
     assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "said before closing");

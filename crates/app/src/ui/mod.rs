@@ -1162,8 +1162,11 @@ impl App {
             }
             _ => self.live_route.disconnect(),
         }
-        let ui_controls = if self.midi_learn.is_some() { u128::MAX } else { crate::live_route::control_mask(self.project.midi_mappings.iter().map(|m| m.cc)) };
-        self.live_route.set_destination(self.selected_channel, ui_controls);
+        let ui_controls = crate::live_route::UiControls {
+            learn: self.midi_learn.is_some(),
+            mapped: self.project.midi_mappings.iter().map(|m| crate::live_route::UiControl { device: m.device.clone(), channel: m.channel, cc: m.cc }).collect(),
+        };
+        self.live_route.set_destination(self.selected_channel, &ui_controls);
     }
 
     pub(crate) fn is_playing(&self) -> bool {

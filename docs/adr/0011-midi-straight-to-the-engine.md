@@ -36,8 +36,12 @@ The rest of the audit (no change needed):
   block, before the UI's commands). The UI receives the same event marked `routed`: it lights the
   key and does nothing else.
 - **What stays with the UI.** Controllers mapped to a parameter (and every controller while MIDI
-  learn waits) are left unrouted and handled as before. All other controllers, including the
-  sustain pedal, travel with the notes so their order is kept. Events rawDAWg makes itself (the
+  learn waits) are left unrouted and handled as before. The route tells them by the rule the
+  UI maps them with (`UiControls::takes`: the CC number, the device by name or any, the MIDI
+  channel or any; the device's tap carries its port name). All other controllers, including
+  the sustain pedal, travel with the notes so their order is kept. (Review 6137408530: the
+  route used to match the CC number alone, so a CC 64 mapped on another channel or device
+  sent this device's pedal the slow way, behind its note-offs.) Events rawDAWg makes itself (the
   releases after a disconnect) carry no time and go through the UI path.
 - **One block, not two.** An event queued now is drained at the start of the next block, so
   `timing::earliest_frame` is the next block's start (it was the one after). The stamp can be
@@ -185,6 +189,9 @@ finding can be judged against it.
   UI thread is doing.
 - *A device's events keep their order*, through the live queue, the engine's hold and its
   block: a release never sounds before its note.
+- *A device's note-off goes where its note went.* The route remembers the channel each of a
+  device's notes went to (bounded) and sends its note-off there, and the device's releases
+  when it ends, also after another channel was selected as **IN** (review 6137408530).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
@@ -207,6 +214,9 @@ finding can be judged against it.
   before this change). A plugin note whose note-off was lost to an overflow can then keep
   sounding until the user stops it. Tracking which notes each hosted plugin received, per
   device and channel, is a change to the plugin host, not to this route.
+- *Switching IN while holding, outside the direct route*: notes from the typing keyboard and
+  the on-screen piano, and controllers of any input (the sustain pedal too), go to the channel
+  selected when they arrive, as before this change (issue #49).
 - *Transport notes across a plan swap* follow the plan's channel index, not the instrument
   (as before this change; issue #48). This also covers the transport releases kept for the
   next block.

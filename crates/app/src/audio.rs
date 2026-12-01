@@ -92,8 +92,45 @@ pub fn default_buffer_request(devices: &DeviceSnapshot, device_id: Option<&str>,
 enum OpenError {
     /// The device or its format could not be resolved: another buffer size changes nothing.
     Prepare(anyhow::Error),
-    /// The stream was refused or failed as it started.
-    Open(anyhow::Error),
+    /// The stream of the resolved device was refused or failed as it started.
+    Open(anyhow::Error, Attempt),
+}
+
+/// What an open that got as far as starting the stream had resolved: the device (by its id,
+/// which names its audio system), the rate, and the fixed buffer size the backend was asked for
+/// (`None`: its own).
+#[derive(Clone, Debug, PartialEq)]
+struct Attempt {
+    device_id: String,
+    rate_hz: u32,
+    asked_frames: Option<u32>,
+}
+
+/// The open to try after `attempt` failed: the same device and rate with the device's own
+/// buffer, when a fixed size was asked for and the device has an id to open it by again.
+/// "System default" is not asked again: the default may be another device by now.
+fn fallback_request(attempt: &Attempt) -> Option<StreamConfigRequest> {
+    attempt.asked_frames?;
+    (!attempt.device_id.is_empty()).then(|| StreamConfigRequest { device_id: Some(attempt.device_id.clone()), sample_rate_hz: Some(attempt.rate_hz), buffer_frames: None })
+}
+
+/// Open with `open`; when the stream of the resolved device fails with a fixed buffer, open
+/// that same device once more with its own buffer ([`fallback_request`]). Returns what opened
+/// and, after a fallback, the size that was refused with the first error.
+fn open_with_fallback<T>(req: &StreamConfigRequest, mut open: impl FnMut(&StreamConfigRequest) -> Result<T, OpenError>) -> anyhow::Result<(T, Option<(u32, anyhow::Error)>)> {
+    match open(req) {
+        Ok(s) => Ok((s, None)),
+        Err(OpenError::Prepare(e)) => Err(e),
+        Err(OpenError::Open(first, attempt)) => {
+            let (Some(fallback), Some(refused)) = (fallback_request(&attempt), attempt.asked_frames) else { return Err(first) };
+            match open(&fallback) {
+                Ok(s) => Ok((s, Some((refused, first)))),
+                Err(OpenError::Prepare(second) | OpenError::Open(second, _)) => {
+                    Err(anyhow::anyhow!("{first:#}; opening {} with its own buffer also failed: {second:#}", attempt.device_id))
+                }
+            }
+        }
+    }
 }
 
 impl AudioSystem {
@@ -102,6 +139,7 @@ impl AudioSystem {
         // looked up once another one is open), then the input opens, then the output starts
         let prepared = OutputStream::prepare(req).context("negotiating audio format").map_err(OpenError::Prepare)?;
         let rate_hz = prepared.sample_rate_hz();
+        let attempt = Attempt { device_id: prepared.device_id(), rate_hz, asked_frames: prepared.asked_buffer_frames() };
         let rate = SampleRate::new(rate_hz).context("device reported a zero sample rate").map_err(OpenError::Prepare)?;
         let max_frames = rawdawg_audio_io::stream::MAX_CHUNK_FRAMES;
         let (mut engine, handle) = Engine::new(rate, max_frames, limits);
@@ -122,7 +160,7 @@ impl AudioSystem {
             }
             None => (None, None),
         };
-        let stream = prepared.start(EngineSource { engine }).context("opening audio stream").map_err(OpenError::Open)?;
+        let stream = prepared.start(EngineSource { engine }).context("opening audio stream").map_err(|e| OpenError::Open(e, attempt))?;
         Ok(Self { stream, handle, sample_rate: rate, input, input_error })
     }
 
@@ -131,25 +169,18 @@ impl AudioSystem {
     /// A buffer size outside the device's range has already been moved to the nearest one it
     /// offers, with the reason in the stream's buffer report. If the device then refuses the
     /// size as the stream opens (an ASIO driver's step between sizes, a fixed period an ALSA
-    /// bridge rejects once running), the stream is opened once more with the device's own
-    /// buffer, and the report says which size was refused and why. The device and its backend
-    /// are never changed here, and stored preferences are never changed here.
+    /// bridge rejects once running), the device the first attempt resolved is opened once more,
+    /// at the same rate, with its own buffer, and the report says which size the backend was
+    /// asked for and why it failed. The device and its backend are never changed here (also
+    /// not when the system default moved to another device in between), and stored
+    /// preferences are never changed here.
     pub fn start(req: &StreamConfigRequest, input_req: Option<&InputConfigRequest>, limits: &EngineLimits) -> anyhow::Result<Self> {
-        match Self::open_once(req, input_req, limits) {
-            Ok(s) => Ok(s),
-            Err(OpenError::Prepare(e)) => Err(e),
-            Err(OpenError::Open(first)) if req.buffer_frames.is_some() => {
-                let fallback = StreamConfigRequest { buffer_frames: None, ..req.clone() };
-                let mut s = Self::open_once(&fallback, input_req, limits).map_err(|second| {
-                    let (OpenError::Prepare(second) | OpenError::Open(second)) = second;
-                    anyhow::anyhow!("{first:#}; opening with the device's own buffer also failed: {second:#}")
-                })?;
-                s.stream.config.buffer.requested_frames = req.buffer_frames;
-                s.stream.config.buffer.note = Some(refused_buffer_note(req.buffer_frames.unwrap_or(0), &format!("{first:#}")));
-                Ok(s)
-            }
-            Err(OpenError::Open(e)) => Err(e),
+        let (mut s, fallback) = open_with_fallback(req, |r| Self::open_once(r, input_req, limits))?;
+        if let Some((refused, first)) = fallback {
+            s.stream.config.buffer.requested_frames = req.buffer_frames;
+            s.stream.config.buffer.note = Some(refused_buffer_note(refused, &format!("{first:#}")));
         }
+        Ok(s)
     }
 }
 
@@ -294,6 +325,51 @@ pub fn capture_smoke(device: Option<String>, channels: rawdawg_audio_io::capture
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_open_time_fallback_reopens_the_device_that_failed_not_the_new_default() {
+        // "System default" with a fixed buffer: the first attempt resolved output A, which
+        // failed as it started (unplugged); B is the default by the second attempt. The
+        // fallback used to ask for the default again and opened B as if it were A
+        let req = StreamConfigRequest { device_id: None, sample_rate_hz: None, buffer_frames: Some(100) };
+        let mut opened = Vec::new();
+        let result = open_with_fallback(&req, |r| {
+            opened.push(r.clone());
+            match r.device_id.as_deref() {
+                // negotiation moved 100 to 96, the size the backend was asked for
+                None if opened.len() == 1 => Err(OpenError::Open(anyhow::anyhow!("A went away"), Attempt { device_id: "alsa:A".into(), rate_hz: 44_100, asked_frames: Some(96) })),
+                None => Ok("B"),
+                Some("alsa:A") => Err(OpenError::Prepare(anyhow::anyhow!("audio device alsa:A was not found"))),
+                Some(other) => panic!("opened {other}"),
+            }
+        });
+        assert_eq!(
+            opened[1],
+            StreamConfigRequest { device_id: Some("alsa:A".into()), sample_rate_hz: Some(44_100), buffer_frames: None },
+            "the same device and rate, its own buffer"
+        );
+        let err = format!("{:#}", result.expect_err("A is gone: nothing else is opened in its place"));
+        assert!(err.contains("A went away") && err.contains("alsa:A was not found"), "both errors kept: {err}");
+        // when A is still there, the note names the size the backend was asked for
+        let (what, fallback) = open_with_fallback(&req, |r| match r.buffer_frames {
+            Some(_) => Err(OpenError::Open(anyhow::anyhow!("size refused"), Attempt { device_id: "alsa:A".into(), rate_hz: 44_100, asked_frames: Some(96) })),
+            None => Ok(r.device_id.clone()),
+        })
+        .unwrap();
+        assert_eq!(what.as_deref(), Some("alsa:A"));
+        assert_eq!(fallback.map(|(refused, _)| refused), Some(96), "the size the backend saw, not the 100 requested");
+        // no fixed size was asked for, or the device has no id: no second attempt
+        for attempt in [Attempt { device_id: "alsa:A".into(), rate_hz: 48_000, asked_frames: None }, Attempt { device_id: String::new(), rate_hz: 48_000, asked_frames: Some(64) }]
+        {
+            let mut calls = 0;
+            let r = open_with_fallback(&req, |_| -> Result<(), OpenError> {
+                calls += 1;
+                Err(OpenError::Open(anyhow::anyhow!("failed"), attempt.clone()))
+            });
+            assert!(r.is_err());
+            assert_eq!(calls, 1, "{attempt:?}");
+        }
+    }
     use rawdawg_audio_io::{DeviceInfo, SupportedRange};
 
     fn device(backend: AudioBackend, id: &str, default: bool, buffer: Option<(u32, u32)>) -> DeviceInfo {

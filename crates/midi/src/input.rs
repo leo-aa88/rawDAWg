@@ -26,8 +26,9 @@ pub struct MidiEvent {
 /// lock and allocate (a device thread is not the audio thread) but should be quick.
 pub type LiveTap = Box<dyn FnMut(&TimedEvent, MidiTime) -> bool + Send>;
 
-/// Makes the tap of a device from its source index (`EventSource::MidiDevice(index)`).
-pub type TapFactory = std::sync::Arc<dyn Fn(u16) -> LiveTap + Send + Sync>;
+/// Makes the tap of a device from its source index (`EventSource::MidiDevice(index)`) and its
+/// name (the port name, as in [`MidiDeviceInfo::name`]).
+pub type TapFactory = std::sync::Arc<dyn Fn(u16, &str) -> LiveTap + Send + Sync>;
 
 /// What a device's callback thread owns.
 struct DeviceThread {
@@ -288,8 +289,12 @@ impl MidiInputManager {
         let name = input.port_name(&port).unwrap_or_else(|_| id.to_owned());
         let (producer, consumer) = ControlQueue::create::<MidiEvent>(self.queue_capacity);
         let source_index = self.source_for(id);
-        let thread =
-            DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(source_index), tap: self.tap_factory.as_ref().map(|make| make(source_index)) };
+        let thread = DeviceThread {
+            producer,
+            parser: MidiParser::new(),
+            source: EventSource::MidiDevice(source_index),
+            tap: self.tap_factory.as_ref().map(|make| make(source_index, &name)),
+        };
         // Device thread: long messages (SysEx) are skipped by the parser.
         let conn =
             input.connect(&port, "rawDAWg input", move |timestamp_us, bytes, thread: &mut DeviceThread| thread.receive(timestamp_us, bytes), thread).map_err(|e| e.to_string())?;

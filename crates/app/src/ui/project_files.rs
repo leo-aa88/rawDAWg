@@ -117,6 +117,13 @@ pub(crate) struct SaveJob {
 }
 
 impl SaveJob {
+    /// Whether the worker has ended without an answer (its channel closed). Tests only, for a
+    /// worker that sends none: an answer this finds would be taken from the channel and lost.
+    #[cfg(test)]
+    pub(crate) fn ended_without_answer(&self) -> bool {
+        matches!(self.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
+    }
+
     pub(crate) fn target(&self) -> &Path {
         &self.plan.dst
     }

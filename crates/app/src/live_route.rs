@@ -24,15 +24,83 @@ use rawdawg_types::ChannelId;
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// Notes the route remembers the channel of at once.
+const MAX_SOUNDING: usize = 1024;
+
+/// A note the route sent to an engine channel and has not seen released.
+#[derive(Clone, Copy)]
+struct Sounding {
+    source: EventSource,
+    note_id: u32,
+    pitch: u8,
+    midi_channel: u8,
+    channel: ChannelId,
+}
+
+/// The channel the note `note_id` of `source` went to (it is released now: forgotten).
+fn take_sounding(sounding: &mut Vec<Sounding>, source: EventSource, note_id: u32) -> Option<ChannelId> {
+    let i = sounding.iter().position(|s| s.source == source && s.note_id == note_id)?;
+    Some(sounding.swap_remove(i).channel)
+}
+
+/// Where an ended device's releases go: each note-off to the channel its note went to (the
+/// selected one may have changed since), the selected channel for one the route does not know;
+/// the device's notes are forgotten.
+fn release_targets(sounding: &mut Vec<Sounding>, selected: Option<ChannelId>, source: EventSource, releases: &[TimedEvent]) -> Vec<(ChannelId, TimedEvent)> {
+    let targets = releases
+        .iter()
+        .filter(|e| e.source == source)
+        .filter_map(|ev| {
+            let channel = match ev.kind {
+                EventKind::NoteOff { note_id, .. } => take_sounding(sounding, source, note_id).or(selected),
+                _ => selected,
+            };
+            channel.map(|c| (c, *ev))
+        })
+        .collect();
+    sounding.retain(|s| s.source != source);
+    targets
+}
+
+/// Controllers the UI handles itself, by the rule the UI maps them with
+/// (`App::handle_midi_control`): a mapping matches a CC number, a device by name (or any) and a
+/// MIDI channel (or any). While MIDI learn waits, every controller is the UI's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiControls {
+    pub learn: bool,
+    pub mapped: Vec<UiControl>,
+}
+
+/// One mapped controller ([`UiControls`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiControl {
+    /// The device's name, `None` for any device.
+    pub device: Option<String>,
+    /// The MIDI channel (0–15), `None` for any.
+    pub channel: Option<u8>,
+    pub cc: u8,
+}
+
+impl UiControls {
+    /// Whether the UI handles controller `cc` on MIDI channel `channel` of the device named
+    /// `device`. Everything else travels with the notes, in the device's order.
+    pub fn takes(&self, device: Option<&str>, channel: u8, cc: u8) -> bool {
+        self.learn || self.mapped.iter().any(|m| m.cc == cc && m.device.as_deref().is_none_or(|d| Some(d) == device) && m.channel.is_none_or(|c| c == channel))
+    }
+}
+
 #[derive(Default)]
 struct RouteState {
     /// The running engine's live input and its sample rate.
     target: Option<(LiveInputSender, u32)>,
     /// The channel live input plays (the selected one).
     channel: Option<ChannelId>,
-    /// Controller numbers the UI handles itself (one bit per CC number): those mapped to a
-    /// parameter, or all of them while MIDI learn waits for a controller.
-    ui_controls: u128,
+    /// Controllers the UI handles itself.
+    ui_controls: UiControls,
+    /// Notes the route sent and has not seen released, with the channel each went to: a
+    /// note-off goes where its note-on went, also after another channel was selected.
+    /// Bounded ([`MAX_SOUNDING`]); a note beyond it is released on the selected channel.
+    sounding: Vec<Sounding>,
     /// Sources that lost an event to a full queue and were cancelled for it: until one of
     /// their events fits again, the rest are dropped without another cancellation (one per
     /// overflow, so a noisy device cannot use up the reserve).
@@ -50,6 +118,8 @@ struct RouteState {
 /// its jitter buffer, and the stream frame of its last event.
 #[derive(Default)]
 pub struct SourceTiming {
+    /// The device's name, for the controllers the UI maps by device.
+    device: Option<String>,
     clock: MidiClock,
     jitter: JitterBuffer,
     /// The engine generation `jitter` and `last_frame` were measured on.
@@ -93,6 +163,7 @@ impl LiveRoute {
         st.generation += 1;
         st.overflowed.clear();
         st.owed.clear();
+        st.sounding.clear();
     }
 
     /// End a device that was disabled or unplugged (call it once its thread has stopped),
@@ -103,20 +174,18 @@ impl LiveRoute {
     /// connected: the caller cancels another way.
     pub fn end_source(&self, source: EventSource, releases: &[TimedEvent]) -> bool {
         let mut st = self.lock();
-        let channel = st.channel;
-        let RouteState { target, overflowed, owed, .. } = &mut *st;
+        let selected = st.channel;
+        let RouteState { target, overflowed, owed, sounding, .. } = &mut *st;
         let Some((sender, _)) = target.as_mut() else { return false };
         Self::queue_owed(sender, owed);
-        if let Some(channel) = channel {
-            // at the next block's start: after the device's events placed so far, or (one
-            // still held for later) before it, and then the cancellation drops that one
-            let at = sender.status().block_stamp().map_or(0, |s| s.start_frame + u64::from(s.frames));
-            for ev in releases.iter().filter(|e| e.source == source) {
-                // a full queue refuses the rest (counted); the cancellation still ends them in
-                // rawDAWg's instruments
-                if !sender.send_event(channel, *ev, at) {
-                    break;
-                }
+        // at the next block's start: after the device's events placed so far, or (one still
+        // held for later) before it, and then the cancellation drops that one
+        let at = sender.status().block_stamp().map_or(0, |s| s.start_frame + u64::from(s.frames));
+        for (channel, ev) in release_targets(sounding, selected, source, releases) {
+            // a full queue refuses the rest (counted); the cancellation still ends them in
+            // rawDAWg's instruments
+            if !sender.send_event(channel, ev, at) {
+                break;
             }
         }
         overflowed.retain(|s| *s != source);
@@ -165,28 +234,30 @@ impl LiveRoute {
 
     /// What the UI last decided: the channel that plays and the controllers it keeps.
     #[cfg(test)]
-    pub fn destination(&self) -> (Option<ChannelId>, u128) {
+    pub fn destination(&self) -> (Option<ChannelId>, UiControls) {
         let st = self.lock();
-        (st.channel, st.ui_controls)
+        (st.channel, st.ui_controls.clone())
     }
 
     /// What the UI decides each frame: the channel that plays, and the controllers it keeps.
-    pub fn set_destination(&self, channel: Option<ChannelId>, ui_controls: u128) {
+    pub fn set_destination(&self, channel: Option<ChannelId>, ui_controls: &UiControls) {
         let mut st = self.lock();
         st.channel = channel;
-        st.ui_controls = ui_controls;
+        if st.ui_controls != *ui_controls {
+            st.ui_controls = ui_controls.clone();
+        }
     }
 
-    /// The tap of one MIDI device: its timing lives on its thread.
-    pub fn tap(self: &Arc<Self>) -> LiveTap {
+    /// The tap of the MIDI device named `device`: its timing lives on its thread.
+    pub fn tap(self: &Arc<Self>, device: &str) -> LiveTap {
         let route = self.clone();
-        let mut timing = SourceTiming::default();
+        let mut timing = SourceTiming { device: Some(device.to_owned()), ..SourceTiming::default() };
         Box::new(move |event, time| route.deliver(&mut timing, event, time))
     }
 
     pub fn tap_factory(self: &Arc<Self>) -> TapFactory {
         let route = self.clone();
-        Arc::new(move |_source| route.tap())
+        Arc::new(move |_source, name| route.tap(name))
     }
 
     /// Place a timed event on the audio stream and queue it for the engine. `true` when the
@@ -200,12 +271,12 @@ impl LiveRoute {
         }
         let mut st = self.lock();
         if let EventKind::Control { cc, .. } = event.kind
-            && st.ui_controls & (1u128 << (cc & 0x7F)) != 0
+            && st.ui_controls.takes(timing.device.as_deref(), event.channel, cc)
         {
             return false;
         }
-        let Some(channel) = st.channel else { return false };
-        let RouteState { target, overflowed, owed, generation, .. } = &mut *st;
+        let Some(selected) = st.channel else { return false };
+        let RouteState { target, overflowed, owed, generation, sounding, .. } = &mut *st;
         let Some((sender, sample_rate)) = target.as_mut() else { return false };
         let source = event.source;
         // a cancellation owed to this source comes first; until it is queued its events wait
@@ -227,24 +298,57 @@ impl LiveRoute {
             Some(stamp) => place_event(&mut timing.jitter, stamp.start_frame, stamp.wall_us, stamp.frames, *sample_rate, timing.clock.wall_time(time), rawdawg_rt::clock::now_us()),
             None => 0,
         };
+        // a note-off goes where its note-on went; an all-notes-off of the device also ends its
+        // notes on the channels it played before another was selected, with their note-offs
+        let mut channel = selected;
+        match event.kind {
+            EventKind::NoteOff { note_id, .. } => channel = take_sounding(sounding, source, note_id).unwrap_or(selected),
+            EventKind::AllNotesOff { .. } => {
+                let mut i = 0;
+                while i < sounding.len() {
+                    if sounding[i].source != source {
+                        i += 1;
+                        continue;
+                    }
+                    let s = sounding.swap_remove(i);
+                    if s.channel != selected {
+                        let off = TimedEvent::new(0, source, s.midi_channel, EventKind::NoteOff { note_id: s.note_id, pitch: s.pitch });
+                        if !sender.send_event(s.channel, off, timing.after_last(placed)) {
+                            Self::overflow(sender, overflowed, owed, sounding, source);
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         let stream_frame = timing.after_last(placed);
         if sender.send_event(channel, *event, stream_frame) {
             overflowed.retain(|s| *s != source);
-        } else if !overflowed.contains(&source) {
-            // dropped (counted): cancel the source after everything it sent, once per overflow
-            // (while it stays overflowed none of its events is accepted, so the cancellation
-            // already queued is still the boundary after all of them)
+            if let EventKind::NoteOn { note_id, pitch, .. } = event.kind {
+                take_sounding(sounding, source, note_id);
+                if sounding.len() < MAX_SOUNDING {
+                    sounding.push(Sounding { source, note_id, pitch, midi_channel: event.channel, channel });
+                }
+            }
+        } else {
+            Self::overflow(sender, overflowed, owed, sounding, source);
+        }
+        true
+    }
+
+    /// `source` lost an event to a full queue (counted): cancel it after everything it sent,
+    /// once per overflow (while it stays overflowed none of its events is accepted, so the
+    /// cancellation already queued is still the boundary after all of them). The cancellation
+    /// ends its notes: forget where they went.
+    fn overflow(sender: &mut LiveInputSender, overflowed: &mut Vec<EventSource>, owed: &mut Vec<EventSource>, sounding: &mut Vec<Sounding>, source: EventSource) {
+        sounding.retain(|s| s.source != source);
+        if !overflowed.contains(&source) {
             overflowed.push(source);
             owed.push(source);
             Self::queue_owed(sender, owed);
         }
-        true
     }
-}
-
-/// The bit set of controller numbers in `ccs`.
-pub fn control_mask(ccs: impl IntoIterator<Item = u8>) -> u128 {
-    ccs.into_iter().fold(0u128, |m, cc| m | (1u128 << (cc & 0x7F)))
 }
 
 #[cfg(test)]
@@ -273,6 +377,25 @@ mod tests {
         (engine, handle, route, project.channels[0].id)
     }
 
+    /// [`rig`] with a second synth channel: the route into it, and the two channels.
+    fn rig2() -> (Engine, rawdawg_audio_engine::EngineHandle, Arc<LiveRoute>, ChannelId, ChannelId) {
+        let limits = EngineLimits::DEFAULT;
+        let rate = SampleRate::new(SR).unwrap();
+        let (mut engine, mut handle) = Engine::new(rate, 8192, &limits);
+        let mut project = rawdawg_project::Project::new_default("route", serde_json::json!({}));
+        project.sample_rate_hz = rate;
+        let mut b = project.channels[0].clone();
+        b.id = ChannelId::new();
+        b.instrument.id = rawdawg_types::InstanceId::new();
+        b.name = "B".into();
+        project.channels.push(b);
+        let plan = rawdawg_audio_engine::plan::compile(&project, 1, 8192, &limits, &std::collections::HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        engine.install_plan(plan);
+        let route = LiveRoute::new();
+        route.connect(handle.take_live_input().unwrap(), SR);
+        (engine, handle, route, project.channels[0].id, project.channels[1].id)
+    }
+
     fn render(engine: &mut Engine, blocks: usize) -> f32 {
         let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
         let mut peak = 0.0f32;
@@ -293,10 +416,10 @@ mod tests {
     #[test]
     fn a_note_reaches_the_engine_from_the_device_thread_without_the_ui() {
         let (mut engine, handle, route, channel) = rig();
-        let mut tap = route.tap();
+        let mut tap = route.tap("microKEY2");
         let src = EventSource::MidiDevice(0);
         let on = TimedEvent::note_on(0, src, 0, 1, 69, 0.9);
-        route.set_destination(Some(channel), 0);
+        route.set_destination(Some(channel), &UiControls::default());
         assert_eq!(render(&mut engine, 2), 0.0, "silence before any note");
         // the device thread delivers; nothing else runs in between but the audio callback
         assert!(tap(&on, now()), "delivered by the device thread");
@@ -318,15 +441,15 @@ mod tests {
         let cc = |cc: u8| TimedEvent::new(0, src, 0, EventKind::Control { cc, value: 1.0 });
         let on = TimedEvent::note_on(0, src, 0, 1, 60, 0.8);
         // no channel selected: nothing can play it
-        route.set_destination(None, 0);
+        route.set_destination(None, &UiControls::default());
         assert!(!route.deliver(&mut timing, &on, now()));
         // a mapped controller is the UI's (it moves a parameter); the sustain pedal is not
-        route.set_destination(Some(channel), control_mask([74]));
+        route.set_destination(Some(channel), &UiControls { learn: false, mapped: vec![UiControl { device: None, channel: None, cc: 74 }] });
         assert!(!route.deliver(&mut timing, &cc(74), now()), "mapped CC 74 stays with the UI");
         assert!(route.deliver(&mut timing, &cc(64), now()), "the pedal travels with the notes");
         assert!(route.deliver(&mut timing, &on, now()));
         // while MIDI learn waits, every controller is the UI's; notes still play
-        route.set_destination(Some(channel), u128::MAX);
+        route.set_destination(Some(channel), &UiControls { learn: true, mapped: vec![] });
         assert!(!route.deliver(&mut timing, &cc(64), now()));
         assert!(route.deliver(&mut timing, &on, now()));
         // events rawDAWg makes itself carry no time and are the UI's
@@ -341,8 +464,8 @@ mod tests {
     #[test]
     fn a_note_sent_before_the_engine_ran_plays_in_its_first_block() {
         let (mut engine, handle, route, channel) = rig();
-        let mut tap = route.tap();
-        route.set_destination(Some(channel), 0);
+        let mut tap = route.tap("microKEY2");
+        route.set_destination(Some(channel), &UiControls::default());
         // no block rendered: no stamp to place it with, so as soon as possible, on the same
         // queue as everything after it (never through the UI, where a release could pass it)
         assert!(tap(&TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 69, 0.9), now()));
@@ -368,8 +491,8 @@ mod tests {
         // the note-off arrives. The note-on used to go to the UI (and start later, for good)
         let (mut engine, handle, route, channel) = rig();
         render(&mut engine, 1);
-        route.set_destination(Some(channel), 0);
-        let mut tap = route.tap();
+        route.set_destination(Some(channel), &UiControls::default());
+        let mut tap = route.tap("microKEY2");
         let src = EventSource::MidiDevice(0);
         // a note held from before the stall, delivered normally
         assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
@@ -393,10 +516,10 @@ mod tests {
     fn a_noisy_overflow_cancels_once_and_a_stopped_device_is_cancelled_without_room() {
         let (mut engine, handle, route, channel) = rig();
         render(&mut engine, 1);
-        route.set_destination(Some(channel), 0);
-        let mut noisy = route.tap();
+        route.set_destination(Some(channel), &UiControls::default());
+        let mut noisy = route.tap("microKEY2");
         let quiet = EventSource::MidiDevice(0);
-        let mut quiet_tap = route.tap();
+        let mut quiet_tap = route.tap("microKEY2");
         assert!(quiet_tap(&TimedEvent::note_on(0, quiet, 0, 1, 60, 0.9), now()));
         stall(&route);
         // a noisy device keeps sending into the full queue: one cancellation, not one per event
@@ -427,8 +550,8 @@ mod tests {
         // position in the stream, not a flag cleared when the queue happens to be empty
         let (mut engine, _handle, route, channel) = rig();
         render(&mut engine, 1);
-        route.set_destination(Some(channel), 0);
-        let mut tap = route.tap();
+        route.set_destination(Some(channel), &UiControls::default());
+        let mut tap = route.tap("microKEY2");
         let src = EventSource::MidiDevice(0);
         // a note of the source that is cancelled, queued behind four batches of other traffic,
         // then the queue fills up completely
@@ -460,8 +583,8 @@ mod tests {
         // while a cancellation is owed the source's events are dropped, not sent ahead of it
         let (mut engine, handle, route, channel) = rig();
         render(&mut engine, 1);
-        route.set_destination(Some(channel), 0);
-        let mut tap = route.tap();
+        route.set_destination(Some(channel), &UiControls::default());
+        let mut tap = route.tap("microKEY2");
         stall(&route);
         while route.lock().target.as_mut().is_some_and(|(s, _)| s.send_cancel(EventSource::MidiDevice(7))) {}
         assert!(route.end_source(src, &[]));
@@ -478,8 +601,8 @@ mod tests {
         // the reviewer's case: minutes into one engine, audio restarts (Settings › Apply) and
         // the keyboard, still enabled, keeps its tap
         let (mut engine, _handle, route, channel) = rig();
-        route.set_destination(Some(channel), 0);
-        let mut tap = route.tap();
+        route.set_destination(Some(channel), &UiControls::default());
+        let mut tap = route.tap("microKEY2");
         let src = EventSource::MidiDevice(0);
         render(&mut engine, 4000); // 5.3 s of the first engine
         assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
@@ -491,7 +614,7 @@ mod tests {
         project.sample_rate_hz = rate;
         fresh.install_plan(rawdawg_audio_engine::plan::compile(&project, 1, 8192, &limits, &std::collections::HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
         route.connect(handle.take_live_input().unwrap(), SR);
-        route.set_destination(Some(project.channels[0].id), 0);
+        route.set_destination(Some(project.channels[0].id), &UiControls::default());
         render(&mut fresh, 1);
         assert!(tap(&TimedEvent::note_on(0, src, 0, 2, 64, 0.9), now()));
         assert!(render(&mut fresh, 40) > 0.01, "the first note into the new engine waited for the old one's frame count");
@@ -502,8 +625,8 @@ mod tests {
     fn a_note_on_and_its_release_with_one_timestamp_keep_their_order() {
         let (mut engine, _handle, route, channel) = rig();
         render(&mut engine, 1);
-        route.set_destination(Some(channel), 0);
-        let mut tap = route.tap();
+        route.set_destination(Some(channel), &UiControls::default());
+        let mut tap = route.tap("microKEY2");
         let src = EventSource::MidiDevice(0);
         // a very short hit: both messages in one USB packet, one timestamp
         let t = now();
@@ -524,8 +647,8 @@ mod tests {
         handle.send(EngineCommand::SetRecording(true)).unwrap();
         handle.send(EngineCommand::Play).unwrap();
         render(&mut engine, 1);
-        route.set_destination(Some(channel), 0);
-        let mut tap = route.tap();
+        route.set_destination(Some(channel), &UiControls::default());
+        let mut tap = route.tap("microKEY2");
         let (src, other) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
         assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 57, 0.9), now()));
         assert!(tap(&TimedEvent::note_on(0, src, 1, 2, 60, 0.9), now()));
@@ -545,11 +668,85 @@ mod tests {
     }
 
     #[test]
+    fn a_release_goes_where_its_note_went_after_another_channel_is_selected() {
+        // the review's case: a note held on A, B selected as IN while it is held, then the key
+        // is let go. The release went to B, and A's note sounded on
+        let (mut engine, handle, route, a, b) = rig2();
+        render(&mut engine, 1);
+        let none = UiControls::default();
+        route.set_destination(Some(a), &none);
+        let mut tap = route.tap("microKEY2");
+        let src = EventSource::MidiDevice(0);
+        assert!(tap(&TimedEvent::note_on(0, src, 1, 1, 60, 0.9), now()));
+        assert!(render(&mut engine, 40) > 0.01);
+        route.set_destination(Some(b), &none);
+        assert!(tap(&TimedEvent::note_off(0, src, 1, 1, 60), now()));
+        render(&mut engine, 4000);
+        assert!(render(&mut engine, 20) < 1e-3, "A's note was not released");
+        // a key pressed now plays on B, and its release finds it there
+        assert!(tap(&TimedEvent::note_on(0, src, 1, 2, 64, 0.9), now()));
+        assert!(render(&mut engine, 40) > 0.01);
+        assert!(tap(&TimedEvent::note_off(0, src, 1, 2, 64), now()));
+        render(&mut engine, 4000);
+        assert!(render(&mut engine, 20) < 1e-3, "B's note was not released");
+        assert_eq!(handle.status.dropped_events.get(), 0);
+    }
+
+    #[test]
+    fn an_ended_devices_releases_go_where_its_notes_went() {
+        // the device's end, after B was selected while it held notes on A: a hosted plugin on
+        // A ignores the per-device cancellation, so the note-offs must reach A
+        let (a, b) = (ChannelId::new(), ChannelId::new());
+        let (src, other) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        let held = |source, note_id, channel| Sounding { source, note_id, pitch: 60, midi_channel: 1, channel };
+        let mut sounding = vec![held(src, 1, a), held(other, 1, a), held(src, 2, b)];
+        let releases = [TimedEvent::note_off(0, src, 1, 1, 60), TimedEvent::note_off(0, src, 1, 2, 62), TimedEvent::note_off(0, src, 1, 3, 64)];
+        let targets: Vec<(ChannelId, u32)> = release_targets(&mut sounding, Some(b), src, &releases)
+            .into_iter()
+            .map(|(c, e)| (c, if let EventKind::NoteOff { note_id, .. } = e.kind { note_id } else { 0 }))
+            .collect();
+        assert_eq!(targets, vec![(a, 1), (b, 2), (b, 3)], "A's note to A; a note the route does not know to the selected channel");
+        assert_eq!(sounding.len(), 1, "the ended device's notes forgotten, the other device's kept");
+        assert_eq!(sounding[0].source, other);
+        // with no channel selected, a known note still finds its channel
+        let mut sounding = vec![held(src, 1, a)];
+        assert_eq!(release_targets(&mut sounding, None, src, &releases[..2]).len(), 1);
+    }
+
+    #[test]
+    fn a_controller_mapped_on_another_midi_channel_or_device_still_travels_with_the_notes() {
+        use rawdawg_types::events::EventKind::Control;
+        // the review's case: CC 64 mapped on MIDI channel 2 (and on another device), the pedal
+        // played on channel 1. The route kept every CC 64 for the UI, so with the UI not
+        // polling the note-off reached the synth before the pedal and the note ended
+        let (mut engine, handle, route, channel) = rig();
+        render(&mut engine, 1);
+        let mapped = UiControls {
+            learn: false,
+            mapped: vec![UiControl { device: None, channel: Some(2), cc: 64 }, UiControl { device: Some("Other keyboard".into()), channel: None, cc: 64 }],
+        };
+        assert!(mapped.takes(Some("microKEY2"), 2, 64) && mapped.takes(Some("Other keyboard"), 1, 64), "what is mapped is the UI's");
+        route.set_destination(Some(channel), &mapped);
+        let mut tap = route.tap("microKEY2");
+        let src = EventSource::MidiDevice(0);
+        assert!(tap(&TimedEvent::note_on(0, src, 1, 1, 60, 0.9), now()));
+        assert!(tap(&TimedEvent::new(0, src, 1, Control { cc: 64, value: 1.0 }), now()), "the channel-1 pedal travels with the notes");
+        assert!(tap(&TimedEvent::note_off(0, src, 1, 1, 60), now()));
+        render(&mut engine, 4000);
+        assert!(render(&mut engine, 20) > 1e-3, "sustained: the pedal came before the note-off");
+        assert!(!tap(&TimedEvent::new(0, src, 2, Control { cc: 64, value: 1.0 }), now()), "the mapped channel-2 pedal stays with the UI");
+        // the device a mapping names is told by the name its tap was made with
+        let mut other = route.tap_factory()(1, "Other keyboard");
+        assert!(!other(&TimedEvent::new(0, EventSource::MidiDevice(1), 1, Control { cc: 64, value: 1.0 }), now()), "the other keyboard's pedal is mapped");
+        assert_eq!(handle.status.dropped_events.get(), 0);
+    }
+
+    #[test]
     fn ending_a_device_cancels_it_after_everything_it_sent() {
         let (mut engine, _handle, route, channel) = rig();
         render(&mut engine, 1);
-        route.set_destination(Some(channel), 0);
-        let mut tap = route.tap();
+        route.set_destination(Some(channel), &UiControls::default());
+        let mut tap = route.tap("microKEY2");
         let src = EventSource::MidiDevice(0);
         // a note queued for this very block, and the device is disabled before the block runs
         assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
