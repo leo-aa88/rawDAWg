@@ -644,6 +644,9 @@ impl App {
             Some(rawdawg_project::replace::Disposal::Kept { path, why }) => {
                 (format!(", but the project it replaced could not go to the {TRASH_NAME} ({why}): it is still in {}", path.display()), true)
             }
+            Some(rawdawg_project::replace::Disposal::Unconfirmed { path, why }) => {
+                (format!(", but the project it replaced is not safely in the {TRASH_NAME} ({why}): it is in {}", path.display()), true)
+            }
         };
         let outcome = outcome.result;
         // another project was opened meanwhile: the copy is on disk, but the open project is

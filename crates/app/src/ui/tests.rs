@@ -21,6 +21,8 @@ struct Harness {
 struct TestTrash {
     bin: PathBuf,
     refuse: std::sync::atomic::AtomicBool,
+    /// Moves the folder into the bin but reports the move as not confirmed on disk.
+    unconfirmed: std::sync::atomic::AtomicBool,
     hold: std::sync::atomic::AtomicBool,
     /// Calls answered so far.
     calls: std::sync::atomic::AtomicUsize,
@@ -29,7 +31,7 @@ struct TestTrash {
 }
 
 impl rawdawg_project::replace::Trash for TestTrash {
-    fn trash(&self, path: &std::path::Path) -> Result<(), String> {
+    fn trash(&self, path: &std::path::Path) -> Result<(), rawdawg_project::replace::TrashFailure> {
         while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
             self.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -40,7 +42,12 @@ impl rawdawg_project::replace::Trash for TestTrash {
             return Err("this test's trash refuses".into());
         }
         std::fs::create_dir_all(&self.bin).map_err(|e| e.to_string())?;
-        std::fs::rename(path, self.bin.join(path.file_name().unwrap())).map_err(|e| e.to_string())
+        let to = self.bin.join(path.file_name().unwrap());
+        std::fs::rename(path, &to).map_err(|e| e.to_string())?;
+        if self.unconfirmed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(rawdawg_project::replace::TrashFailure { why: "this test's trash could not confirm the move".into(), moved_to: Some(to) });
+        }
+        Ok(())
     }
 }
 
@@ -128,6 +135,7 @@ impl Harness {
         let trash = std::sync::Arc::new(TestTrash {
             bin: PathBuf::from(format!("{}-trash", recovery.display())),
             refuse: Default::default(),
+            unconfirmed: Default::default(),
             hold: Default::default(),
             calls: Default::default(),
             waiting: Default::default(),
@@ -5975,6 +5983,33 @@ fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
     h.settle_trash();
     assert!(kept[0].is_dir() && h.trash.contents().is_empty(), "still there, nothing trashed");
     assert!(h.app.files.leftovers.is_empty(), "an ordinary project folder now, not a leftover");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_replaced_project_whose_move_to_the_trash_is_not_confirmed_is_said_where_it_is() {
+    let music = save_as_fixture("unconfirmed");
+    let mut h = Harness::new(None);
+    h.app.prefs.last_save_folder = Some(music.clone());
+    add_note(&mut h, 0);
+    let id = super::save_as::viewport_id();
+    h.trash.unconfirmed.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.close_main_window();
+    click(&mut h, "Save and close");
+    h.settle_save_as();
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click(id, "Replace");
+    h.settle_trash();
+    h.frame(vec![]);
+    // it is in the trash folder, not beside the new project: the status line says so, and rawDAWg
+    // stays open so the user sees it
+    assert!(!h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close) && !h.app.files.closing, "saved, but not closed");
+    let at = h.trash.bin.join("Old (replaced).rawdawg");
+    assert_eq!(rawdawg_project::load_project_dir(&at).unwrap().name, "Old");
+    assert!(!music.join("Old (replaced).rawdawg").exists());
+    let said = format!("is not safely in the {} (this test's trash could not confirm the move): it is in {}", super::project_files::TRASH_NAME, at.display());
+    assert!(h.app.status_line.ends_with(&said), "{}", h.app.status_line);
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 

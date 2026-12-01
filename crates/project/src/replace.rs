@@ -194,7 +194,28 @@ pub fn volume_has_trash(path: &Path) -> Result<(), String> {
 
 /// Moves a folder to the OS trash.
 pub trait Trash: Send + Sync {
-    fn trash(&self, path: &Path) -> Result<(), String>;
+    fn trash(&self, path: &Path) -> Result<(), TrashFailure>;
+}
+
+/// Why a folder is not safely in the trash, and where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashFailure {
+    pub why: String,
+    /// `None`: nothing was moved, the folder is where it was. `Some`: it was moved there (into
+    /// the trash folder), but the move could not be confirmed on disk.
+    pub moved_to: Option<PathBuf>,
+}
+
+impl From<String> for TrashFailure {
+    fn from(why: String) -> Self {
+        Self { why, moved_to: None }
+    }
+}
+
+impl From<&str> for TrashFailure {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
 }
 
 /// The operating system's trash: the Recycle Bin on Windows (the `trash` crate), the freedesktop
@@ -202,15 +223,15 @@ pub trait Trash: Send + Sync {
 pub struct SystemTrash;
 
 impl Trash for SystemTrash {
-    fn trash(&self, path: &Path) -> Result<(), String> {
+    fn trash(&self, path: &Path) -> Result<(), TrashFailure> {
         #[cfg(target_os = "linux")]
         {
             let trash = home_trash().ok_or("there is no home folder to keep a trash in")?;
-            move_into_trash(path, &trash, &|from, to| fs::rename(from, to))
+            move_into_trash(path, &trash, &TrashOps::real())
         }
         #[cfg(windows)]
         {
-            trash::delete(path).map_err(|e| e.to_string())
+            trash::delete(path).map_err(|e| e.to_string().into())
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -227,6 +248,21 @@ fn home_trash() -> Option<PathBuf> {
     var("XDG_DATA_HOME").map(|d| d.join("Trash")).or_else(|| var("HOME").map(|h| h.join(".local/share/Trash")))
 }
 
+/// The file-system operations `move_into_trash` relies on (tests record or fail each one).
+#[cfg(target_os = "linux")]
+struct TrashOps<'a> {
+    rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    sync_file: &'a dyn Fn(&fs::File) -> std::io::Result<()>,
+    sync_dir: &'a dyn Fn(&Path) -> std::io::Result<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl TrashOps<'static> {
+    fn real() -> Self {
+        Self { rename: &|from, to| fs::rename(from, to), sync_file: &fs::File::sync_all, sync_dir: &fsync_dir }
+    }
+}
+
 /// Move the folder `path` into the freedesktop trash folder `trash` by **one rename**, so that a
 /// trash step that fails has changed nothing: the folder is whole where it was.
 ///
@@ -236,24 +272,51 @@ fn home_trash() -> Option<PathBuf> {
 /// rename puts the folder in the placeholder's place. If the rename fails, the placeholder and
 /// the info file are removed again and the error says why.
 ///
+/// What a stop of the computer finds (ADR 0009: an interrupted Save As leaves the old project
+/// whole and discoverable): the info file and its entry in `info/`, and every trash folder this
+/// call made, are on disk (`sync_file`, `sync_dir`) before the rename, so a rename that survives
+/// a power cut never leaves the folder in the trash without the record that restores it to where
+/// it was; anything that cannot be put on disk then stops the step with nothing moved. After the
+/// rename both folders it changed (`files/` and the one the folder left) are put on disk before
+/// it counts as trashed; if that fails the error says where the folder is now
+/// (`TrashFailure::moved_to`), and its restore record is kept.
+///
 /// It is rawDAWg's own because it must never fall back to copying: the `trash` crate (5.4.0)
 /// answers a rename across file systems by copying the folder and deleting the original entry by
 /// entry, and a deletion that fails half-way leaves the folder incomplete at its place with its
 /// copy unlisted in the trash. A rename that crosses file systems here (another drive, a
 /// redirected `Trash/files`, another Btrfs subvolume) simply fails and the folder is kept.
-/// `rename` is `fs::rename` (tests refuse it).
 #[cfg(target_os = "linux")]
-fn move_into_trash(path: &Path, trash: &Path, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+fn move_into_trash(path: &Path, trash: &Path, ops: &TrashOps<'_>) -> Result<(), TrashFailure> {
     use std::io::{ErrorKind, Write};
     let said = |what: &str, at: &Path, e: std::io::Error| format!("{what} {}: {e}", at.display());
     // where it is, absolutely (its folder resolved; the item itself is not followed)
     let (Some(parent), Some(name)) = (path.parent().filter(|p| !p.as_os_str().is_empty()), path.file_name()) else {
-        return Err(format!("{} has no name to keep in the trash", path.display()));
+        return Err(format!("{} has no name to keep in the trash", path.display()).into());
     };
-    let folder = fs::canonicalize(parent).map_err(|e| said("cannot read", parent, e))?.join(name);
+    let parent = fs::canonicalize(parent).map_err(|e| said("cannot read", parent, e))?;
+    let folder = parent.join(name);
+    make_dir_on_disk(trash, ops.sync_dir).map_err(|e| said("cannot make", trash, e))?;
     let (files, info) = (trash.join("files"), trash.join("info"));
+    let mut made_subdirs = Vec::new();
     for dir in [&files, &info] {
-        fs::create_dir_all(dir).map_err(|e| said("cannot make", dir, e))?;
+        match fs::create_dir(dir) {
+            Ok(()) => made_subdirs.push(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(e) => {
+                for prev in made_subdirs {
+                    let _ = fs::remove_dir(prev);
+                }
+                return Err(said("cannot make", dir, e).into());
+            }
+        }
+    }
+    // `files` and `info` entries in `trash` on disk before anything uses them
+    if let Err(e) = (ops.sync_dir)(trash) {
+        for dir in made_subdirs {
+            let _ = fs::remove_dir(dir);
+        }
+        return Err(said("cannot write", trash, e).into());
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut text = format!("[Trash Info]\nPath={}\n", trash_info_path(&folder));
@@ -271,11 +334,13 @@ fn move_into_trash(path: &Path, trash: &Path, rename: &dyn Fn(&Path, &Path) -> s
         let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&info_file) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(said("cannot write", &info_file, e)),
+            Err(e) => return Err(said("cannot write", &info_file, e).into()),
         };
-        if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+        // the restore record, and its name in `info/`, on disk before anything moves
+        if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| (ops.sync_file)(&f)).and_then(|()| (ops.sync_dir)(&info)) {
+            drop(f);
             let _ = fs::remove_file(&info_file);
-            return Err(said("cannot write", &info_file, e));
+            return Err(said("cannot write", &info_file, e).into());
         }
         drop(f);
         let to = files.join(&in_trash);
@@ -286,21 +351,68 @@ fn move_into_trash(path: &Path, trash: &Path, rename: &dyn Fn(&Path, &Path) -> s
                 if e.kind() == ErrorKind::AlreadyExists {
                     continue;
                 }
-                return Err(said("cannot use", &to, e));
+                return Err(said("cannot use", &to, e).into());
             }
         }
-        return rename(&folder, &to).map_err(|e| {
+        if let Err(e) = (ops.rename)(&folder, &to) {
             // (only what this call made: `remove_dir` removes nothing but the empty placeholder)
             let _ = fs::remove_dir(&to);
             let _ = fs::remove_file(&info_file);
-            if e.kind() == ErrorKind::CrossesDevices {
+            return Err(if e.kind() == ErrorKind::CrossesDevices {
                 "your trash is on another drive or file system than this folder; moving it there would copy it and then delete the original, so it is kept".into()
             } else {
-                said("cannot move to the trash", &folder, e)
-            }
-        });
+                said("cannot move to the trash", &folder, e).into()
+            });
+        }
+        // moved: both folders the rename changed on disk before it counts as trashed (each is
+        // tried; the first failure is said)
+        let synced = [&files, &parent].map(|dir| (ops.sync_dir)(dir).map_err(|e| said("could not write", dir, e)));
+        if let Some(Err(why)) = synced.into_iter().find(Result::is_err) {
+            return Err(TrashFailure {
+                why: format!("it was moved into the trash, but that move is not confirmed on disk ({why}); its restore record is {}", info_file.display()),
+                moved_to: Some(to),
+            });
+        }
+        return Ok(());
     }
-    Err(format!("the trash has no free name left for {}", folder.display()))
+    Err(format!("the trash has no free name left for {}", folder.display()).into())
+}
+
+/// A folder's entries on disk (an fsync of the folder).
+#[cfg(target_os = "linux")]
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+/// `fs::create_dir_all` that also puts every folder it makes on disk: each new folder's entry in
+/// its parent (`sync_dir` of the parent), so a trash folder made here survives a power cut. If a
+/// parent cannot be synced, the empty folder just made is removed again so a later try does not
+/// skip syncing it.
+#[cfg(target_os = "linux")]
+fn make_dir_on_disk(dir: &Path, sync_dir: &dyn Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let made = match fs::create_dir(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => false,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) else { return Err(e) };
+            make_dir_on_disk(parent, sync_dir)?;
+            match fs::create_dir(dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => false,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    if made && let Some(parent) = dir.parent() {
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        if let Err(e) = sync_dir(parent) {
+            let _ = fs::remove_dir(dir);
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// An absolute path as a `.trashinfo` file holds it: each name percent-encoded (RFC 2396), the
@@ -710,9 +822,10 @@ impl OldProject {
     /// To the OS trash, once the folder in its place is still the copy this replace installed
     /// (its mark, with this replace's token) and still a whole project (checked again: the trash
     /// step runs after the save). Otherwise, or if the trash refuses, it is kept where it is and
-    /// the error says so. The mark is removed once the trash was tried (kept before that, the
-    /// old project leaves the mark where it is).
-    pub fn trash(self, trash: &dyn Trash) -> Result<String, (PathBuf, String)> {
+    /// says why (`Disposal::Kept`); a trash that moved it but could not confirm the move on disk
+    /// says where it is now (`Disposal::Unconfirmed`). The mark is removed once the trash was
+    /// tried (kept before that, the old project leaves the mark where it is).
+    pub fn trash(self, trash: &dyn Trash) -> Disposal {
         self.trash_hooked(trash, &|| {})
     }
 
@@ -723,27 +836,36 @@ impl OldProject {
     ///
     /// Before it goes, it is renamed beside the project to a name the user can find in the trash,
     /// `<name> (replaced).rawdawg` (on a name that is free): that name is returned. Kept, it is
-    /// where the error says (under that visible name once renamed).
-    pub(crate) fn trash_hooked(self, trash: &dyn Trash, between: &dyn Fn()) -> Result<String, (PathBuf, String)> {
+    /// where the disposal says (under that visible name once renamed).
+    pub(crate) fn trash_hooked(self, trash: &dyn Trash, between: &dyn Fn()) -> Disposal {
         let mark = install_mark(&self.target, &self.tx);
         let ours = || fs::read(&mark).ok().as_deref() == Some(self.token.as_bytes());
-        let not_ours = || (self.path.clone(), format!("{} is no longer the project this Save As put there, so the project it replaced is kept", self.target.display()));
+        let not_ours = || Disposal::Kept {
+            path: self.path.clone(),
+            why: format!("{} is no longer the project this Save As put there, so the project it replaced is kept", self.target.display()),
+        };
         if !ours() {
-            return Err(not_ours());
+            return not_ours();
         }
         between();
         if let Err(why) = check_installed(&self.target, &self.missing) {
-            return Err((self.path.clone(), format!("{} does not check out as a whole project ({why}), so the project it replaced is kept", self.target.display())));
+            return Disposal::Kept {
+                path: self.path.clone(),
+                why: format!("{} does not check out as a whole project ({why}), so the project it replaced is kept", self.target.display()),
+            };
         }
         if !ours() {
-            return Err(not_ours());
+            return not_ours();
         }
         let path = visible_beside(&self.path, &self.target).unwrap_or_else(|| self.path.clone());
         // (a trash implementation that panics must not lose where the project is)
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trash.trash(&path))).unwrap_or_else(|_| Err("moving it to the trash failed unexpectedly".into()));
         let _ = fs::remove_file(mark);
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        done.map(|()| name).map_err(|why| (path, why))
+        match done {
+            Ok(()) => Disposal::Trashed { name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() },
+            Err(TrashFailure { why, moved_to: None }) => Disposal::Kept { path, why },
+            Err(TrashFailure { why, moved_to: Some(at) }) => Disposal::Unconfirmed { path: at, why },
+        }
     }
 }
 
@@ -864,6 +986,9 @@ pub enum Disposal {
     Trashed { name: String },
     /// Kept where it is (the copy in place did not check out, or the trash refused), and why.
     Kept { path: PathBuf, why: String },
+    /// Moved into the trash folder, at `path`, but the move could not be confirmed on disk
+    /// (why): where it is said, as for a kept project, so the user can check it.
+    Unconfirmed { path: PathBuf, why: String },
 }
 
 /// What a Save As did: the new project's lock, and what became of the project it replaced.
@@ -877,7 +1002,8 @@ pub struct Saved {
 /// trash (`OldProject::trash`), all before it returns. The new project's lock is held throughout
 /// (taken before its manifest existed) and handed over at the end, so nothing opens or replaces
 /// the copy while its old project is decided about. A refused trash keeps the old project where
-/// it is and says so (`Disposal::Kept`); the save itself still went through.
+/// it is and says so (`Disposal::Kept`), a move into the trash not confirmed on disk says where it
+/// is now (`Disposal::Unconfirmed`); the save itself still went through.
 pub fn save(src: Option<&Path>, dst: &Path, p: &Project, replacing: Option<ReplaceCheck>, trash: &dyn Trash) -> Result<Saved, PersistError> {
     match replacing {
         None => crate::persist::save_as_locked(src, dst, p).map(|lock| Saved { lock, old: None }),
@@ -886,8 +1012,7 @@ pub fn save(src: Option<&Path>, dst: &Path, p: &Project, replacing: Option<Repla
             let path = old.path().to_path_buf();
             // (a trash implementation that panics must not lose the outcome: the save went through)
             let disposal = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| old.trash(trash))) {
-                Ok(Ok(name)) => Disposal::Trashed { name },
-                Ok(Err((path, why))) => Disposal::Kept { path, why },
+                Ok(disposal) => disposal,
                 Err(_) => {
                     let at = if path.exists() { path.clone() } else { path.parent().map_or_else(|| path.clone(), Path::to_path_buf) };
                     Disposal::Kept { path: at, why: "moving it to the trash failed unexpectedly".into() }
@@ -1009,7 +1134,7 @@ mod tests {
     }
 
     impl Trash for TestTrash {
-        fn trash(&self, path: &Path) -> Result<(), String> {
+        fn trash(&self, path: &Path) -> Result<(), TrashFailure> {
             if self.refuse {
                 return Err("no trash here".into());
             }
@@ -1023,6 +1148,15 @@ mod tests {
 
     fn bin(root: &Path) -> TestTrash {
         TestTrash { bin: root.join("bin"), refuse: false, got: Mutex::new(vec![]) }
+    }
+
+    /// A trash step's name in the trash, or where the project was kept and why.
+    fn outcome(d: Disposal) -> Result<String, (PathBuf, String)> {
+        match d {
+            Disposal::Trashed { name } => Ok(name),
+            Disposal::Kept { path, why } => Err((path, why)),
+            Disposal::Unconfirmed { path, why } => panic!("not confirmed on disk: {} ({why})", path.display()),
+        }
     }
 
     fn manifest(dir: &Path) -> Vec<u8> {
@@ -1250,7 +1384,7 @@ mod tests {
         assert!(src.join(PROJECT_FILE).is_file(), "the source is untouched");
         let trash = bin(&root);
         // it goes to the trash under a name the user can find there
-        assert_eq!(old.trash(&trash).unwrap(), "Song (replaced).rawdawg");
+        assert_eq!(outcome(old.trash(&trash)).unwrap(), "Song (replaced).rawdawg");
         assert!(!old_path.exists());
         let binned = trash.got.lock().unwrap()[0].clone();
         assert_eq!(binned.file_name().unwrap(), "Song (replaced).rawdawg");
@@ -1260,7 +1394,7 @@ mod tests {
         let again = check_replace(Some(&src), &song).unwrap();
         let old2 = replace_with(Some(&src), again, &current).unwrap().old;
         let refusing = TestTrash { bin: root.join("bin2"), refuse: true, got: Mutex::new(vec![]) };
-        let (kept, why) = old2.trash(&refusing).unwrap_err();
+        let (kept, why) = outcome(old2.trash(&refusing)).unwrap_err();
         assert!(why.contains("no trash here"), "{why}");
         assert_eq!(kept, root.join("Song (replaced).rawdawg"));
         assert!(kept.join(PROJECT_FILE).is_file(), "never deleted outright");
@@ -1412,7 +1546,7 @@ mod tests {
         state["bytes"] = (blob.len() as u64 + 1).into();
         fs::write(song.join(PROJECT_FILE), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
         let t = bin(&root);
-        let r = old.trash(&t);
+        let r = outcome(old.trash(&t));
         assert!(r.as_ref().is_err_and(|m| m.1.contains("kept")), "{r:?}");
         assert!(old_path.is_dir() && t.got.lock().unwrap().is_empty(), "the old project is kept");
     }
@@ -1432,7 +1566,7 @@ mod tests {
             // replaced, and the old one to the trash
             let check = check_replace(None, &dst).unwrap();
             let r = replace_with(None, check, &project("Newer")).unwrap_or_else(|e| panic!("{name}: {e}"));
-            r.old.trash(&bin(&root)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            outcome(r.old.trash(&bin(&root))).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             assert_eq!(load_project_dir(&dst).unwrap().name, "Newer", "{name}");
             fs::remove_dir_all(&dst).unwrap();
         }
@@ -1520,7 +1654,7 @@ mod tests {
         fs::rename(&song, &moved).unwrap();
         save_project_dir(&song, &project("Unrelated")).unwrap();
         let t = bin(&root);
-        let r = old.trash(&t);
+        let r = outcome(old.trash(&t));
         assert!(r.as_ref().is_err_and(|m| m.1.contains("no longer the project")), "{r:?}");
         assert!(old_path.is_dir() && t.got.lock().unwrap().is_empty(), "the original is kept");
         // the copy back in its place (saved again meanwhile, as the user may): that one is proof
@@ -1528,7 +1662,7 @@ mod tests {
         drop(lock);
         save_project_dir(&song, &project("Again, saved")).unwrap();
         let old_path = old.path().to_path_buf();
-        old.trash(&t).unwrap();
+        outcome(old.trash(&t)).unwrap();
         assert!(!old_path.exists());
         let marks = fs::read_dir(song.join(crate::persist::RECOVERY_DIR)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("replaced-by-")).count();
         assert_eq!(marks, 0, "the mark goes once the old project is decided about");
@@ -1546,10 +1680,10 @@ mod tests {
         let old_path = old.path().to_path_buf();
         let moved = root.join("Moved.rawdawg");
         let t = bin(&root);
-        let r = old.trash_hooked(&t, &|| {
+        let r = outcome(old.trash_hooked(&t, &|| {
             fs::rename(&song, &moved).unwrap();
             save_project_dir(&song, &project("Other")).unwrap();
-        });
+        }));
         assert!(r.as_ref().is_err_and(|m| m.1.contains("no longer the project")), "{r:?}");
         assert!(old_path.is_dir() && t.got.lock().unwrap().is_empty(), "the original is kept");
     }
@@ -1558,7 +1692,7 @@ mod tests {
     struct Probe<'a>(&'a (dyn Fn() + Sync), TestTrash);
 
     impl Trash for Probe<'_> {
-        fn trash(&self, path: &Path) -> Result<(), String> {
+        fn trash(&self, path: &Path) -> Result<(), TrashFailure> {
             (self.0)();
             self.1.trash(path)
         }
@@ -1620,17 +1754,10 @@ mod tests {
         let trash = root.join("Trash");
         let whole = |dir: &Path| load_project_dir(dir).map(|p| p.name).ok();
         let listed = |sub: &str| names(&trash.join(sub));
-        // every file and folder under `dir`
-        fn walk(dir: &Path) -> Vec<PathBuf> {
-            let mut out: Vec<PathBuf> =
-                fs::read_dir(dir).unwrap().flatten().flat_map(|e| if e.path().is_dir() { [vec![e.path()], walk(&e.path())].concat() } else { vec![e.path()] }).collect();
-            out.sort();
-            out
-        }
         // into the trash: the folder under its name, with an info file naming where it was and when
         let old = root.join("My Song (replaced).rawdawg");
         save_project_dir(&old, &project("Old")).unwrap();
-        move_into_trash(&old, &trash, &|a, b| fs::rename(a, b)).unwrap();
+        move_into_trash(&old, &trash, &TrashOps::real()).unwrap();
         assert!(!old.exists());
         assert_eq!(whole(&trash.join("files/My Song (replaced).rawdawg")).as_deref(), Some("Old"));
         let info = fs::read_to_string(trash.join("info/My Song (replaced).rawdawg.trashinfo")).unwrap();
@@ -1641,7 +1768,7 @@ mod tests {
         assert!(date.len() == 19 && date[4] == b'-' && date[10] == b'T' && date[16] == b':' && date.starts_with(b"20"), "{info}");
         // a second folder of that name gets a name of its own; the first one stays as it is
         save_project_dir(&old, &project("Old again")).unwrap();
-        move_into_trash(&old, &trash, &|a, b| fs::rename(a, b)).unwrap();
+        move_into_trash(&old, &trash, &TrashOps::real()).unwrap();
         assert_eq!(whole(&trash.join("files/My Song (replaced).rawdawg")).as_deref(), Some("Old"));
         assert_eq!(whole(&trash.join("files/My Song (replaced).rawdawg.2")).as_deref(), Some("Old again"));
         assert_eq!(listed("info"), vec!["My Song (replaced).rawdawg.2.trashinfo", "My Song (replaced).rawdawg.trashinfo"]);
@@ -1651,14 +1778,14 @@ mod tests {
         let (before_files, before_info) = (listed("files"), listed("info"));
         save_project_dir(&old, &project("Kept")).unwrap();
         let kept_files = walk(&old);
-        let refused = move_into_trash(&old, &trash, &|_, _| Err(std::io::ErrorKind::CrossesDevices.into())).unwrap_err();
-        assert!(refused.contains("another drive or file system") && refused.contains("it is kept"), "{refused}");
+        let refused = move_into_trash(&old, &trash, &TrashOps { rename: &|_, _| Err(std::io::ErrorKind::CrossesDevices.into()), ..TrashOps::real() }).unwrap_err();
+        assert!(refused.why.contains("another drive or file system") && refused.why.contains("it is kept") && refused.moved_to.is_none(), "{refused:?}");
         assert_eq!(whole(&old).as_deref(), Some("Kept"));
         assert_eq!(walk(&old), kept_files, "every file of it still there");
         assert_eq!((listed("files"), listed("info")), (before_files.clone(), before_info.clone()), "no placeholder, no info file left");
         // any other failure of the rename ends the same way, with its reason
-        let denied = move_into_trash(&old, &trash, &|_, _| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap_err();
-        assert!(denied.starts_with("cannot move to the trash"), "{denied}");
+        let denied = move_into_trash(&old, &trash, &TrashOps { rename: &|_, _| Err(std::io::ErrorKind::PermissionDenied.into()), ..TrashOps::real() }).unwrap_err();
+        assert!(denied.why.starts_with("cannot move to the trash") && denied.moved_to.is_none(), "{denied:?}");
         assert_eq!(whole(&old).as_deref(), Some("Kept"));
         assert_eq!((listed("files"), listed("info")), (before_files, before_info));
 
@@ -1671,16 +1798,197 @@ mod tests {
             let redirected = root.join("Redirected");
             fs::create_dir_all(&redirected).unwrap();
             std::os::unix::fs::symlink(&shm, redirected.join("files")).unwrap();
-            let said = move_into_trash(&old, &redirected, &|a, b| fs::rename(a, b));
+            let said = move_into_trash(&old, &redirected, &TrashOps::real());
             let left: Vec<String> = names(&shm);
             let _ = fs::remove_dir_all(&shm);
-            assert!(matches!(&said, Err(why) if why.contains("another drive or file system")), "{said:?}");
+            assert!(matches!(&said, Err(f) if f.why.contains("another drive or file system") && f.moved_to.is_none()), "{said:?}");
             assert_eq!(whole(&old).as_deref(), Some("Kept"));
             assert_eq!(walk(&old), kept_files);
             assert!(left.is_empty() && names(&redirected.join("info")).is_empty(), "{left:?}");
         } else {
             let _ = fs::remove_dir_all(&shm);
         }
+    }
+
+    /// Every file and folder under `dir`, in order.
+    #[cfg(target_os = "linux")]
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> =
+            fs::read_dir(dir).unwrap().flatten().flat_map(|e| if e.path().is_dir() { [vec![e.path()], walk(&e.path())].concat() } else { vec![e.path()] }).collect();
+        out.sort();
+        out
+    }
+
+    /// What a trash step did, in order.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum TrashStep {
+        SyncDir(PathBuf),
+        SyncFile,
+        Rename,
+    }
+
+    #[cfg(target_os = "linux")]
+    type Steps = Mutex<Vec<TrashStep>>;
+
+    /// `move_into_trash` with its syncs and rename written down, `fail_at` failing when reached.
+    #[cfg(target_os = "linux")]
+    fn trash_logged(old: &Path, trash: &Path, fail_at: Option<&TrashStep>, steps: &Steps, at_rename: &dyn Fn()) -> Result<(), TrashFailure> {
+        let rename = |a: &Path, b: &Path| {
+            at_rename();
+            steps.lock().unwrap().push(TrashStep::Rename);
+            fs::rename(a, b)
+        };
+        let sync_file = |f: &fs::File| {
+            steps.lock().unwrap().push(TrashStep::SyncFile);
+            if fail_at == Some(&TrashStep::SyncFile) { Err(std::io::Error::other("injected sync failure")) } else { f.sync_all() }
+        };
+        let sync_dir = |dir: &Path| {
+            let step = TrashStep::SyncDir(dir.to_path_buf());
+            steps.lock().unwrap().push(step.clone());
+            if fail_at == Some(&step) { Err(std::io::Error::other("injected sync failure")) } else { fsync_dir(dir) }
+        };
+        move_into_trash(old, trash, &TrashOps { rename: &rename, sync_file: &sync_file, sync_dir: &sync_dir })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_restore_record_and_new_trash_folders_are_on_disk_before_the_folder_moves_and_both_folders_after() {
+        let root = tmp("trash-on-disk");
+        let real_root = fs::canonicalize(&root).unwrap();
+        // a trash that does not exist yet, in a folder that does not exist yet
+        let data = root.join("Data");
+        let trash = data.join("Trash");
+        let old = root.join("Song (replaced).rawdawg");
+        save_project_dir(&old, &project("Old")).unwrap();
+        let info_file = trash.join("info/Song (replaced).rawdawg.trashinfo");
+        let steps = Steps::default();
+        // when the folder moves, its restore record is already there, whole
+        let at_rename = || {
+            let text = fs::read_to_string(&info_file).expect("the restore record before the move");
+            assert!(text.contains("Path=") && text.contains("Song%20%28replaced%29.rawdawg"), "{text}");
+        };
+        trash_logged(&old, &trash, None, &steps, &at_rename).unwrap();
+        let steps = steps.into_inner().unwrap();
+        let d = |p: &Path| TrashStep::SyncDir(p.to_path_buf());
+        assert_eq!(
+            steps,
+            vec![
+                // each new folder in its parent: Data in root, Trash in Data, files & info in Trash
+                d(&root),
+                d(&data),
+                d(&trash),
+                // the restore record's bytes and its name in info/
+                TrashStep::SyncFile,
+                d(&trash.join("info")),
+                TrashStep::Rename,
+                // after the move: where it went and where it left
+                d(&trash.join("files")),
+                d(&real_root),
+            ]
+        );
+        assert_eq!(load_project_dir(&trash.join("files/Song (replaced).rawdawg")).unwrap().name, "Old");
+        assert!(!old.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trash_that_cannot_put_its_record_or_folders_on_disk_moves_nothing() {
+        let root = tmp("trash-sync-before");
+        let old = root.join("Song (replaced).rawdawg");
+        save_project_dir(&old, &project("Old")).unwrap();
+        let files_before = walk(&old);
+        let data = root.join("Data");
+        let trash = data.join("Trash");
+        let d = |p: &Path| TrashStep::SyncDir(p.to_path_buf());
+        // every sync before the rename, failing in turn (a trash made anew each time)
+        for fail_at in [d(&root), d(&data), d(&trash), TrashStep::SyncFile, d(&trash.join("info"))] {
+            let _ = fs::remove_dir_all(&data);
+            let steps = Steps::default();
+            let r = trash_logged(&old, &trash, Some(&fail_at), &steps, &|| {});
+            let f = r.expect_err("a sync that fails stops the step");
+            assert!(f.moved_to.is_none() && f.why.contains("injected sync failure"), "{fail_at:?}: {f:?}");
+            assert!(!steps.into_inner().unwrap().contains(&TrashStep::Rename), "{fail_at:?}: never renamed");
+            assert_eq!(walk(&old), files_before, "{fail_at:?}: whole where it was");
+            for sub in ["files", "info"] {
+                let left = fs::read_dir(trash.join(sub)).map(|dir| dir.count()).unwrap_or(0);
+                assert_eq!(left, 0, "{fail_at:?}: nothing of this try left in {sub}/");
+            }
+            // a folder whose parent sync failed was removed again, so a retry does not skip syncing it
+            if fail_at == d(&root) {
+                assert!(!data.exists(), "unsynced Data folder removed on failure");
+            } else if fail_at == d(&data) {
+                assert!(!trash.exists(), "unsynced Trash folder removed on failure");
+            }
+        }
+        // retry after a failed root sync: root is synced on the retry too
+        let _ = fs::remove_dir_all(&data);
+        assert!(trash_logged(&old, &trash, Some(&d(&root)), &Steps::default(), &|| {}).is_err());
+        let retry = Steps::default();
+        trash_logged(&old, &trash, None, &retry, &|| {}).unwrap();
+        assert!(retry.into_inner().unwrap().contains(&d(&root)), "retry synced the parent of the folder it had to make again");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_move_into_the_trash_that_is_not_confirmed_on_disk_says_where_the_folder_is() {
+        let root = tmp("trash-sync-after");
+        let real_root = fs::canonicalize(&root).unwrap();
+        let trash = root.join("Trash");
+        let old = root.join("Song (replaced).rawdawg");
+        let moved = trash.join("files/Song (replaced).rawdawg");
+        let record = trash.join("info/Song (replaced).rawdawg.trashinfo");
+        // where it went, or where it left, not put on disk (the trash is there already: nothing
+        // before the move syncs those folders)
+        for fail_at in [TrashStep::SyncDir(trash.join("files")), TrashStep::SyncDir(real_root.clone())] {
+            let _ = fs::remove_dir_all(&trash);
+            fs::create_dir_all(trash.join("files")).unwrap();
+            fs::create_dir_all(trash.join("info")).unwrap();
+            save_project_dir(&old, &project("Old")).unwrap();
+            let f = trash_logged(&old, &trash, Some(&fail_at), &Steps::default(), &|| {}).expect_err("not confirmed: not trashed");
+            assert_eq!(f.moved_to.as_deref(), Some(moved.as_path()), "{fail_at:?}: {f:?}");
+            assert!(f.why.contains("not confirmed on disk") && f.why.contains(&record.display().to_string()), "{}", f.why);
+            assert_eq!(load_project_dir(&moved).unwrap().name, "Old", "whole where it is said to be");
+            assert!(!old.exists());
+            // its restore record is kept: the desktop can still put it back where it was
+            let text = fs::read_to_string(&record).unwrap();
+            assert!(text.contains(&format!("Path={}/Song%20%28replaced%29.rawdawg", real_root.display())), "{text}");
+        }
+        // when the first name in the trash was taken, it reports the suffixed path it moved to
+        save_project_dir(&old, &project("Second")).unwrap();
+        let f = trash_logged(&old, &trash, Some(&TrashStep::SyncDir(trash.join("files"))), &Steps::default(), &|| {}).expect_err("not confirmed");
+        let moved_2 = trash.join("files/Song (replaced).rawdawg.2");
+        let record_2 = trash.join("info/Song (replaced).rawdawg.2.trashinfo");
+        assert_eq!(f.moved_to.as_deref(), Some(moved_2.as_path()), "{f:?}");
+        assert!(f.why.contains(&record_2.display().to_string()), "{}", f.why);
+        assert_eq!(load_project_dir(&moved_2).unwrap().name, "Second");
+        assert!(record_2.is_file());
+    }
+
+    /// A trash that moves the folder into its bin but cannot confirm that on disk.
+    struct Unconfirmed(PathBuf);
+
+    impl Trash for Unconfirmed {
+        fn trash(&self, path: &Path) -> Result<(), TrashFailure> {
+            fs::create_dir_all(&self.0).unwrap();
+            let to = self.0.join(path.file_name().unwrap());
+            fs::rename(path, &to).unwrap();
+            Err(TrashFailure { why: "not confirmed on disk (test)".into(), moved_to: Some(to) })
+        }
+    }
+
+    #[test]
+    fn a_save_as_says_where_the_old_project_is_when_its_trash_could_not_confirm_the_move() {
+        let root = tmp("unconfirmed-trash");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let t = Unconfirmed(root.join("bin"));
+        let Saved { lock: _lock, old } = save(None, &song, &project("New"), Some(check_replace(None, &song).unwrap()), &t).unwrap();
+        let Some(Disposal::Unconfirmed { path, why }) = old else { panic!("{old:?}") };
+        assert_eq!(path, root.join("bin/Song (replaced).rawdawg"), "where it is, not where it was");
+        assert!(why.contains("not confirmed"), "{why}");
+        assert_eq!(load_project_dir(&path).unwrap().name, "Old");
+        assert_eq!(load_project_dir(&song).unwrap().name, "New");
     }
 
     #[test]
@@ -1705,7 +2013,7 @@ mod tests {
         fs::remove_file(src.join(sample_rel())).unwrap();
         let Replaced { lock: _lock, old } = replace_with(Some(&src), check_replace(Some(&src), &song).unwrap(), &p).unwrap();
         assert_eq!(fs::read(song.join(sample_rel())).unwrap(), SAMPLE, "the only good copy is kept in the new project");
-        old.trash(&bin(&root)).unwrap();
+        outcome(old.trash(&bin(&root))).unwrap();
         assert_eq!(fs::read(song.join(sample_rel())).unwrap(), SAMPLE);
     }
 
@@ -1713,7 +2021,7 @@ mod tests {
     struct Panicking;
 
     impl Trash for Panicking {
-        fn trash(&self, _: &Path) -> Result<(), String> {
+        fn trash(&self, _: &Path) -> Result<(), TrashFailure> {
             panic!("a trash that panics (test)")
         }
     }

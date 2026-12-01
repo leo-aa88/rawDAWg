@@ -195,6 +195,17 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   new one as `<name> (replaced).rawdawg`, said to the user (`Disposal::Kept`). A project on
   another drive or file system than the home trash is therefore replaced but not trashed
   (drives' own trash folders are not used).
+  What a power cut finds is part of the guarantee: the info file, its entry in `info/` and
+  every trash folder the step made are flushed (`fsync` of the file and of each parent folder)
+  before the rename, so a rename that reaches the disk never leaves the project in
+  `Trash/files` without the record that restores it (possible when `Trash/info` and
+  `Trash/files` are on different storage); a flush that fails there stops the step with nothing
+  moved. After the rename both folders it changed (`Trash/files` and the folder the project
+  left) are flushed before it counts as trashed; if that fails, the project is reported where
+  it is now, in the trash folder with its record kept (`Disposal::Unconfirmed`, said to the
+  user like a kept project), not as trashed and not as beside the new one. A file system that
+  cannot flush a folder therefore refuses the trash step (the project is kept beside the new
+  one).
 
 **Amendment (2026-11-30, owner): no automatic recovery.** Review rounds 4–14 of PR #37 built a
 journal (staged/authorized/installed states, a file inventory, an install mark), recovery that
@@ -257,8 +268,8 @@ against it.
 - *rawDAWg, the computer or the power stops at any point of a Save As.* Every project that
   existed before is whole on disk afterwards: at its name, in a folder the leftover notice
   lists, or (a stop during the trash step itself) beside the new project under the visible
-  name `<name> (replaced).rawdawg`. Nothing is finished, undone or thrown away without the
-  user.
+  name `<name> (replaced).rawdawg` or in the system trash with the record that restores it
+  there. Nothing is finished, undone or thrown away without the user.
 - *A file operation fails* (a full disk, a permission, a refused rename, a trash that refuses
   or panics). The old project is back at its name, or both are kept and the error says where
   each is. A failed save never removes anything it did not make.
