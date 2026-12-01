@@ -1,7 +1,8 @@
 //! Advisory single-writer project lock (`recovery/lock.json`): pid, host and time. A
 //! second opener sees the holder and opens read-only unless it takes the lock over; a
-//! stale lock (dead or reused pid on this host, written before the last boot, or older than
-//! `STALE_AFTER`) is reclaimed.
+//! stale lock is reclaimed: on this host one whose process is gone, whose pid was reused or
+//! that was written before the last boot (however old or young it is); from another host one
+//! older than `STALE_AFTER`.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -30,11 +31,25 @@ pub struct ProjectLock {
     pub info: LockInfo,
 }
 
-fn hostname() -> String {
-    std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "local".into())
+/// This machine's name as the lock records it, read from the system and not from a shell
+/// variable: `HOSTNAME` is exported to some windows of a desktop session and not to others, and
+/// a lock is judged by its process only when both name the machine alike (`is_live`). Read once.
+pub fn hostname() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Ok(n) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            && !n.trim().is_empty()
+        {
+            return n.trim().to_owned();
+        }
+        // (Windows sets COMPUTERNAME for every process)
+        std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "unknown host".into())
+    })
+    .clone()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_millis() as u64).unwrap_or(0)
 }
 
@@ -42,14 +57,20 @@ fn now_ms() -> u64 {
 /// wall-clock adjustments) before a pid counts as reused.
 const CLOCK_MARGIN_MS: u64 = 30_000;
 
-/// Whether `info` still plausibly guards a live process.
+/// Whether `info` still plausibly guards a live process. On this machine the process itself
+/// decides (whether it runs and started before the record), however old the record is: a
+/// project open all day stays held. Another machine's record can only be judged by its age: it
+/// counts as live until it is older than `STALE_AFTER`.
 pub fn is_live(info: &LockInfo) -> bool {
-    let age = now_ms().saturating_sub(info.acquired_unix_ms);
-    if age > STALE_AFTER.as_millis() as u64 {
-        return false;
-    }
+    is_live_at(info, now_ms())
+}
+
+/// `is_live` at the time `now` (unix ms): only the record's age is measured against it; when
+/// this machine and its processes started is always read from the system.
+fn is_live_at(info: &LockInfo, now: u64) -> bool {
+    let fresh = now.saturating_sub(info.acquired_unix_ms) <= STALE_AFTER.as_millis() as u64;
     if info.host != hostname() {
-        return true; // another machine: nothing to check here, the age rule decides
+        return fresh; // another machine: nothing to check here, the age rule decides
     }
     if info.pid == std::process::id() {
         return false; // our own earlier lock (crash in this process id is not possible)
@@ -62,7 +83,7 @@ pub fn is_live(info: &LockInfo) -> bool {
         ProcessState::Gone => false,
         // started after the lock was written: the pid was reused by another program
         ProcessState::StartedAt(ms) => ms <= info.acquired_unix_ms.saturating_add(CLOCK_MARGIN_MS),
-        ProcessState::Unknown => true, // running, start unknown (or not ours to query): the safe side
+        ProcessState::Unknown => fresh, // running, start unknown (or not ours to query): the age tells
     }
 }
 
@@ -153,8 +174,26 @@ impl ProjectLock {
         serde_json::from_slice(&bytes).ok()
     }
 
-    /// Take the lock; `force` takes over a live holder (the user's explicit choice).
+    /// Take the lock of the project in `dir`; `force` takes over a live holder (the user's
+    /// explicit choice). Only of a project that is there: it is checked before anything is
+    /// written, and nothing is made outside it, so a project folder that is gone (moved aside by
+    /// a replace, renamed, deleted) is never made again at its name. Writing inside the project
+    /// is all it needs (nothing is made beside it).
     pub fn acquire(dir: &Path, force: bool) -> Result<Self, LockError> {
+        if !dir.join(crate::persist::PROJECT_FILE).is_file() {
+            return Err(LockError::Io(format!("{} is not a project folder (any more)", dir.display())));
+        }
+        Self::write(dir, force)
+    }
+
+    /// Take the lock of a per-user working folder (a never-saved project's), made if missing.
+    /// Not for a folder the user chose: those are projects, locked with `acquire`.
+    pub fn acquire_working(dir: &Path, force: bool) -> Result<Self, LockError> {
+        std::fs::create_dir_all(dir).map_err(|e| LockError::Io(e.to_string()))?;
+        Self::write(dir, force)
+    }
+
+    fn write(dir: &Path, force: bool) -> Result<Self, LockError> {
         let path = dir.join(LOCK_FILE);
         if let Some(existing) = Self::read(dir)
             && is_live(&existing)
@@ -162,12 +201,37 @@ impl ProjectLock {
         {
             return Err(LockError::Held(existing));
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| LockError::Io(e.to_string()))?;
-        }
+        crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(|e| LockError::Io(format!("{}: {e}", dir.display())))?;
         let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
         std::fs::write(&path, serde_json::to_vec_pretty(&info).map_err(|e| LockError::Io(e.to_string()))?).map_err(|e| LockError::Io(e.to_string()))?;
         Ok(Self { path, info })
+    }
+}
+
+impl ProjectLock {
+    /// Take the lock of a folder nobody holds, atomically: the lock file is created only if none
+    /// is there (a fresh Save As target has none; a writer that got there first does). Unlike
+    /// `acquire`, a stale lock is not taken over.
+    pub fn reserve(dir: &Path) -> Result<Self, LockError> {
+        use std::io::Write;
+        let path = dir.join(LOCK_FILE);
+        crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(|e| LockError::Io(format!("{}: {e}", dir.display())))?;
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(LockError::Held(Self::read(dir).unwrap_or(LockInfo { pid: 0, host: "another rawDAWg".into(), acquired_unix_ms: 0 })));
+            }
+            Err(e) => return Err(LockError::Io(e.to_string())),
+        };
+        let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
+        let lock = Self { path, info };
+        f.write_all(&serde_json::to_vec_pretty(&lock.info).map_err(|e| LockError::Io(e.to_string()))?).and_then(|()| f.sync_all()).map_err(|e| LockError::Io(e.to_string()))?;
+        Ok(lock)
+    }
+
+    /// The locked folder was renamed to `dir` (with the lock file in it): this lock now guards it.
+    pub(crate) fn moved_to(&mut self, dir: &Path) {
+        self.path = dir.join(LOCK_FILE);
     }
 }
 
@@ -211,8 +275,8 @@ mod tests {
         assert!(!is_live(&reused), "a process started after the lock is not its holder");
         // another machine's lock is honoured until it is stale
         assert!(is_live(&LockInfo { host: format!("{}-elsewhere", hostname()), ..reused.clone() }));
-        let old = LockInfo { acquired_unix_ms: now_ms() - STALE_AFTER.as_millis() as u64 - 1000, ..lock.clone() };
-        assert!(!is_live(&old), "older than STALE_AFTER");
+        let old = LockInfo { host: format!("{}-elsewhere", hostname()), acquired_unix_ms: now_ms() - STALE_AFTER.as_millis() as u64 - 1000, ..lock.clone() };
+        assert!(!is_live(&old), "another machine's lock older than STALE_AFTER");
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!is_live(&lock), "the process is gone");
@@ -231,10 +295,36 @@ mod tests {
         child.wait().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_host_is_the_machine_name_not_a_shell_variable() {
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        assert_eq!(hostname(), name.trim());
+    }
+
+    #[test]
+    fn a_running_holder_on_this_machine_keeps_its_lock_however_old_its_record() {
+        let mut child = sleeper();
+        std::thread::sleep(Duration::from_millis(50));
+        let record = LockInfo { pid: child.id(), host: hostname(), acquired_unix_ms: now_ms() };
+        // seven hours later (the session ran all day): only the record's age moves on, the
+        // machine's and the process's start times are the real ones
+        let later = record.acquired_unix_ms + 7 * 3_600_000;
+        let here = is_live_at(&record, later);
+        // another machine's record of that age is stale
+        let elsewhere = is_live_at(&LockInfo { host: format!("{}-elsewhere", hostname()), ..record.clone() }, later);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(here, "this machine's running holder keeps it");
+        assert!(!elsewhere);
+        assert!(!is_live_at(&record, later), "and lets go once its process is gone");
+    }
+
     #[test]
     fn a_crashed_holder_leaves_a_lock_that_the_next_open_takes() {
-        let dir = std::env::temp_dir().join(format!("rawdawg-lock-crash-{}", now_ms()));
+        let dir = std::env::temp_dir().join(format!("rawdawg-lock-crash-{}", now_ms())).join("Song.rawdawg");
         std::fs::create_dir_all(dir.join("recovery")).unwrap();
+        std::fs::write(dir.join(crate::persist::PROJECT_FILE), "{}").unwrap();
         let mut child = sleeper();
         let info = LockInfo { pid: child.id(), host: hostname(), acquired_unix_ms: now_ms() };
         std::fs::write(dir.join(LOCK_FILE), serde_json::to_vec(&info).unwrap()).unwrap();

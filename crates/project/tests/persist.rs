@@ -78,6 +78,8 @@ fn autosave_ring_keeps_the_newest_and_recovery_offers_work_the_saved_project_lac
     assert!(recovery_candidates(&dir).is_empty(), "the save came after it");
     // a folder with autosaves but no manifest (a never-saved project): every autosave counts
     let unsaved = root.join("unsaved.rawdawg");
+    // (made first, as the app's working folder is: autosave never makes a project folder)
+    std::fs::create_dir_all(&unsaved).unwrap();
     autosave(&unsaved, &p).unwrap();
     assert_eq!(recovery_candidates(&unsaved).len(), 1);
     let _ = std::fs::remove_dir_all(&root);
@@ -123,6 +125,7 @@ fn recovery_offers_any_change_of_the_work_and_never_saved_folders_their_newest_s
     // a never-saved folder: the newest of its autosaves and its working manifest
     let unsaved = root.join("u.rawdawg");
     assert!(latest_snapshot(&unsaved).is_none());
+    std::fs::create_dir_all(&unsaved).unwrap();
     let mut w = p.clone();
     w.name = "early".into();
     autosave(&unsaved, &w).unwrap();
@@ -255,7 +258,7 @@ fn lock_is_advisory_detects_stale_holders_and_can_be_taken_over() {
     let taken = ProjectLock::acquire(&dir, true).unwrap();
     assert_eq!(ProjectLock::read(&dir).unwrap(), taken.info);
     drop(taken);
-    assert!(!dir.join("recovery/lock.json").exists(), "released on drop");
+    assert!(ProjectLock::read(&dir).is_none(), "released on drop");
     // a stale lock (very old) is reclaimed without force
     let stale = LockInfo { pid: 1, host: "other-machine".into(), acquired_unix_ms: now.saturating_sub(7 * 3600 * 1000) };
     std::fs::write(dir.join("recovery/lock.json"), serde_json::to_vec(&stale).unwrap()).unwrap();

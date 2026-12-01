@@ -113,8 +113,8 @@ pub(crate) fn options_for(app: &App, st: &ExportState) -> OfflineOptions {
 
 /// A name that is a valid file name on Windows and Ubuntu (no `<>:"/\|?*`, control characters
 /// or trailing dots and spaces).
-fn safe_file_name(name: &str) -> String {
-    let s: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+pub(crate) fn safe_file_name(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_control() || super::file_browser::FORBIDDEN_IN_NAMES.contains(c) { '_' } else { c }).collect();
     let s = s.trim_end_matches(['.', ' ']).trim().to_owned();
     if s.is_empty() { "export".to_owned() } else { s }
 }

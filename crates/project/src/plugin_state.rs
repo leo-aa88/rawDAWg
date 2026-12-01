@@ -69,8 +69,7 @@ fn write_blob(dir: &Path, bytes: &[u8]) -> Result<String, PersistError> {
     if fs::metadata(&target).is_ok_and(|m| m.len() == bytes.len() as u64) {
         return Ok(rel);
     }
-    let parent = dir.join(PLUGIN_STATE_DIR);
-    fs::create_dir_all(&parent).map_err(|source| PersistError::Io { path: parent.clone(), source })?;
+    let parent = crate::persist::make_dirs_in(dir, PLUGIN_STATE_DIR).map_err(|source| PersistError::Io { path: dir.join(PLUGIN_STATE_DIR), source })?;
     let tmp = parent.join(format!(".partial-{}", std::process::id()));
     let io = |source| PersistError::Io { path: tmp.clone(), source };
     {
@@ -148,6 +147,50 @@ pub fn inline(dir: &Path, p: &mut Project) -> Vec<String> {
         }
     }
     problems
+}
+
+/// The plugin-state files a manifest (as JSON) refers to, with the length a blob reference
+/// declares (`None` for the older `opaque_state_path` strings, which declare none).
+pub(crate) fn file_references(manifest: &Value) -> Vec<(String, Option<u64>)> {
+    let mut refs = Vec::new();
+    collect_file_refs(manifest, &mut refs);
+    refs.sort();
+    refs.dedup();
+    refs
+}
+
+fn collect_file_refs(v: &Value, out: &mut Vec<(String, Option<u64>)>) {
+    if let Some((rel, bytes)) = reference(v) {
+        out.push((rel.to_owned(), Some(bytes)));
+        return;
+    }
+    match v {
+        Value::String(s) if s.starts_with("plugin-state/") => out.push((s.clone(), None)),
+        Value::Array(a) => a.iter().for_each(|x| collect_file_refs(x, out)),
+        Value::Object(o) => o.values().for_each(|x| collect_file_refs(x, out)),
+        _ => {}
+    }
+}
+
+/// Whether a plugin-state reference resolves as the loader requires (its name, declared length,
+/// the size limit and the content hash): `Ok`, or why not, and whether that is because no file
+/// is there (a name that is not a plugin-state file name never resolves: counted as missing).
+pub(crate) fn check_file_reference(dir: &Path, rel: &str, bytes: Option<u64>) -> Result<(), (bool, String)> {
+    let Some(hash) = hash_of_ref(rel) else { return Err((true, format!("{rel} is not a plugin-state file name"))) };
+    let path = dir.join(rel);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err((true, format!("{rel} is missing"))),
+        Err(e) => return Err((false, format!("{rel}: {e}"))),
+        Ok(_) => {}
+    }
+    match bytes {
+        Some(bytes) => read_blob(dir, rel, bytes).map(drop).map_err(|e| (false, e)),
+        None => match crate::assets::hash_file(&path) {
+            Ok(id) if id.to_string() == hash => Ok(()),
+            Ok(_) => Err((false, format!("{rel} is damaged (its content does not match its name)"))),
+            Err(e) => Err((false, format!("{rel}: {e}"))),
+        },
+    }
 }
 
 /// Every `plugin-state/…` path a manifest refers to (blob references and the older
