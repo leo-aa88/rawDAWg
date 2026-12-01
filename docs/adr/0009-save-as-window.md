@@ -199,9 +199,14 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   another drive or file system than the home trash is therefore replaced but not trashed
   (drives' own trash folders are not used).
   Desktop discoverability and privacy are preserved across the move: `XDG_DATA_HOME` is used
-  only when absolute (matching GLib `g_get_user_data_dir`), and `Trash`, `Trash/files` and
-  `Trash/info` must be real directories rather than symbolic links (`lstat` check, since GVfs
-  1.54 checks `Trash/files` with `lstat` and omits symlinked layouts from Ubuntu's Trash);
+  when absolute, and falls back to `$HOME/.local/share/Trash` only when unset or empty; a
+  non-empty relative `XDG_DATA_HOME` (or relative `HOME`) is refused (`Disposal::Kept`) rather
+  than falling back, because Ubuntu 24.04's GLib 2.80 (`g_get_user_data_dir`) keeps a non-empty
+  relative `XDG_DATA_HOME` verbatim (resolved against GVfs's working directory) while the XDG
+  Base Directory specification ignores it, so falling back could place the project where
+  Ubuntu's Trash does not look. `Trash`, `Trash/files` and `Trash/info` must be real directories
+  rather than symbolic links (`lstat` check, since GVfs 1.54 checks `Trash/files` with `lstat`
+  and omits symlinked layouts from Ubuntu's Trash);
   every trash directory rawDAWg creates is made with mode `0700` from its first syscall (and
   `.trashinfo` with `0600`), and before writing or moving anything both `Trash/files` and
   `Trash/info` (with ancestors above `Trash` resolved) must sit behind an effective owner-only

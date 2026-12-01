@@ -226,8 +226,7 @@ impl Trash for SystemTrash {
     fn trash(&self, path: &Path) -> Result<(), TrashFailure> {
         #[cfg(target_os = "linux")]
         {
-            let trash = home_trash().ok_or("there is no home folder to keep a trash in")?;
-            move_into_trash(path, &trash, &TrashOps::real())
+            trash_with_env(path, std::env::var_os("XDG_DATA_HOME").as_deref(), std::env::var_os("HOME").as_deref())
         }
         #[cfg(windows)]
         {
@@ -241,17 +240,35 @@ impl Trash for SystemTrash {
     }
 }
 
-/// The home trash folder, as the freedesktop trash specification and GLib's `g_get_user_data_dir`
-/// resolve it (a relative `XDG_DATA_HOME` is ignored per the XDG Base Directory specification).
+/// Resolve the home trash from `XDG_DATA_HOME` / `HOME` and move `path` into it.
 #[cfg(target_os = "linux")]
-fn home_trash() -> Option<PathBuf> {
-    home_trash_from(std::env::var_os("XDG_DATA_HOME").as_deref(), std::env::var_os("HOME").as_deref())
+fn trash_with_env(path: &Path, xdg_data_home: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> Result<(), TrashFailure> {
+    let trash = home_trash_from(xdg_data_home, home)?;
+    move_into_trash(path, &trash, &TrashOps::real())
 }
 
+/// The home trash folder where both the XDG Base Directory specification and Ubuntu's GLib 2.80
+/// (`g_get_user_data_dir`) agree: an absolute `XDG_DATA_HOME`, else an absolute `HOME/.local/share`
+/// when `XDG_DATA_HOME` is unset or empty. A non-empty relative `XDG_DATA_HOME` is refused instead
+/// of falling back to `HOME`, because GLib 2.80 keeps it verbatim (resolved against GVfs's own
+/// working directory) while the XDG spec ignores it — so falling back could put the project where
+/// Ubuntu's Trash does not look.
 #[cfg(target_os = "linux")]
-fn home_trash_from(xdg_data_home: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let abs = |v: Option<&std::ffi::OsStr>| v.filter(|s| !s.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
-    abs(xdg_data_home).map(|d| d.join("Trash")).or_else(|| abs(home).map(|h| h.join(".local/share/Trash")))
+fn home_trash_from(xdg_data_home: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+    if let Some(d) = xdg_data_home.filter(|s| !s.is_empty()).map(PathBuf::from) {
+        return if d.is_absolute() {
+            Ok(d.join("Trash"))
+        } else {
+            Err(format!("XDG_DATA_HOME ({}) is a relative path, so rawDAWg cannot tell where your desktop trash looks; the old project is kept", d.display()))
+        };
+    }
+    let Some(h) = home.filter(|s| !s.is_empty()).map(PathBuf::from) else {
+        return Err("there is no home folder to keep a trash in".into());
+    };
+    if !h.is_absolute() {
+        return Err(format!("HOME ({}) is a relative path, so rawDAWg cannot tell where your desktop trash looks; the old project is kept", h.display()));
+    }
+    Ok(h.join(".local/share/Trash"))
 }
 
 /// The file-system operations `move_into_trash` relies on (tests record or fail each one).
@@ -2393,13 +2410,60 @@ mod tests {
         move_into_trash(&old, &linked_data.join("Trash"), &TrashOps::real()).unwrap();
         assert!(!old.exists());
         assert_eq!(load_project_dir(&real_data.join("Trash/files/Song (replaced).rawdawg")).unwrap().name, "Old");
+    }
 
-        // 6. Relative XDG_DATA_HOME is ignored per XDG spec / GLib `g_get_user_data_dir`
-        use std::ffi::OsStr;
-        assert_eq!(home_trash_from(Some(OsStr::new("/data")), Some(OsStr::new("/home/u"))), Some(PathBuf::from("/data/Trash")));
-        assert_eq!(home_trash_from(Some(OsStr::new("rel/data")), Some(OsStr::new("/home/u"))), Some(PathBuf::from("/home/u/.local/share/Trash")));
-        assert_eq!(home_trash_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))), Some(PathBuf::from("/home/u/.local/share/Trash")));
-        assert_eq!(home_trash_from(Some(OsStr::new("rel/data")), Some(OsStr::new("rel/home"))), None);
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relative_xdg_data_home_keeps_the_old_project_beside_its_replacement() {
+        use std::ffi::{OsStr, OsString};
+        // absolute XDG_DATA_HOME is used; unset or empty falls back to HOME/.local/share/Trash;
+        // non-empty relative XDG_DATA_HOME (or relative HOME) is refused rather than falling back
+        assert_eq!(home_trash_from(Some(OsStr::new("/data")), Some(OsStr::new("/home/u"))), Ok(PathBuf::from("/data/Trash")));
+        assert_eq!(home_trash_from(None, Some(OsStr::new("/home/u"))), Ok(PathBuf::from("/home/u/.local/share/Trash")));
+        assert_eq!(home_trash_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))), Ok(PathBuf::from("/home/u/.local/share/Trash")));
+        assert!(home_trash_from(Some(OsStr::new("rel/data")), Some(OsStr::new("/home/u"))).is_err_and(|e| e.contains("XDG_DATA_HOME") && e.contains("relative")));
+        assert!(home_trash_from(None, Some(OsStr::new("rel/home"))).is_err_and(|e| e.contains("HOME") && e.contains("relative")));
+        assert!(home_trash_from(None, None).is_err_and(|e| e.contains("no home folder")));
+
+        // End-to-end through `replace::save`: even when HOME already has a valid owner-only Trash,
+        // a non-empty relative XDG_DATA_HOME keeps the old project beside its replacement and
+        // writes nothing to HOME/.local/share/Trash
+        struct EnvTrash {
+            xdg_data_home: Option<OsString>,
+            home: Option<OsString>,
+        }
+        impl Trash for EnvTrash {
+            fn trash(&self, path: &Path) -> Result<(), TrashFailure> {
+                trash_with_env(path, self.xdg_data_home.as_deref(), self.home.as_deref())
+            }
+        }
+        let root = tmp("trash-relative-xdg");
+        let fake_home = root.join("Home");
+        let home_trash = fake_home.join(".local/share/Trash");
+        make_dir_on_disk(&home_trash, &fsync_dir).unwrap();
+        create_private_dir(&home_trash.join("files")).unwrap();
+        create_private_dir(&home_trash.join("info")).unwrap();
+        let work = root.join("Work");
+        create_private_dir(&work).unwrap();
+        let song = work.join("Song.rawdawg");
+        save_project_dir(&song, &project("Original")).unwrap();
+
+        let rel = EnvTrash { xdg_data_home: Some("rel/data".into()), home: Some(fake_home.as_os_str().to_owned()) };
+        let Saved { lock, old: disposal } = save(None, &song, &project("Replacement"), Some(check_replace(None, &song).unwrap()), &rel).unwrap();
+        let Some(Disposal::Kept { path, why }) = disposal else { panic!("{disposal:?}") };
+        assert_eq!(path, work.join("Song (replaced).rawdawg"));
+        assert!(why.contains("XDG_DATA_HOME") && why.contains("relative"), "{why}");
+        assert_eq!(load_project_dir(&path).unwrap().name, "Original");
+        assert_eq!(load_project_dir(&song).unwrap().name, "Replacement");
+        assert!(names(&home_trash.join("files")).is_empty() && names(&home_trash.join("info")).is_empty(), "nothing moved or written to fallback home trash");
+        drop(lock);
+
+        // With XDG_DATA_HOME empty (or unset), the fallback to HOME/.local/share/Trash works
+        let empty = EnvTrash { xdg_data_home: Some(OsString::new()), home: Some(fake_home.as_os_str().to_owned()) };
+        let Saved { lock: _lock, old: disposal } = save(None, &song, &project("Third"), Some(check_replace(None, &song).unwrap()), &empty).unwrap();
+        assert_eq!(disposal, Some(Disposal::Trashed { name: "Song (replaced 2).rawdawg".into() }));
+        assert_eq!(load_project_dir(&home_trash.join("files/Song (replaced 2).rawdawg")).unwrap().name, "Replacement");
+        assert!(home_trash.join("info/Song (replaced 2).rawdawg.trashinfo").is_file());
     }
 
     /// A trash that moves the folder into its bin but cannot confirm that on disk.
