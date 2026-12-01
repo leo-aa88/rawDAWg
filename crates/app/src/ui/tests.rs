@@ -7031,6 +7031,7 @@ fn diagnostics_keep_requested_negotiated_and_observed_buffers_apart() {
             negotiated_frames: Some(480),
             note: Some("This device runs at 480 frames only, so the requested 32 frames is not available; using 480 frames".into()),
         },
+        system_default: false,
     };
     let st = StreamStatus::default();
     st.last_callback_frames.store(480, Relaxed);
@@ -7505,6 +7506,7 @@ fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_d
         channels: 2,
         sample_format: "f32".into(),
         buffer: BufferReport { requested_frames: Some(64), asked_frames: Some(64), negotiated_frames: Some(64), note: None },
+        system_default: false,
     };
     let req = crate::audio::automatic_recovery(&applied).expect("a stream with an id is reopened");
     assert_eq!(
@@ -7522,6 +7524,11 @@ fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_d
     // one attempt only; the next failure just says so
     h.app.after_stream_failure("again", &applied);
     assert!(h.app.status_line.starts_with("Audio stream lost (again)"), "{}", h.app.status_line);
+    // a stream applied as "System default" reopens the system default (owner decision
+    // 2026-12-01: it follows Windows' default device), never the draft's device
+    let default = ActualConfig { device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(), backend: AudioBackend::Wasapi, system_default: true, ..applied.clone() };
+    let req = crate::audio::automatic_recovery(&default).expect("the system default is reopened");
+    assert_eq!((req.device_id, req.sample_rate_hz, req.buffer_frames), (None, Some(48_000), None));
     // a stream whose device has no id to open it by is not replaced by anything
     let mut h = Harness::new(None);
     assert!(crate::audio::automatic_recovery(&ActualConfig { device_id: String::new(), ..applied.clone() }).is_none());

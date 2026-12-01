@@ -260,6 +260,11 @@ pub struct ActualConfig {
     pub sample_format: String,
     /// Requested, asked-for and negotiated buffer sizes (the observed size is in the status).
     pub buffer: BufferReport,
+    /// Opened as "System default" (no device chosen): the device is whatever the system's
+    /// default output is (`device_id` names the one it was when asked), and anything that
+    /// reopens it opens the system default again, which on WASAPI follows Windows' default.
+    #[serde(default)]
+    pub system_default: bool,
 }
 
 pub struct OutputStream {
@@ -465,6 +470,8 @@ pub struct PreparedOutput {
     supported: cpal::SupportedStreamConfig,
     requested_buffer: Option<u32>,
     plan: BufferPlan,
+    /// No device was chosen: the system's default output.
+    system_default: bool,
 }
 
 impl PreparedOutput {
@@ -479,6 +486,11 @@ impl PreparedOutput {
     }
     pub fn device_id(&self) -> String {
         self.device.id().map(|i| i.to_string()).unwrap_or_default()
+    }
+    /// Whether no device was chosen (the system's default output; see
+    /// [`ActualConfig::system_default`]).
+    pub fn system_default(&self) -> bool {
+        self.system_default
     }
     /// The buffer sizes the device offers for the negotiated configuration.
     pub fn buffer_range(&self) -> BufferRange {
@@ -545,6 +557,7 @@ impl PreparedOutput {
             channels: config.channels,
             sample_format: format!("{format:?}"),
             buffer: BufferReport { requested_frames: self.requested_buffer, asked_frames: self.plan.ask, negotiated_frames: negotiated, note: self.plan.note },
+            system_default: self.system_default,
         };
         let out = OutputStream { _stream: stream, status, config: actual };
         // Some backends accept a configuration and only fail once running (e.g. a
@@ -577,7 +590,7 @@ impl OutputStream {
         let (host, device) = find_device(req)?;
         let supported = negotiate(&device, req)?;
         let plan = plan_buffer(req.buffer_frames, buffer_range_of(supported.buffer_size()));
-        Ok(PreparedOutput { host, device, supported, requested_buffer: req.buffer_frames, plan })
+        Ok(PreparedOutput { host, device, supported, requested_buffer: req.buffer_frames, plan, system_default: req.device_id.is_none() })
     }
 
     /// Open and start an output stream. Non-RT. `make_source` receives the negotiated sample

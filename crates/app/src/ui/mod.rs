@@ -1274,15 +1274,15 @@ impl App {
         match &mut self.audio {
             AudioState::Running(sys) => {
                 // the running stream says what happened to the request, in Settings too
-                let note = crate::audio::retried_buffer_note(frames, msg);
+                let note = crate::audio::retried_buffer_note(frames, msg, applied.system_default);
                 sys.stream.config.buffer.requested_frames = applied.buffer.requested_frames.or(Some(frames));
                 sys.stream.config.buffer.note = Some(note.clone());
                 self.status_line = format!("{note}. Change it in Settings.");
             }
             AudioState::Failed(again) => {
                 let again = again.clone();
-                self.status_line =
-                    format!("Audio stream lost ({msg}); reopening {} ({}) with its own buffer failed too: {again}. Use Retry audio.", applied.device_name, applied.backend.label());
+                let what = if applied.system_default { "the system default output".to_owned() } else { format!("{} ({})", applied.device_name, applied.backend.label()) };
+                self.status_line = format!("Audio stream lost ({msg}); reopening {what} with its own buffer failed too: {again}. Use Retry audio.");
             }
             AudioState::Disabled => {}
         }

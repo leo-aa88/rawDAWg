@@ -102,31 +102,43 @@ enum OpenError {
 #[derive(Clone, Debug, PartialEq)]
 struct Attempt {
     device_id: String,
+    /// No device was chosen: the system's default output (`device_id` is the one it was).
+    system_default: bool,
     rate_hz: u32,
     asked_frames: Option<u32>,
 }
 
-/// The open to try after `attempt` failed: the same device and rate with the device's own
-/// buffer, when a fixed size was asked for and the device has an id to open it by again.
-/// "System default" is not asked again: the default may be another device by now.
-fn fallback_request(attempt: &Attempt) -> Option<StreamConfigRequest> {
+/// The open to try after `attempt` of `req` failed, when a fixed size was asked for: the same
+/// choice with the device's own buffer. A chosen device is pinned (its id, which names its
+/// audio system, and the rate it resolved); "System default" stays the system default, the
+/// output the system has then (on WASAPI it follows Windows' default device), at the rate
+/// asked for. `None` for a chosen device without an id to open it by again.
+fn fallback_request(req: &StreamConfigRequest, attempt: &Attempt) -> Option<StreamConfigRequest> {
     attempt.asked_frames?;
+    if attempt.system_default {
+        return Some(StreamConfigRequest { buffer_frames: None, ..req.clone() });
+    }
     (!attempt.device_id.is_empty()).then(|| StreamConfigRequest { device_id: Some(attempt.device_id.clone()), sample_rate_hz: Some(attempt.rate_hz), buffer_frames: None })
 }
 
-/// Open with `open`; when the stream of the resolved device fails with a fixed buffer, open
-/// that same device once more with its own buffer ([`fallback_request`]). Returns what opened
-/// and, after a fallback, the size that was refused with the first error.
-fn open_with_fallback<T>(req: &StreamConfigRequest, mut open: impl FnMut(&StreamConfigRequest) -> Result<T, OpenError>) -> anyhow::Result<(T, Option<(u32, anyhow::Error)>)> {
+/// After a fallback: the size the backend was asked for, the first error, and whether it was
+/// the system default (then the output reopened is the system's default at that moment).
+type Fallback = (u32, anyhow::Error, bool);
+
+/// Open with `open`; when the stream fails with a fixed buffer, open the same choice once more
+/// with its own buffer ([`fallback_request`]). Returns what opened and, after a fallback,
+/// what was refused.
+fn open_with_fallback<T>(req: &StreamConfigRequest, mut open: impl FnMut(&StreamConfigRequest) -> Result<T, OpenError>) -> anyhow::Result<(T, Option<Fallback>)> {
     match open(req) {
         Ok(s) => Ok((s, None)),
         Err(OpenError::Prepare(e)) => Err(e),
         Err(OpenError::Open(first, attempt)) => {
-            let (Some(fallback), Some(refused)) = (fallback_request(&attempt), attempt.asked_frames) else { return Err(first) };
+            let (Some(fallback), Some(refused)) = (fallback_request(req, &attempt), attempt.asked_frames) else { return Err(first) };
             match open(&fallback) {
-                Ok(s) => Ok((s, Some((refused, first)))),
+                Ok(s) => Ok((s, Some((refused, first, attempt.system_default)))),
                 Err(OpenError::Prepare(second) | OpenError::Open(second, _)) => {
-                    Err(anyhow::anyhow!("{first:#}; opening {} with its own buffer also failed: {second:#}", attempt.device_id))
+                    let what = if attempt.system_default { "the system default output".to_owned() } else { attempt.device_id.clone() };
+                    Err(anyhow::anyhow!("{first:#}; opening {what} with its own buffer also failed: {second:#}"))
                 }
             }
         }
@@ -139,7 +151,7 @@ impl AudioSystem {
         // looked up once another one is open), then the input opens, then the output starts
         let prepared = OutputStream::prepare(req).context("negotiating audio format").map_err(OpenError::Prepare)?;
         let rate_hz = prepared.sample_rate_hz();
-        let attempt = Attempt { device_id: prepared.device_id(), rate_hz, asked_frames: prepared.asked_buffer_frames() };
+        let attempt = Attempt { device_id: prepared.device_id(), system_default: prepared.system_default(), rate_hz, asked_frames: prepared.asked_buffer_frames() };
         let rate = SampleRate::new(rate_hz).context("device reported a zero sample rate").map_err(OpenError::Prepare)?;
         let max_frames = rawdawg_audio_io::stream::MAX_CHUNK_FRAMES;
         let (mut engine, handle) = Engine::new(rate, max_frames, limits);
@@ -176,9 +188,13 @@ impl AudioSystem {
     /// preferences are never changed here.
     pub fn start(req: &StreamConfigRequest, input_req: Option<&InputConfigRequest>, limits: &EngineLimits) -> anyhow::Result<Self> {
         let (mut s, fallback) = open_with_fallback(req, |r| Self::open_once(r, input_req, limits))?;
-        if let Some((refused, first)) = fallback {
+        if let Some((refused, first, system_default)) = fallback {
             s.stream.config.buffer.requested_frames = req.buffer_frames;
-            s.stream.config.buffer.note = Some(refused_buffer_note(refused, &format!("{first:#}")));
+            s.stream.config.buffer.note = Some(if system_default {
+                refused_default_buffer_note(refused, &format!("{first:#}"), &s.stream.config.device_name)
+            } else {
+                refused_buffer_note(refused, &format!("{first:#}"))
+            });
         }
         Ok(s)
     }
@@ -189,12 +205,24 @@ pub fn refused_buffer_note(frames: u32, reason: &str) -> String {
     format!("The device refused a buffer of {frames} frames ({reason}); running with the device's own buffer")
 }
 
+/// The same for "System default": the output reopened is the system's default at that moment
+/// (`now`), which may not be the one that refused.
+pub fn refused_default_buffer_note(frames: u32, reason: &str, now: &str) -> String {
+    format!("A buffer of {frames} frames failed on the system default output ({reason}); reopened the system default, now {now}, with its own buffer")
+}
+
 /// What rawDAWg reopens by itself after a stream with a fixed buffer failed while running:
 /// the device, audio system and sample rate that stream ran with (its applied configuration,
 /// never the Settings draft, which only Apply turns into a stream), with the device's own
-/// buffer. `None` when the stream's device has no id to open it by again: then nothing is
-/// opened in its place.
+/// buffer; for a stream applied as "System default", the system default again (on WASAPI
+/// Windows' default device at that moment). `None` when a chosen device has no id to open it
+/// by again: then nothing is opened in its place.
 pub fn automatic_recovery(applied: &rawdawg_audio_io::stream::ActualConfig) -> Option<StreamConfigRequest> {
+    // "System default" was applied: it stays the system default (the system's audio system,
+    // its default output then)
+    if applied.system_default {
+        return Some(StreamConfigRequest { device_id: None, sample_rate_hz: Some(applied.sample_rate_hz), buffer_frames: None });
+    }
     if applied.device_id.is_empty() || AudioBackend::of_device_id(&applied.device_id) != Some(applied.backend) {
         return None;
     }
@@ -204,8 +232,9 @@ pub fn automatic_recovery(applied: &rawdawg_audio_io::stream::ActualConfig) -> O
 /// The note shown after that reopening: a stream that failed while running does not show that
 /// the driver refused its buffer size, so this says what was tried and keeps the backend's
 /// own error.
-pub fn retried_buffer_note(frames: u32, reason: &str) -> String {
-    format!("Audio stopped while running with a buffer of {frames} frames ({reason}); reopened the same device with its own buffer, in case the size was the cause")
+pub fn retried_buffer_note(frames: u32, reason: &str, system_default: bool) -> String {
+    let what = if system_default { "the system default output" } else { "the same device" };
+    format!("Audio stopped while running with a buffer of {frames} frames ({reason}); reopened {what} with its own buffer, in case the size was the cause")
 }
 
 /// `--audio-smoke`: play a 1 s A4 tone from the default synth through the real device.
@@ -327,20 +356,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_open_time_fallback_reopens_the_device_that_failed_not_the_new_default() {
-        // "System default" with a fixed buffer: the first attempt resolved output A, which
-        // failed as it started (unplugged); B is the default by the second attempt. The
-        // fallback used to ask for the default again and opened B as if it were A
-        let req = StreamConfigRequest { device_id: None, sample_rate_hz: None, buffer_frames: Some(100) };
+    fn the_open_time_fallback_pins_a_chosen_device_and_follows_the_system_default() {
+        let failed = |device_id: &str, system_default: bool, asked: Option<u32>| Attempt { device_id: device_id.into(), system_default, rate_hz: 44_100, asked_frames: asked };
+        // a chosen device that failed as it started with a fixed buffer (negotiation moved the
+        // requested 100 to 96, the size the backend was asked for): that device, at the rate
+        // it resolved, with its own buffer; if it is gone, both errors and nothing else opened
+        let chosen = StreamConfigRequest { device_id: Some("alsa:A".into()), sample_rate_hz: None, buffer_frames: Some(100) };
         let mut opened = Vec::new();
-        let result = open_with_fallback(&req, |r| {
+        let result = open_with_fallback(&chosen, |r| -> Result<(), OpenError> {
             opened.push(r.clone());
-            match r.device_id.as_deref() {
-                // negotiation moved 100 to 96, the size the backend was asked for
-                None if opened.len() == 1 => Err(OpenError::Open(anyhow::anyhow!("A went away"), Attempt { device_id: "alsa:A".into(), rate_hz: 44_100, asked_frames: Some(96) })),
-                None => Ok("B"),
-                Some("alsa:A") => Err(OpenError::Prepare(anyhow::anyhow!("audio device alsa:A was not found"))),
-                Some(other) => panic!("opened {other}"),
+            match r.buffer_frames {
+                Some(_) => Err(OpenError::Open(anyhow::anyhow!("A went away"), failed("alsa:A", false, Some(96)))),
+                None => Err(OpenError::Prepare(anyhow::anyhow!("audio device alsa:A was not found"))),
             }
         });
         assert_eq!(
@@ -350,19 +377,35 @@ mod tests {
         );
         let err = format!("{:#}", result.expect_err("A is gone: nothing else is opened in its place"));
         assert!(err.contains("A went away") && err.contains("alsa:A was not found"), "both errors kept: {err}");
-        // when A is still there, the note names the size the backend was asked for
-        let (what, fallback) = open_with_fallback(&req, |r| match r.buffer_frames {
-            Some(_) => Err(OpenError::Open(anyhow::anyhow!("size refused"), Attempt { device_id: "alsa:A".into(), rate_hz: 44_100, asked_frames: Some(96) })),
+        // A still there: the note names the size the backend was asked for
+        let (what, fallback) = open_with_fallback(&chosen, |r| match r.buffer_frames {
+            Some(_) => Err(OpenError::Open(anyhow::anyhow!("size refused"), failed("alsa:A", false, Some(96)))),
             None => Ok(r.device_id.clone()),
         })
         .unwrap();
         assert_eq!(what.as_deref(), Some("alsa:A"));
-        assert_eq!(fallback.map(|(refused, _)| refused), Some(96), "the size the backend saw, not the 100 requested");
-        // no fixed size was asked for, or the device has no id: no second attempt
-        for attempt in [Attempt { device_id: "alsa:A".into(), rate_hz: 48_000, asked_frames: None }, Attempt { device_id: String::new(), rate_hz: 48_000, asked_frames: Some(64) }]
-        {
+        assert_eq!(fallback.map(|(refused, _, default)| (refused, default)), Some((96, false)), "the size the backend saw, not the 100 requested");
+        // "System default" (owner decision 2026-12-01): it stays the system default, the
+        // output the system has at the second attempt (B, after Windows moved its default
+        // there), at the rate asked for; the note says it is the system default
+        let default = StreamConfigRequest { device_id: None, sample_rate_hz: Some(48_000), buffer_frames: Some(100) };
+        let mut opened = Vec::new();
+        let (what, fallback) = open_with_fallback(&default, |r| {
+            opened.push(r.clone());
+            match r.buffer_frames {
+                Some(_) => Err(OpenError::Open(anyhow::anyhow!("A refused the size"), failed("wasapi:A", true, Some(96)))),
+                None => Ok(r.device_id.clone().unwrap_or_else(|| "B, the default now".into())),
+            }
+        })
+        .unwrap();
+        assert_eq!(opened[1], StreamConfigRequest { device_id: None, sample_rate_hz: Some(48_000), buffer_frames: None }, "the system default again, not A pinned");
+        assert_eq!(what, "B, the default now");
+        assert_eq!(fallback.map(|(refused, _, default)| (refused, default)), Some((96, true)));
+        assert!(refused_default_buffer_note(96, "A refused the size", "B").contains("system default"));
+        // no fixed size was asked for, or a chosen device has no id: no second attempt
+        for attempt in [failed("alsa:A", false, None), failed("", false, Some(64)), failed("wasapi:A", true, None)] {
             let mut calls = 0;
-            let r = open_with_fallback(&req, |_| -> Result<(), OpenError> {
+            let r = open_with_fallback(&chosen, |_| -> Result<(), OpenError> {
                 calls += 1;
                 Err(OpenError::Open(anyhow::anyhow!("failed"), attempt.clone()))
             });

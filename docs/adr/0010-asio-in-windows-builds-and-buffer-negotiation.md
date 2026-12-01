@@ -85,19 +85,27 @@ use); the ASIO logo is not used.
 a size outside it moved to the **nearest size the device offers**, with the reason in
 `BufferReport::note`; "device default" stays "device default". If the device then refuses the
 size as the stream opens or just after it starts (an ASIO driver's step between sizes, a fixed
-period an ALSA bridge rejects), the device the first attempt resolved is opened once more, at
-the rate it resolved, with its own buffer, and the note says which size the backend was asked
-for and quotes the driver's reason (`audio::open_with_fallback`). With "System default" the
-second attempt does not ask for the default again: the default may be another device by then
-(review 6137408530); if the device is gone, both errors are reported. The note is shown in the
+period an ALSA bridge rejects), the same choice is opened once more with its own buffer, and
+the note says which size the backend was asked for and quotes the driver's reason
+(`audio::open_with_fallback`). A chosen device is pinned: the device the first attempt resolved
+(by its id, which names its audio system), at the rate it resolved; if it is gone, both errors
+are reported and nothing else is opened (review 6137408530). "System default" stays the system
+default: the second attempt asks for the system's default output again, which on WASAPI is
+Windows' default device at that moment and may be another device than the first attempt's; the
+note says it reopened the system default and names the device it has now (owner decision
+2026-12-01, after review 6138336766 showed that CPAL's WASAPI default is a logical device:
+negotiation and the stream use whatever Windows' default is, and its id names the default at
+the moment it is read, so a "System default" stream cannot be pinned without no longer
+following Windows' default). The note is shown in the
 status line and in Settings, outside the collapsed diagnostics. Preferences are never rewritten
 by a fallback.
 
 A stream with a fixed buffer that fails **while running** is reopened once, by rawDAWg itself,
 with the device's own buffer (`App::after_stream_failure`). It reopens the configuration that
 stream ran with (`audio::automatic_recovery`: its device id, and so its audio system, and its
-rate), never the Settings draft, which only Apply turns into a stream; a stream without a device
-id is not replaced by anything. A failure while running does not show that the driver refused
+rate; for a stream applied as "System default", the system default again, at its rate), never
+the Settings draft, which only Apply turns into a stream; a chosen device without an id is not
+replaced by anything. A failure while running does not show that the driver refused
 the size, so the note says the default size was *tried*, and keeps the backend's error; when the
 reopening fails too, the status keeps both errors (review 6136780768: the reopening used to read
 the draft, which could open another audio system with the first one's buffer request).
@@ -174,9 +182,15 @@ contains the selected channels, and a device without them is refused with what i
 - *Only Apply changes the running stream.* What Settings shows before Apply is a draft.
   Anything rawDAWg does by itself (a stream that fails and is reopened) uses the applied
   configuration: the device, audio system and rate the stream was opened with, never the draft.
-- *A fallback stays on the same device and audio system* and says what happened: a refused or
-  failed buffer size is retried with the device's default size, described as an attempt, with
-  the backend's own error kept in the message.
+- *A fallback keeps the user's choice* and says what happened: a refused or failed buffer size
+  is retried with the device's default size, described as an attempt, with the backend's own
+  error kept in the message. A chosen device (every ASIO driver, a WASAPI or ALSA device chosen
+  by name) is retried as itself, in its own audio system, or not at all.
+- *"System default" means the system's default output*, whichever device that is when rawDAWg
+  opens it (owner decision 2026-12-01). On WASAPI the stream follows Windows' default device, as
+  CPAL's logical default does, and a retry opens the system default again and says so. It is
+  never pinned to the endpoint it had at one moment, and it never leaves the system's own audio
+  system (the default host).
 - *Requested, negotiated and observed buffer sizes stay apart*, and an unknown value is shown
   as unknown, never as zero or as the request.
 - *ASIO's one-driver rule holds*: devices are resolved before any stream opens, drivers are
