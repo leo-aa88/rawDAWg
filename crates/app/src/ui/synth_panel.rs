@@ -741,6 +741,11 @@ fn finish_gesture(app: &mut App) {
 
 /// A gesture whose release no control saw (its panel was hidden mid-drag) is committed once no
 /// pointer button is down, so it neither lingers nor swallows later edits.
+/// A control is being dragged (its edit is committed when it is let go).
+pub(crate) fn edit_in_progress(app: &App) -> bool {
+    app.synth_panel.gesture.is_some()
+}
+
 pub(crate) fn finish_abandoned(app: &mut App) {
     if app.synth_panel.gesture.is_some() {
         finish_gesture(app);

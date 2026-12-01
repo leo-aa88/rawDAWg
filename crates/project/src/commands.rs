@@ -26,6 +26,8 @@ pub enum CommandError {
     GestureActive,
     #[error("no gesture is active")]
     NoGesture,
+    #[error("the project is being saved; changes wait until that is done")]
+    Held,
 }
 
 /// All persistent edits. Each variant is invertible.
@@ -1048,6 +1050,8 @@ pub struct History {
     revision: u64,
     saved_revision: u64,
     max_depth: usize,
+    /// While set (a Save As writing a snapshot of the project), nothing changes the project.
+    held: bool,
 }
 
 impl History {
@@ -1074,6 +1078,22 @@ impl History {
     /// Treat the current state as unsaved (e.g. after loading an autosave into memory).
     pub fn mark_dirty(&mut self) {
         self.saved_revision = u64::MAX;
+    }
+    /// Hold the project as it is (a Save As writes a snapshot of it): edits, gestures, undo and
+    /// redo are refused with `CommandError::Held` until released. Holding fails while a gesture
+    /// is open (it would be half applied).
+    pub fn hold(&mut self) -> Result<(), CommandError> {
+        if self.gesture.is_some() {
+            return Err(CommandError::GestureActive);
+        }
+        self.held = true;
+        Ok(())
+    }
+    pub fn release(&mut self) {
+        self.held = false;
+    }
+    pub fn is_held(&self) -> bool {
+        self.held
     }
     pub fn mark_saved(&mut self) {
         self.saved_revision = self.revision;
@@ -1104,6 +1124,9 @@ impl History {
 
     /// Apply a command as one undo entry.
     pub fn apply(&mut self, p: &mut Project, cmd: Command) -> Result<(), CommandError> {
+        if self.held {
+            return Err(CommandError::Held);
+        }
         if self.gesture.is_some() {
             return Err(CommandError::GestureActive);
         }
@@ -1127,6 +1150,9 @@ impl History {
 
     /// Start a gesture: subsequent `preview` calls mutate without creating entries.
     pub fn begin_gesture(&mut self) -> Result<(), CommandError> {
+        if self.held {
+            return Err(CommandError::Held);
+        }
         if self.gesture.is_some() {
             return Err(CommandError::GestureActive);
         }
@@ -1136,6 +1162,9 @@ impl History {
 
     /// Apply a preview step inside a gesture (inverse accumulated).
     pub fn preview(&mut self, p: &mut Project, cmd: Command) -> Result<(), CommandError> {
+        if self.held {
+            return Err(CommandError::Held);
+        }
         let Some((acc, label)) = self.gesture.as_mut() else { return Err(CommandError::NoGesture) };
         *label = cmd.label();
         let inv = cmd.apply(p)?;
@@ -1166,6 +1195,9 @@ impl History {
     }
 
     pub fn undo(&mut self, p: &mut Project) -> Result<&'static str, CommandError> {
+        if self.held {
+            return Err(CommandError::Held);
+        }
         if self.gesture.is_some() {
             return Err(CommandError::GestureActive);
         }
@@ -1177,6 +1209,9 @@ impl History {
     }
 
     pub fn redo(&mut self, p: &mut Project) -> Result<&'static str, CommandError> {
+        if self.held {
+            return Err(CommandError::Held);
+        }
         if self.gesture.is_some() {
             return Err(CommandError::GestureActive);
         }
@@ -1204,6 +1239,30 @@ mod tests {
 
     fn note(tick: i64, pitch: u8) -> Note {
         Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 }
+    }
+
+    #[test]
+    fn a_held_project_takes_no_edit_gesture_undo_or_redo_until_released() {
+        let mut p = proj();
+        let mut h = History::new();
+        h.apply(&mut p, Command::RenameProject { name: "one".into() }).unwrap();
+        h.undo(&mut p).unwrap();
+        h.redo(&mut p).unwrap();
+        let (before, revision) = (p.clone(), h.revision());
+        h.hold().unwrap();
+        assert!(h.is_held());
+        assert!(matches!(h.apply(&mut p, Command::RenameProject { name: "two".into() }), Err(CommandError::Held)));
+        assert!(matches!(h.begin_gesture(), Err(CommandError::Held)));
+        assert!(matches!(h.undo(&mut p), Err(CommandError::Held)));
+        assert!(matches!(h.redo(&mut p), Err(CommandError::Held)));
+        assert_eq!((&p, h.revision()), (&before, revision), "nothing changed");
+        h.release();
+        h.apply(&mut p, Command::RenameProject { name: "two".into() }).unwrap();
+        assert_eq!(p.name, "two");
+        // a gesture in progress cannot be held (it would be half applied)
+        h.begin_gesture().unwrap();
+        assert!(matches!(h.hold(), Err(CommandError::GestureActive)));
+        h.commit_gesture().unwrap();
     }
 
     #[test]

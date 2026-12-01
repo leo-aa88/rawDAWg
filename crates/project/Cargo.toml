@@ -18,8 +18,14 @@ uuid = { workspace = true }
 sha2 = { workspace = true }
 zip = { workspace = true }
 
+# The freedesktop trash's dates are in local time (`replace::move_into_trash`).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
+# The Recycle Bin (on Ubuntu rawDAWg moves a folder into the home trash itself, by one rename: ADR 0009).
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+trash = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [dev-dependencies]
 hound = { workspace = true }

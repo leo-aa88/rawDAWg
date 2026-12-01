@@ -210,8 +210,17 @@ packages for Ubuntu and Windows.
     Enter (check `lost_focus()`).
   - A wrapped label inside a menu is justified letter by letter; use `.truncate()`.
   - Widgets scrolled out of view are laid out but take no input; in tests, scroll them into view.
+- **egui immediate viewports (the Save As window):** inside the viewport's closure,
+  `ctx.input` and `ctx.send_viewport_cmd` address that window; send main-window commands with
+  `send_viewport_cmd_to(ViewportId::ROOT, …)`, after the closure returns. eframe 0.37 delivers
+  no screenshots of an immediate viewport. In UI tests the `Harness` renders the app's other
+  windows itself (`in_window`, `window_click`, `window_key`, `window_type`, `window_texts`,
+  `window_close`, `settle_save_as`); clicks sent too close together count as double or triple
+  clicks, so `window_click_at` leaves a second between separate clicks.
 - **File times are coarse:** never order events by file modification times without a margin. In
   tests, set times with `File::set_modified` instead of sleeping.
 - **Display and audio here:** the development machine is WSL2 with WSLg. Its audio device is a
   PulseAudio bridge (not hardware evidence), and the GUI is run with `WAYLAND_DISPLAY` unset
-  (XWayland). Screenshots from it are not GUI-01 evidence.
+  (XWayland). Screenshots from it are not GUI-01 evidence. Injected (XTest) pointer input works
+  there; in the 2026-11-28 run injected keyboard input reached no window, and its window manager
+  ignored raise requests and the "above" window level.
