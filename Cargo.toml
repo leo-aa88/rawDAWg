@@ -75,6 +75,12 @@ codegen-units = 4
 
 [profile.dev]
 opt-level = 1
+debug = 1
+incremental = false
+
+[profile.test]
+debug = 1
+incremental = false
 
 [profile.dev.package."*"]
 opt-level = 2
