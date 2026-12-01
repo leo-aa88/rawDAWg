@@ -189,6 +189,14 @@ pub(crate) fn make_dirs_in(dir: &Path, rel: &str) -> std::io::Result<PathBuf> {
     Ok(at)
 }
 
+/// A fingerprint of the project in `dir` as it is on disk now (the SHA-256 of its manifest):
+/// what a session read or last wrote, to tell whether the project there is still that one.
+/// `None` if there is no manifest to read.
+pub fn manifest_fingerprint(dir: &Path) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    fs::read(dir.join(PROJECT_FILE)).ok().map(|b| sha2::Sha256::digest(&b).into())
+}
+
 /// Path of the previous manifest kept by the last save, if any.
 pub fn previous_manifest_path(dir: &Path) -> PathBuf {
     dir.join(PREVIOUS_MANIFEST)
@@ -385,6 +393,14 @@ pub fn save_as_locked(src: Option<&Path>, dst: &Path, p: &Project) -> Result<cra
 pub(crate) fn check_save_as_target(src: Option<&Path>, dst: &Path) -> Result<(), PersistError> {
     if !save_as_target_is_free(dst) {
         return Err(PersistError::Collision(dst.to_path_buf()));
+    }
+    // never inside the project being saved (its folder may go once the save is done: a
+    // never-saved project's working folder does)
+    if let Some(s) = src
+        && let Ok(s) = fs::canonicalize(s)
+        && dst.ancestors().find_map(|a| fs::canonicalize(a).ok()).is_some_and(|a| a.starts_with(&s))
+    {
+        return Err(PersistError::Replace(format!("{} is inside the project being saved; choose a folder outside it", dst.display())));
     }
     if let Some(s) = src
         && fs::canonicalize(s).ok() == fs::canonicalize(dst).ok()

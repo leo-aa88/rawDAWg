@@ -953,7 +953,21 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
     std::mem::forget(writer);
     rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
-    h.app.open_project(dir.clone());
+    // opened while another rawDAWg holds the project (it may be recording into it): read-only,
+    // and its takes are left alone
+    let files_in = |d: &std::path::Path| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = walk(&d.join("recovery")).into_iter().filter(|p| !p.to_string_lossy().contains("lock.")).collect();
+        v.sort();
+        v
+    };
+    let takes = files_in(&dir);
+    foreign_lock(&dir);
+    assert!(h.app.open_project_checked(dir.clone()));
+    assert!(h.app.files.read_only.is_some());
+    assert!(!h.app.status_line.starts_with("Recovered"), "{}", h.app.status_line);
+    assert_eq!(files_in(&dir), takes, "another rawDAWg's takes are not touched");
+    std::fs::remove_file(lock_file(&dir)).unwrap();
+    assert!(h.app.open_project_checked(dir.clone()));
     assert!(h.app.status_line.starts_with("Recovered 1 unfinished"), "{}", h.app.status_line);
     let rec = h.app.project.tracks.iter().find(|t| t.name == "Recovered").expect("recovered track");
     let c = h.app.project.clips.iter().find(|c| c.track_id == rec.id).expect("recovered clip");
@@ -4704,7 +4718,7 @@ fn click(h: &mut Harness, label: &str) {
 
 /// This machine's name as the lock records it.
 fn live_host() -> String {
-    std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "local".into())
+    rawdawg_project::lock::hostname()
 }
 
 #[test]
@@ -5734,10 +5748,11 @@ fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_tra
     assert!(locked(&old), "and ours, locked");
     assert!(!old.join(rawdawg_project::persist::AUTOSAVE_DIR).read_dir().is_ok_and(|mut d| d.next().is_some()), "the old autosaves went with it");
     h.settle_trash();
-    assert!(h.app.status_line.ends_with(&format!("the project it replaced is in the {}", super::project_files::TRASH_NAME)), "{}", h.app.status_line);
+    // under a name the user can find in the trash, and said
+    assert!(h.app.status_line.ends_with(&format!("the project it replaced is in the {} as “Old (replaced).rawdawg”", super::project_files::TRASH_NAME)), "{}", h.app.status_line);
     let binned = h.trash.contents();
     assert_eq!(binned.len(), 1, "{binned:?}");
-    assert!(rawdawg_project::replace::is_replaced_folder(&binned[0]), "{binned:?}");
+    assert_eq!(binned[0].file_name().unwrap(), "Old (replaced).rawdawg", "{binned:?}");
     assert_eq!(rawdawg_project::load_project_dir(&binned[0]).unwrap().name, "Old", "the old project is in the trash, whole");
     let beside: Vec<String> =
         std::fs::read_dir(&music).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("Old") || n.starts_with(".rawdawg-tx-")).collect();
@@ -5795,8 +5810,9 @@ fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
     h.window_click(id, "Replace");
     h.settle_trash();
     assert!(h.app.status_line.contains(&format!("could not go to the {} (this test's trash refuses): it is still in ", super::project_files::TRASH_NAME)), "{}", h.app.status_line);
-    let kept: Vec<PathBuf> = std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| rawdawg_project::replace::is_replaced_folder(p)).collect();
-    assert_eq!(kept.len(), 1, "never deleted outright");
+    // kept beside it, under a visible name
+    let kept = [music.join("Old (replaced).rawdawg")];
+    assert!(kept[0].is_dir(), "never deleted outright");
     assert_eq!(rawdawg_project::load_project_dir(&kept[0]).unwrap().name, "Old");
     assert!(h.app.status_line.ends_with(&kept[0].display().to_string()), "it says where: {}", h.app.status_line);
     // nothing throws it away later on its own: the next save into that folder tells about it
@@ -5804,7 +5820,7 @@ fn a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it() {
     h.app.save_project_as(music.join("Another"));
     h.settle_trash();
     assert!(kept[0].is_dir() && h.trash.contents().is_empty(), "still there, nothing trashed");
-    assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), kept);
+    assert!(h.app.files.leftovers.is_empty(), "an ordinary project folder now, not a leftover");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
@@ -6646,7 +6662,8 @@ fn a_refused_trash_keeps_rawdawg_open_to_say_where_the_old_project_is() {
     let id = super::save_as::viewport_id();
     let closes = |h: &mut Harness| h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close);
     let held_back = |h: &mut Harness| h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose);
-    let kept = || -> Vec<PathBuf> { std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| rawdawg_project::replace::is_replaced_folder(p)).collect() };
+    // (an old project the trash refused is kept beside it under a visible name)
+    let kept = || -> Vec<PathBuf> { std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains(" (replaced")).collect() };
     // "Save and close" on a never-saved project onto Old.rawdawg, the trash refusing
     let mut h = Harness::new(None);
     h.app.prefs.last_save_folder = Some(music.clone());
@@ -6664,7 +6681,7 @@ fn a_refused_trash_keeps_rawdawg_open_to_say_where_the_old_project_is() {
     let old = kept();
     assert_eq!(old.len(), 1);
     assert!(h.app.status_line.contains(&old[0].display().to_string()), "it says where: {}", h.app.status_line);
-    assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), old, "and the notice shows it");
+    assert_eq!(old[0], music.join("Old (replaced).rawdawg"), "under a name the user can find");
     // the refusal ready when a close comes, in the same frame: said, not closed
     rawdawg_project::save_project_dir(&music.join("Other.rawdawg"), &rawdawg_project::Project::new_default("Other", serde_json::json!({}))).unwrap();
     h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6759,5 +6776,162 @@ fn a_replace_that_kept_both_projects_is_said_before_rawdawg_closes() {
     let mut listed: Vec<PathBuf> = h.app.files.leftovers.iter().map(|l| l.path.clone()).collect();
     listed.sort();
     assert_eq!(listed, vec![aside, copy], "and the notice lists both");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_session_never_writes_its_edits_over_a_project_that_changed_on_disk() {
+    let music = save_as_fixture("changed-on-disk");
+    let song = music.join("Old.rawdawg");
+    let manifest = |dir: &std::path::Path| std::fs::read(dir.join("project.json")).unwrap();
+    // another rawDAWg holds it: this one opens it read-only, and the user edits anyway
+    foreign_lock(&song);
+    let mut h = Harness::new(None);
+    assert!(h.app.open_project_checked(song.clone()));
+    assert!(h.app.files.read_only.is_some());
+    add_note(&mut h, 0);
+    // that one lets go; a third replaces the project there (a real Save As over it) and lets go
+    std::fs::remove_file(lock_file(&song)).unwrap();
+    let check = rawdawg_project::replace::check_replace(None, &song).unwrap();
+    let replacement = rawdawg_project::Project::new_default("Replacement", serde_json::json!({}));
+    let saved = rawdawg_project::replace::save(None, &song, &replacement, Some(check), &*h.trash).unwrap();
+    drop(saved.lock);
+    let theirs = manifest(&song);
+    // Take over: refused (it is not the project this window read), nothing written, edits kept
+    h.app.take_over_lock();
+    assert!(h.app.files.read_only.is_some() && h.app.files.disk_changed && h.app.files.lock.is_none());
+    h.app.save_project_checked();
+    assert_eq!(manifest(&song), theirs, "their project is untouched");
+    assert!(!locked(&song), "and not locked by this window");
+    assert!(h.app.history.is_dirty(), "the edits are kept here");
+    h.frame(vec![]);
+    assert!(h.node("Project changed on disk").is_some(), "with the offer to reopen it or Save As");
+    // Reopen it: asks about the edits first, then opens the project as it is now
+    let reopen = h.node("Reopen it").expect("Reopen it");
+    h.click_at(reopen.center(), egui::PointerButton::Primary);
+    click(&mut h, "Discard and open");
+    assert_eq!(h.app.project.name, "Replacement");
+    assert!(h.app.files.read_only.is_none() && !h.app.files.disk_changed && locked(&song));
+
+    // a writable session: another program saves the project there meanwhile, then Save is refused
+    add_note(&mut h, 0);
+    let mut elsewhere = rawdawg_project::load_project_dir(&song).unwrap();
+    elsewhere.name = "Saved elsewhere".into();
+    rawdawg_project::save_project_in_place(&song, &elsewhere).unwrap();
+    let theirs = manifest(&song);
+    h.app.save_project_checked();
+    assert_eq!(manifest(&song), theirs);
+    assert!(h.app.files.disk_changed && h.app.history.is_dirty());
+    // ... and so is autosave (its autosaves would be offered as that project's recovery)
+    let before = autosave_count(&song);
+    h.app.autosave_now(&song);
+    assert_eq!(autosave_count(&song), before);
+
+    // another rawDAWg takes it over while this one has it open: Save is refused
+    let mut h = Harness::new(None);
+    assert!(h.app.open_project_checked(song.clone()));
+    add_note(&mut h, 0);
+    foreign_lock(&song);
+    let theirs = manifest(&song);
+    h.app.save_project_checked();
+    assert_eq!(manifest(&song), theirs);
+    assert!(h.app.files.read_only.as_deref().is_some_and(|r| r.contains("took this project over")), "{:?}", h.app.files.read_only);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+/// Every file under `dir`.
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn project_switches_wait_while_a_take_is_recorded() {
+    let music = save_as_fixture("switch-recording");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    let current = music.join("Current.rawdawg");
+    let (pid, cid) = (h.app.project.patterns[0].id, h.app.project.channels[0].id);
+    let tempo = h.app.project.tempo_map().unwrap();
+    h.app.record.take = Some(rawdawg_audio_engine::record::Take::new(pid, cid, 3840, 0, false, tempo, h.app.project.sample_rate_hz, 0.0));
+    h.app.request_open(music.join("Old.rawdawg"));
+    assert!(h.app.status_line.starts_with("Stop recording first"), "{}", h.app.status_line);
+    assert!(!h.app.open_project_checked(music.join("Old.rawdawg")));
+    h.app.new_project();
+    assert_eq!(h.app.project_path.as_deref(), Some(current.as_path()), "still the project being recorded into");
+    h.app.record.take = None;
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_save_worker_that_stops_unexpectedly_says_where_its_folders_are_before_closing() {
+    let music = save_as_fixture("worker-panic");
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    h.settle_trash();
+    let left = music.join(".rawdawg-tx-1-1000-0123abcd.replaced");
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let (l, done) = (left.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let d = done.clone();
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |_src, _dst, snapshot, _check, _trash| {
+        let _ = gate.lock().unwrap().recv();
+        // it got as far as moving the old project aside, then failed in a way that unwinds
+        rawdawg_project::save_project_dir(&l, &snapshot).unwrap();
+        d.store(true, std::sync::atomic::Ordering::SeqCst);
+        panic!("a save worker that stops unexpectedly (test)")
+    }));
+    open_save_as_from_the_menu(&mut h);
+    h.app.files.save_as.name = "Copy".into();
+    h.settle_workers();
+    h.window_click_no_wait(id, "Save");
+    release.send(()).unwrap();
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _ = h.take_commands(egui::ViewportId::ROOT);
+    h.close_main_window();
+    assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "said before closing");
+    assert!(h.app.files.save_job.is_none());
+    assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), vec![left], "the folder it left is listed");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn stay_read_only_puts_the_notice_away_and_project_windows_close_with_their_project() {
+    let music = save_as_fixture("read-only-notice");
+    let song = music.join("Old.rawdawg");
+    foreign_lock(&song);
+    let mut h = Harness::new(None);
+    assert!(h.app.open_project_checked(song.clone()));
+    h.frame(vec![]);
+    assert!(h.node("Project is open elsewhere").is_some());
+    click(&mut h, "Stay read-only");
+    h.frame(vec![]);
+    assert!(h.node("Project is open elsewhere").is_none(), "put away");
+    assert!(h.app.files.read_only.is_some(), "still read-only");
+    // a Rename or Relink window of this project does not act on the next one
+    h.app.files.rename = Some("typed for Old".into());
+    h.app.new_project();
+    assert!(h.app.files.rename.is_none() && h.app.files.relink.is_none());
+    // reopening a project whose lock another rawDAWg took over: taken anew (read-only here), and
+    // that one's autosaves are not offered as a crash
+    std::fs::remove_file(lock_file(&song)).unwrap();
+    assert!(h.app.open_project_checked(song.clone()));
+    assert!(h.app.files.read_only.is_none() && locked(&song));
+    foreign_lock(&song);
+    assert!(h.app.open_project_checked(song.clone()));
+    assert!(h.app.files.read_only.is_some(), "not taken for this window's own lock");
+    assert!(h.app.files.recovery.is_empty());
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

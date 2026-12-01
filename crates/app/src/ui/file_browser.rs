@@ -223,6 +223,9 @@ pub(crate) fn name_problem(name: &str) -> Option<String> {
 /// `/home/me/Song`, `~/Song`) is a path: relative ones are in `dir`.
 pub(crate) fn resolve_target(dir: &Path, typed: &str) -> Result<PathBuf, String> {
     let typed = typed.trim();
+    // "Song/" means the project Song, not a nameless ".rawdawg" inside a folder Song
+    let trimmed = typed.trim_end_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
+    let typed = if trimmed.is_empty() { typed } else { trimmed };
     let is_path = typed.contains('/') || (cfg!(windows) && typed.contains('\\')) || Path::new(typed).is_absolute();
     if !is_path {
         if let Some(p) = name_problem(typed) {
@@ -523,5 +526,12 @@ mod tests {
         assert_eq!(paths.iter().filter(|p| ***p == a).count(), 1, "one entry per folder");
         assert!(!paths.contains(&&root.join("gone")), "missing folders are not offered");
         assert!(p.iter().any(|p| p.label.starts_with("Project folder")));
+    }
+
+    #[test]
+    fn a_name_typed_with_a_trailing_slash_is_the_project_of_that_name() {
+        let dir = Path::new("/music");
+        assert_eq!(resolve_target(dir, "Song/").unwrap(), dir.join("Song.rawdawg"));
+        assert_eq!(resolve_target(dir, "mixes/Song/").unwrap(), dir.join("mixes").join("Song.rawdawg"));
     }
 }

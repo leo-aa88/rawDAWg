@@ -76,7 +76,15 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   project at that name, however whole, is no proof) and still checks out as a whole project then;
   the identity is read on both sides of the integrity check, so both are of one copy. Otherwise,
   or if the trash refuses, it is kept where it is and the user is told where
-  (`replace::Disposal::Kept`). The mark is removed once the old project is decided about.
+  (`replace::Disposal::Kept`). The mark is removed once the old project is decided about. Before
+  it goes, the old project is renamed beside it to `<name> (replaced).rawdawg` (on a free name),
+  so it can be found in the trash under that name (the status line says it), or, kept, as an
+  ordinary visible project folder. A trash implementation that panics is caught and reported as
+  kept, where it is. Files the open project lacks (it plays stand-ins for them) but the project
+  being replaced holds whole are copied into the staged copy, so a replace never throws away the
+  only good copy of a sample. A Save As into the folder of the project being saved (or below it)
+  is refused (that folder may go once the save is done). An empty target folder taken by the
+  publishing rename is made again if the move then fails.
 - **One operation** (owner directive, 2026-12-01): staging, checking, the replace and the trash
   step are one worker operation (`replace::save`, run by the app's `run_save` on a worker thread,
   which then lists leftovers in that folder). The new project's lock is held by it throughout
@@ -93,7 +101,8 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   on its own: after a crash or a failure it cannot undo, the state on disk may be ambiguous, and
   guessing is what risks a project. `replace::leftovers` lists the `.saving` and `.replaced`
   folders in a project's folder (not those a save of this process uses, nor another running
-  rawDAWg's) with what each is and the project's name in it; the app shows them in a notice when
+  rawDAWg's, judged by the folder's own lock record when it has one, so another machine's save
+  on a shared drive is not taken for a crash) with what each is and the project's name in it; the app shows them in a notice when
   a project in that folder is opened, when an open fails (the project itself may be what is
   missing: the folder of the requested path is scanned, also when it names a `project.json` or
   marker file; at startup too), and after every Save As there, also a failed one. Notices from
@@ -109,30 +118,45 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   checks that `project.json` is there first. Only a per-user working folder of a never-saved
   project is made if missing (`ProjectLock::acquire_working`).
 - **Project lock protocol** (`lock.rs`; owner directive: redesigned on its own, one protocol for
-  taking and letting go). The lock file `recovery/lock.json` stays where it is (made if missing,
-  only inside the project that is there; never removed, so every opener meets at one file); its
-  owner record is read and changed only through a handle holding an exclusive OS lock on it
-  (`File::lock`), both when taking it (`ProjectLock::acquire`: read, judge, rewrite) and when
-  letting it go (`ProjectLock`'s drop: emptied, and only if the record is still this one, so a
-  take-over's successor is never erased). An empty record is a free project. If the OS lock
-  cannot be had within `LOCK_WAIT` (2 s: another rawDAWg is taking or letting go of it) or the
-  drive has no file locks, nothing is written and the lock is not taken: the project opens
-  read-only and says why. After writing, the file at the project's path must be the very file
-  written (compared by file identity: device and inode, or volume and file index on Windows):
-  if the folder was moved between opening and locking, the record written there is taken back
-  through the same handle and it is tried again (up to five times). A failure after the record
-  was changed (the write, the sync) puts the previous record back under the same OS lock, so a
-  failed acquisition leaves no owner naming this process and never loses the owner it was taking
-  over from. A new record never equals the one it replaces (a take-over by the same process in
-  the same millisecond moves its time on by one), since a release recognises its own record by
-  value. Startup takes the lock first and reads the project under it (as File › Open does),
-  so a writable session edits the project in the folder it holds. On Windows a folder cannot be
-  renamed while a file in it is open, so it cannot move during an acquisition at all, and a
-  replace whose rename meets another rawDAWg's brief acquisition fails like any refused rename
-  (nothing moved, or the old project put back); a Windows file lock also keeps other handles from
-  reading the record meanwhile, so a plain read then sees no owner, which every check treats as
-  "not the lock agreed to" (the safe side). No lock file stays open longer than one acquisition
-  or release.
+  taking, taking over, refreshing and letting go). Two files in `recovery/`:
+  - `lock.sync`, made if missing (only inside the project that is there) and never replaced or
+    removed: every opener takes an exclusive OS lock on it (`File::lock`, within `LOCK_WAIT`,
+    2 s) before it reads or changes the owner record, and checks that the file at the project's
+    path is the one it locked (else the folder moved meanwhile: tried again, up to five times);
+  - `lock.json`, the owner record (pid, host, time), only ever replaced whole: a new record is
+    written beside it (`lock.json.new-…`), put on disk and renamed over it. A crash, a power cut
+    or a refused write at any point leaves the old record or the new one, whole, so a take-over
+    that does not finish never erases the owner (tested with a child process that exits just
+    before it publishes); unfinished new records are cleared by the next acquisition.
+  A release removes the record only if it is still its own (so a take-over's successor keeps
+  its claim), under the sync lock; a new record never equals the one it replaces (a take-over
+  in the same millisecond moves its time on by one). If the sync lock cannot be had or the
+  record cannot be read, nothing is written: the project opens read-only and says why. After
+  publishing, the sync file at the path must still be the locked one (else the record is taken
+  back there and it is tried again). **Liveness** (`is_live`): on this machine the process
+  decides (running and started before the record), however old the record; another machine's
+  record counts until it is older than `STALE_AFTER` (6 h), and a holder rewrites its record
+  every `REFRESH_EVERY` (30 min, `ProjectLock::refresh`, only while the record is still its own)
+  so it never looks stale while held. The machine name is the system's (`/proc/sys/kernel/hostname`
+  on Linux, `COMPUTERNAME` on Windows), never an unexported shell variable, so two machines
+  sharing a drive are never both "local". **Take-over** (`ProjectLock::acquire_if`): the
+  condition (the project is still the one the session read) is checked under the sync lock,
+  before anything is published, so a take-over that no longer applies writes nothing. During a
+  replace's swap on Ubuntu the target's sync lock is held (`hold_sync`), so no acquisition is
+  half-way through in a folder that moves; on Windows a folder with an open file cannot be
+  renamed, so the same holds without it. Startup and File › Open take the lock first and read
+  the project under it.
+- **A writable session writes only into the project it read** (`FilesState::on_disk`, the
+  manifest's SHA-256 as read or last written; `still_ours`): before Save, autosave and a
+  take-over it checks that its lock record is still its own and that the manifest on disk is
+  still that one. Otherwise nothing is written, the session becomes read-only and keeps its
+  edits, and "Project changed on disk" offers **Reopen it** or **Save As…**. A never-saved
+  project's working folder is locked before anything is written into it, and its autosaves need
+  that lock too.
+- **Switching projects waits for a recording** (`recording_blocks`): opening, starting or
+  recovering another project while a take is recorded is refused (the take belongs to this
+  project's folder). Takes a crash left are recovered only once this window holds the project
+  (never while another rawDAWg may be recording into it).
 - **Two rawDAWg in one folder** need no coordination beyond that: a publication never overwrites,
   a replace checks its target right before the swap, and a collision in between makes a rename
   fail, which ends as above (the old project back, or both kept and said). Nothing is lost; the

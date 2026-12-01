@@ -243,13 +243,13 @@ impl App {
         let project_to_open = opts.open.clone().filter(|_| preset_to_import.is_none()).map(|p| crate::prefs::absolute(&p));
         // locked first, then read under that lock (as File › Open does): what this session edits is
         // the project in the folder it holds
-        let (project, project_path, mut status_line, startup_lock) = match project_to_open.as_deref().map(|p| open_at_start(p, &|| {})) {
-            Some(StartupOpen { project, dir: Some(dir), status, lock }) => {
+        let (project, project_path, mut status_line, startup_lock, startup_on_disk) = match project_to_open.as_deref().map(|p| open_at_start(p, &|| {})) {
+            Some(StartupOpen { project, dir: Some(dir), status, lock, on_disk }) => {
                 prefs.remember_project(dir.clone());
-                (project, Some(dir), status, lock)
+                (project, Some(dir), status, lock, on_disk)
             }
-            Some(StartupOpen { project, dir: None, status, .. }) => (project, None, status, None),
-            None => (default_project(), None, "Ready — hold Z X C V B N M to play".to_owned(), None),
+            Some(StartupOpen { project, dir: None, status, .. }) => (project, None, status, None, None),
+            None => (default_project(), None, "Ready — hold Z X C V B N M to play".to_owned(), None, None),
         };
         // edits of an opened project are numbered after its saved revision and its autosaves (crash recovery)
         let start_revision = project.revision.max(project_path.as_deref().map_or(0, rawdawg_project::persist::highest_autosave_revision));
@@ -448,6 +448,7 @@ impl App {
                 Some(Err(e)) => app.files.read_only = Some(e.to_string()),
                 None => {}
             }
+            app.files.on_disk = startup_on_disk;
             // a copy open read-only beside a running one: that one's autosaves are not a crash
             if app.files.read_only.is_none() && app.autosave_enabled {
                 app.files.recovery = rawdawg_project::recovery_candidates(&dir);
@@ -642,11 +643,18 @@ impl App {
         }
         // a never-saved project keeps its media in its per-user folder (Save still asks where)
         let dir = self.unsaved_dir()?;
+        // locked before anything is written into it (another window may hold it)
+        if self.files.lock.is_none() {
+            match rawdawg_project::lock::ProjectLock::acquire_working(&dir, false) {
+                Ok(l) => self.files.lock = Some(l),
+                Err(e) => {
+                    self.status_line = format!("The working folder {} cannot be used ({e}); use Save As", dir.display());
+                    return None;
+                }
+            }
+        }
         if rawdawg_project::save_project_dir(&dir, &self.project).is_err() {
             return None;
-        }
-        if self.files.lock.is_none() {
-            self.files.lock = rawdawg_project::lock::ProjectLock::acquire_working(&dir, false).ok();
         }
         self.project_path = Some(dir.clone());
         self.status_line = format!("Working folder {}", dir.display());
@@ -1468,8 +1476,14 @@ impl App {
             return false;
         }
         let path = crate::prefs::absolute(&path);
+        // the manifest it reads, by fingerprint (on both sides of the read: a save elsewhere in
+        // between leaves it unknown, and this session then writes nothing there before reopening)
+        let before = rawdawg_project::persist::manifest_fingerprint(&path);
         match rawdawg_project::load_project_dir(&path) {
             Ok(p) => {
+                let after = rawdawg_project::persist::manifest_fingerprint(&path);
+                self.files.on_disk = before.filter(|b| Some(*b) == after);
+                self.files.disk_changed = false;
                 self.session += 1;
                 self.send(EngineCommand::Panic { source: None });
                 // numbered after the saved revision and every autosave left in the folder
@@ -1483,7 +1497,11 @@ impl App {
                 self.status_line = format!("Opened {}", path.display());
                 self.rebuild_mirrors();
                 self.recompile();
-                self.recover_takes();
+                // (takes left by a crash are recovered by `open_project_checked`, only once this
+                // session holds the project: never in a folder another rawDAWg is recording into)
+                // windows that act on the project they were opened for close with it
+                self.files.rename = None;
+                self.files.relink = None;
                 // the next autosave is due a full interval after opening
                 self.files.last_autosave = Some(std::time::Instant::now());
                 // a song opens at its start, not where the previous one's playhead was
@@ -1979,13 +1997,16 @@ struct StartupOpen {
     dir: Option<PathBuf>,
     status: String,
     lock: Option<Result<rawdawg_project::lock::ProjectLock, rawdawg_project::lock::LockError>>,
+    /// The fingerprint of the manifest it read (see `FilesState::on_disk`).
+    on_disk: Option<[u8; 32]>,
 }
 
 /// Open the project at `p` (its folder, `project.json` or marker) at startup: its lock is taken
 /// first and the project read under it, so a writable session edits the project in the folder
 /// it holds (no other rawDAWg can replace it once locked). `before_load` runs in between (tests).
 fn open_at_start(p: &std::path::Path, before_load: &dyn Fn()) -> StartupOpen {
-    let failed = |e: &dyn std::fmt::Display| StartupOpen { project: default_project(), dir: None, status: format!("Could not open {}: {e}", p.display()), lock: None };
+    let failed =
+        |e: &dyn std::fmt::Display| StartupOpen { project: default_project(), dir: None, status: format!("Could not open {}: {e}", p.display()), lock: None, on_disk: None };
     // the folder, also when started on its project.json or project.rawdawg marker
     let dir = match rawdawg_project::persist::resolve_project_dir(p) {
         Ok(d) => crate::prefs::absolute(&d),
@@ -1993,8 +2014,12 @@ fn open_at_start(p: &std::path::Path, before_load: &dyn Fn()) -> StartupOpen {
     };
     let lock = rawdawg_project::lock::ProjectLock::acquire(&dir, false);
     before_load();
+    let before = rawdawg_project::persist::manifest_fingerprint(&dir);
     match rawdawg_project::load_project_dir(&dir) {
-        Ok(project) => StartupOpen { project, status: format!("Opened {}", dir.display()), dir: Some(dir), lock: Some(lock) },
+        Ok(project) => {
+            let on_disk = before.filter(|b| Some(*b) == rawdawg_project::persist::manifest_fingerprint(&dir));
+            StartupOpen { project, status: format!("Opened {}", dir.display()), dir: Some(dir), lock: Some(lock), on_disk }
+        }
         Err(e) => failed(&e),
     }
 }
