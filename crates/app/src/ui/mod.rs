@@ -219,6 +219,9 @@ pub(crate) struct App {
     /// Deterministic tests only: every live event sent to the engine.
     #[cfg(test)]
     pub live_log: Vec<TimedEvent>,
+    /// Tests only: when set, opening audio records the request here and opens nothing.
+    #[cfg(test)]
+    pub audio_opens: Option<Vec<StreamConfigRequest>>,
     /// Set after the one automatic retry with the device-default buffer.
     buffer_fallback_tried: bool,
     screenshot: Option<(PathBuf, std::time::Duration)>,
@@ -352,6 +355,8 @@ impl App {
             offline_playhead: 0,
             #[cfg(test)]
             live_log: Vec::new(),
+            #[cfg(test)]
+            audio_opens: None,
             buffer_fallback_tried: false,
             screenshot: opts.screenshot.clone(),
             started: std::time::Instant::now(),
@@ -1224,6 +1229,13 @@ impl App {
         }
         self.live_route.disconnect(); // the old engine's input ends with it
         self.audio = AudioState::Disabled; // drops the old stream first
+        #[cfg(test)]
+        if let Some(opens) = self.audio_opens.as_mut() {
+            opens.push(req.clone());
+            self.status_line = "Audio unavailable: not opened in this test".into();
+            self.audio = AudioState::Failed("not opened in this test".into());
+            return;
+        }
         let input_req = self.prefs.input_enabled.then(|| rawdawg_audio_io::capture::InputConfigRequest {
             device_id: self.prefs.input_device_id.clone(),
             sample_rate_hz: None,
@@ -1261,7 +1273,26 @@ impl App {
     /// does not show that the size was the cause, so the note says it was tried). Never the
     /// Settings draft: only Apply turns that into a stream. Preferences stay as the user set
     /// them, and the backend's error stays in what the user reads.
-    pub(crate) fn after_stream_failure(&mut self, msg: &str, applied: &rawdawg_audio_io::stream::ActualConfig) {
+    ///
+    /// A stream applied as "System default" that the backend ended because the system's default
+    /// output changed (`invalidated`: WASAPI never moves a running stream to the new default)
+    /// is reopened on the system default, with the same buffer request, every time: that is
+    /// how "System default" follows Windows' default device (ADR 0010, Scope). It is no buffer
+    /// retry and leaves the one-shot one alone.
+    pub(crate) fn after_stream_failure(&mut self, msg: &str, applied: &rawdawg_audio_io::stream::ActualConfig, invalidated: bool) {
+        if applied.system_default && invalidated {
+            let req = StreamConfigRequest { device_id: None, sample_rate_hz: Some(applied.sample_rate_hz), buffer_frames: applied.buffer.requested_frames };
+            self.restart_audio_with(&req, false);
+            self.status_line = match &self.audio {
+                AudioState::Running(sys) => match sys.note() {
+                    Some(note) => format!("The system's default output changed: audio moved to {} ({note})", sys.stream.config.device_name),
+                    None => format!("The system's default output changed: audio moved to {}", sys.stream.config.device_name),
+                },
+                AudioState::Failed(e) => format!("The system's default output changed ({msg}); opening the new default failed: {e}. Use Retry audio."),
+                AudioState::Disabled => self.status_line.clone(),
+            };
+            return;
+        }
         let attempt = applied.buffer.asked_frames.zip(crate::audio::automatic_recovery(applied));
         let Some((frames, req)) = attempt.filter(|_| !self.buffer_fallback_tried) else {
             self.status_line = format!("Audio stream lost ({msg}); notes released. Use Retry audio.");
@@ -2245,11 +2276,12 @@ impl App {
             if sys.stream.is_failed() {
                 let msg = sys.stream.status.error_message().unwrap_or_else(|| "stream lost".into());
                 let applied = sys.stream.config.clone();
+                let invalidated = sys.stream.status.invalidated.load(std::sync::atomic::Ordering::SeqCst);
                 self.offline_playhead = sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0);
                 self.audio = AudioState::Failed(msg.clone());
                 self.held.clear();
                 self.held_notes.clear();
-                self.after_stream_failure(&msg, &applied);
+                self.after_stream_failure(&msg, &applied, invalidated);
             }
         }
         self.handle_screenshot(ctx);

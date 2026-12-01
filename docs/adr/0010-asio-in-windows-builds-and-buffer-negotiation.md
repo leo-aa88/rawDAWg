@@ -187,10 +187,15 @@ contains the selected channels, and a device without them is refused with what i
   error kept in the message. A chosen device (every ASIO driver, a WASAPI or ALSA device chosen
   by name) is retried as itself, in its own audio system, or not at all.
 - *"System default" means the system's default output*, whichever device that is when rawDAWg
-  opens it (owner decision 2026-12-01). On WASAPI the stream follows Windows' default device, as
-  CPAL's logical default does, and a retry opens the system default again and says so. It is
-  never pinned to the endpoint it had at one moment, and it never leaves the system's own audio
-  system (the default host).
+  opens it (owner decision 2026-12-01), and it follows that default while rawDAWg runs. CPAL's
+  WASAPI never moves a running stream: when Windows' default output changes it ends a
+  default-device stream (`StreamInvalidated`, recorded as `StreamStatus::invalidated`), and
+  rawDAWg reopens the system default with the same buffer request, every time, whatever the
+  buffer setting (`App::after_stream_failure`; review 6139792767: it used to wait for Retry
+  audio unless a fixed buffer was set). A buffer retry of a "System default" stream opens the
+  system default again and says so. It is never pinned to the endpoint it had at one moment,
+  and it never leaves the system's own audio system (the default host). A chosen device is
+  never replaced by the default.
 - *Requested, negotiated and observed buffer sizes stay apart*, and an unknown value is shown
   as unknown, never as zero or as the request.
 - *ASIO's one-driver rule holds*: devices are resolved before any stream opens, drivers are

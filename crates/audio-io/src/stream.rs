@@ -91,6 +91,10 @@ pub struct StreamStatus {
     pub realtime_denied: AtomicBool,
     /// The system moved a default-device stream to another device (the stream kept running).
     pub device_changes: Counter,
+    /// The backend ended the stream because its device changed under it (CPAL's
+    /// `StreamInvalidated`; WASAPI reports it when Windows' default output changes for a
+    /// default-device stream, which it never moves). Set with `failed`.
+    pub invalidated: AtomicBool,
     pub failed: AtomicBool,
     pub errors: Counter,
     pub error: Mutex<Option<String>>,
@@ -160,6 +164,9 @@ pub fn record_stream_error(status: &StreamStatus, e: &cpal::Error) {
             status.errors.incr();
             if n == 0 || n.is_multiple_of(1000) {
                 log::error!("audio stream error (#{n}): {e}");
+            }
+            if e.kind() == cpal::ErrorKind::StreamInvalidated {
+                status.invalidated.store(true, Ordering::SeqCst);
             }
             status.failed.store(true, Ordering::SeqCst);
             if n == 0
@@ -775,6 +782,12 @@ mod tests {
         assert!(st.failed.load(Ordering::SeqCst));
         assert_eq!(st.errors.get(), 1);
         assert!(st.error_message().is_some_and(|m| m.contains("unplugged")), "{:?}", st.error_message());
+        assert!(!st.invalidated.load(Ordering::SeqCst), "a lost device is not a moved default");
+        // the default output changed under a default-device stream (WASAPI): ended, and said
+        // so, for the app to reopen the system default
+        let moved = StreamStatus::default();
+        record_stream_error(&moved, &cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
+        assert!(moved.failed.load(Ordering::SeqCst) && moved.invalidated.load(Ordering::SeqCst));
         for kind in [cpal::ErrorKind::StreamInvalidated, cpal::ErrorKind::HostUnavailable, cpal::ErrorKind::BackendError, cpal::ErrorKind::Other] {
             assert_eq!(classify_error(kind), ErrorClass::Fatal, "{kind:?}");
         }

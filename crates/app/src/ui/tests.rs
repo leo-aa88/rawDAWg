@@ -7514,7 +7514,7 @@ fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_d
         (Some("jack:system"), Some(48_000), None),
         "the applied device and rate, with the device's own buffer"
     );
-    h.app.after_stream_failure("the driver reset the stream", &applied);
+    h.app.after_stream_failure("the driver reset the stream", &applied, false);
     let status = h.app.status_line.clone();
     assert!(status.contains("jack:system") && status.contains("JACK"), "the stream's own system was tried: {status}");
     assert!(!status.to_lowercase().contains("wasapi"), "the unapplied draft was opened: {status}");
@@ -7522,7 +7522,7 @@ fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_d
     assert!(matches!(h.app.audio, super::AudioState::Failed(_)));
     assert_eq!(h.app.settings.device_id.as_deref(), Some("wasapi:{0.0.0.00000000}.{scarlett-solo}"), "the draft stays a draft");
     // one attempt only; the next failure just says so
-    h.app.after_stream_failure("again", &applied);
+    h.app.after_stream_failure("again", &applied, false);
     assert!(h.app.status_line.starts_with("Audio stream lost (again)"), "{}", h.app.status_line);
     // a stream applied as "System default" reopens the system default (owner decision
     // 2026-12-01: it follows Windows' default device), never the draft's device
@@ -7532,6 +7532,50 @@ fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_d
     // a stream whose device has no id to open it by is not replaced by anything
     let mut h = Harness::new(None);
     assert!(crate::audio::automatic_recovery(&ActualConfig { device_id: String::new(), ..applied.clone() }).is_none());
-    h.app.after_stream_failure("lost", &ActualConfig { device_id: String::new(), ..applied });
+    h.app.after_stream_failure("lost", &ActualConfig { device_id: String::new(), ..applied }, false);
     assert!(h.app.status_line.starts_with("Audio stream lost (lost)"), "{}", h.app.status_line);
+}
+
+#[test]
+fn a_system_default_stream_follows_every_change_of_the_systems_default_output() {
+    use rawdawg_audio_io::stream::{ActualConfig, StreamConfigRequest};
+    use rawdawg_audio_io::{AudioBackend, BufferReport};
+    // WASAPI never moves a running stream: when Windows' default output changes it ends a
+    // default-device stream (StreamInvalidated). The handler only retried a fixed buffer once,
+    // so with "Device default" (the usual WASAPI setting) switching from speakers to headphones
+    // left audio off until Retry audio. No device is opened here: the test records the requests
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    h.app.settings.device_id = Some("wasapi:{0.0.0.00000000}.{draft}".into());
+    let speakers = ActualConfig {
+        device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(),
+        device_name: "Speakers".into(),
+        backend: AudioBackend::Wasapi,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "f32".into(),
+        buffer: BufferReport { requested_frames: None, asked_frames: None, negotiated_frames: Some(480), note: None },
+        system_default: true,
+    };
+    let default_again = StreamConfigRequest { device_id: None, sample_rate_hz: Some(48_000), buffer_frames: None };
+    h.app.after_stream_failure("stream invalidated", &speakers, true);
+    assert_eq!(h.app.audio_opens.as_deref(), Some(&[default_again.clone()][..]), "the system default reopened, not the endpoint it had, not the draft");
+    assert!(h.app.status_line.contains("default output changed"), "{}", h.app.status_line);
+    // the next change is followed too: no one-shot limit, and the buffer retry is untouched
+    let headphones = ActualConfig { device_id: "wasapi:{0.0.0.00000000}.{headphones}".into(), device_name: "Headphones".into(), ..speakers.clone() };
+    h.app.after_stream_failure("stream invalidated", &headphones, true);
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(2), "the second change of the default is followed as well");
+    // a fixed buffer request goes along unchanged (moving to the new default is not a buffer retry)
+    let fixed = ActualConfig { buffer: BufferReport { requested_frames: Some(256), asked_frames: Some(256), negotiated_frames: Some(256), note: None }, ..speakers.clone() };
+    h.app.after_stream_failure("stream invalidated", &fixed, true);
+    assert_eq!(h.app.audio_opens.as_ref().and_then(|o| o.last().cloned()), Some(StreamConfigRequest { buffer_frames: Some(256), ..default_again.clone() }));
+    // a system default stream that failed otherwise, with the device's own buffer: nothing to try
+    h.app.after_stream_failure("device lost", &speakers, false);
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(3));
+    assert!(h.app.status_line.starts_with("Audio stream lost (device lost)"), "{}", h.app.status_line);
+    // a chosen device is never moved to another: invalidated with the device's own buffer, it
+    // waits for Retry audio
+    let chosen = ActualConfig { system_default: false, ..speakers };
+    h.app.after_stream_failure("stream invalidated", &chosen, true);
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(3), "a chosen device is not replaced by the default");
 }
