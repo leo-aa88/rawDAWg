@@ -261,7 +261,8 @@ against it.
 - *A window that shows a project read-only holds no lock.* Once the window that held the
   project lets go, the project can be replaced while the read-only window still shows it. That
   window writes nothing unless the user takes the lock over (next item).
-- *The project lock's own guarantees*, unchanged by this change and tracked on their own:
+- *The project lock's own guarantees*, unchanged by this change and tracked on their own
+  (issue #47):
   taking it is a read followed by a write (two windows opening the same project in the same
   instant can both get it); **Take over** makes this window the writer by the user's choice,
   and its next Save writes this window's version over whatever is in the folder then, also
