@@ -535,6 +535,9 @@ pub struct OldProject {
     missing: Vec<(String, String)>,
     tx: String,
     token: String,
+    /// A share of the new project's lock: while the trash step decides, no other rawDAWg can open
+    /// or replace the copy in place (also once the app let its own handle go).
+    _held: ProjectLock,
     /// Keeps `leftovers` from listing it meanwhile.
     _active: ActiveTx,
 }
@@ -549,12 +552,26 @@ impl OldProject {
     /// step runs after the save). Otherwise, or if the trash refuses, it is kept where it is and
     /// the error says so. The mark goes once the old project is decided about.
     pub fn trash(self, trash: &dyn Trash) -> Result<(), String> {
+        self.trash_hooked(trash, &|| {})
+    }
+
+    /// `trash` with a test hook run between the first identity check and the integrity check.
+    /// The identity is checked on both sides of the integrity check, so both are of one copy:
+    /// the lock share keeps cooperating rawDAWg away meanwhile, and anything else that swaps the
+    /// folder between the checks is caught by the second one.
+    pub(crate) fn trash_hooked(self, trash: &dyn Trash, between: &dyn Fn()) -> Result<(), String> {
         let mark = install_mark(&self.target, &self.tx);
-        if fs::read(&mark).ok().as_deref() != Some(self.token.as_bytes()) {
-            return Err(format!("{} is no longer the project this Save As put there, so the project it replaced is kept", self.target.display()));
+        let ours = || fs::read(&mark).ok().as_deref() == Some(self.token.as_bytes());
+        let not_ours = || format!("{} is no longer the project this Save As put there, so the project it replaced is kept", self.target.display());
+        if !ours() {
+            return Err(not_ours());
         }
+        between();
         if let Err(why) = check_installed(&self.target, &self.missing) {
             return Err(format!("{} does not check out as a whole project ({why}), so the project it replaced is kept", self.target.display()));
+        }
+        if !ours() {
+            return Err(not_ours());
         }
         let done = trash.trash(&self.path);
         let _ = fs::remove_file(mark);
@@ -652,7 +669,8 @@ pub(crate) fn replace_with_hooks(src: Option<&Path>, mut check: ReplaceCheck, p:
     }
     // the old project's lock goes with it (released in the folder moved aside)
     drop(check);
-    Ok(Replaced { lock: new_lock, old: OldProject { path: tx.replaced, target: dst, missing, tx: tx.id, token, _active: tx.active } })
+    let held = new_lock.share();
+    Ok(Replaced { lock: new_lock, old: OldProject { path: tx.replaced, target: dst, missing, tx: tx.id, token, _held: held, _active: tx.active } })
 }
 
 /// What a Save As did: the new project's lock, and the project it replaced (for the trash).
@@ -1014,11 +1032,12 @@ mod tests {
         assert!(ProjectLock::read(&old_path).is_none(), "the old project's lock was let go");
         assert!(leftovers(&root).is_empty(), "waiting for the trash, not left over");
         drop(lock);
-        assert!(ProjectLock::read(&song).is_none(), "released with it");
+        assert!(ProjectLock::read(&song).is_some(), "held until the trash step is done");
         assert!(src.join(PROJECT_FILE).is_file(), "the source is untouched");
         let trash = bin(&root);
         old.trash(&trash).unwrap();
         assert!(!old_path.exists());
+        assert!(ProjectLock::read(&song).is_none(), "released with it");
         assert_eq!(fs::read_to_string(trash.got.lock().unwrap()[0].join("notes.txt")).unwrap(), "the old project's");
         assert_eq!(names(&root), vec!["Current.rawdawg", "Song.rawdawg"]);
         // a refusing trash keeps the folder and says so; then it is a leftover to tell about
@@ -1298,5 +1317,37 @@ mod tests {
         let marks = fs::read_dir(song.join(crate::persist::RECOVERY_DIR)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("replaced-by-")).count();
         assert_eq!(marks, 0, "the mark goes once the old project is decided about");
         assert!(load_project_dir(&moved).is_ok());
+    }
+
+    #[test]
+    fn the_trash_step_decides_about_one_copy_throughout() {
+        let root = tmp("trash-one-copy");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Old")).unwrap();
+        let Replaced { lock, old } = replace_with(None, check_replace(None, &song).unwrap(), &project("New")).unwrap();
+        let info = lock.info.clone();
+        // the app lets its handle go (another project opened) before the trash step decides: the
+        // copy stays locked, so another rawDAWg can neither open nor replace it meanwhile
+        drop(lock);
+        assert_eq!(ProjectLock::read(&song), Some(info), "still held for the trash step");
+        // something that does not cooperate swaps the folder after the identity check: another
+        // whole project there
+        let old_path = old.path().to_path_buf();
+        let moved = root.join("Moved.rawdawg");
+        let t = bin(&root);
+        let r = old.trash_hooked(&t, &|| {
+            fs::rename(&song, &moved).unwrap();
+            save_project_dir(&song, &project("Other")).unwrap();
+        });
+        assert!(r.as_ref().is_err_and(|m| m.contains("no longer the project")), "{r:?}");
+        assert!(old_path.is_dir() && t.got.lock().unwrap().is_empty(), "the original is kept");
+        // an ordinary trash step lets the lock go once it is done
+        fs::remove_dir_all(&song).unwrap();
+        fs::rename(&moved, &song).unwrap();
+        let Replaced { lock, old } = replace_with(None, check_replace(None, &song).unwrap(), &project("Again")).unwrap();
+        drop(lock);
+        assert!(ProjectLock::read(&song).is_some());
+        old.trash(&t).unwrap();
+        assert!(ProjectLock::read(&song).is_none(), "released with the last share");
     }
 }

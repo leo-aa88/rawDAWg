@@ -222,6 +222,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - Mutation checks: 6 run, all caught (no mark check; no notice on a failed resolve; none at startup; manifest/marker paths scanned in the wrong folder; one receiver replacing another; a scan wiping other folders' notices).
 - Commands: `cargo fmt --all -- --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; the same with `--target x86_64-pc-windows-msvc` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exit 0 (605 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `cargo xtask verify --suite plugins` exit 0 on the WSLg display (E2E-08, PL-03/04/05 BLOCKED). CI run 46536653675 on `9971847` then passed.
 
+### Save As redesign review 2 (2026-11-30, DATA-01, PR #37, review 6122658910 on `2868535`)
+
+- CI run 46539975657 on `2868535` was in progress at review time.
+- Findings: (1) the trash step read the mark and checked integrity separately, with nothing keeping the copy at the target: after the mark read, the app could let its lock go and another rawDAWg replace the target, whose project then passed the integrity check; (2) closing (also after "Save and close") could exit while a trash step was pending, losing a refusal's report.
+- Fixes: (1) `ProjectLock::share`: the lock file stays until the last share is dropped; `OldProject` holds a share of the new project's lock through `trash`, so no cooperating rawDAWg can open or replace the copy until it decided; the mark is read before and after the integrity check. (2) A close request with pending trash steps (and nothing unsaved) is held back (`close_after_trash`) with a "Finishing up" window naming each old project's folder; rawDAWg closes once all are done; a refusal keeps it open with the reason and the folder; "Close anyway" closes at once (`close_anyway`); "Keep rawDAWg open" stops waiting.
+- Tests: `replace::tests::the_trash_step_decides_about_one_copy_throughout` (the app's handle dropped, the lock stays; a swap after the first mark read keeps the original; the lock goes with the last share); `replacing_swaps_…` updated (held until the trash step); UI `closing_waits_for_a_replaced_project_on_its_way_to_the_trash` (Save and close onto a held trash step, then refused; an ordinary close that completes; Close anyway).
+- Mutation checks: 5 run, all caught (no second mark read; a share that is not the same lock; close not held back; a refusal not stopping the close; Close anyway held back again).
+- Commands: `cargo fmt --all -- --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; the same with `--target x86_64-pc-windows-msvc` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exit 0 (607 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `cargo xtask verify --suite plugins` exit 0 on the WSLg display (E2E-08, PL-03/04/05 BLOCKED). CI run 46539975657 on `2868535` then passed.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

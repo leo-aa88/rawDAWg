@@ -6604,3 +6604,72 @@ fn a_later_save_never_loses_what_an_earlier_saves_trash_step_reports() {
     assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), kept);
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
+
+#[test]
+fn closing_waits_for_a_replaced_project_on_its_way_to_the_trash() {
+    let music = save_as_fixture("close-trash");
+    let id = super::save_as::viewport_id();
+    let closes = |h: &mut Harness| h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close);
+    let held_back = |h: &mut Harness| h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose);
+    let replace = |h: &mut Harness, name: &str| {
+        open_save_as_from_the_menu(h);
+        h.window_click(id, name);
+        h.window_click(id, "Save");
+        h.window_click(id, "Replace");
+        h.settle_workers();
+    };
+    // "Save and close" on a never-saved project, onto Old.rawdawg, its trash step held
+    let mut h = Harness::new(None);
+    h.app.prefs.last_save_folder = Some(music.clone());
+    add_note(&mut h, 0);
+    h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.close_main_window();
+    click(&mut h, "Save and close");
+    h.settle_save_as();
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click(id, "Replace");
+    h.settle_workers();
+    assert!(closes(&mut h), "the save asks to close");
+    // the close that follows waits for the trash step, and says what it waits for
+    h.close_main_window();
+    assert!(held_back(&mut h) && h.app.files.close_after_trash);
+    let texts = h.drawn_texts();
+    let old = h.app.files.trash_jobs[0].old_path().unwrap().to_path_buf();
+    assert!(texts.iter().any(|t| t.contains(&old.display().to_string())), "{texts:?}");
+    // the trash refuses: rawDAWg stays open and says where the old project is
+    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    h.settle_trash();
+    h.frame(vec![]);
+    assert!(!closes(&mut h) && !h.app.files.close_after_trash, "not closed");
+    assert!(h.app.status_line.contains(&old.display().to_string()), "{}", h.app.status_line);
+    assert!(old.is_dir());
+    // an ordinary close after a replace whose trash step succeeds: closes once it is done
+    h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+    rawdawg_project::save_project_dir(&music.join("Other.rawdawg"), &rawdawg_project::Project::new_default("Other", serde_json::json!({}))).unwrap();
+    h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    replace(&mut h, "Other.rawdawg");
+    h.close_main_window();
+    assert!(held_back(&mut h));
+    h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    h.settle_trash();
+    h.frame(vec![]);
+    assert!(closes(&mut h), "closed once the old project is in the trash");
+    // or closing anyway, told where it may stay
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Mine"));
+    h.settle_trash();
+    rawdawg_project::save_project_dir(&music.join("Third.rawdawg"), &rawdawg_project::Project::new_default("Third", serde_json::json!({}))).unwrap();
+    h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    replace(&mut h, "Third.rawdawg");
+    h.close_main_window();
+    assert!(held_back(&mut h));
+    click(&mut h, "Close anyway");
+    assert!(closes(&mut h) && h.app.files.closing);
+    h.close_main_window();
+    assert!(!held_back(&mut h), "lets it close");
+    h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    h.settle_trash();
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}

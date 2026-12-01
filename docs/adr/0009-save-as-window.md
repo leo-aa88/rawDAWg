@@ -75,8 +75,15 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   into the staged copy, `recovery/replaced-by-<save id>`, holding a random token the live replace
   keeps; any other project at that name, however whole, is no proof) and still checks out as a
   whole project then; otherwise, or if the trash refuses, it is kept and the status line says
-  where. The mark is removed once the old project is decided about. Each save's trash step reports
-  on its own (the app keeps one result per save until shown; a later save never drops it).
+  where. The identity is read on both sides of the integrity check, so both are of one copy, and
+  the trash step holds a share of the new project's lock until it has decided (`ProjectLock::share`:
+  the lock file stays until the last share goes), so no cooperating rawDAWg can open or replace
+  the copy meanwhile, also once the app let its own handle go (another project opened). The mark
+  is removed once the old project is decided about. Each save's trash step reports on its own (the
+  app keeps one result per save until shown; a later save never drops it). **Closing** while one
+  is pending waits for it ("Finishing up", naming where each old project is): rawDAWg closes once
+  all are done; a refused one keeps it open with the reason and the folder (and the leftover
+  notice); **Close anyway** closes at once, the user told where the old project may stay.
 - **No automatic recovery.** rawDAWg never finishes, undoes or disposes of an interrupted Save As
   on its own: after a crash or a failure it cannot undo, the state on disk may be ambiguous, and
   guessing is what risks a project. `replace::leftovers` lists the `.saving` and `.replaced`

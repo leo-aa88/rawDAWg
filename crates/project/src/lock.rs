@@ -26,8 +26,21 @@ pub enum LockError {
 }
 
 pub struct ProjectLock {
-    path: PathBuf,
     pub info: LockInfo,
+    /// The lock file, released when the last share of this lock is dropped (see `share`).
+    held: std::sync::Arc<Held>,
+}
+
+/// A lock file this process wrote, removed (if still ours) when no share holds it any more.
+struct Held {
+    path: std::sync::Mutex<PathBuf>,
+    info: LockInfo,
+}
+
+impl Held {
+    fn new(path: PathBuf, info: LockInfo) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { path: std::sync::Mutex::new(path), info })
+    }
 }
 
 pub(crate) fn hostname() -> String {
@@ -183,7 +196,7 @@ impl ProjectLock {
         crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(|e| LockError::Io(format!("{}: {e}", dir.display())))?;
         let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
         std::fs::write(&path, serde_json::to_vec_pretty(&info).map_err(|e| LockError::Io(e.to_string()))?).map_err(|e| LockError::Io(e.to_string()))?;
-        Ok(Self { path, info })
+        Ok(Self { held: Held::new(path, info.clone()), info })
     }
 }
 
@@ -203,21 +216,30 @@ impl ProjectLock {
             Err(e) => return Err(LockError::Io(e.to_string())),
         };
         let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
-        let lock = Self { path, info };
+        let lock = Self { held: Held::new(path, info.clone()), info };
         f.write_all(&serde_json::to_vec_pretty(&lock.info).map_err(|e| LockError::Io(e.to_string()))?).and_then(|()| f.sync_all()).map_err(|e| LockError::Io(e.to_string()))?;
         Ok(lock)
     }
 
-    /// The locked folder was renamed to `dir` (with the lock file in it): this lock now guards it.
+    /// The locked folder was renamed to `dir` (with the lock file in it): this lock (and every
+    /// share of it) now guards it.
     pub(crate) fn moved_to(&mut self, dir: &Path) {
-        self.path = dir.join(LOCK_FILE);
+        *self.held.path.lock().unwrap_or_else(|e| e.into_inner()) = dir.join(LOCK_FILE);
+    }
+
+    /// Another handle on the same lock: the lock file stays until every share is dropped, so a
+    /// worker can keep a project held (no other rawDAWg opens or replaces it) while the app may
+    /// let its own handle go.
+    pub(crate) fn share(&self) -> Self {
+        Self { info: self.info.clone(), held: self.held.clone() }
     }
 }
 
-impl Drop for ProjectLock {
+impl Drop for Held {
     fn drop(&mut self) {
-        if Self::read(self.path.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."))).as_ref() == Some(&self.info) {
-            let _ = std::fs::remove_file(&self.path);
+        let path = self.path.lock().unwrap_or_else(|e| e.into_inner());
+        if ProjectLock::read(path.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."))).as_ref() == Some(&self.info) {
+            let _ = std::fs::remove_file(&*path);
         }
     }
 }
