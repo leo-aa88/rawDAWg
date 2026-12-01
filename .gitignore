@@ -27,3 +27,5 @@ rustc-ice-*.txt
 fixtures/*.wav
 fixtures/*.sf2
 fixtures/demo-sampler.rawdawg/assets/
+# A project lock let go leaves its emptied lock file (opening a fixture in a test takes its lock)
+fixtures/*.rawdawg/recovery/lock.json

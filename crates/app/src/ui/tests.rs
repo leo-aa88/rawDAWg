@@ -24,13 +24,17 @@ struct TestTrash {
     hold: std::sync::atomic::AtomicBool,
     /// Calls answered so far.
     calls: std::sync::atomic::AtomicUsize,
+    /// A call is being held (`hold`).
+    waiting: std::sync::atomic::AtomicBool,
 }
 
 impl rawdawg_project::replace::Trash for TestTrash {
     fn trash(&self, path: &std::path::Path) -> Result<(), String> {
         while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            self.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        self.waiting.store(false, std::sync::atomic::Ordering::SeqCst);
         let _counted = Counted(&self.calls);
         if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("this test's trash refuses".into());
@@ -123,6 +127,7 @@ impl Harness {
             refuse: Default::default(),
             hold: Default::default(),
             calls: Default::default(),
+            waiting: Default::default(),
         });
         let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), windows: Default::default(), trash: trash.clone() };
         h.app.files.trash = super::project_files::TrashHandle(trash);
@@ -276,6 +281,18 @@ impl Harness {
         self.settle_workers();
     }
 
+    /// Click the widget with this text in an OS window, without waiting for what it starts (a
+    /// save held by the test).
+    fn window_click_no_wait(&mut self, id: egui::ViewportId, label: &str) {
+        let r = self.window_node(id, label).unwrap_or_else(|| panic!("{label:?} not drawn in {id:?}: {:?}", self.window_texts(id)));
+        *self.windows.borrow_mut().time.entry(id).or_default() += 1.0;
+        self.in_window(id, vec![egui::Event::PointerMoved(r.center())]);
+        let b = |pressed| egui::Event::PointerButton { pos: r.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        self.in_window(id, vec![b(true)]);
+        self.in_window(id, vec![b(false)]);
+        self.in_window(id, vec![]);
+    }
+
     /// Click the widget with this text in an OS window.
     fn window_click(&mut self, id: egui::ViewportId, label: &str) {
         let r = self.window_node(id, label).unwrap_or_else(|| panic!("{label:?} not drawn in {id:?}: {:?}", self.window_texts(id)));
@@ -329,16 +346,16 @@ impl Harness {
         self.in_window(id, vec![]);
     }
 
-    /// Frames until the trash worker answered (after a save).
+    /// Frames until a running Save As (its trash step included) answered.
     fn settle_trash(&mut self) {
         for _ in 0..1000 {
             self.frame(vec![]);
-            if self.app.files.trash_jobs.is_empty() {
+            if self.app.files.save_job.is_none() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        panic!("the trash worker never answered");
+        panic!("the save never answered");
     }
 
     /// Frames until the Save As window's worker threads answered (a few milliseconds).
@@ -4218,6 +4235,11 @@ fn lock_file(dir: &std::path::Path) -> PathBuf {
     dir.join("recovery/lock.json")
 }
 
+/// Whether a project holds a lock record (a lock let go leaves its file, emptied).
+fn locked(dir: &std::path::Path) -> bool {
+    rawdawg_project::lock::ProjectLock::read(dir).is_some()
+}
+
 #[test]
 fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     let root = std::env::temp_dir().join(format!("rawdawg-ui-open-prompt-{}", std::process::id()));
@@ -4228,7 +4250,7 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     h.app.prefs.recent_projects = vec![a.clone(), b.clone()];
     h.app.request_open(a.clone());
     assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
-    assert!(lock_file(&a).is_file(), "A is locked");
+    assert!(locked(&a), "A is locked");
     add_note(&mut h, 960);
     // Browser › Projects › B: asked first, nothing lost yet
     let click = |h: &mut Harness, text: &str| {
@@ -4248,8 +4270,8 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     click(&mut h, "B.rawdawg");
     click(&mut h, "Discard and open");
     assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(b.as_path()), 2));
-    assert!(lock_file(&b).is_file(), "the project opened from the list is locked");
-    assert!(!lock_file(&a).exists(), "the one left is not");
+    assert!(locked(&b), "the project opened from the list is locked");
+    assert!(!locked(&a), "the one left is not");
     assert_eq!(rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len(), 1, "A as saved");
     // File › Open › Recent with an edit in B: Save and open keeps it
     add_note(&mut h, 1920);
@@ -4261,7 +4283,7 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     click(&mut h, "Save and open");
     assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
     assert_eq!(rawdawg_project::load_project_dir(&b).unwrap().patterns[0].lanes[0].notes.len(), 3, "B was saved with its edit");
-    assert!(lock_file(&a).is_file() && !lock_file(&b).exists());
+    assert!(locked(&a) && !locked(&b));
     // a project that is not dirty opens at once
     h.app.request_open(b.clone());
     assert_eq!(h.app.project_path.as_deref(), Some(b.as_path()));
@@ -4464,7 +4486,7 @@ fn starting_on_the_marker_file_opens_the_folder_with_its_lock() {
     let h = Harness::with_recovery_dir(Some(marker.to_str().unwrap()), None, root.join("unsaved"));
     assert_eq!(h.app.project_path.as_ref(), Some(&dir), "the folder, not the marker");
     assert!(h.app.files.read_only.is_none(), "{:?}", h.app.files.read_only);
-    assert!(lock_file(&dir).is_file());
+    assert!(locked(&dir));
     assert_eq!(h.app.prefs.recent_projects.first(), Some(&dir));
     drop(h);
     let _ = std::fs::remove_dir_all(&root);
@@ -4583,7 +4605,7 @@ fn a_crash_in_a_never_saved_project_is_offered_at_the_next_start() {
     let own = h.app.unsaved_dir().unwrap();
     assert!(own.starts_with(&recovery));
     assert_eq!(std::fs::read_dir(own.join("recovery/autosave")).unwrap().count(), 1, "a never-saved project autosaves");
-    assert!(lock_file(&own).is_file(), "and holds its folder");
+    assert!(locked(&own), "and holds its folder");
     crash(h);
     // the next start offers it, named with what it holds
     let mut h = Harness::with_recovery_dir(None, None, recovery.clone());
@@ -5664,7 +5686,7 @@ fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_tra
     assert!(texts.iter().any(|t| t == "1 autosave with work never saved into it go with it."), "{texts:?}");
     let goes = format!("It goes to the {}; your project is saved in its place.", super::project_files::TRASH_NAME);
     assert!(texts.contains(&goes), "{texts:?}");
-    assert!(lock_file(&old).is_file(), "nobody else opens it while the question is open");
+    assert!(locked(&old), "nobody else opens it while the question is open");
     // Enter with nothing focused does not replace (only a click does)
     let away = h.window_node(id, "Replace “Old.rawdawg”?").unwrap();
     h.window_click_at(id, away.center(), 1);
@@ -5678,12 +5700,12 @@ fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_tra
     h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
     assert!(h.app.files.save_as.confirm.is_none());
     assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old");
-    assert!(!lock_file(&old).exists());
+    assert!(!locked(&old));
     // closing the window during the question lets go of the project too
     ask(&mut h);
     h.window_close(id);
     h.frame(vec![]);
-    assert!(h.app.files.dialog.is_none() && !lock_file(&old).exists(), "the question ended with its window");
+    assert!(h.app.files.dialog.is_none() && !locked(&old), "the question ended with its window");
     open_save_as_from_the_menu(&mut h);
     h.window_click(id, "Old.rawdawg");
     // Escape answers no as well, and leaves the window open
@@ -5706,7 +5728,7 @@ fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_tra
     assert!(!h.app.history.is_dirty());
     let saved = rawdawg_project::load_project_dir(&old).unwrap();
     assert_eq!(saved.patterns[0].lanes[0].notes.len(), 2, "our project is in its place");
-    assert!(lock_file(&old).is_file(), "and ours, locked");
+    assert!(locked(&old), "and ours, locked");
     assert!(!old.join(rawdawg_project::persist::AUTOSAVE_DIR).read_dir().is_ok_and(|mut d| d.next().is_some()), "the old autosaves went with it");
     h.settle_trash();
     assert!(h.app.status_line.ends_with(&format!("the project it replaced is in the {}", super::project_files::TRASH_NAME)), "{}", h.app.status_line);
@@ -5850,14 +5872,7 @@ fn inside_the_main_window_a_replace_question_ends_when_another_file_dialog_takes
     click(&mut h, "Save");
     h.frame(vec![]);
     let st = &h.app.files.save_as;
-    assert!(
-        st.confirm.is_some() && lock_file(&old).is_file(),
-        "no question: dialog {:?}, name {:?}, refusal {:?}, error {:?}",
-        h.app.files.dialog,
-        st.name,
-        st.refusal,
-        h.app.files.error
-    );
+    assert!(st.confirm.is_some() && locked(&old), "no question: dialog {:?}, name {:?}, refusal {:?}, error {:?}", h.app.files.dialog, st.name, st.refusal, h.app.files.error);
     // the main window is not held up here: File › New takes the dialog's place (Save As moved
     // off the menu bar first)
     let window = h.node("Save project as").unwrap();
@@ -5867,7 +5882,7 @@ fn inside_the_main_window_a_replace_question_ends_when_another_file_dialog_takes
     let new = h.node("New…").unwrap();
     h.click_at(new.center(), egui::PointerButton::Primary);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::New));
-    assert!(h.app.files.save_as.confirm.is_none() && !lock_file(&old).exists(), "the question let go of the project");
+    assert!(h.app.files.save_as.confirm.is_none() && !locked(&old), "the question let go of the project");
     assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
@@ -6125,9 +6140,9 @@ fn a_save_as_writes_on_a_worker_thread_and_nothing_cuts_it_short() {
     // a save that takes until the test lets it finish (a large project on a slow drive)
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
-    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check| {
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check, trash| {
         let _ = gate.lock().unwrap().recv();
-        super::project_files::run_save(src, dst, snapshot, check)
+        super::project_files::run_save(src, dst, snapshot, check, trash)
     }));
     for pressed in [true, false] {
         h.in_window_now(
@@ -6182,9 +6197,9 @@ fn a_save_as_writes_on_a_worker_thread_and_nothing_cuts_it_short() {
 fn gated_saves(h: &mut Harness) -> std::sync::mpsc::Sender<()> {
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
-    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check| {
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(move |src, dst, snapshot, check, trash| {
         let _ = gate.lock().unwrap().recv();
-        super::project_files::run_save(src, dst, snapshot, check)
+        super::project_files::run_save(src, dst, snapshot, check, trash)
     }));
     release
 }
@@ -6582,150 +6597,95 @@ fn opening_a_project_an_interrupted_replace_left_missing_says_where_its_copies_a
 }
 
 #[test]
-fn a_later_save_never_loses_what_an_earlier_saves_trash_step_reports() {
-    let music = save_as_fixture("two-trash-steps");
-    let elsewhere = music.parent().unwrap().join("Elsewhere");
-    std::fs::create_dir_all(&elsewhere).unwrap();
+fn a_save_as_holds_every_other_save_and_project_switch_until_its_old_project_is_in_the_trash() {
+    let music = save_as_fixture("one-operation");
     let id = super::save_as::viewport_id();
+    let closes = |h: &mut Harness| h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close);
+    let held_back = |h: &mut Harness| h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose);
     let mut h = Harness::new(None);
     h.app.save_project_as(music.join("Current"));
     h.settle_trash();
-    // a replace in Music whose trash step is held
+    // a replace whose trash step is held: the whole Save As is still running
     h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
     open_save_as_from_the_menu(&mut h);
     h.window_click(id, "Old.rawdawg");
     h.window_click(id, "Save");
-    h.window_click(id, "Replace");
-    h.settle_workers();
-    assert_eq!(h.app.files.trash_jobs.len(), 1, "its trash step waits");
-    // meanwhile a Save As into another folder finishes its own tidy-up
-    h.app.save_project_as(elsewhere.join("Other"));
-    for _ in 0..500 {
+    h.window_click_no_wait(id, "Replace");
+    for _ in 0..200 {
         h.frame(vec![]);
-        if h.app.files.trash_jobs.len() == 1 {
+        if h.trash.calls.load(std::sync::atomic::Ordering::SeqCst) == 0 && h.trash.waiting.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert_eq!(h.app.files.trash_jobs.len(), 1, "the first one is still waiting, still there");
-    // the first trash call then refuses: that is said, and the old project shown where it is
-    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(h.trash.waiting.load(std::sync::atomic::Ordering::SeqCst), "the save reached its trash step");
+    assert!(h.app.files.save_job.is_some(), "and is still one running operation");
+    // meanwhile: no other save, no project switch, no edit
+    let current = music.join("Current.rawdawg");
+    h.app.save_project_checked();
+    assert!(h.app.status_line.contains("wait until the save is done"), "{}", h.app.status_line);
+    h.app.request_open(music.join("Old.rawdawg"));
+    h.app.new_project();
+    assert_eq!(h.app.project_path.as_deref(), Some(current.as_path()), "no project switch");
+    assert!(h.app.history.is_held(), "the project is held");
+    // closing waits for it, then closes
+    h.close_main_window();
+    assert!(held_back(&mut h) && h.app.files.close_after_save);
     h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
     h.settle_trash();
-    assert!(h.app.status_line.contains("could not go to the"), "{}", h.app.status_line);
-    let kept: Vec<PathBuf> = std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| rawdawg_project::replace::is_replaced_folder(p)).collect();
-    assert_eq!(kept.len(), 1);
-    assert!(h.app.status_line.contains(&kept[0].display().to_string()), "{}", h.app.status_line);
-    assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), kept, "and in the notice");
-    // a later save elsewhere adds to the notice, never wipes what another folder left
-    h.app.save_project_as(elsewhere.join("Third"));
-    h.settle_trash();
-    assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), kept);
+    assert!(h.app.status_line.contains("is in the"), "{}", h.app.status_line);
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Old.rawdawg").as_path()));
+    assert!(closes(&mut h), "closed once the whole Save As was done");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
 #[test]
-fn closing_waits_for_a_replaced_project_on_its_way_to_the_trash() {
-    let music = save_as_fixture("close-trash");
+fn a_refused_trash_keeps_rawdawg_open_to_say_where_the_old_project_is() {
+    let music = save_as_fixture("refused-trash-close");
     let id = super::save_as::viewport_id();
     let closes = |h: &mut Harness| h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close);
     let held_back = |h: &mut Harness| h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose);
-    let replace = |h: &mut Harness, name: &str| {
-        open_save_as_from_the_menu(h);
-        h.window_click(id, name);
-        h.window_click(id, "Save");
-        h.window_click(id, "Replace");
-        h.settle_workers();
-    };
-    // "Save and close" on a never-saved project, onto Old.rawdawg, its trash step held
+    let kept = || -> Vec<PathBuf> { std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| rawdawg_project::replace::is_replaced_folder(p)).collect() };
+    // "Save and close" on a never-saved project onto Old.rawdawg, the trash refusing
     let mut h = Harness::new(None);
     h.app.prefs.last_save_folder = Some(music.clone());
     add_note(&mut h, 0);
-    h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
     h.close_main_window();
     click(&mut h, "Save and close");
     h.settle_save_as();
     h.window_click(id, "Old.rawdawg");
     h.window_click(id, "Save");
     h.window_click(id, "Replace");
-    h.settle_workers();
-    // the save is done, but nothing asks to close yet: closing waits for the trash step, and says
-    // what it waits for
-    assert!(!closes(&mut h) && h.app.files.close_after_trash, "no close sent before the trash step reported");
-    h.frame(vec![]);
-    let texts = h.drawn_texts();
-    let old = h.app.files.trash_jobs[0].old_path().unwrap().to_path_buf();
-    assert!(texts.iter().any(|t| t.contains(&old.display().to_string())), "{texts:?}");
-    // the trash refuses: rawDAWg stays open and says where the old project is
-    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
-    h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
     h.settle_trash();
     h.frame(vec![]);
-    assert!(!closes(&mut h) && !h.app.files.close_after_trash, "not closed");
-    assert!(h.app.status_line.contains(&old.display().to_string()), "{}", h.app.status_line);
-    assert!(old.is_dir());
-    // the refusal already waiting when the close comes, in the same frame: said, not closed
-    h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
-    rawdawg_project::save_project_dir(&music.join("Fourth.rawdawg"), &rawdawg_project::Project::new_default("Fourth", serde_json::json!({}))).unwrap();
+    assert!(!closes(&mut h) && !h.app.files.closing, "saved, but not closed");
+    let old = kept();
+    assert_eq!(old.len(), 1);
+    assert!(h.app.status_line.contains(&old[0].display().to_string()), "it says where: {}", h.app.status_line);
+    assert_eq!(h.app.files.leftovers.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), old, "and the notice shows it");
+    // the refusal ready when a close comes, in the same frame: said, not closed
+    rawdawg_project::save_project_dir(&music.join("Other.rawdawg"), &rawdawg_project::Project::new_default("Other", serde_json::json!({}))).unwrap();
     h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
-    replace(&mut h, "Fourth.rawdawg");
+    open_save_as_from_the_menu(&mut h);
+    h.window_click(id, "Other.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click_no_wait(id, "Replace");
+    while !h.trash.waiting.load(std::sync::atomic::Ordering::SeqCst) {
+        h.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     let calls = h.trash.calls.load(std::sync::atomic::Ordering::SeqCst);
-    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
     h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
     while h.trash.calls.load(std::sync::atomic::Ordering::SeqCst) == calls {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    // (the worker sends right after its call: give it that moment)
+    // (the worker sends right after its trash call and a look for leftovers)
     std::thread::sleep(std::time::Duration::from_millis(200));
     let _ = h.take_commands(egui::ViewportId::ROOT);
-    let fourth_old: Vec<PathBuf> = std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| rawdawg_project::replace::is_replaced_folder(p)).collect();
     h.close_main_window();
-    assert!(held_back(&mut h), "the close in the frame that found the refusal is held back");
-    assert!(h.app.files.trash_jobs.is_empty(), "the refusal was taken in that frame");
-    assert!(fourth_old.iter().any(|o| h.app.status_line.contains(&o.display().to_string())), "{}", h.app.status_line);
-    // "Save and close" whose trash refusal is ready before the close would come: never closes
-    let mut h2 = Harness::new(None);
-    h2.app.prefs.last_save_folder = Some(music.clone());
-    rawdawg_project::save_project_dir(&music.join("Fifth.rawdawg"), &rawdawg_project::Project::new_default("Fifth", serde_json::json!({}))).unwrap();
-    add_note(&mut h2, 0);
-    h2.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
-    h2.close_main_window();
-    click(&mut h2, "Save and close");
-    h2.settle_save_as();
-    h2.window_click(id, "Fifth.rawdawg");
-    h2.window_click(id, "Save");
-    h2.window_click(id, "Replace");
-    h2.settle_workers();
-    h2.settle_trash();
-    h2.frame(vec![]);
-    assert!(!closes(&mut h2) && !h2.app.files.close_after_trash, "refused: stays open");
-    assert!(h2.app.status_line.contains("could not go to the"), "{}", h2.app.status_line);
-    drop(h2);
-    // an ordinary close after a replace whose trash step succeeds: closes once it is done
-    h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
-    rawdawg_project::save_project_dir(&music.join("Other.rawdawg"), &rawdawg_project::Project::new_default("Other", serde_json::json!({}))).unwrap();
-    h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
-    replace(&mut h, "Other.rawdawg");
-    h.close_main_window();
-    assert!(held_back(&mut h));
-    h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
-    h.settle_trash();
-    h.frame(vec![]);
-    assert!(closes(&mut h), "closed once the old project is in the trash");
-    // or closing anyway, told where it may stay
-    let mut h = Harness::new(None);
-    h.app.save_project_as(music.join("Mine"));
-    h.settle_trash();
-    rawdawg_project::save_project_dir(&music.join("Third.rawdawg"), &rawdawg_project::Project::new_default("Third", serde_json::json!({}))).unwrap();
-    h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
-    replace(&mut h, "Third.rawdawg");
-    h.close_main_window();
-    assert!(held_back(&mut h));
-    click(&mut h, "Close anyway");
-    assert!(closes(&mut h) && h.app.files.closing);
-    h.close_main_window();
-    assert!(!held_back(&mut h), "lets it close");
-    h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
-    h.settle_trash();
+    assert!(held_back(&mut h), "the close in the frame that brought the refusal is held back");
+    assert!(h.app.files.save_job.is_none());
+    assert!(kept().iter().any(|o| h.app.status_line.contains(&o.display().to_string())), "{}", h.app.status_line);
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

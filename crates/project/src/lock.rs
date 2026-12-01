@@ -1,7 +1,10 @@
 //! Advisory single-writer project lock (`recovery/lock.json`): pid, host and time. A
 //! second opener sees the holder and opens read-only unless it takes the lock over; a
 //! stale lock (dead or reused pid on this host, written before the last boot, or older than
-//! `STALE_AFTER`) is reclaimed.
+//! `STALE_AFTER`) is reclaimed. Taking, taking over and letting go follow one protocol: the
+//! lock file stays in place, and its owner record is read and changed only through a handle
+//! holding an exclusive OS lock on it (`ProjectLock::write_hooked`, `ProjectLock`'s drop); an
+//! emptied record is a free project.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -25,47 +28,11 @@ pub enum LockError {
     Io(String),
 }
 
+/// A project's lock, held by this process: let go when dropped (see `ProjectLock::write_hooked`
+/// for the protocol both follow).
 pub struct ProjectLock {
+    path: PathBuf,
     pub info: LockInfo,
-    /// The lock file, released when the last share of this lock is dropped (see `share`).
-    held: std::sync::Arc<Held>,
-}
-
-/// Locks of this process that its own ordinary acquisitions must honour (see `ProjectLock::pin`).
-static PINNED: std::sync::Mutex<Vec<LockInfo>> = std::sync::Mutex::new(Vec::new());
-
-fn is_pinned(info: &LockInfo) -> bool {
-    PINNED.lock().unwrap_or_else(|e| e.into_inner()).contains(info)
-}
-
-/// A share of a lock that counts as live for this process too while it is held: a step that must
-/// decide about the locked project undisturbed (a trash step checking the copy a replace put in
-/// place) holds one, so even this app's own Open or Save As cannot take the lock over meanwhile
-/// (only an explicit take-over can).
-pub struct Pinned {
-    _lock: ProjectLock,
-    info: LockInfo,
-}
-
-impl Drop for Pinned {
-    fn drop(&mut self) {
-        let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = pinned.iter().position(|p| *p == self.info) {
-            pinned.remove(i);
-        }
-    }
-}
-
-/// A lock file this process wrote, removed (if still ours) when no share holds it any more.
-struct Held {
-    path: std::sync::Mutex<PathBuf>,
-    info: LockInfo,
-}
-
-impl Held {
-    fn new(path: PathBuf, info: LockInfo) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { path: std::sync::Mutex::new(path), info })
-    }
 }
 
 pub(crate) fn hostname() -> String {
@@ -90,9 +57,7 @@ pub fn is_live(info: &LockInfo) -> bool {
         return true; // another machine: nothing to check here, the age rule decides
     }
     if info.pid == std::process::id() {
-        // our own earlier lock (crash in this process id is not possible), unless a step of this
-        // process holds it pinned (see `ProjectLock::pin`)
-        return is_pinned(info);
+        return false; // our own earlier lock (crash in this process id is not possible)
     }
     // written before this machine last started: whatever runs under that pid now is another process
     if boot_unix_ms().is_some_and(|boot| info.acquired_unix_ms.saturating_add(CLOCK_MARGIN_MS) < boot) {
@@ -213,26 +178,35 @@ impl ProjectLock {
     }
 
     fn write(dir: &Path, force: bool) -> Result<Self, LockError> {
-        Self::write_hooked(dir, force, &|| {})
+        Self::write_hooked(dir, force, LOCK_WAIT, &|| {})
     }
 
-    /// `write` with a test hook run once the lock was read and judged, before it is written.
+    /// `write` waiting at most `wait` for the lock file, with a test hook run once the lock was
+    /// read and judged, before it is written.
     ///
-    /// Checking and taking the lock are one step against every other rawDAWg doing the same: the
-    /// lock file is opened (made if missing, only inside the project that is there) and held under
-    /// an exclusive OS lock (`File::lock`) while it is read, judged and rewritten through that
-    /// same handle, so no acquisition can write between another one's check and its write. Then
-    /// the file at the project's path must hold what was written (the folder may have been moved
-    /// between opening and locking: the write then went with it); otherwise it is tried again.
-    pub(crate) fn write_hooked(dir: &Path, force: bool, after_check: &dyn Fn()) -> Result<Self, LockError> {
+    /// One protocol for taking and letting go of a lock (see `ProjectLock`'s drop): the lock file stays
+    /// where it is (made if missing, only inside the project that is there; never removed, so all
+    /// openers meet at one file), and its owner record is only read and changed through a handle
+    /// holding an exclusive OS lock on it (`File::lock`), so no acquisition or release writes
+    /// between another's check and its write. If the OS lock cannot be had (another rawDAWg keeps
+    /// it past `wait`, or the drive has no file locks) nothing is written and the lock is not
+    /// taken: the project opens read-only. After writing, the file at the project's path must be
+    /// the one written (the folder may have been moved between opening and locking): otherwise
+    /// that record is taken back through the same handle and it is tried again.
+    pub(crate) fn write_hooked(dir: &Path, force: bool, wait: Duration, after_check: &dyn Fn()) -> Result<Self, LockError> {
         use std::io::{Read, Seek, Write};
         let io = |e: std::io::Error| LockError::Io(format!("{}: {e}", dir.display()));
         let path = dir.join(LOCK_FILE);
         for _ in 0..5 {
             crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(io)?;
             let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(io)?;
-            // (a file system without locks: the check below is all there is)
-            let _ = f.lock();
+            lock_within(&f, wait).map_err(|e| {
+                LockError::Io(if e.kind() == std::io::ErrorKind::WouldBlock {
+                    format!("{}: another rawDAWg is opening or closing it; try again in a moment", dir.display())
+                } else {
+                    format!("{}: its lock file cannot be locked ({e}); it opens read-only", dir.display())
+                })
+            })?;
             let mut bytes = Vec::new();
             f.read_to_end(&mut bytes).map_err(io)?;
             if let Ok(existing) = serde_json::from_slice::<LockInfo>(&bytes)
@@ -245,13 +219,64 @@ impl ProjectLock {
             let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
             let json = serde_json::to_vec_pretty(&info).map_err(|e| LockError::Io(e.to_string()))?;
             f.set_len(0).and_then(|()| f.rewind()).and_then(|()| f.write_all(&json)).and_then(|()| f.sync_all()).map_err(io)?;
-            drop(f);
-            if Self::read(dir).as_ref() == Some(&info) {
-                return Ok(Self { held: Held::new(path, info.clone()), info });
+            // the file at the project's path is the one written (still under our OS lock)
+            if std::fs::File::open(&path).is_ok_and(|here| same_file(&f, &here)) {
+                return Ok(Self { path, info });
             }
+            // written where the folder went: that record is taken back, through the same handle
+            let _ = f.set_len(0).and_then(|()| f.sync_all());
         }
         Err(LockError::Io(format!("{}: the lock could not be taken (the folder kept changing)", dir.display())))
     }
+}
+
+/// How long taking or letting go of a project's lock waits for another rawDAWg doing the same
+/// (both take a moment: a read and a write of a small file).
+pub const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Take the OS lock on `f`, waiting at most `wait`; `ErrorKind::WouldBlock` past it.
+fn lock_within(f: &std::fs::File, wait: Duration) -> std::io::Result<()> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(std::io::ErrorKind::WouldBlock.into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+/// Whether two open handles are the same file (not only the same path).
+#[cfg(unix)]
+fn same_file(a: &std::fs::File, b: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.metadata(), b.metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Whether two open handles are the same file (not only the same path).
+#[cfg(windows)]
+fn same_file(a: &std::fs::File, b: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let id = |f: &std::fs::File| {
+        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value of this plain C struct.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is an open file handle owned by `f`, valid for the call; `info` is a
+        // properly aligned, writable struct the call fills in.
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) };
+        (ok != 0).then_some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    };
+    matches!((id(a), id(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Whether two open handles are the same file (not only the same path).
+#[cfg(not(any(unix, windows)))]
+fn same_file(_: &std::fs::File, _: &std::fs::File) -> bool {
+    true
 }
 
 impl ProjectLock {
@@ -270,36 +295,31 @@ impl ProjectLock {
             Err(e) => return Err(LockError::Io(e.to_string())),
         };
         let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
-        let lock = Self { held: Held::new(path, info.clone()), info };
+        let lock = Self { path, info };
         f.write_all(&serde_json::to_vec_pretty(&lock.info).map_err(|e| LockError::Io(e.to_string()))?).and_then(|()| f.sync_all()).map_err(|e| LockError::Io(e.to_string()))?;
         Ok(lock)
     }
 
-    /// The locked folder was renamed to `dir` (with the lock file in it): this lock (and every
-    /// share of it) now guards it.
+    /// The locked folder was renamed to `dir` (with the lock file in it): this lock now guards it.
     pub(crate) fn moved_to(&mut self, dir: &Path) {
-        *self.held.path.lock().unwrap_or_else(|e| e.into_inner()) = dir.join(LOCK_FILE);
-    }
-
-    /// Another handle on the same lock: the lock file stays until every share is dropped, so a
-    /// worker can keep a project held (no other rawDAWg opens or replaces it) while the app may
-    /// let its own handle go.
-    pub(crate) fn share(&self) -> Self {
-        Self { info: self.info.clone(), held: self.held.clone() }
-    }
-
-    /// A share that this process's own non-forced acquisitions also treat as live (`Pinned`).
-    pub(crate) fn pin(&self) -> Pinned {
-        PINNED.lock().unwrap_or_else(|e| e.into_inner()).push(self.info.clone());
-        Pinned { _lock: self.share(), info: self.info.clone() }
+        self.path = dir.join(LOCK_FILE);
     }
 }
 
-impl Drop for Held {
+impl Drop for ProjectLock {
+    /// Letting go, by the same protocol as taking (see `ProjectLock::write_hooked`): under the OS
+    /// lock, and only if the record is still this one (a take-over's successor keeps its own), the
+    /// record is emptied; the file stays, so later openers still meet at it. If the OS lock cannot
+    /// be had, the record is left (it reads as stale once this process ends).
     fn drop(&mut self) {
-        let path = self.path.lock().unwrap_or_else(|e| e.into_inner());
-        if ProjectLock::read(path.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."))).as_ref() == Some(&self.info) {
-            let _ = std::fs::remove_file(&*path);
+        use std::io::Read;
+        let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(&self.path) else { return };
+        if lock_within(&f, LOCK_WAIT).is_err() {
+            return;
+        }
+        let mut bytes = Vec::new();
+        if f.read_to_end(&mut bytes).is_ok() && serde_json::from_slice::<LockInfo>(&bytes).ok().as_ref() == Some(&self.info) {
+            let _ = f.set_len(0).and_then(|()| f.sync_all());
         }
     }
 }

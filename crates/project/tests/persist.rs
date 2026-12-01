@@ -258,7 +258,7 @@ fn lock_is_advisory_detects_stale_holders_and_can_be_taken_over() {
     let taken = ProjectLock::acquire(&dir, true).unwrap();
     assert_eq!(ProjectLock::read(&dir).unwrap(), taken.info);
     drop(taken);
-    assert!(!dir.join("recovery/lock.json").exists(), "released on drop");
+    assert!(ProjectLock::read(&dir).is_none(), "released on drop");
     // a stale lock (very old) is reclaimed without force
     let stale = LockInfo { pid: 1, host: "other-machine".into(), acquired_unix_ms: now.saturating_sub(7 * 3600 * 1000) };
     std::fs::write(dir.join("recovery/lock.json"), serde_json::to_vec(&stale).unwrap()).unwrap();

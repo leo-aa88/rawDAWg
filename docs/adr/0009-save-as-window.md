@@ -70,33 +70,24 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   first rename puts the old project back (moving the copy back out first if it was in place); if
   a rename back fails, nothing more is tried: both projects are kept where they are and the error
   (`PersistError::BothKept`) says where each one is. **The trash.** Only after that does the old
-  project go to the OS trash (`OldProject::trash`, on a worker thread, never deleted outright),
-  and only if the folder in its place is still the copy this replace installed (a mark written
-  into the staged copy, `recovery/replaced-by-<save id>`, holding a random token the live replace
-  keeps; any other project at that name, however whole, is no proof) and still checks out as a
-  whole project then; otherwise, or if the trash refuses, it is kept and the status line says
-  where. The identity is read on both sides of the integrity check, so both are of one copy, and
-  the trash step holds a share of the new project's lock until it has decided (`ProjectLock::share`:
-  the lock file stays until the last share goes), so no cooperating rawDAWg can open or replace
-  the copy meanwhile, also once the app let its own handle go (another project opened). The share
-  is pinned (`ProjectLock::pin`): a lock of this process normally counts as stale for its own
-  acquisitions, but a pinned one counts as live, so this app's own Open or Save As cannot take it
-  over either (only an explicit take-over can); a replace of it is refused with "still being
-  moved to the trash". **Taking a lock is one step** (`ProjectLock::acquire`): the lock file is
-  opened (made if missing, only inside the project that is there) and held under an exclusive OS
-  lock (`File::lock`) while it is read, judged and rewritten through the same handle, so no
-  acquisition writes between another's check and its write, also when there was no lock yet;
-  afterwards the file at the project's path must hold what was written (else the folder moved
-  meanwhile and it is tried again, up to five times). On a file system without locks only that
-  last check remains. The mark
-  is removed once the old project is decided about. Each save's trash step reports on its own (the
-  app keeps one result per save until shown; a later save never drops it). **Closing** in the frame that receives a refusal is held back too (the
-  refusal is part of the close decision). "Save and close" sends no close itself: it leaves an
-  intent the app keeps, and rawDAWg closes only after the save's trash step reported without a
-  refusal. **Closing** while one
-  is pending waits for it ("Finishing up", naming where each old project is): rawDAWg closes once
-  all are done; a refused one keeps it open with the reason and the folder (and the leftover
-  notice); **Close anyway** closes at once, the user told where the old project may stay.
+  project go to the OS trash (`OldProject::trash`, never deleted outright), and only if the
+  folder in its place is still the copy this replace installed (a mark written into the staged
+  copy, `recovery/replaced-by-<save id>`, holding a random token the live replace keeps; any other
+  project at that name, however whole, is no proof) and still checks out as a whole project then;
+  the identity is read on both sides of the integrity check, so both are of one copy. Otherwise,
+  or if the trash refuses, it is kept where it is and the user is told where
+  (`replace::Disposal::Kept`). The mark is removed once the old project is decided about.
+- **One operation** (owner directive, 2026-12-01): staging, checking, the replace and the trash
+  step are one worker operation (`replace::save`, run by the app's `run_save` on a worker thread,
+  which then lists leftovers in that folder). The new project's lock is held by it throughout
+  (taken before the manifest existed) and handed to the app at the end, so nothing opens or
+  replaces the copy while its old project is decided about, and nothing needs to share or pin
+  that lock. Until the operation answers, the project is held: editing, opening or starting
+  another project, every other save (Save, another Save As, autosave) and recovery wait; playback
+  goes on. **Closing** waits for the operation (the close request is held back and rawDAWg closes
+  once it answered); "Save and close" closes once it answered, unless the old project had to be
+  kept: then rawDAWg stays open and says where it is (also when a close request arrives in the
+  very frame that brings that answer).
 - **No automatic recovery.** rawDAWg never finishes, undoes or disposes of an interrupted Save As
   on its own: after a crash or a failure it cannot undo, the state on disk may be ambiguous, and
   guessing is what risks a project. `replace::leftovers` lists the `.saving` and `.replaced`
@@ -116,6 +107,25 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   plugin-state files, both lock paths), and taking a project's lock (`ProjectLock::acquire`)
   checks that `project.json` is there first. Only a per-user working folder of a never-saved
   project is made if missing (`ProjectLock::acquire_working`).
+- **Project lock protocol** (`lock.rs`; owner directive: redesigned on its own, one protocol for
+  taking and letting go). The lock file `recovery/lock.json` stays where it is (made if missing,
+  only inside the project that is there; never removed, so every opener meets at one file); its
+  owner record is read and changed only through a handle holding an exclusive OS lock on it
+  (`File::lock`), both when taking it (`ProjectLock::acquire`: read, judge, rewrite) and when
+  letting it go (`ProjectLock`'s drop: emptied, and only if the record is still this one, so a
+  take-over's successor is never erased). An empty record is a free project. If the OS lock
+  cannot be had within `LOCK_WAIT` (2 s: another rawDAWg is taking or letting go of it) or the
+  drive has no file locks, nothing is written and the lock is not taken: the project opens
+  read-only and says why. After writing, the file at the project's path must be the very file
+  written (compared by file identity: device and inode, or volume and file index on Windows):
+  if the folder was moved between opening and locking, the record written there is taken back
+  through the same handle and it is tried again (up to five times). On Windows a folder cannot be
+  renamed while a file in it is open, so it cannot move during an acquisition at all, and a
+  replace whose rename meets another rawDAWg's brief acquisition fails like any refused rename
+  (nothing moved, or the old project put back); a Windows file lock also keeps other handles from
+  reading the record meanwhile, so a plain read then sees no owner, which every check treats as
+  "not the lock agreed to" (the safe side). No lock file stays open longer than one acquisition
+  or release.
 - **Two rawDAWg in one folder** need no coordination beyond that: a publication never overwrites,
   a replace checks its target right before the swap, and a collision in between makes a rename
   fail, which ends as above (the old project back, or both kept and said). Nothing is lost; the

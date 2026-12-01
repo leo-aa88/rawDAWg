@@ -125,10 +125,6 @@ pub fn check_replace(src: Option<&Path>, dst: &Path) -> Result<ReplaceCheck, Rep
     // the lock first, then one read of the manifest: what the question shows and what the swap
     // later checks against are the same bytes
     let lock = ProjectLock::acquire(dst, false).map_err(|e| match e {
-        // this rawDAWg's own lock, pinned while the project it replaced goes to the trash
-        crate::lock::LockError::Held(info) if info.pid == std::process::id() => {
-            ReplaceRefusal::LockFailed("the project it replaced is still being moved to the trash; try again in a moment".into())
-        }
         crate::lock::LockError::Held(info) => ReplaceRefusal::OpenElsewhere(info),
         crate::lock::LockError::Io(e) => ReplaceRefusal::LockFailed(e),
     })?;
@@ -539,10 +535,6 @@ pub struct OldProject {
     missing: Vec<(String, String)>,
     tx: String,
     token: String,
-    /// A pinned share of the new project's lock: while the trash step decides, no rawDAWg, this
-    /// one included, can open or replace the copy in place without taking the lock over (also
-    /// once the app let its own handle go).
-    _held: crate::lock::Pinned,
     /// Keeps `leftovers` from listing it meanwhile.
     _active: ActiveTx,
 }
@@ -674,21 +666,42 @@ pub(crate) fn replace_with_hooks(src: Option<&Path>, mut check: ReplaceCheck, p:
     }
     // the old project's lock goes with it (released in the folder moved aside)
     drop(check);
-    let held = new_lock.pin();
-    Ok(Replaced { lock: new_lock, old: OldProject { path: tx.replaced, target: dst, missing, tx: tx.id, token, _held: held, _active: tx.active } })
+    Ok(Replaced { lock: new_lock, old: OldProject { path: tx.replaced, target: dst, missing, tx: tx.id, token, _active: tx.active } })
 }
 
-/// What a Save As did: the new project's lock, and the project it replaced (for the trash).
+/// What became of the project a replace moved aside.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Disposal {
+    /// In the OS trash.
+    Trashed,
+    /// Kept where it is (the copy in place did not check out, or the trash refused), and why.
+    Kept { path: PathBuf, why: String },
+}
+
+/// What a Save As did: the new project's lock, and what became of the project it replaced.
 pub struct Saved {
     pub lock: ProjectLock,
-    pub old: Option<OldProject>,
+    pub old: Option<Disposal>,
 }
 
-/// A Save As into `dst` (a new folder), or the replace `replacing` asked about.
-pub fn save(src: Option<&Path>, dst: &Path, p: &Project, replacing: Option<ReplaceCheck>) -> Result<Saved, PersistError> {
+/// A whole Save As as one operation: into `dst` (a new folder), or the replace `replacing` asked
+/// about, staged, checked, swapped and checked in place, and then the replaced project to the
+/// trash (`OldProject::trash`), all before it returns. The new project's lock is held throughout
+/// (taken before its manifest existed) and handed over at the end, so nothing opens or replaces
+/// the copy while its old project is decided about. A refused trash keeps the old project where
+/// it is and says so (`Disposal::Kept`); the save itself still went through.
+pub fn save(src: Option<&Path>, dst: &Path, p: &Project, replacing: Option<ReplaceCheck>, trash: &dyn Trash) -> Result<Saved, PersistError> {
     match replacing {
         None => crate::persist::save_as_locked(src, dst, p).map(|lock| Saved { lock, old: None }),
-        Some(check) => replace_with(src, check, p).map(|r| Saved { lock: r.lock, old: Some(r.old) }),
+        Some(check) => {
+            let Replaced { lock, old } = replace_with(src, check, p)?;
+            let path = old.path().to_path_buf();
+            let disposal = match old.trash(trash) {
+                Ok(()) => Disposal::Trashed,
+                Err(why) => Disposal::Kept { path, why },
+            };
+            Ok(Saved { lock, old: Some(disposal) })
+        }
     }
 }
 
@@ -1037,12 +1050,11 @@ mod tests {
         assert!(ProjectLock::read(&old_path).is_none(), "the old project's lock was let go");
         assert!(leftovers(&root).is_empty(), "waiting for the trash, not left over");
         drop(lock);
-        assert!(ProjectLock::read(&song).is_some(), "held until the trash step is done");
+        assert!(ProjectLock::read(&song).is_none(), "released with it");
         assert!(src.join(PROJECT_FILE).is_file(), "the source is untouched");
         let trash = bin(&root);
         old.trash(&trash).unwrap();
         assert!(!old_path.exists());
-        assert!(ProjectLock::read(&song).is_none(), "released with it");
         assert_eq!(fs::read_to_string(trash.got.lock().unwrap()[0].join("notes.txt")).unwrap(), "the old project's");
         assert_eq!(names(&root), vec!["Current.rawdawg", "Song.rawdawg"]);
         // a refusing trash keeps the folder and says so; then it is a leftover to tell about
@@ -1329,12 +1341,7 @@ mod tests {
         let root = tmp("trash-one-copy");
         let song = root.join("Song.rawdawg");
         save_project_dir(&song, &project("Old")).unwrap();
-        let Replaced { lock, old } = replace_with(None, check_replace(None, &song).unwrap(), &project("New")).unwrap();
-        let info = lock.info.clone();
-        // the app lets its handle go (another project opened) before the trash step decides: the
-        // copy stays locked, so another rawDAWg can neither open nor replace it meanwhile
-        drop(lock);
-        assert_eq!(ProjectLock::read(&song), Some(info), "still held for the trash step");
+        let Replaced { lock: _lock, old } = replace_with(None, check_replace(None, &song).unwrap(), &project("New")).unwrap();
         // something that does not cooperate swaps the folder after the identity check: another
         // whole project there
         let old_path = old.path().to_path_buf();
@@ -1346,14 +1353,6 @@ mod tests {
         });
         assert!(r.as_ref().is_err_and(|m| m.contains("no longer the project")), "{r:?}");
         assert!(old_path.is_dir() && t.got.lock().unwrap().is_empty(), "the original is kept");
-        // an ordinary trash step lets the lock go once it is done
-        fs::remove_dir_all(&song).unwrap();
-        fs::rename(&moved, &song).unwrap();
-        let Replaced { lock, old } = replace_with(None, check_replace(None, &song).unwrap(), &project("Again")).unwrap();
-        drop(lock);
-        assert!(ProjectLock::read(&song).is_some());
-        old.trash(&t).unwrap();
-        assert!(ProjectLock::read(&song).is_none(), "released with the last share");
     }
 
     /// A trash that runs a probe inside its call (after both identity checks), then trashes.
@@ -1367,28 +1366,30 @@ mod tests {
     }
 
     #[test]
-    fn this_rawdawg_cannot_take_over_the_copy_while_its_old_project_is_being_trashed() {
-        let root = tmp("trash-pinned");
+    fn a_save_as_is_one_operation_holding_the_new_project_until_its_old_one_is_decided() {
+        let root = tmp("one-operation");
         let song = root.join("A.rawdawg");
         save_project_dir(&song, &project("A old")).unwrap();
-        let Replaced { lock, old } = replace_with(None, check_replace(None, &song).unwrap(), &project("A new")).unwrap();
-        let info = lock.info.clone();
-        // the app opens another project (letting its handle on A go), then, from the same window,
-        // asks to replace A again or opens it, while the trash call is under way
-        drop(lock);
+        // inside the trash call the new project is in place and still locked by the save
         let probe = || {
-            let again = check_replace(None, &song);
-            assert!(matches!(&again, Err(ReplaceRefusal::LockFailed(m)) if m.contains("still being moved to the trash")), "{:?}", again.err());
-            assert!(matches!(ProjectLock::acquire(&song, false), Err(crate::lock::LockError::Held(_))), "an ordinary open does not take it over");
-            assert_eq!(ProjectLock::read(&song), Some(info.clone()), "the lock is as it was");
+            assert_eq!(load_project_dir(&song).unwrap().name, "A new");
+            assert!(ProjectLock::read(&song).is_some(), "held by the save throughout");
         };
         let t = Probe(&probe, bin(&root));
-        old.trash(&t).unwrap();
-        assert_eq!(load_project_dir(&song).unwrap().name, "A new");
-        // done: the project is free again, for this rawDAWg too
-        assert!(ProjectLock::read(&song).is_none());
-        let check = check_replace(None, &song).unwrap();
-        drop(check);
+        let Saved { lock, old } = save(None, &song, &project("A new"), Some(check_replace(None, &song).unwrap()), &t).unwrap();
+        assert_eq!(old, Some(Disposal::Trashed));
+        assert_eq!(t.1.got.lock().unwrap().len(), 1);
+        assert_eq!(ProjectLock::read(&song).as_ref(), Some(&lock.info), "handed over at the end");
+        // a refused trash: the save went through, the old project kept and said where
+        let refusing = TestTrash { bin: root.join("bin2"), refuse: true, got: Mutex::new(vec![]) };
+        drop(lock);
+        let Saved { lock: _lock, old } = save(None, &song, &project("A newer"), Some(check_replace(None, &song).unwrap()), &refusing).unwrap();
+        let Some(Disposal::Kept { path, why }) = old else { panic!("{old:?}") };
+        assert!(path.is_dir() && why.contains("no trash here"), "{why}");
+        assert_eq!(load_project_dir(&song).unwrap().name, "A newer");
+        // a new project: nothing to decide about
+        let Saved { lock: _new, old } = save(None, &root.join("B.rawdawg"), &project("B"), None, &bin(&root)).unwrap();
+        assert!(old.is_none());
     }
 
     #[test]
@@ -1405,7 +1406,7 @@ mod tests {
             let s1 = song.clone();
             let first = sc.spawn(move || {
                 let once = std::sync::atomic::AtomicBool::new(true);
-                ProjectLock::write_hooked(&s1, false, &|| {
+                ProjectLock::write_hooked(&s1, false, crate::lock::LOCK_WAIT, &|| {
                     // (paused only on its first try)
                     if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
                         paused.send(()).unwrap();
@@ -1439,13 +1440,48 @@ mod tests {
         save_project_dir(&song, &project("Song")).unwrap();
         let moved = root.join("Moved.rawdawg");
         let once = std::sync::atomic::AtomicBool::new(true);
-        let lock = ProjectLock::write_hooked(&song, false, &|| {
+        let lock = ProjectLock::write_hooked(&song, false, crate::lock::LOCK_WAIT, &|| {
             if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                fs::rename(&song, &moved).unwrap();
-                save_project_dir(&song, &project("Another")).unwrap();
+                match fs::rename(&song, &moved) {
+                    Ok(()) => save_project_dir(&song, &project("Another")).unwrap(),
+                    // Windows keeps a folder in place while a file in it is open: it cannot move
+                    // during the acquisition at all
+                    Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                    Err(e) => panic!("{e}"),
+                }
             }
         })
         .unwrap();
         assert_eq!(ProjectLock::read(&song).as_ref(), Some(&lock.info), "held at the project's name");
+        if moved.exists() {
+            assert!(ProjectLock::read(&moved).is_none(), "and the record that went with the moved folder taken back");
+        }
+    }
+
+    #[test]
+    fn letting_a_lock_go_never_erases_its_successor_and_never_splits_the_file() {
+        let root = tmp("lock-release");
+        let song = root.join("Song.rawdawg");
+        save_project_dir(&song, &project("Song")).unwrap();
+        let file = song.join(crate::lock::LOCK_FILE);
+        // A holds it, B takes it over (the user's choice), then A lets go: B keeps it
+        let a = ProjectLock::acquire(&song, false).unwrap();
+        let b = ProjectLock::acquire(&song, true).unwrap();
+        drop(a);
+        assert_eq!(ProjectLock::read(&song).as_ref(), Some(&b.info), "the successor keeps its claim");
+        // B lets go: the record is emptied, the file stays (every opener meets at that one file)
+        drop(b);
+        assert!(ProjectLock::read(&song).is_none() && file.is_file());
+        // a release or acquisition under way (holding the file's OS lock) holds off another one,
+        // which then gives up without writing anything
+        // (read first: on Windows a file lock keeps other handles from reading it)
+        let before = fs::read(&file).ok();
+        let busy = fs::OpenOptions::new().read(true).write(true).open(&file).unwrap();
+        busy.lock().unwrap();
+        let r = ProjectLock::write_hooked(&song, true, std::time::Duration::from_millis(200), &|| {});
+        drop(busy);
+        assert!(matches!(&r, Err(crate::lock::LockError::Io(m)) if m.contains("opening or closing")), "{:?}", r.as_ref().err());
+        assert_eq!(fs::read(&file).ok(), before, "nothing written");
+        assert!(ProjectLock::acquire(&song, false).is_ok(), "free once that is done");
     }
 }
