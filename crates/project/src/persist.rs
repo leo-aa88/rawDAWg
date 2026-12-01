@@ -335,12 +335,14 @@ pub fn clear_autosaves(dir: &Path) {
 /// What a Save As target holds (a few file-system reads; nothing is parsed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveTarget {
-    /// Missing, or an empty folder: Save As can write there.
+    /// Missing, or (on Ubuntu) an empty folder: Save As can put a project there in one rename.
+    /// On Windows, where nothing is renamed onto a folder, only a missing name is free.
     Free,
     /// A folder with a `project.json`: a project Save As may replace only after confirmation
     /// (`replace::check_replace` reads it before anything is done).
     Project,
-    /// A folder with other things in it: never written into, never replaced.
+    /// A folder that is not a project (on Windows also an empty one): never written into,
+    /// never replaced, never removed.
     Occupied,
     /// A file (or something unreadable) where the folder would go.
     NotAFolder,
@@ -354,6 +356,9 @@ pub fn classify_save_target(dst: &Path) -> SaveTarget {
         Ok(m) if !m.is_dir() => SaveTarget::NotAFolder,
         Ok(_) => match fs::read_dir(dst).map(|mut d| d.next().is_none()) {
             Err(_) => SaveTarget::NotAFolder,
+            // (an empty folder is taken by the publishing rename only where the system renames
+            // onto one; elsewhere taking it would mean removing the user's folder first)
+            Ok(true) if cfg!(windows) => SaveTarget::Occupied,
             Ok(true) => SaveTarget::Free,
             Ok(false) if dst.join(PROJECT_FILE).is_file() => SaveTarget::Project,
             Ok(false) => SaveTarget::Occupied,
@@ -509,7 +514,8 @@ mod tests {
         // a file arrives in an empty target (a sync client) before the save publishes: refused, kept
         let shared = root.join("Shared.rawdawg");
         fs::create_dir_all(&shared).unwrap();
-        check_save_as_target(None, &shared).unwrap();
+        // (an empty folder is a target only where a rename takes one: not on Windows)
+        assert_eq!(check_save_as_target(None, &shared).is_ok(), !cfg!(windows));
         fs::write(shared.join("notes.txt"), "keep").unwrap();
         assert!(matches!(crate::replace::save_as_new(None, &shared, &b, &[]), Err(PersistError::Collision(_))));
         assert_eq!(fs::read_to_string(shared.join("notes.txt")).unwrap(), "keep");
@@ -528,10 +534,21 @@ mod tests {
         assert!(crate::replace::save_as_new(None, &empty, &a, &[crate::replace::Step::Publish]).is_err());
         assert!(empty.is_dir() && fs::read_dir(&empty).unwrap().next().is_none());
         assert!(nothing_beside(&root));
-        // an empty folder there is taken
-        let lock = save_as_locked(None, &empty, &a).unwrap();
-        assert_eq!(load_project_dir(&empty).unwrap().name, "A");
-        assert_eq!(crate::lock::ProjectLock::read(&empty).as_ref(), Some(&lock.info));
+        // an empty folder there is taken by the publishing rename where the system renames onto
+        // one; on Windows it is refused and stays as it is (it would have to be removed first)
+        let taken = save_as_locked(None, &empty, &a);
+        assert_eq!(taken.is_ok(), !cfg!(windows), "{:?}", taken.as_ref().err());
+        match taken {
+            Ok(lock) => {
+                assert_eq!(load_project_dir(&empty).unwrap().name, "A");
+                assert_eq!(crate::lock::ProjectLock::read(&empty).as_ref(), Some(&lock.info));
+            }
+            Err(e) => {
+                assert!(matches!(e, PersistError::Collision(_)), "{e}");
+                assert!(empty.is_dir() && fs::read_dir(&empty).unwrap().next().is_none());
+                assert!(nothing_beside(&root));
+            }
+        }
     }
 
     #[test]
@@ -540,7 +557,7 @@ mod tests {
         assert_eq!(classify_save_target(&root.join("missing.rawdawg")), SaveTarget::Free);
         let empty = root.join("Empty.rawdawg");
         fs::create_dir_all(&empty).unwrap();
-        assert_eq!(classify_save_target(&empty), SaveTarget::Free);
+        assert_eq!(classify_save_target(&empty), if cfg!(windows) { SaveTarget::Occupied } else { SaveTarget::Free });
         let docs = root.join("Docs.rawdawg");
         fs::create_dir_all(&docs).unwrap();
         fs::write(docs.join("letter.txt"), "x").unwrap();
@@ -552,7 +569,8 @@ mod tests {
         fs::create_dir_all(&song).unwrap();
         fs::write(song.join(PROJECT_FILE), "not even json").unwrap();
         assert_eq!(classify_save_target(&song), SaveTarget::Project, "classified by its project.json, read only when replacing");
-        assert!(save_as_target_is_free(&empty) && !save_as_target_is_free(&song) && !save_as_target_is_free(&docs) && !save_as_target_is_free(&file));
+        assert_eq!(save_as_target_is_free(&empty), !cfg!(windows));
+        assert!(!save_as_target_is_free(&song) && !save_as_target_is_free(&docs) && !save_as_target_is_free(&file));
     }
 
     #[test]

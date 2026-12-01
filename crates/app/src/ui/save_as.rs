@@ -879,9 +879,10 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
             st.save_when_checked = false;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // a click replaces, once the question has been there to read; Enter answers
-            // Cancel, which has the keyboard
-            if ui.add_enabled(ready, egui::Button::new("Replace")).clicked() {
+            // only a pointer click replaces, once the question has been there to read: not
+            // Enter or Space with the keyboard on Replace (`clicked()` would count those);
+            // Enter answers Cancel, which has the keyboard when the question appears
+            if ui.add_enabled(ready, egui::Button::new("Replace")).clicked_by(egui::PointerButton::Primary) {
                 action = Some(Action::Replace);
             }
             let cancel = ui.button("Cancel");

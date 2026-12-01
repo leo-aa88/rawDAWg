@@ -51,16 +51,23 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   either (it plays a stand-in already); a file present but not resolving, or one the source could
   not be read for, fails the save, so a damaged copy never replaces a good one. The copy is then
   synced to disk (on Windows through a writable handle). A failure removes only that folder.
-- **A new project** (`persist::save_as_locked`) is published with one rename onto the missing
-  name or an empty folder (on Windows an empty folder is removed first, only while empty), never
-  over a folder with anything in it: nothing at the target is overwritten or removed, also when a
-  sync client, a file manager or another rawDAWg puts something there meanwhile. The new
+- **A new project** (`persist::save_as_locked`) is published with one rename (`replace::publish`,
+  nothing else) onto the missing name, or on Ubuntu onto an empty folder, which that rename
+  takes in the same step; never over a folder with anything in it. Nothing at the target is
+  overwritten, removed or made again, also when the rename fails or a sync client, a file
+  manager or another rawDAWg puts something there meanwhile. Windows renames onto no folder, so
+  there an existing folder, even an empty one, is not a Save As target
+  (`persist::classify_save_target`: "a folder named … is already here"): taking it would mean
+  removing the user's folder before the move, and a move that then failed could only put a
+  different folder back. The new
   project's lock moves with it and is handed to the app.
 - **Replacing.** A target with a `project.json` may be replaced only after a question in the
   window, and only if `replace::check_replace` (run on a worker thread) finds a readable rawDAWg
   project that is not the open one, not nested with it either way, not locked by a live rawDAWg,
-  and (Windows) on a fixed drive. Cancel has the keyboard; Enter and Escape answer no; only a click
-  on Replace replaces, and Replace takes a click only 0.7 s after the question appeared
+  and (Windows) on a fixed drive. Cancel has the keyboard when the question appears, so Enter answers
+  no, as Escape does; only a pointer click on Replace replaces (`Response::clicked_by`: Enter or
+  Space with the keyboard moved onto Replace do nothing, so Replace cannot be chosen from the
+  keyboard or by an accessibility tool), and Replace takes a click only 0.7 s after the question appeared
   (`REPLACE_READY_AFTER`; it is drawn where Save was, so the second click of a double click on
   Save would otherwise answer a question nobody has read); while the question is open it owns
   the window's input. **The question**
@@ -87,8 +94,7 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   kept, where it is. Files the open project lacks (it plays stand-ins for them) but the project
   being replaced holds whole are copied into the staged copy, so a replace never throws away the
   only good copy of a sample. A Save As into the folder of the project being saved (or below it)
-  is refused (that folder may go once the save is done). An empty target folder taken by the
-  publishing rename is made again if the move then fails.
+  is refused (that folder may go once the save is done).
 - **One operation** (owner directive, 2026-12-01): staging, checking, the replace and the trash
   step are one worker operation (`replace::save`, run by the app's `run_save` on a worker thread,
   which then lists leftovers in that folder). The new project's lock is held by it throughout
@@ -170,8 +176,17 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   `coinit_apartmentthreaded` (no `jiff` dates, no D-Bus portal); new crates: `trash`,
   `urlencoding` 2.1.3 (MIT). Windows uses `IFileOperation` with allow-undo and no UI, which may
   delete for good on a drive without a Recycle Bin; hence the fixed-drive check
-  (`GetDriveTypeW`). Linux uses the freedesktop trash (the drive's own trash, else the home
-  trash; across drives it copies, then deletes the original).
+  (`GetDriveTypeW`). Linux uses the freedesktop trash, **only where
+  it takes the folder in one rename**: the crate moves across file systems by copying the folder
+  and then deleting the original entry by entry (when a drive's own trash cannot be made it
+  falls back to the home trash), and a deletion that fails half-way would leave the project
+  rawDAWg reports as kept incomplete, with its whole copy unlisted in the trash. So
+  `SystemTrash` asks first whether the folder is in the same mount as the home trash
+  (`replace::one_move_to_trash`, from `/proc/self/mountinfo`; within one mount every trash folder
+  the crate may choose is reached by a rename) and otherwise does not call the crate: the old
+  project is kept beside the new one as `<name> (replaced).rawdawg` and the user is told
+  (`Disposal::Kept`). A project on another drive than the home folder is therefore replaced
+  but not trashed.
 
 **Amendment (2026-11-30, owner): no automatic recovery.** Review rounds 4–14 of PR #37 built a
 journal (staged/authorized/installed states, a file inventory, an install mark), recovery that
@@ -295,6 +310,11 @@ against it.
   new interleaving; the owner chose to keep both copies and ask.
 
 ## Compatibility and limits
+
+Limits that come from keeping the guarantees above with the file operations there are: on
+Ubuntu the old project of a replace on another drive than the home folder is kept visible
+instead of trashed; on Windows an existing empty folder is not a Save As target (before this
+change Save As wrote into one); Replace cannot be chosen from the keyboard.
 
 No file format changes. Preferences gain `last_save_folder` (optional, defaulted). Found while
 checking under WSLg (not GUI-01 evidence): its window manager honours neither the app's raise

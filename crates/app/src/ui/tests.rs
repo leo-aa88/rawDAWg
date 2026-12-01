@@ -5710,6 +5710,51 @@ fn a_double_click_on_save_asks_the_replace_question_and_does_not_answer_it() {
 }
 
 #[test]
+fn the_keyboard_never_answers_replace_whichever_button_it_is_on() {
+    let music = save_as_fixture("replace-keyboard");
+    let old = music.join("Old.rawdawg");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    let current = h.app.project_path.clone();
+    let id = super::save_as::viewport_id();
+    open_save_as_from_the_menu(&mut h);
+    // the keyboard moved from Cancel to each other widget of the question in turn (Tab), then
+    // Enter or Space: whichever it lands on, the project is not replaced
+    let mut activated_something_else = false;
+    for key in [egui::Key::Enter, egui::Key::Space] {
+        for tabs in 0..4 {
+            h.window_click(id, "Old.rawdawg");
+            h.window_click(id, "Save");
+            assert!(h.app.files.save_as.confirm.is_some(), "the question is asked");
+            // (long after the question appeared: Replace is ready for a click)
+            *h.windows.borrow_mut().time.entry(id).or_default() += 2.0;
+            h.in_window(id, vec![]);
+            for _ in 0..tabs {
+                h.window_key(id, egui::Key::Tab, egui::Modifiers::NONE);
+            }
+            h.window_key(id, key, egui::Modifiers::NONE);
+            assert!(h.app.files.save_job.is_none(), "{key:?} after {tabs} Tab: no save started");
+            assert_eq!(h.app.project_path, current, "{key:?} after {tabs} Tab: nothing replaced");
+            assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old");
+            assert!(h.trash.contents().is_empty());
+            // (Cancel, or "Use “Old 2”", answered: the question is gone; else it is put away)
+            activated_something_else |= h.app.files.save_as.confirm.is_none();
+            if h.app.files.save_as.confirm.is_some() {
+                h.window_key(id, egui::Key::Escape, egui::Modifiers::NONE);
+            }
+            assert!(h.app.files.save_as.confirm.is_none() && !locked(&old));
+        }
+    }
+    assert!(activated_something_else, "the keys do reach the question's buttons (Cancel has the keyboard)");
+    // the pointer still replaces
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click(id, "Replace");
+    assert_eq!(h.app.project_path, Some(old));
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
 fn save_as_replaces_a_project_only_after_asking_and_moves_the_old_one_to_the_trash() {
     let music = save_as_fixture("replace");
     let old = music.join("Old.rawdawg");
