@@ -22,6 +22,8 @@ struct TestTrash {
     bin: PathBuf,
     refuse: std::sync::atomic::AtomicBool,
     hold: std::sync::atomic::AtomicBool,
+    /// Calls answered so far.
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 impl rawdawg_project::replace::Trash for TestTrash {
@@ -29,11 +31,21 @@ impl rawdawg_project::replace::Trash for TestTrash {
         while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        let _counted = Counted(&self.calls);
         if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("this test's trash refuses".into());
         }
         std::fs::create_dir_all(&self.bin).map_err(|e| e.to_string())?;
         std::fs::rename(path, self.bin.join(path.file_name().unwrap())).map_err(|e| e.to_string())
+    }
+}
+
+/// Counts a trash call as answered when it returns.
+struct Counted<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -106,7 +118,12 @@ impl Harness {
         let app = App::build(&ctx, opts, Preferences::default(), false);
         // a backend with OS windows: the harness renders them (Harness::render_window)
         ctx.set_embed_viewports(false);
-        let trash = std::sync::Arc::new(TestTrash { bin: PathBuf::from(format!("{}-trash", recovery.display())), refuse: Default::default(), hold: Default::default() });
+        let trash = std::sync::Arc::new(TestTrash {
+            bin: PathBuf::from(format!("{}-trash", recovery.display())),
+            refuse: Default::default(),
+            hold: Default::default(),
+            calls: Default::default(),
+        });
         let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), windows: Default::default(), trash: trash.clone() };
         h.app.files.trash = super::project_files::TrashHandle(trash);
         // fixed randomize seeds, so a test that randomizes can be reproduced (the app draws
@@ -6645,6 +6662,25 @@ fn closing_waits_for_a_replaced_project_on_its_way_to_the_trash() {
     assert!(!closes(&mut h) && !h.app.files.close_after_trash, "not closed");
     assert!(h.app.status_line.contains(&old.display().to_string()), "{}", h.app.status_line);
     assert!(old.is_dir());
+    // the refusal already waiting when the close comes, in the same frame: said, not closed
+    h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+    rawdawg_project::save_project_dir(&music.join("Fourth.rawdawg"), &rawdawg_project::Project::new_default("Fourth", serde_json::json!({}))).unwrap();
+    h.trash.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    replace(&mut h, "Fourth.rawdawg");
+    let calls = h.trash.calls.load(std::sync::atomic::Ordering::SeqCst);
+    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.trash.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    while h.trash.calls.load(std::sync::atomic::Ordering::SeqCst) == calls {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // (the worker sends right after its call: give it that moment)
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _ = h.take_commands(egui::ViewportId::ROOT);
+    let fourth_old: Vec<PathBuf> = std::fs::read_dir(&music).unwrap().flatten().map(|e| e.path()).filter(|p| rawdawg_project::replace::is_replaced_folder(p)).collect();
+    h.close_main_window();
+    assert!(held_back(&mut h), "the close in the frame that found the refusal is held back");
+    assert!(h.app.files.trash_jobs.is_empty(), "the refusal was taken in that frame");
+    assert!(fourth_old.iter().any(|o| h.app.status_line.contains(&o.display().to_string())), "{}", h.app.status_line);
     // an ordinary close after a replace whose trash step succeeds: closes once it is done
     h.trash.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
     rawdawg_project::save_project_dir(&music.join("Other.rawdawg"), &rawdawg_project::Project::new_default("Other", serde_json::json!({}))).unwrap();

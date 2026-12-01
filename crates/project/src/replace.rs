@@ -125,6 +125,10 @@ pub fn check_replace(src: Option<&Path>, dst: &Path) -> Result<ReplaceCheck, Rep
     // the lock first, then one read of the manifest: what the question shows and what the swap
     // later checks against are the same bytes
     let lock = ProjectLock::acquire(dst, false).map_err(|e| match e {
+        // this rawDAWg's own lock, pinned while the project it replaced goes to the trash
+        crate::lock::LockError::Held(info) if info.pid == std::process::id() => {
+            ReplaceRefusal::LockFailed("the project it replaced is still being moved to the trash; try again in a moment".into())
+        }
         crate::lock::LockError::Held(info) => ReplaceRefusal::OpenElsewhere(info),
         crate::lock::LockError::Io(e) => ReplaceRefusal::LockFailed(e),
     })?;
@@ -535,9 +539,10 @@ pub struct OldProject {
     missing: Vec<(String, String)>,
     tx: String,
     token: String,
-    /// A share of the new project's lock: while the trash step decides, no other rawDAWg can open
-    /// or replace the copy in place (also once the app let its own handle go).
-    _held: ProjectLock,
+    /// A pinned share of the new project's lock: while the trash step decides, no rawDAWg, this
+    /// one included, can open or replace the copy in place without taking the lock over (also
+    /// once the app let its own handle go).
+    _held: crate::lock::Pinned,
     /// Keeps `leftovers` from listing it meanwhile.
     _active: ActiveTx,
 }
@@ -669,7 +674,7 @@ pub(crate) fn replace_with_hooks(src: Option<&Path>, mut check: ReplaceCheck, p:
     }
     // the old project's lock goes with it (released in the folder moved aside)
     drop(check);
-    let held = new_lock.share();
+    let held = new_lock.pin();
     Ok(Replaced { lock: new_lock, old: OldProject { path: tx.replaced, target: dst, missing, tx: tx.id, token, _held: held, _active: tx.active } })
 }
 
@@ -1349,5 +1354,40 @@ mod tests {
         assert!(ProjectLock::read(&song).is_some());
         old.trash(&t).unwrap();
         assert!(ProjectLock::read(&song).is_none(), "released with the last share");
+    }
+
+    /// A trash that runs a probe inside its call (after both identity checks), then trashes.
+    struct Probe<'a>(&'a (dyn Fn() + Sync), TestTrash);
+
+    impl Trash for Probe<'_> {
+        fn trash(&self, path: &Path) -> Result<(), String> {
+            (self.0)();
+            self.1.trash(path)
+        }
+    }
+
+    #[test]
+    fn this_rawdawg_cannot_take_over_the_copy_while_its_old_project_is_being_trashed() {
+        let root = tmp("trash-pinned");
+        let song = root.join("A.rawdawg");
+        save_project_dir(&song, &project("A old")).unwrap();
+        let Replaced { lock, old } = replace_with(None, check_replace(None, &song).unwrap(), &project("A new")).unwrap();
+        let info = lock.info.clone();
+        // the app opens another project (letting its handle on A go), then, from the same window,
+        // asks to replace A again or opens it, while the trash call is under way
+        drop(lock);
+        let probe = || {
+            let again = check_replace(None, &song);
+            assert!(matches!(&again, Err(ReplaceRefusal::LockFailed(m)) if m.contains("still being moved to the trash")), "{:?}", again.err());
+            assert!(matches!(ProjectLock::acquire(&song, false), Err(crate::lock::LockError::Held(_))), "an ordinary open does not take it over");
+            assert_eq!(ProjectLock::read(&song), Some(info.clone()), "the lock is as it was");
+        };
+        let t = Probe(&probe, bin(&root));
+        old.trash(&t).unwrap();
+        assert_eq!(load_project_dir(&song).unwrap().name, "A new");
+        // done: the project is free again, for this rawDAWg too
+        assert!(ProjectLock::read(&song).is_none());
+        let check = check_replace(None, &song).unwrap();
+        drop(check);
     }
 }

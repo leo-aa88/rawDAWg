@@ -78,9 +78,14 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   where. The identity is read on both sides of the integrity check, so both are of one copy, and
   the trash step holds a share of the new project's lock until it has decided (`ProjectLock::share`:
   the lock file stays until the last share goes), so no cooperating rawDAWg can open or replace
-  the copy meanwhile, also once the app let its own handle go (another project opened). The mark
+  the copy meanwhile, also once the app let its own handle go (another project opened). The share
+  is pinned (`ProjectLock::pin`): a lock of this process normally counts as stale for its own
+  acquisitions, but a pinned one counts as live, so this app's own Open or Save As cannot take it
+  over either (only an explicit take-over can); a replace of it is refused with "still being
+  moved to the trash". The mark
   is removed once the old project is decided about. Each save's trash step reports on its own (the
-  app keeps one result per save until shown; a later save never drops it). **Closing** while one
+  app keeps one result per save until shown; a later save never drops it). **Closing** in the frame that receives a refusal is held back too (the
+  refusal is part of the close decision). **Closing** while one
   is pending waits for it ("Finishing up", naming where each old project is): rawDAWg closes once
   all are done; a refused one keeps it open with the reason and the folder (and the leftover
   notice); **Close anyway** closes at once, the user told where the old project may stay.

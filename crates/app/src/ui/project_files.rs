@@ -768,8 +768,9 @@ impl App {
     }
 
     /// The trash workers' answers, each once there (none is dropped by a later save): say where
-    /// each old project went, and add what was left over to the notice.
-    fn poll_trash(&mut self) {
+    /// each old project went, and add what was left over to the notice. Whether one was refused
+    /// (the old project kept), for this frame's close decision.
+    fn poll_trash(&mut self) -> bool {
         let mut done = Vec::new();
         self.files.trash_jobs.retain(|job| match job.rx.try_recv() {
             Ok(o) => {
@@ -780,12 +781,14 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
         });
         let mut said = Vec::new();
+        let mut refused = false;
         for outcome in done {
             match &outcome.old {
                 Some((_, Ok(()))) => said.push(format!("Saved as {}; the project it replaced is in the {}", outcome.saved.display(), TRASH_NAME)),
                 Some((old, Err(e))) => {
                     // closing waited for this: rawDAWg stays open to say where the project is
                     self.files.close_after_trash = false;
+                    refused = true;
                     said.push(format!(
                         "Saved as {}, but the project it replaced could not go to the {} ({e}): it is still in {}",
                         outcome.saved.display(),
@@ -800,6 +803,7 @@ impl App {
         if !said.is_empty() {
             self.status_line = said.join(" — ");
         }
+        refused
     }
 
     /// What `leftovers` found in `folder` now, in the notice beside what other folders left.
@@ -840,7 +844,7 @@ impl App {
     /// Every frame: autosave when dirty and due; handle a close request while dirty.
     pub(crate) fn poll_project_files(&mut self, ctx: &egui::Context) {
         self.poll_save(ctx);
-        self.poll_trash();
+        let refused = self.poll_trash();
         // closing waited for the trash steps: all done, none refused
         if self.files.close_after_trash && self.files.trash_jobs.is_empty() {
             self.files.close_after_trash = false;
@@ -858,6 +862,12 @@ impl App {
             self.autosave_now(&dir);
         }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
+        // a trash refusal found this very frame is said before anything closes: a close request
+        // in the same frame is held back (the status line and the notice say where the project is)
+        if close_requested && refused {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
         // a Save As that is writing finishes first (stopping it halfway would leave helpers for
         // the next tidy-up); rawDAWg closes once it is done
         if close_requested && self.files.save_job.is_some() {

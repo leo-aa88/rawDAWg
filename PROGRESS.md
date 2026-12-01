@@ -231,6 +231,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - Mutation checks: 5 run, all caught (no second mark read; a share that is not the same lock; close not held back; a refusal not stopping the close; Close anyway held back again).
 - Commands: `cargo fmt --all -- --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; the same with `--target x86_64-pc-windows-msvc` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exit 0 (607 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `cargo xtask verify --suite plugins` exit 0 on the WSLg display (E2E-08, PL-03/04/05 BLOCKED). CI run 46539975657 on `2868535` then passed.
 
+### Save As redesign review 3 (2026-12-01, DATA-01, PR #37, review 6122916369 on `490a9e1`)
+
+- CI run 46543561060 on `490a9e1` was in progress at review time.
+- Findings: (1) `is_live` treats every lock of this process as stale, so this same app (another project opened, then Save As over the first) could take over the share the trash step holds and move the verified copy away before disposal; (2) a close request in the frame whose `poll_trash` took a refusal exited, losing the report.
+- Fixes: (1) `ProjectLock::pin`: a share registered in an in-process list that `is_live` honours for this process's own pid; `OldProject` holds a pinned share, so non-forced `acquire` (Open, `check_replace`) refuses until the trash step ends (`check_replace` says "still being moved to the trash"); an explicit take-over still works. (2) `poll_trash` returns whether a refusal arrived; a close request in that frame is cancelled.
+- Tests: `replace::tests::this_rawdawg_cannot_take_over_the_copy_while_its_old_project_is_being_trashed` (inside the gated trash call: a second `check_replace` and an ordinary `acquire` are refused, the lock unchanged; free again afterwards); `closing_waits_for_a_replaced_project_on_its_way_to_the_trash` gains the case where the refusal is already queued when the root close event arrives (the test trash counts answered calls).
+- Mutation checks: 4 run, all caught (own-pid locks never live; `pin` not registering; the same-frame close not held back; the refusal not reported to the close decision).
+- Commands: `cargo fmt --all -- --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; the same with `--target x86_64-pc-windows-msvc` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` exit 0 (608 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `cargo xtask verify --suite plugins` exit 0 on the WSLg display (E2E-08, PL-03/04/05 BLOCKED). CI run 46543561060 on `490a9e1` then passed.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

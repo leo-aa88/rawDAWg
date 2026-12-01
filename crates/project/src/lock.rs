@@ -31,6 +31,31 @@ pub struct ProjectLock {
     held: std::sync::Arc<Held>,
 }
 
+/// Locks of this process that its own ordinary acquisitions must honour (see `ProjectLock::pin`).
+static PINNED: std::sync::Mutex<Vec<LockInfo>> = std::sync::Mutex::new(Vec::new());
+
+fn is_pinned(info: &LockInfo) -> bool {
+    PINNED.lock().unwrap_or_else(|e| e.into_inner()).contains(info)
+}
+
+/// A share of a lock that counts as live for this process too while it is held: a step that must
+/// decide about the locked project undisturbed (a trash step checking the copy a replace put in
+/// place) holds one, so even this app's own Open or Save As cannot take the lock over meanwhile
+/// (only an explicit take-over can).
+pub struct Pinned {
+    _lock: ProjectLock,
+    info: LockInfo,
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = pinned.iter().position(|p| *p == self.info) {
+            pinned.remove(i);
+        }
+    }
+}
+
 /// A lock file this process wrote, removed (if still ours) when no share holds it any more.
 struct Held {
     path: std::sync::Mutex<PathBuf>,
@@ -65,7 +90,9 @@ pub fn is_live(info: &LockInfo) -> bool {
         return true; // another machine: nothing to check here, the age rule decides
     }
     if info.pid == std::process::id() {
-        return false; // our own earlier lock (crash in this process id is not possible)
+        // our own earlier lock (crash in this process id is not possible), unless a step of this
+        // process holds it pinned (see `ProjectLock::pin`)
+        return is_pinned(info);
     }
     // written before this machine last started: whatever runs under that pid now is another process
     if boot_unix_ms().is_some_and(|boot| info.acquired_unix_ms.saturating_add(CLOCK_MARGIN_MS) < boot) {
@@ -232,6 +259,12 @@ impl ProjectLock {
     /// let its own handle go.
     pub(crate) fn share(&self) -> Self {
         Self { info: self.info.clone(), held: self.held.clone() }
+    }
+
+    /// A share that this process's own non-forced acquisitions also treat as live (`Pinned`).
+    pub(crate) fn pin(&self) -> Pinned {
+        PINNED.lock().unwrap_or_else(|e| e.into_inner()).push(self.info.clone());
+        Pinned { _lock: self.share(), info: self.info.clone() }
     }
 }
 
