@@ -318,6 +318,16 @@ impl EngineHandle {
     }
 }
 
+/// Whether `ev` stays when everything from `source` (all when `None`) is cancelled: events of
+/// other sources, and note-offs. A cancellation stops notes from starting and ends them; it
+/// never takes a note-off away. A hosted plugin cannot be told which source a note came from
+/// (the adapters pass on no per-source all-notes-off), so a device's note-offs queued before
+/// its cancellation are what ends its notes there, and a note-off held for a later block may
+/// end a note that already started.
+fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
+    source.is_some_and(|s| ev.source != s) || matches!(ev.kind, EventKind::NoteOff { .. })
+}
+
 /// Bounded per-channel event staging.
 struct EventStage {
     events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (capacity fixed)
@@ -341,16 +351,17 @@ impl EventStage {
             e.clear();
         }
     }
-    /// Drop the staged events of `source` (all when `None`) on every channel. In place.
+    /// Drop the staged events of `source` (all when `None`) on every channel, its note-offs
+    /// excepted ([`survives_cancel`]). In place.
     fn purge(&mut self, source: Option<EventSource>) {
         for e in &mut self.events {
-            e.retain(|ev| source.is_some_and(|s| ev.source != s));
+            e.retain(|ev| survives_cancel(ev, source));
         }
     }
     /// [`Self::purge`] on one channel.
     fn purge_channel(&mut self, channel: usize, source: Option<EventSource>) {
         if let Some(e) = self.events.get_mut(channel) {
-            e.retain(|ev| source.is_some_and(|s| ev.source != s));
+            e.retain(|ev| survives_cancel(ev, source));
         }
     }
     /// Push without growing; returns false when full.
@@ -644,7 +655,7 @@ impl Engine {
     /// echo it to the recorder with the project frame it lands on).
     /// Drop held timed events from `source` (all when `None`); bounded, no allocation.
     fn purge_pending(&mut self, source: Option<EventSource>) {
-        self.pending_live.retain(|(_, e, _, _)| source.is_some_and(|s| e.source != s));
+        self.pending_live.retain(|(_, e, _, _)| survives_cancel(e, source));
     }
 
     /// End everything from `source` (all when `None`) on every channel: its events held for
@@ -653,7 +664,7 @@ impl Engine {
     fn cancel(&mut self, source: Option<EventSource>) {
         self.purge_pending(source);
         self.stage.purge(source);
-        self.echo.retain(|(_, e)| source.is_some_and(|s| e.source != s));
+        self.echo.retain(|(_, e)| survives_cancel(e, source));
         if source.is_none() {
             self.active.clear();
             self.releasing.clear();
@@ -825,7 +836,7 @@ impl Engine {
         // sorts to the block start, so a staged note-on would sound after it)
         if let EventKind::AllNotesOff { source } = event.kind {
             self.stage.purge_channel(ci, source);
-            self.echo.retain(|(c, e)| *c != ci || source.is_some_and(|s| e.source != s));
+            self.echo.retain(|(c, e)| *c != ci || survives_cancel(e, source));
         }
         // after the source's previous event in this block, or the next block when it is full
         let Some(offset) = self.ordered_offset(event.source, offset) else {

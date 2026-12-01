@@ -839,7 +839,12 @@ impl ClapProcessor {
                         self.events_in.push(&MidiEvent::new(t, 0, [0x80 | ch as u8, pitch & 0x7F, 0]));
                     }
                 }
-                EventKind::AllNotesOff { .. } | EventKind::Reset => {
+                // one source's all-notes-off (a MIDI device ended) cannot be told to a plugin:
+                // CLAP addresses notes by channel and key, not by who played them, so passing
+                // it on would also cut the other devices' notes. The device's own note-offs
+                // come before it; only an all-notes-off of every source (a panic) goes through.
+                EventKind::AllNotesOff { source: Some(_) } => {}
+                EventKind::AllNotesOff { source: None } | EventKind::Reset => {
                     if self.layout.accepts_midi {
                         self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, 123, 0]));
                     } else if self.layout.accepts_clap_notes {

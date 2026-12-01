@@ -95,13 +95,30 @@ impl LiveRoute {
         st.owed.clear();
     }
 
-    /// End everything from `source` in the engine, ordered after every event the source sent
-    /// through the route: for a device that was disabled or unplugged (call it once its thread
-    /// has stopped). `false` when no engine is connected: the caller cancels another way.
-    pub fn cancel(&self, source: EventSource) -> bool {
+    /// End a device that was disabled or unplugged (call it once its thread has stopped),
+    /// ordered after every event it sent through the route: first a note-off for each note it
+    /// held (`releases`, each on the MIDI channel it was played on: what a hosted plugin
+    /// understands), then the cancellation of the source (which also ends sustained notes and
+    /// notes whose note-off was lost, in rawDAWg's instruments). `false` when no engine is
+    /// connected: the caller cancels another way.
+    pub fn end_source(&self, source: EventSource, releases: &[TimedEvent]) -> bool {
         let mut st = self.lock();
+        let channel = st.channel;
         let RouteState { target, overflowed, owed, .. } = &mut *st;
         let Some((sender, _)) = target.as_mut() else { return false };
+        Self::queue_owed(sender, owed);
+        if let Some(channel) = channel {
+            // at the next block's start: after the device's events placed so far, or (one
+            // still held for later) before it, and then the cancellation drops that one
+            let at = sender.status().block_stamp().map_or(0, |s| s.start_frame + u64::from(s.frames));
+            for ev in releases.iter().filter(|e| e.source == source) {
+                // a full queue refuses the rest (counted); the cancellation still ends them in
+                // rawDAWg's instruments
+                if !sender.send_event(channel, *ev, at) {
+                    break;
+                }
+            }
+        }
         overflowed.retain(|s| *s != source);
         if !owed.contains(&source) {
             owed.push(source);
@@ -392,7 +409,7 @@ mod tests {
         // the reserve filled by other means: the quiet device is disabled with no room at all
         while route.lock().target.as_mut().is_some_and(|(s, _)| s.send_cancel(EventSource::MidiDevice(7))) {}
         drop(quiet_tap);
-        assert!(route.cancel(quiet), "taken: owed until there is room");
+        assert!(route.end_source(quiet, &[]), "taken: owed until there is room");
         // the queue drains with nothing more from the stopped device; the UI's frames queue
         // the cancellation as soon as there is room, and its note ends
         for _ in 0..4000 {
@@ -424,7 +441,7 @@ mod tests {
         assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
         assert_eq!(free(&route), reserve, "the note was queued");
         while route.lock().target.as_mut().is_some_and(|(s, _)| s.send_cancel(EventSource::MidiDevice(7))) {}
-        assert!(route.cancel(src));
+        assert!(route.end_source(src, &[]));
         assert_eq!(route.lock().owed, vec![src], "no room left: owed");
         // one batch drains; the next UI frame queues the cancellation behind everything before
         render(&mut engine, 1);
@@ -447,7 +464,7 @@ mod tests {
         let mut tap = route.tap();
         stall(&route);
         while route.lock().target.as_mut().is_some_and(|(s, _)| s.send_cancel(EventSource::MidiDevice(7))) {}
-        assert!(route.cancel(src));
+        assert!(route.end_source(src, &[]));
         let dropped = handle.status.live_input_overflows.get();
         render(&mut engine, 1);
         // room now, but the cancellation goes first, then the event
@@ -499,6 +516,35 @@ mod tests {
     }
 
     #[test]
+    fn ending_a_device_releases_each_held_note_on_its_channel_before_cancelling_it() {
+        use rawdawg_audio_engine::EngineCommand;
+        // a hosted plugin cannot be told which device a note came from: it needs the device's
+        // own note-offs, on the channels its notes were played on, before the cancellation
+        let (mut engine, mut handle, route, channel) = rig();
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render(&mut engine, 1);
+        route.set_destination(Some(channel), 0);
+        let mut tap = route.tap();
+        let (src, other) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 57, 0.9), now()));
+        assert!(tap(&TimedEvent::note_on(0, src, 1, 2, 60, 0.9), now()));
+        render(&mut engine, 40);
+        drop(tap);
+        let releases = [TimedEvent::note_off(0, src, 0, 1, 57), TimedEvent::note_off(0, src, 1, 2, 60), TimedEvent::note_off(0, other, 0, 9, 64)];
+        assert!(route.end_source(src, &releases));
+        render(&mut engine, 4);
+        let ended: Vec<TimedEvent> = std::iter::from_fn(|| handle.poll_recorded()).map(|r| r.event).filter(|e| !matches!(e.kind, EventKind::NoteOn { .. })).collect();
+        let kinds: Vec<(u8, EventKind)> = ended.iter().map(|e| (e.channel, e.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![(0, EventKind::NoteOff { note_id: 1, pitch: 57 }), (1, EventKind::NoteOff { note_id: 2, pitch: 60 }), (0, EventKind::AllNotesOff { source: Some(src) })],
+            "the device's note-offs on their channels, then its cancellation; another device's release is not its to send"
+        );
+        assert_eq!(handle.status.late_events.get(), 0, "placed at the next block, not late");
+    }
+
+    #[test]
     fn ending_a_device_cancels_it_after_everything_it_sent() {
         let (mut engine, _handle, route, channel) = rig();
         render(&mut engine, 1);
@@ -508,10 +554,10 @@ mod tests {
         // a note queued for this very block, and the device is disabled before the block runs
         assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
         drop(tap);
-        assert!(route.cancel(src));
+        assert!(route.end_source(src, &[]));
         assert_eq!(render(&mut engine, 40), 0.0, "the note must not start after its device was ended");
         // without an engine the caller is told to cancel another way
         route.disconnect();
-        assert!(!route.cancel(src));
+        assert!(!route.end_source(src, &[]));
     }
 }

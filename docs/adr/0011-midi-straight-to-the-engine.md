@@ -68,6 +68,18 @@ The rest of the audit (no change needed):
     live commands dropped until it is queued. An intermediate design used per-source atomic
     flags the engine cleared when the queue was empty; it had no position in the stream and
     could miss an earlier note or erase a later one.
+  - **Ending a device releases each of its notes (review 6136780768).** The cancellation is an
+    all-notes-off for one device, which only rawDAWg's instruments understand. A device that is
+    disabled or unplugged therefore first gets a note-off queued for each note it holds
+    (`MidiInputManager` tracks them, with the MIDI channel each was played on;
+    `LiveRoute::end_source`), placed at the next block's start, then its cancellation: a hosted
+    plugin ends the notes as it did before this route existed. A cancellation never removes a
+    note-off (`survives_cancel`: not from the stage, the hold or the recorder echo), or it would
+    erase those releases and a note-off held for a later block whose note already started. The
+    CLAP adapter no longer turns a per-device all-notes-off into CC 123 or a wildcard note-off
+    on channel 0, which cut the other devices' notes on that channel and left the ended
+    device's notes on other channels sounding. Without an engine on the route the releases go
+    through the UI's commands with a panic of the source.
   - Ending a device closes its midir connection first (`close` returns only
     once no callback can run: ALSA joins the thread, WinMM holds the callback's lock through
     `midiInStop`/`midiInReset`), then queues the cancellation on the same queue, after every
@@ -157,6 +169,54 @@ Resulting steady MIDI latency: **one audio block + 2 ms margin + the device's de
 (about 4–5 ms at 64 frames and 48 kHz, 12–13 ms at WASAPI's 480 frames), followed by the
 backend's output latency.
 
+## Scope: what the direct route is built and reviewed against
+
+Review rounds 2–7 of PR #43 went deeper and deeper into the engine's behaviour under overload,
+mostly at the smallest stage the limits allow (16 events per channel and block) with floods no
+player produces. Each fix added state (owed cancellations, panic numbers, owed releases, a
+reserve for commands, transport releases kept for the next block), and the next round found an
+edge of that state. This section says what the route promises and what it accepts, so that a
+finding can be judged against it.
+
+**Must hold** (a counter-example is a defect):
+
+- *MIDI reaches the engine without the UI.* A note from a device is placed by its device
+  thread and played one block later (plus the 2 ms margin and the device's jitter), whatever the
+  UI thread is doing.
+- *A device's events keep their order*, through the live queue, the engine's hold and its
+  block: a release never sounds before its note.
+- *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
+  Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
+  channel it was played on, before the device's cancellation, so a plugin gets the same
+  per-note releases it got before this route existed. The cancellation (all notes off for
+  that device) then ends anything else of that device in rawDAWg's instruments: sustained
+  notes, and notes whose note-off was lost to an overflow.
+- *A panic ends everything sent before it and nothing sent after it*, on both queues.
+- *The audio thread stays real-time*: no allocation, no lock, no blocking, and bounded work
+  per block, under any input.
+- *No note is left sounding in rawDAWg's own instruments*, also under overload: a release that
+  does not fit is kept and staged later, never dropped.
+
+**Accepted** (known limits; a finding that needs one of these is recorded, not fixed here):
+
+- *Hosted plugins under overload.* When a device's queue overflows or a block's stage is full,
+  the engine ends the device's notes with an all-notes-off for that device. rawDAWg's
+  instruments understand it; a CLAP or VST3 plugin cannot be told which device a note came
+  from, so the CLAP adapter passes on only an all-notes-off of every source (a panic, as CC 123
+  or a wildcard note-off on the event's channel) and the VST3 adapter passes on none (both as
+  before this change). A plugin note whose note-off was lost to an overflow can then keep
+  sounding until the user stops it. Tracking which notes each hosted plugin received, per
+  device and channel, is a change to the plugin host, not to this route.
+- *Transport notes across a plan swap* follow the plan's channel index, not the instrument
+  (as before this change; issue #48). This also covers the transport releases kept for the
+  next block.
+- *More than 27 MIDI devices*: the synthesizer folds device numbers into 27 voice-source
+  slots, so devices that share one share a cancellation (as before this change).
+- *Floods beyond playing rates at the smallest limits* (the 16-event stage, thousands of
+  events per block) are reviewed only for the real-time rules above and for no stuck note in
+  rawDAWg's instruments. Delays, late events and counted drops are allowed there.
+- *Latency on real hardware* is from the timing model until HW-02 is run.
+
 ## Real-time safety
 
 The audio thread gained one `peek`/`pop` loop over a preallocated queue (at most 1024 per
@@ -185,11 +245,13 @@ real-time threads; they parse, lock briefly and push.
 - `rawdawg_audio_engine`: `LiveInput` (`Event`, `Cancel`), `LiveInputSender` (`send_event`,
   `send_cancel`), `EngineCommand::GlobalPanic(PanicEpoch)` (made by `EngineHandle::send` from
   `Panic { source: None }`; callers keep sending the latter and cannot build a `PanicEpoch`),
-  `EngineHandle::send` no longer returns a panic that did not fit (it keeps it),
+  `EngineHandle::send` no longer returns a panic that did not fit (it keeps it), a cancellation
+  or panic keeps the cancelled source's note-offs,
   `engine::OWED_RELEASES`, `engine::COMMAND_OWED_RESERVE`, `EngineStatus::panic_epoch`,
   `EngineHandle::flush_panics`, `EngineHandle::take_live_input`, `EngineStatus::block_stamp` (an `Option`),
   `live_input_overflows`. `EngineCommand::LiveAt` is unchanged; `Panic` now also drops the
   source's events staged in its block.
+- `rawdawg_plugin_host`: the CLAP adapter passes on only an all-notes-off of every source.
 - `rawdawg_types::events::sort_events_with` (stable, allocation-free); `sort_events` and
   `schedule_cmp` unchanged.
 - `rawdawg_midi::MidiInputManager::disable` returns the device's source with its releases.

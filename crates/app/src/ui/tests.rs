@@ -7107,11 +7107,13 @@ fn midi_the_device_thread_already_played_is_shown_and_not_played_again() {
     let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
     let (_engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
     h.app.live_route.connect(handle.take_live_input().unwrap(), 48_000);
+    assert!(h.app.selected_channel.is_some());
+    h.app.live_route.set_destination(h.app.selected_channel, 0);
     h.app.midi_event(MidiEvent { event: TimedEvent::note_on(0, src, 0, 2, 62, 0.8), time, routed: true });
     h.app.midi_event(MidiEvent { event: TimedEvent::note_off(0, src, 0, 2, 62), time: MidiTime::UNTIMED, routed: false });
-    assert_eq!(h.app.live_route.queued(), 0, "a per-note release is for the display");
+    assert_eq!(h.app.live_route.queued(), 0, "a per-note release waits for the device's end");
     h.app.midi_event(MidiEvent { event: TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }), time: MidiTime::UNTIMED, routed: false });
-    assert_eq!(h.app.live_route.queued(), 1, "the device's cancellation was queued after its notes");
+    assert_eq!(h.app.live_route.queued(), 2, "the held note's release (what a hosted plugin understands), then the device's cancellation, after its notes");
     assert!(h.app.held_notes.pitches().is_empty(), "the unplugged device's keys are let go");
     h.app.live_route.disconnect();
     // the route follows the UI: the selected channel, and the controllers the UI keeps
@@ -7474,4 +7476,46 @@ fn save_as_rescues_the_edits_of_a_project_opened_through_a_link_whose_folder_wen
     assert_eq!(saved.patterns[0].lanes[0].notes.len(), notes, "the edits are in the rescued project");
     assert!(!h.app.history.is_dirty());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_draft() {
+    use rawdawg_audio_io::stream::ActualConfig;
+    use rawdawg_audio_io::{AudioBackend, BufferReport};
+    // a stream ran on one audio system with a fixed buffer; another system's device is chosen
+    // in Settings but not applied. The automatic reopening used to take the draft. JACK is
+    // part of neither platform's build: opening it touches no device and loads no driver
+    let mut h = Harness::new(None);
+    h.app.settings.device_id = Some("wasapi:{0.0.0.00000000}.{scarlett-solo}".into());
+    h.app.settings.sample_rate = Some(44_100);
+    let applied = ActualConfig {
+        device_id: "jack:system".into(),
+        device_name: "system".into(),
+        backend: AudioBackend::Jack,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "f32".into(),
+        buffer: BufferReport { requested_frames: Some(64), asked_frames: Some(64), negotiated_frames: Some(64), note: None },
+    };
+    let req = crate::audio::automatic_recovery(&applied).expect("a stream with an id is reopened");
+    assert_eq!(
+        (req.device_id.as_deref(), req.sample_rate_hz, req.buffer_frames),
+        (Some("jack:system"), Some(48_000), None),
+        "the applied device and rate, with the device's own buffer"
+    );
+    h.app.after_stream_failure("the driver reset the stream", &applied);
+    let status = h.app.status_line.clone();
+    assert!(status.contains("jack:system") && status.contains("JACK"), "the stream's own system was tried: {status}");
+    assert!(!status.to_lowercase().contains("wasapi"), "the unapplied draft was opened: {status}");
+    assert!(status.contains("the driver reset the stream"), "the backend's own error is kept: {status}");
+    assert!(matches!(h.app.audio, super::AudioState::Failed(_)));
+    assert_eq!(h.app.settings.device_id.as_deref(), Some("wasapi:{0.0.0.00000000}.{scarlett-solo}"), "the draft stays a draft");
+    // one attempt only; the next failure just says so
+    h.app.after_stream_failure("again", &applied);
+    assert!(h.app.status_line.starts_with("Audio stream lost (again)"), "{}", h.app.status_line);
+    // a stream whose device has no id to open it by is not replaced by anything
+    let mut h = Harness::new(None);
+    assert!(crate::audio::automatic_recovery(&ActualConfig { device_id: String::new(), ..applied.clone() }).is_none());
+    h.app.after_stream_failure("lost", &ActualConfig { device_id: String::new(), ..applied });
+    assert!(h.app.status_line.starts_with("Audio stream lost (lost)"), "{}", h.app.status_line);
 }

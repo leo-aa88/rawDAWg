@@ -90,6 +90,15 @@ the note says which size was refused and quotes the driver's reason. The note is
 status line and in Settings, outside the collapsed diagnostics. Preferences are never rewritten
 by a fallback.
 
+A stream with a fixed buffer that fails **while running** is reopened once, by rawDAWg itself,
+with the device's own buffer (`App::after_stream_failure`). It reopens the configuration that
+stream ran with (`audio::automatic_recovery`: its device id, and so its audio system, and its
+rate), never the Settings draft, which only Apply turns into a stream; a stream without a device
+id is not replaced by anything. A failure while running does not show that the driver refused
+the size, so the note says the default size was *tried*, and keeps the backend's error; when the
+reopening fails too, the status keeps both errors (review 6136780768: the reopening used to read
+the draft, which could open another audio system with the first one's buffer request).
+
 Settings offers only the sizes the chosen device offers (`buffer_choices`), names a single-size
 device as such (WASAPI shared mode: "Windows runs this device at 480 frames (10.0 ms) in shared
 mode … choose the interface's ASIO driver"), and says that an ASIO driver's size is set in the
@@ -149,6 +158,33 @@ contains the selected channels, and a device without them is refused with what i
   frames plus stream latency; ALSA: the PCM delay). A backend that reports none yields
   "not reported", never 0 ms. It is the path from the callback to the converter; it does not
   include the wait for the next callback or the MIDI path (ADR 0011).
+
+## Scope: what this change is built and reviewed against
+
+**Must hold** (a counter-example is a defect):
+
+- *ASIO is in every Windows build* that rawDAWg ships (MSI, portable, release); a build
+  without it is refused by packaging.
+- *The audio system is chosen explicitly.* The ASIO driver and the Windows (WASAPI) device of
+  one interface are separate entries; a saved device opens in its own audio system or fails by
+  name. rawDAWg never switches audio system by itself.
+- *Only Apply changes the running stream.* What Settings shows before Apply is a draft.
+  Anything rawDAWg does by itself (a stream that fails and is reopened) uses the applied
+  configuration: the device, audio system and rate the stream was opened with, never the draft.
+- *A fallback stays on the same device and audio system* and says what happened: a refused or
+  failed buffer size is retried with the device's default size, described as an attempt, with
+  the backend's own error kept in the message.
+- *Requested, negotiated and observed buffer sizes stay apart*, and an unknown value is shown
+  as unknown, never as zero or as the request.
+- *ASIO's one-driver rule holds*: devices are resolved before any stream opens, drivers are
+  listed only on request, and nothing is listed while an ASIO stream runs.
+
+**Accepted** (known limits; a finding that needs one of these is recorded, not fixed here):
+
+- *WASAPI exclusive mode* is not available (CPAL 0.18.2 opens WASAPI in shared mode only).
+- *Behaviour of real ASIO drivers* (sizes, latency reports, resets) is unverified until HW-02;
+  the figures here come from CPAL's code and the timing model.
+- *The ASIO SDK licence* is an owner decision (Owner review, below).
 
 ## Alternatives considered
 

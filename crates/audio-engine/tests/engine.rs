@@ -1550,9 +1550,10 @@ fn timed_live_events_land_on_their_stream_frame_or_are_counted_late() {
     let d = (0..8000).map(|k| (late_out[1024 + k] - reference[1024 + k]).abs()).fold(0.0f32, f32::max);
     assert!(d < 1e-6, "late = as soon as possible (max diff {d})");
     // the hold is bounded: the event that does not fit is dropped and its source cancelled
-    // (which empties the source's part of the hold, so the rest fits again), counted late
+    // (which empties the source's part of the hold but its note-offs, so the rest fits
+    // again), counted late
     let many: Vec<EngineCommand> = (0..rawdawg_audio_engine::engine::MAX_PENDING_LIVE as u64 + 10)
-        .map(|k| EngineCommand::LiveAt { channel: ch, event: TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, 1, 69), stream_frame: 100_000 + k })
+        .map(|k| EngineCommand::LiveAt { channel: ch, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, k as u32, 69, 0.9), stream_frame: 100_000 + k })
         .collect();
     let many = std::cell::RefCell::new(Some(many));
     let (_, late) = run(&|b| if b == 1 { many.borrow_mut().take().unwrap() } else { vec![] }, 3);

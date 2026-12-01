@@ -158,6 +158,25 @@ pub fn refused_buffer_note(frames: u32, reason: &str) -> String {
     format!("The device refused a buffer of {frames} frames ({reason}); running with the device's own buffer")
 }
 
+/// What rawDAWg reopens by itself after a stream with a fixed buffer failed while running:
+/// the device, audio system and sample rate that stream ran with (its applied configuration,
+/// never the Settings draft, which only Apply turns into a stream), with the device's own
+/// buffer. `None` when the stream's device has no id to open it by again: then nothing is
+/// opened in its place.
+pub fn automatic_recovery(applied: &rawdawg_audio_io::stream::ActualConfig) -> Option<StreamConfigRequest> {
+    if applied.device_id.is_empty() || AudioBackend::of_device_id(&applied.device_id) != Some(applied.backend) {
+        return None;
+    }
+    Some(StreamConfigRequest { device_id: Some(applied.device_id.clone()), sample_rate_hz: Some(applied.sample_rate_hz), buffer_frames: None })
+}
+
+/// The note shown after that reopening: a stream that failed while running does not show that
+/// the driver refused its buffer size, so this says what was tried and keeps the backend's
+/// own error.
+pub fn retried_buffer_note(frames: u32, reason: &str) -> String {
+    format!("Audio stopped while running with a buffer of {frames} frames ({reason}); reopened the same device with its own buffer, in case the size was the cause")
+}
+
 /// `--audio-smoke`: play a 1 s A4 tone from the default synth through the real device.
 pub fn smoke_test(device: Option<String>, buffer: Option<u32>) -> anyhow::Result<i32> {
     use rawdawg_audio_engine::commands::EngineCommand;

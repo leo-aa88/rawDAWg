@@ -212,6 +212,8 @@ pub(crate) struct App {
     /// MIDI device threads send notes straight to the engine through this (the UI thread only
     /// shows them); it follows the running engine, the selected channel and the mapped CCs.
     pub(crate) live_route: std::sync::Arc<crate::live_route::LiveRoute>,
+    /// An unplugged device's note-offs, kept until its all-notes-off ends it (same `poll`).
+    ending_releases: Vec<TimedEvent>,
     /// The playhead while no engine runs (set by seeking).
     offline_playhead: i64,
     /// Deterministic tests only: every live event sent to the engine.
@@ -346,6 +348,7 @@ impl App {
             midi_rescan_counter: 0,
             midi_clocks: HashMap::new(),
             live_route,
+            ending_releases: Vec::new(),
             offline_playhead: 0,
             #[cfg(test)]
             live_log: Vec::new(),
@@ -1106,15 +1109,18 @@ impl App {
             self.held_notes.track(&input.event);
             return;
         }
-        // an unplugged device's releases (rawDAWg makes them, untimed): end the source where
-        // its notes went, after everything it sent; the per-note releases are for the display
+        // an unplugged device's releases (rawDAWg makes them, untimed: a note-off for each key
+        // it held, then its all-notes-off): end the source where its notes went, after
+        // everything it sent, with those note-offs
         if input.time.is_untimed()
             && let EventSource::MidiDevice(_) = input.event.source
         {
             if let EventKind::AllNotesOff { source: Some(source) } = input.event.kind {
-                self.end_midi_source(source, &[]);
-            } else {
-                self.held_notes.track(&input.event);
+                let mut releases = std::mem::take(&mut self.ending_releases);
+                releases.retain(|e| e.source == source);
+                self.end_midi_source(source, &releases);
+            } else if self.ending_releases.len() < 4096 {
+                self.ending_releases.push(input.event);
             }
             return;
         }
@@ -1124,10 +1130,10 @@ impl App {
         self.live_timed(input.event, input.time);
     }
 
-    /// A MIDI device ended (disabled, or unplugged), its thread stopped: cancel everything it
-    /// sent, on the queue its notes travel on so the cancellation comes after all of them (or
-    /// with a panic of that source when no engine takes the direct route), and let go of its keys
-    /// in the display.
+    /// A MIDI device ended (disabled, or unplugged), its thread stopped: release its held
+    /// notes and cancel everything it sent, on the queue its notes travel on so both come after
+    /// all of them (without an engine on the direct route: the releases and a panic of that
+    /// source through the commands), and let go of its keys in the display.
     pub(crate) fn end_midi_source(&mut self, source: EventSource, releases: &[TimedEvent]) {
         for ev in releases {
             #[cfg(test)]
@@ -1135,7 +1141,12 @@ impl App {
             self.held_notes.track(ev);
         }
         self.held_notes.track(&TimedEvent::new(0, source, 0, EventKind::AllNotesOff { source: Some(source) }));
-        if !self.live_route.cancel(source) {
+        if !self.live_route.end_source(source, releases) {
+            if let Some(channel) = self.selected_channel {
+                for ev in releases {
+                    self.send(EngineCommand::Live { channel, event: *ev });
+                }
+            }
             self.send(EngineCommand::Panic { source: Some(source) });
         }
     }
@@ -1238,6 +1249,39 @@ impl App {
                 self.status_line = format!("Audio unavailable: {e:#}");
                 self.audio = AudioState::Failed(format!("{e:#}"));
             }
+        }
+    }
+
+    /// A running stream failed with the backend's error `msg`; `applied` is the configuration
+    /// it ran with. When it ran with a fixed buffer, one automatic attempt: reopen the same
+    /// device, audio system and rate with the device's own buffer (a failure while running
+    /// does not show that the size was the cause, so the note says it was tried). Never the
+    /// Settings draft: only Apply turns that into a stream. Preferences stay as the user set
+    /// them, and the backend's error stays in what the user reads.
+    pub(crate) fn after_stream_failure(&mut self, msg: &str, applied: &rawdawg_audio_io::stream::ActualConfig) {
+        let attempt = applied.buffer.asked_frames.zip(crate::audio::automatic_recovery(applied));
+        let Some((frames, req)) = attempt.filter(|_| !self.buffer_fallback_tried) else {
+            self.status_line = format!("Audio stream lost ({msg}); notes released. Use Retry audio.");
+            return;
+        };
+        self.buffer_fallback_tried = true;
+        // let the backend tear the failed stream down before reopening
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        self.restart_audio_with(&req, false);
+        match &mut self.audio {
+            AudioState::Running(sys) => {
+                // the running stream says what happened to the request, in Settings too
+                let note = crate::audio::retried_buffer_note(frames, msg);
+                sys.stream.config.buffer.requested_frames = applied.buffer.requested_frames.or(Some(frames));
+                sys.stream.config.buffer.note = Some(note.clone());
+                self.status_line = format!("{note}. Change it in Settings.");
+            }
+            AudioState::Failed(again) => {
+                let again = again.clone();
+                self.status_line =
+                    format!("Audio stream lost ({msg}); reopening {} ({}) with its own buffer failed too: {again}. Use Retry audio.", applied.device_name, applied.backend.label());
+            }
+            AudioState::Disabled => {}
         }
     }
 
@@ -2197,32 +2241,12 @@ impl App {
             sys.handle.collect_retired();
             if sys.stream.is_failed() {
                 let msg = sys.stream.status.error_message().unwrap_or_else(|| "stream lost".into());
-                let fixed_buffer = sys.stream.config.buffer.asked_frames;
-                let requested_buffer = sys.stream.config.buffer.requested_frames;
+                let applied = sys.stream.config.clone();
                 self.offline_playhead = sys.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed).max(0);
                 self.audio = AudioState::Failed(msg.clone());
                 self.held.clear();
                 self.held_notes.clear();
-                if let Some(b) = fixed_buffer
-                    && !self.buffer_fallback_tried
-                {
-                    // One automatic recovery: the device refused the fixed buffer at run
-                    // time; reopen with its default buffer. Preferences stay as the user set them.
-                    self.buffer_fallback_tried = true;
-                    // let the backend tear the failed stream down before reopening
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    let req = StreamConfigRequest { buffer_frames: None, ..self.settings.request() };
-                    self.restart_audio_with(&req, false);
-                    if let AudioState::Running(sys) = &mut self.audio {
-                        // the running stream says what happened to the request, in Settings too
-                        let note = crate::audio::refused_buffer_note(b, &msg);
-                        sys.stream.config.buffer.requested_frames = requested_buffer.or(Some(b));
-                        sys.stream.config.buffer.note = Some(note.clone());
-                        self.status_line = format!("{note}. Change it in Settings.");
-                    }
-                } else {
-                    self.status_line = "Audio stream lost; notes released. Use Retry audio.".into();
-                }
+                self.after_stream_failure(&msg, &applied);
             }
         }
         self.handle_screenshot(ctx);
