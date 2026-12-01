@@ -73,6 +73,9 @@ struct Windows {
     shown: std::collections::HashMap<egui::ViewportId, (egui::ViewportBuilder, egui::ViewportClass)>,
     /// Their last accessibility trees.
     nodes: std::collections::HashMap<egui::ViewportId, Vec<egui::accesskit::Node>>,
+    /// The accessibility id of each of those nodes (same order), and the node that has the keyboard.
+    node_ids: std::collections::HashMap<egui::ViewportId, Vec<egui::accesskit::NodeId>>,
+    a11y_focus: std::collections::HashMap<egui::ViewportId, egui::accesskit::NodeId>,
     /// Commands the app sent to each window, oldest first.
     commands: std::collections::HashMap<egui::ViewportId, Vec<egui::ViewportCommand>>,
     /// Each window's clock (seconds; a frame is 1/60 s, a pause between clicks longer).
@@ -201,7 +204,11 @@ impl Harness {
         let mut out = ctx.run_ui(input, |ui| ui_cb(ui));
         out.textures_delta.clear();
         if let Some(u) = out.platform_output.accesskit_update {
-            windows.borrow_mut().nodes.insert(id, u.nodes.into_iter().map(|(_, n)| n).collect());
+            let mut w = windows.borrow_mut();
+            w.a11y_focus.insert(id, u.focus);
+            let (ids, nodes) = u.nodes.into_iter().unzip();
+            w.node_ids.insert(id, ids);
+            w.nodes.insert(id, nodes);
         }
     }
 
@@ -265,6 +272,26 @@ impl Harness {
 
     fn window_node(&mut self, id: egui::ViewportId, text: &str) -> Option<egui::Rect> {
         self.window_nodes(id).into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).min_by(|a, b| a.top().total_cmp(&b.top()))
+    }
+
+    /// The accessibility id of the widget with this text in an OS window, as a screen reader or
+    /// a switch control addresses it.
+    fn window_node_id(&mut self, id: egui::ViewportId, text: &str) -> Option<egui::accesskit::NodeId> {
+        self.ctx.enable_accesskit();
+        self.settle_workers();
+        self.frame(vec![]);
+        let w = self.windows.borrow();
+        let (nodes, ids) = (w.nodes.get(&id)?, w.node_ids.get(&id)?);
+        nodes.iter().zip(ids).find(|(n, _)| n.label() == Some(text)).map(|(_, i)| *i)
+    }
+
+    /// The text of the widget that has the keyboard in an OS window.
+    fn window_focus(&mut self, id: egui::ViewportId) -> Option<String> {
+        self.ctx.enable_accesskit();
+        self.frame(vec![]);
+        let w = self.windows.borrow();
+        let at = w.node_ids.get(&id)?.iter().position(|i| Some(i) == w.a11y_focus.get(&id))?;
+        w.nodes.get(&id)?[at].label().map(str::to_owned)
     }
 
     fn window_click_at(&mut self, id: egui::ViewportId, pos: egui::Pos2, clicks: usize) {
@@ -5710,47 +5737,94 @@ fn a_double_click_on_save_asks_the_replace_question_and_does_not_answer_it() {
 }
 
 #[test]
-fn the_keyboard_never_answers_replace_whichever_button_it_is_on() {
+fn enter_never_answers_replace_and_space_or_an_accessibility_click_on_replace_do() {
     let music = save_as_fixture("replace-keyboard");
     let old = music.join("Old.rawdawg");
+    let other = music.join("Other.rawdawg");
+    rawdawg_project::save_project_dir(&other, &rawdawg_project::Project::new_default("Other", serde_json::json!({}))).unwrap();
     let mut h = Harness::new(None);
     h.app.save_project_as(music.join("Current"));
     let current = h.app.project_path.clone();
     let id = super::save_as::viewport_id();
     open_save_as_from_the_menu(&mut h);
-    // the keyboard moved from Cancel to each other widget of the question in turn (Tab), then
-    // Enter or Space: whichever it lands on, the project is not replaced
-    let mut activated_something_else = false;
-    for key in [egui::Key::Enter, egui::Key::Space] {
-        for tabs in 0..4 {
-            h.window_click(id, "Old.rawdawg");
-            h.window_click(id, "Save");
-            assert!(h.app.files.save_as.confirm.is_some(), "the question is asked");
-            // (long after the question appeared: Replace is ready for a click)
-            *h.windows.borrow_mut().time.entry(id).or_default() += 2.0;
-            h.in_window(id, vec![]);
-            for _ in 0..tabs {
-                h.window_key(id, egui::Key::Tab, egui::Modifiers::NONE);
+    // the question for `name`, long enough there for Replace to be ready
+    let ask = |h: &mut Harness, name: &str| {
+        h.window_click(id, name);
+        h.window_click(id, "Save");
+        assert!(h.app.files.save_as.confirm.is_some(), "the question is asked");
+        *h.windows.borrow_mut().time.entry(id).or_default() += 2.0;
+        h.in_window(id, vec![]);
+    };
+    // the keyboard walked from Cancel onto Replace (Tab)
+    let onto_replace = |h: &mut Harness| {
+        for _ in 0..6 {
+            if h.window_focus(id).as_deref() == Some("Replace") {
+                return;
             }
-            h.window_key(id, key, egui::Modifiers::NONE);
-            assert!(h.app.files.save_job.is_none(), "{key:?} after {tabs} Tab: no save started");
-            assert_eq!(h.app.project_path, current, "{key:?} after {tabs} Tab: nothing replaced");
-            assert_eq!(rawdawg_project::load_project_dir(&old).unwrap().name, "Old");
-            assert!(h.trash.contents().is_empty());
-            // (Cancel, or "Use “Old 2”", answered: the question is gone; else it is put away)
-            activated_something_else |= h.app.files.save_as.confirm.is_none();
-            if h.app.files.save_as.confirm.is_some() {
-                h.window_key(id, egui::Key::Escape, egui::Modifiers::NONE);
-            }
-            assert!(h.app.files.save_as.confirm.is_none() && !locked(&old));
+            h.window_key(id, egui::Key::Tab, egui::Modifiers::NONE);
         }
-    }
-    assert!(activated_something_else, "the keys do reach the question's buttons (Cancel has the keyboard)");
-    // the pointer still replaces
+        panic!("Tab never reached Replace: {:?}", h.window_focus(id));
+    };
+    let untouched = |h: &Harness| {
+        assert!(h.app.files.save_job.is_none() && h.app.project_path == current, "nothing replaced");
+        assert!(h.trash.contents().is_empty());
+    };
+    // Enter where the question appears (the keyboard is on Cancel): answers no
+    ask(&mut h, "Old.rawdawg");
+    assert_eq!(h.window_focus(id).as_deref(), Some("Cancel"));
+    h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.app.files.save_as.confirm.is_none(), "answered");
+    untouched(&h);
+    // Enter with the keyboard on Replace: answers no as well
+    ask(&mut h, "Old.rawdawg");
+    onto_replace(&mut h);
+    h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.app.files.save_as.confirm.is_none(), "answered");
+    untouched(&h);
+    assert!(!locked(&old), "and the project let go");
+    // an accessibility tool's click on Replace before the question could be read: nothing
     h.window_click(id, "Old.rawdawg");
     h.window_click(id, "Save");
-    h.window_click(id, "Replace");
-    assert_eq!(h.app.project_path, Some(old));
+    let replace = h.window_node_id(id, "Replace").expect("Replace");
+    let tool_click = |node| {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: node,
+            data: None,
+        })
+    };
+    assert!(h.window_texts(id).iter().any(|t| t == "Replace “Old.rawdawg”?"));
+    h.in_window(id, vec![tool_click(replace)]);
+    h.settle_workers();
+    assert!(h.app.files.save_as.confirm.is_some(), "still asked");
+    untouched(&h);
+    // Space held down since before the keyboard got to Replace (the repeats of that press): nothing
+    *h.windows.borrow_mut().time.entry(id).or_default() += 2.0;
+    h.in_window(id, vec![]);
+    let away = h.window_node(id, "Replace “Old.rawdawg”?").unwrap();
+    h.window_click_at(id, away.center(), 1);
+    assert_eq!(h.window_focus(id), None, "nothing has the keyboard");
+    let space = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.in_window(id, vec![space(true)]);
+    onto_replace(&mut h);
+    h.in_window(id, vec![space(true)]);
+    h.settle_workers();
+    assert!(h.app.files.save_as.confirm.is_some(), "still asked");
+    untouched(&h);
+    h.in_window(id, vec![space(false)]);
+    // Space pressed with the keyboard on Replace: replaces
+    h.window_key(id, egui::Key::Space, egui::Modifiers::NONE);
+    assert_eq!(h.app.project_path, Some(old.clone()), "replaced from the keyboard");
+    assert_eq!(h.trash.contents().len(), 1);
+    // an accessibility tool's click on Replace, once it is ready: replaces
+    open_save_as_from_the_menu(&mut h);
+    ask(&mut h, "Other.rawdawg");
+    let replace = h.window_node_id(id, "Replace").expect("Replace");
+    h.in_window(id, vec![tool_click(replace)]);
+    h.settle_workers();
+    assert_eq!(h.app.project_path, Some(other), "replaced by the tool");
+    assert_eq!(h.trash.contents().len(), 2);
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 

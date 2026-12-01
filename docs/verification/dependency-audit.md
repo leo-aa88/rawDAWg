@@ -15,6 +15,14 @@ Windows dependencies (`windows`/`windows-core` 0.62) were already in the lock fi
 project replaced by Save As goes to the system trash (ADR 0009). Finding from its source: on
 Windows it deletes through `IFileOperation` with allow-undo and no UI, which may delete for good
 on a drive without a Recycle Bin, so rawDAWg replaces only on fixed drives (`GetDriveTypeW`).
+Second finding from its source (review 6125257214 and 6125637672 of PR #37): on Linux it answers
+a rename across file systems by copying the folder and then deleting the original
+(`freedesktop.rs`, `move_items_no_replace`), which can leave the original incomplete. Since
+2026-12-01 `trash` is a Windows-only dependency of `crates/project`; on Ubuntu rawDAWg moves the
+folder into the home trash itself by one rename (`replace::move_into_trash`), with `libc`
+(already in the lock file) as a direct Linux dependency of that crate for the local date. No
+crate was added to or removed from `Cargo.lock` (one line changed: `libc` among the dependencies
+of `rawdawg-project`). `cargo deny --offline check` exited 0 afterwards.
 
 ## Run of 2026-11-25
 

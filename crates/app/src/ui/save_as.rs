@@ -879,10 +879,19 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
             st.save_when_checked = false;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // only a pointer click replaces, once the question has been there to read: not
-            // Enter or Space with the keyboard on Replace (`clicked()` would count those);
-            // Enter answers Cancel, which has the keyboard when the question appears
-            if ui.add_enabled(ready, egui::Button::new("Replace")).clicked_by(egui::PointerButton::Primary) {
+            // Replace is a deliberate act, once the question has been there to read: a pointer
+            // click, Space pressed anew with the keyboard on Replace, or an accessibility
+            // tool's click. Never Enter: it answers no, on Cancel (which has the keyboard when
+            // the question appears) and on Replace alike (`clicked()` would count it as a click)
+            let replace = ui.add_enabled(ready, egui::Button::new("Replace"));
+            let (enter, space, by_tool) = ui.input(|i| {
+                let space = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: false, .. }));
+                (i.key_pressed(egui::Key::Enter), space, i.has_accesskit_action_request(replace.id, egui::accesskit::Action::Click))
+            });
+            let on_replace = ready && replace.has_focus();
+            if on_replace && enter {
+                st.confirm = None;
+            } else if replace.clicked_by(egui::PointerButton::Primary) || (on_replace && space) || (ready && by_tool) {
                 action = Some(Action::Replace);
             }
             let cancel = ui.button("Cancel");

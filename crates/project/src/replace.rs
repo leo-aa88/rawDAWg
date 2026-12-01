@@ -197,87 +197,149 @@ pub trait Trash: Send + Sync {
     fn trash(&self, path: &Path) -> Result<(), String>;
 }
 
-/// The operating system's trash (Recycle Bin on Windows, the freedesktop trash on Ubuntu).
+/// The operating system's trash: the Recycle Bin on Windows (the `trash` crate), the freedesktop
+/// home trash on Ubuntu (`move_into_trash`).
 pub struct SystemTrash;
 
 impl Trash for SystemTrash {
     fn trash(&self, path: &Path) -> Result<(), String> {
-        // only as one move: never a copy followed by deleting the original (see `one_move_to_trash`)
-        one_move_to_trash(path)?;
-        trash::delete(path).map_err(|e| e.to_string())
+        #[cfg(target_os = "linux")]
+        {
+            let trash = home_trash().ok_or("there is no home folder to keep a trash in")?;
+            move_into_trash(path, &trash, &|from, to| fs::rename(from, to))
+        }
+        #[cfg(windows)]
+        {
+            trash::delete(path).map_err(|e| e.to_string())
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = path;
+            Err("this system's trash is not supported".into())
+        }
     }
 }
 
-/// Whether the system trash takes `path` in one move (a rename), so a trash step that fails
-/// leaves the folder whole where it is.
-///
-/// The freedesktop trash of the `trash` crate moves by rename, and where the rename crosses
-/// file systems it copies the folder and then deletes the original entry by entry: a deletion
-/// that fails half-way leaves the folder incomplete at its place and its copy unlisted in the
-/// trash. That happens when the trash it ends up using is the home trash and the folder is on
-/// another mount (the crate falls back to the home trash when a drive's own trash cannot be
-/// made). So the system trash is used only for a folder in the same mount as the home trash,
-/// where every trash folder the crate may choose is reached by a rename; elsewhere the folder
-/// is kept and the reason said. (Windows recycles within the drive; see `volume_has_trash`.)
-#[cfg(target_os = "linux")]
-fn one_move_to_trash(path: &Path) -> Result<(), String> {
-    let kept = |why: &str| format!("{why}; moving it to the trash would copy it and then delete the original, so it is kept");
-    let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|_| kept("the drives of this system could not be read"))?;
-    let home_trash = home_trash().ok_or_else(|| kept("there is no home folder to keep a trash in"))?;
-    // (the trash folder may not exist yet: it is made under its nearest folder that does)
-    let existing = home_trash.ancestors().find_map(|a| fs::canonicalize(a).ok());
-    let folder = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    match (mount_of(&mounts, &folder), existing.and_then(|t| mount_of(&mounts, &t))) {
-        (Some(a), Some(b)) if a == b => Ok(()),
-        _ => Err(kept("this folder is on another drive than your trash")),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn one_move_to_trash(_: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-/// The home trash folder, as the freedesktop trash specification (and the `trash` crate) has it.
+/// The home trash folder, as the freedesktop trash specification has it.
 #[cfg(target_os = "linux")]
 fn home_trash() -> Option<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     var("XDG_DATA_HOME").map(|d| d.join("Trash")).or_else(|| var("HOME").map(|h| h.join(".local/share/Trash")))
 }
 
-/// The id of the mount holding `path` (canonical), from the text of `/proc/self/mountinfo`: the
-/// mount whose mount point is the longest one `path` lies under; of several at one mount
-/// point the last listed (it covers the earlier ones). A rename works only within one mount.
+/// Move the folder `path` into the freedesktop trash folder `trash` by **one rename**, so that a
+/// trash step that fails has changed nothing: the folder is whole where it was.
+///
+/// As the specification asks: the item's name in the trash is reserved by its `info/….trashinfo`
+/// file (made only if none is there, written before anything moves; `Name.2`, `Name.3`, … when
+/// taken), an empty placeholder takes `files/<name>` (made only if nothing is there), and the
+/// rename puts the folder in the placeholder's place. If the rename fails, the placeholder and
+/// the info file are removed again and the error says why.
+///
+/// It is rawDAWg's own because it must never fall back to copying: the `trash` crate (5.4.0)
+/// answers a rename across file systems by copying the folder and deleting the original entry by
+/// entry, and a deletion that fails half-way leaves the folder incomplete at its place with its
+/// copy unlisted in the trash. A rename that crosses file systems here (another drive, a
+/// redirected `Trash/files`, another Btrfs subvolume) simply fails and the folder is kept.
+/// `rename` is `fs::rename` (tests refuse it).
 #[cfg(target_os = "linux")]
-fn mount_of(mountinfo: &str, path: &Path) -> Option<u64> {
-    // (mount points are written with space, tab, newline and backslash as \040 \011 \012 \134)
-    let unescape = |s: &str| {
-        let (mut out, mut rest) = (Vec::new(), s.as_bytes());
-        while let Some((&b, tail)) = rest.split_first() {
-            let octal = tail.get(..3).filter(|d| b == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
-            match octal {
-                Some(d) => {
-                    out.push(d.iter().fold(0u32, |n, c| n * 8 + u32::from(c - b'0')) as u8);
-                    rest = &tail[3..];
+fn move_into_trash(path: &Path, trash: &Path, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+    let said = |what: &str, at: &Path, e: std::io::Error| format!("{what} {}: {e}", at.display());
+    // where it is, absolutely (its folder resolved; the item itself is not followed)
+    let (Some(parent), Some(name)) = (path.parent().filter(|p| !p.as_os_str().is_empty()), path.file_name()) else {
+        return Err(format!("{} has no name to keep in the trash", path.display()));
+    };
+    let folder = fs::canonicalize(parent).map_err(|e| said("cannot read", parent, e))?.join(name);
+    let (files, info) = (trash.join("files"), trash.join("info"));
+    for dir in [&files, &info] {
+        fs::create_dir_all(dir).map_err(|e| said("cannot make", dir, e))?;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut text = format!("[Trash Info]\nPath={}\n", trash_info_path(&folder));
+    if let Some(date) = local_date_time(now) {
+        text.push_str(&format!("DeletionDate={date}\n"));
+    }
+    for n in 1..=10_000u32 {
+        let mut in_trash = name.to_os_string();
+        if n > 1 {
+            in_trash.push(format!(".{n}"));
+        }
+        let mut info_name = in_trash.clone();
+        info_name.push(".trashinfo");
+        let info_file = info.join(info_name);
+        let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&info_file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(said("cannot write", &info_file, e)),
+        };
+        if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&info_file);
+            return Err(said("cannot write", &info_file, e));
+        }
+        drop(f);
+        let to = files.join(&in_trash);
+        match fs::create_dir(&to) {
+            Ok(()) => {}
+            Err(e) => {
+                let _ = fs::remove_file(&info_file);
+                if e.kind() == ErrorKind::AlreadyExists {
+                    continue;
                 }
-                None => {
-                    out.push(b);
-                    rest = tail;
+                return Err(said("cannot use", &to, e));
+            }
+        }
+        return rename(&folder, &to).map_err(|e| {
+            // (only what this call made: `remove_dir` removes nothing but the empty placeholder)
+            let _ = fs::remove_dir(&to);
+            let _ = fs::remove_file(&info_file);
+            if e.kind() == ErrorKind::CrossesDevices {
+                "your trash is on another drive or file system than this folder; moving it there would copy it and then delete the original, so it is kept".into()
+            } else {
+                said("cannot move to the trash", &folder, e)
+            }
+        });
+    }
+    Err(format!("the trash has no free name left for {}", folder.display()))
+}
+
+/// An absolute path as a `.trashinfo` file holds it: each name percent-encoded (RFC 2396), the
+/// slashes kept.
+#[cfg(target_os = "linux")]
+fn trash_info_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for c in path.components() {
+        if let std::path::Component::Normal(part) = c {
+            out.push('/');
+            for &b in part.as_bytes() {
+                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
                 }
             }
         }
-        PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(out))
-    };
-    let mut best: Option<(usize, u64)> = None;
-    for line in mountinfo.lines() {
-        let mut fields = line.split(' ');
-        let (Some(id), Some(point)) = (fields.next().and_then(|f| f.parse::<u64>().ok()), fields.nth(3).map(unescape)) else { continue };
-        let depth = point.components().count();
-        if path.starts_with(&point) && best.is_none_or(|(d, _)| depth >= d) {
-            best = Some((depth, id));
-        }
     }
-    best.map(|(_, id)| id)
+    out
+}
+
+/// `unix_secs` in the user's local time, as a `.trashinfo` file holds it (`YYYY-MM-DDThh:mm:ss`).
+#[cfg(target_os = "linux")]
+fn local_date_time(unix_secs: u64) -> Option<String> {
+    let t = libc::time_t::try_from(unix_secs).ok()?;
+    // SAFETY: `libc::tm` is a plain C struct for which all-zero bytes are a valid value (its one
+    // pointer field may be null). `localtime_r` reads `t` and writes only into `tm`, both of which
+    // live for the whole call; it keeps neither pointer, and it is the variant that uses no shared
+    // static buffer, so calling it from any thread is sound.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return None;
+        }
+        tm
+    };
+    Some(format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec))
 }
 
 /// A step of a Save As (tests make each one fail in turn).
@@ -1553,41 +1615,71 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_system_trash_is_used_only_where_it_takes_a_folder_in_one_move() {
-        // /proc/self/mountinfo: id, parent, device, root, mount point, …
-        let mounts = "\
-22 1 8:1 / / rw - ext4 /dev/sda1 rw
-30 22 8:17 / /home rw - ext4 /dev/sdb1 rw
-31 22 8:33 / /mnt/My\\040Music rw - ext4 /dev/sdc1 rw
-40 22 0:40 / /mnt/stack rw - tmpfs none rw
-41 40 0:41 / /mnt/stack rw - tmpfs none rw
-not a mount line
-";
-        let at = |p: &str| mount_of(mounts, Path::new(p));
-        assert_eq!(at("/home/me/Music/Song.rawdawg"), Some(30));
-        assert_eq!(at("/home/me/.local/share/Trash"), Some(30), "the home trash is in the same mount");
-        assert_eq!(at("/homework/Song.rawdawg"), Some(22), "a mount point is a whole folder name, not a prefix of one");
-        assert_eq!(at("/mnt/My Music/Song.rawdawg"), Some(31), "a mount point with a space in it");
-        assert_eq!(at("/mnt/stack/Song.rawdawg"), Some(41), "of two mounts at one point, the one on top");
-        assert_eq!(at("/srv/Song.rawdawg"), Some(22));
-        assert_eq!(mount_of("", Path::new("/home")), None);
-        // on this system: the folder holding the home trash is in the trash's own mount; /proc is
-        // another file system, from which a folder would be copied and then deleted
-        let home = home_trash().unwrap().ancestors().find_map(|a| fs::canonicalize(a).ok()).unwrap();
-        assert_eq!(one_move_to_trash(&home), Ok(()));
-        let refused = one_move_to_trash(Path::new("/proc")).unwrap_err();
-        assert!(refused.contains("another drive than your trash") && refused.contains("it is kept"), "{refused}");
-        // and the system trash refuses such a folder before anything is touched (a folder of this
-        // test's own on the memory file system, where there is one apart from the home trash's)
-        let shm = Path::new("/dev/shm");
-        let elsewhere = fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| mount_of(&m, shm).is_some_and(|id| Some(id) != mount_of(&m, &home)));
-        let old = shm.join(format!("rawdawg-trash-guard-{}", std::process::id())).join("Old (replaced).rawdawg");
-        if elsewhere && save_project_dir(&old, &project("Old")).is_ok() {
-            let said = SystemTrash.trash(&old);
-            let whole = load_project_dir(&old).map(|p| p.name);
-            let _ = fs::remove_dir_all(old.parent().unwrap());
-            assert!(matches!(&said, Err(why) if why.contains("another drive than your trash")), "{said:?}");
-            assert_eq!(whole.ok().as_deref(), Some("Old"), "kept whole where it is");
+    fn a_folder_goes_into_the_trash_by_one_rename_or_stays_whole_where_it_is() {
+        let root = tmp("own-trash");
+        let trash = root.join("Trash");
+        let whole = |dir: &Path| load_project_dir(dir).map(|p| p.name).ok();
+        let listed = |sub: &str| names(&trash.join(sub));
+        // every file and folder under `dir`
+        fn walk(dir: &Path) -> Vec<PathBuf> {
+            let mut out: Vec<PathBuf> =
+                fs::read_dir(dir).unwrap().flatten().flat_map(|e| if e.path().is_dir() { [vec![e.path()], walk(&e.path())].concat() } else { vec![e.path()] }).collect();
+            out.sort();
+            out
+        }
+        // into the trash: the folder under its name, with an info file naming where it was and when
+        let old = root.join("My Song (replaced).rawdawg");
+        save_project_dir(&old, &project("Old")).unwrap();
+        move_into_trash(&old, &trash, &|a, b| fs::rename(a, b)).unwrap();
+        assert!(!old.exists());
+        assert_eq!(whole(&trash.join("files/My Song (replaced).rawdawg")).as_deref(), Some("Old"));
+        let info = fs::read_to_string(trash.join("info/My Song (replaced).rawdawg.trashinfo")).unwrap();
+        let lines: Vec<&str> = info.lines().collect();
+        let encoded = format!("Path={}/My%20Song%20%28replaced%29.rawdawg", fs::canonicalize(&root).unwrap().display());
+        assert_eq!(&lines[..2], ["[Trash Info]", encoded.as_str()], "{info}");
+        let date = lines[2].strip_prefix("DeletionDate=").expect("a deletion date").as_bytes();
+        assert!(date.len() == 19 && date[4] == b'-' && date[10] == b'T' && date[16] == b':' && date.starts_with(b"20"), "{info}");
+        // a second folder of that name gets a name of its own; the first one stays as it is
+        save_project_dir(&old, &project("Old again")).unwrap();
+        move_into_trash(&old, &trash, &|a, b| fs::rename(a, b)).unwrap();
+        assert_eq!(whole(&trash.join("files/My Song (replaced).rawdawg")).as_deref(), Some("Old"));
+        assert_eq!(whole(&trash.join("files/My Song (replaced).rawdawg.2")).as_deref(), Some("Old again"));
+        assert_eq!(listed("info"), vec!["My Song (replaced).rawdawg.2.trashinfo", "My Song (replaced).rawdawg.trashinfo"]);
+
+        // a rename the system refuses because it crosses file systems: nothing is copied, the folder
+        // stays whole where it is, and nothing of this try is left in the trash
+        let (before_files, before_info) = (listed("files"), listed("info"));
+        save_project_dir(&old, &project("Kept")).unwrap();
+        let kept_files = walk(&old);
+        let refused = move_into_trash(&old, &trash, &|_, _| Err(std::io::ErrorKind::CrossesDevices.into())).unwrap_err();
+        assert!(refused.contains("another drive or file system") && refused.contains("it is kept"), "{refused}");
+        assert_eq!(whole(&old).as_deref(), Some("Kept"));
+        assert_eq!(walk(&old), kept_files, "every file of it still there");
+        assert_eq!((listed("files"), listed("info")), (before_files.clone(), before_info.clone()), "no placeholder, no info file left");
+        // any other failure of the rename ends the same way, with its reason
+        let denied = move_into_trash(&old, &trash, &|_, _| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert!(denied.starts_with("cannot move to the trash"), "{denied}");
+        assert_eq!(whole(&old).as_deref(), Some("Kept"));
+        assert_eq!((listed("files"), listed("info")), (before_files, before_info));
+
+        // the real thing: a trash whose `files` folder is redirected to another file system (here
+        // the memory file system, where there is one). The system's own rename refuses.
+        use std::os::unix::fs::MetadataExt;
+        let shm = Path::new("/dev/shm").join(format!("rawdawg-trash-files-{}", std::process::id()));
+        let elsewhere = fs::create_dir_all(&shm).is_ok() && fs::metadata(&shm).unwrap().dev() != fs::metadata(&root).unwrap().dev();
+        if elsewhere {
+            let redirected = root.join("Redirected");
+            fs::create_dir_all(&redirected).unwrap();
+            std::os::unix::fs::symlink(&shm, redirected.join("files")).unwrap();
+            let said = move_into_trash(&old, &redirected, &|a, b| fs::rename(a, b));
+            let left: Vec<String> = names(&shm);
+            let _ = fs::remove_dir_all(&shm);
+            assert!(matches!(&said, Err(why) if why.contains("another drive or file system")), "{said:?}");
+            assert_eq!(whole(&old).as_deref(), Some("Kept"));
+            assert_eq!(walk(&old), kept_files);
+            assert!(left.is_empty() && names(&redirected.join("info")).is_empty(), "{left:?}");
+        } else {
+            let _ = fs::remove_dir_all(&shm);
         }
     }
 

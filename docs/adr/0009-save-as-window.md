@@ -65,9 +65,12 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   window, and only if `replace::check_replace` (run on a worker thread) finds a readable rawDAWg
   project that is not the open one, not nested with it either way, not locked by a live rawDAWg,
   and (Windows) on a fixed drive. Cancel has the keyboard when the question appears, so Enter answers
-  no, as Escape does; only a pointer click on Replace replaces (`Response::clicked_by`: Enter or
-  Space with the keyboard moved onto Replace do nothing, so Replace cannot be chosen from the
-  keyboard or by an accessibility tool), and Replace takes a click only 0.7 s after the question appeared
+  no, as Escape does; Replace is chosen only by a deliberate act on Replace itself: a pointer click,
+  Space pressed anew while Replace has the keyboard (not the repeats of a Space held from before),
+  or an accessibility tool's click (UI_UX.md: keyboard navigation, accessible controls). Enter
+  never replaces: with the keyboard on Replace it answers no too (egui's `Response::clicked()`
+  would count Enter there as a click, so the three ways are told apart explicitly). Replace
+  takes any of them only 0.7 s after the question appeared
   (`REPLACE_READY_AFTER`; it is drawn where Save was, so the second click of a double click on
   Save would otherwise answer a question nobody has read); while the question is open it owns
   the window's input. **The question**
@@ -172,21 +175,26 @@ file dialog, no `rfd`). UI_UX.md requires our dialogs to be dark and never to bl
   dispatched after that frame's input and dropped by any edit of the name or folder (the name
   field, a pick in the list, "Use …", a move), so a check that answers late never writes a name
   the user has edited away.
-- **Dependency.** `trash` 5.4.0 (MIT), default features off except `freedesktop` and
-  `coinit_apartmentthreaded` (no `jiff` dates, no D-Bus portal); new crates: `trash`,
-  `urlencoding` 2.1.3 (MIT). Windows uses `IFileOperation` with allow-undo and no UI, which may
+- **Dependency.** `trash` 5.4.0 (MIT), used on Windows only (a Windows-only dependency of
+  `crates/project`; default features off except `freedesktop`, which is unused now, and
+  `coinit_apartmentthreaded`); new crates in the lock file: `trash`, `urlencoding` 2.1.3 (MIT).
+  On Linux `crates/project` uses `libc` (already in the workspace) for the local date in the
+  trash's info file. Windows uses `IFileOperation` with allow-undo and no UI, which may
   delete for good on a drive without a Recycle Bin; hence the fixed-drive check
-  (`GetDriveTypeW`). Linux uses the freedesktop trash, **only where
-  it takes the folder in one rename**: the crate moves across file systems by copying the folder
-  and then deleting the original entry by entry (when a drive's own trash cannot be made it
-  falls back to the home trash), and a deletion that fails half-way would leave the project
-  rawDAWg reports as kept incomplete, with its whole copy unlisted in the trash. So
-  `SystemTrash` asks first whether the folder is in the same mount as the home trash
-  (`replace::one_move_to_trash`, from `/proc/self/mountinfo`; within one mount every trash folder
-  the crate may choose is reached by a rename) and otherwise does not call the crate: the old
-  project is kept beside the new one as `<name> (replaced).rawdawg` and the user is told
-  (`Disposal::Kept`). A project on another drive than the home folder is therefore replaced
-  but not trashed.
+  (`GetDriveTypeW`). **On Ubuntu rawDAWg moves the
+  folder into the freedesktop home trash itself, by one rename** (`replace::move_into_trash`,
+  as the trash specification asks: the name reserved by its `info/….trashinfo` file with the
+  original path and the local date, an empty placeholder at `files/<name>`, then the rename
+  onto it). The `trash` crate is not used there, because it answers a rename across file
+  systems by copying the folder and deleting the original entry by entry, and a deletion that
+  fails half-way leaves the project rawDAWg reports as kept incomplete, with its whole copy
+  unlisted in the trash. No check beforehand can rule that out for every layout (another
+  drive, a `Trash/files` redirected by a link, Btrfs subvolumes in one mount), so the
+  guarantee is in the operation: a rename that fails, for whatever reason, has moved nothing;
+  the placeholder and the info file are removed again and the old project is kept beside the
+  new one as `<name> (replaced).rawdawg`, said to the user (`Disposal::Kept`). A project on
+  another drive or file system than the home trash is therefore replaced but not trashed
+  (drives' own trash folders are not used).
 
 **Amendment (2026-11-30, owner): no automatic recovery.** Review rounds 4–14 of PR #37 built a
 journal (staged/authorized/installed states, a file inventory, an install mark), recovery that
@@ -312,9 +320,9 @@ against it.
 ## Compatibility and limits
 
 Limits that come from keeping the guarantees above with the file operations there are: on
-Ubuntu the old project of a replace on another drive than the home folder is kept visible
-instead of trashed; on Windows an existing empty folder is not a Save As target (before this
-change Save As wrote into one); Replace cannot be chosen from the keyboard.
+Ubuntu the old project of a replace on another drive or file system than the home trash is kept
+visible instead of trashed; on Windows an existing empty folder is not a Save As target (before
+this change Save As wrote into one).
 
 No file format changes. Preferences gain `last_save_folder` (optional, defaulted). Found while
 checking under WSLg (not GUI-01 evidence): its window manager honours neither the app's raise

@@ -3739,6 +3739,7 @@ name = "rawdawg-project"
 version = "0.1.0"
 dependencies = [
  "hound",
+ "libc",
  "midly",
  "proptest",
  "rawdawg-transport",
