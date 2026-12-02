@@ -490,9 +490,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
             let end = stop_and_read(renderer, &mut handle);
             let rendered = blocks.load(std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(end.recorded.len() as u64, rendered, "every block's note read, none after the drain");
+            // the recording's start (with the primed first block), then one note per block
+            let (start, events) = end.recorded.split_first().expect("recorded");
+            assert_eq!(*start, rawdawg_audio_engine::Recorded::Start { frame: 0, clock: 0 });
+            assert_eq!(events.len() as u64, rendered, "every block's note read, none after the drain");
             assert_eq!(end.clock, (rendered as i64 + 1) * 256, "the last clock is the end of the last block");
-            assert!(end.recorded.iter().all(|r| matches!(r, rawdawg_audio_engine::Recorded::Event(e) if e.clock < end.clock)), "no event after it");
+            assert!(events.iter().all(|r| matches!(r, rawdawg_audio_engine::Recorded::Event(e) if e.clock < end.clock)), "no event after it");
         }
     }
 

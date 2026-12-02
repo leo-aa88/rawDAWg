@@ -241,14 +241,17 @@ decision 2026-12-01):
   a block is recorded is decided once, by the state its commands leave (Rec, Play, Stop,
   Pause), for live input staged before those commands too (`Engine::send_echo`; review
   6143872357).
-- *A take ends where the engine stopped recording*: Rec off, Stop and Pause put
-  `Recorded::End { clock }` on the record queue after every event recorded before them, and the
-  UI finishes a take only there (`App::record_poll`; review 6143723061). A stream that ends
+- *The engine opens and closes takes*: it puts `Recorded::Start { frame, clock }` on the record
+  queue before the first block it records, and `Recorded::End { clock }` after the last (Rec
+  off, Stop, Pause), in order with the events. The UI opens a take at a start and finishes it
+  at an end (`App::record_poll`), whatever its own Rec button says by the time it reads them:
+  a recording read only after Rec went off is kept (reviews 6143723061, 6144078607). A stream that ends
   hands over what its engine left, read after the stream stopped, that end included
   (`audio::stop_and_read`, `EngineHandle::poll_record_after_stop`; reviews 6141387610,
   6142010769, 6143872357); a take still open then ends at the engine's last clock.
 - *The boundary survives full queues*: a Rec switch refused by the command queue stays pending
-  and is sent again at every poll (`RecordState::switch_pending`); an end refused by the record
+  and is sent again at every poll, in order: a pending off is never replaced by a later on,
+  which follows it (`RecordState::switches`; reviews 6143872357, 6144078607); an end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).

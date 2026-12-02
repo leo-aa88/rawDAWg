@@ -2342,7 +2342,9 @@ fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recor
     let cc = |n: u8| TimedEvent::new(0, src, 0, EventKind::Control { cc: n, value: 0.5 });
     let drain = |handle: &mut rawdawg_audio_engine::EngineHandle| std::iter::from_fn(|| handle.poll_record()).collect::<Vec<_>>();
     let ends = |rec: &[Recorded]| rec.iter().filter_map(|r| if let Recorded::End { clock } = r { Some(*clock) } else { None }).collect::<Vec<_>>();
-    // Rec off, Pause and Stop each end the recording at the clock of the last block recorded
+    let starts = |rec: &[Recorded]| rec.iter().filter_map(|r| if let Recorded::Start { clock, .. } = r { Some(*clock) } else { None }).collect::<Vec<_>>();
+    // a recording starts with the first block recorded; Rec off, Pause and Stop each end it at
+    // the clock of the last block recorded
     let (mut engine, mut handle, mut live, ch) = live_rig(256);
     handle.send(EngineCommand::SetRecording(true)).unwrap();
     handle.send(EngineCommand::Play).unwrap();
@@ -2352,7 +2354,7 @@ fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recor
     handle.send(EngineCommand::SetRecording(false)).unwrap();
     render_peak(&mut engine, 256, 1);
     let rec = drain(&mut handle);
-    assert!(matches!(rec.as_slice(), [Recorded::Event(e), Recorded::End { clock: 512 }] if e.clock == 266), "{rec:?}");
+    assert!(matches!(rec.as_slice(), [Recorded::Start { frame: 0, clock: 0 }, Recorded::Event(e), Recorded::End { clock: 512 }] if e.clock == 266), "{rec:?}");
     handle.send(EngineCommand::SetRecording(true)).unwrap();
     render_peak(&mut engine, 256, 1);
     handle.send(EngineCommand::Pause).unwrap();
@@ -2361,7 +2363,13 @@ fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recor
     render_peak(&mut engine, 256, 1);
     handle.send(EngineCommand::Stop).unwrap();
     render_peak(&mut engine, 256, 1);
-    assert_eq!(ends(&drain(&mut handle)), [1024, 1280], "Pause after the block from 768, Stop after the one from 1024");
+    let rec = drain(&mut handle);
+    assert_eq!(starts(&rec), [768, 1024], "Rec on again, then Play after the Pause");
+    assert_eq!(ends(&rec), [1024, 1280], "Pause after the block from 768, Stop after the one from 1024");
+    // Rec off while nothing records ends nothing
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(drain(&mut handle).is_empty());
 
     // a full record queue: the end waits for room, and nothing recorded after it overtakes it
     // (48 slots: the live queue keeps 32 for cancellations)
@@ -2376,7 +2384,7 @@ fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recor
         }
         render_peak(&mut engine, 256, 1);
     }
-    assert_eq!(handle.status.record_overflows.get(), 2, "48 of 50 fit");
+    assert_eq!(handle.status.record_overflows.get(), 3, "the start and 47 of 50 fit");
     // Rec off and on again in one block, with a CC in it: the end has no room yet
     handle.send(EngineCommand::SetRecording(false)).unwrap();
     handle.send(EngineCommand::SetRecording(true)).unwrap();
@@ -2388,8 +2396,11 @@ fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recor
     assert!(live.send_event(ch, cc(60), 7 * 256 + 5));
     render_peak(&mut engine, 256, 1);
     let rec = drain(&mut handle);
-    assert!(matches!(rec.as_slice(), [Recorded::End { clock: 1536 }, Recorded::Event(e)] if e.clock == 7 * 256 + 5), "the end first, at the clock of Rec off: {rec:?}");
-    assert_eq!(handle.status.record_overflows.get(), 3, "the CC recorded while the end waited is counted");
+    assert!(
+        matches!(rec.as_slice(), [Recorded::End { clock: 1536 }, Recorded::Start { clock: 1792, .. }, Recorded::Event(e)] if e.clock == 7 * 256 + 5),
+        "the end first, at the clock of Rec off, then the next recording: {rec:?}"
+    );
+    assert_eq!(handle.status.record_overflows.get(), 4, "the CC played while the end waited is counted");
 }
 
 #[test]
@@ -2406,7 +2417,10 @@ fn a_block_records_by_the_state_its_commands_leave_also_for_live_input_staged_be
     handle.send(EngineCommand::SetRecording(true)).unwrap();
     assert!(render_peak(&mut engine, 256, 1) > 0.0, "the note plays in that block");
     let rec: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
-    assert!(matches!(rec.as_slice(), [Recorded::Event(e)] if e.clock == 256 + 50 && matches!(e.event.kind, rawdawg_types::events::EventKind::NoteOn { .. })), "{rec:?}");
+    assert!(
+        matches!(rec.as_slice(), [Recorded::Start { frame: 256, clock: 256 }, Recorded::Event(e)] if e.clock == 256 + 50 && matches!(e.event.kind, rawdawg_types::events::EventKind::NoteOn { .. })),
+        "{rec:?}"
+    );
     // and the other way: Rec off in the block of a note staged while recording: the block is
     // not recorded (the recording ended at its start), so the note is not either
     assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 2, 62, 0.9), 512 + 50));

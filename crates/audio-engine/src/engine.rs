@@ -264,12 +264,13 @@ impl EngineHandle {
         recorded
     }
 
-    /// Next recorded live event, skipping the ends of recordings: for readers that end no take.
+    /// Next recorded live event, skipping the starts and ends of recordings: for readers that
+    /// keep no take.
     pub fn poll_recorded(&mut self) -> Option<RecordedEvent> {
         loop {
             match self.record.pop()? {
                 Recorded::Event(ev) => return Some(ev),
-                Recorded::End { .. } => {}
+                Recorded::Start { .. } | Recorded::End { .. } => {}
             }
         }
     }
@@ -515,6 +516,9 @@ pub struct Engine {
     /// The end of a recording the record queue had no room for (its clock): sent before any
     /// later event, retried every block.
     record_end: Option<i64>,
+    /// A recording's `Start` is on the record queue and its `End` is not: what ends recording
+    /// then ends it on the queue.
+    recording_open: bool,
     /// Count-in: frames left and the beat length; playback starts when it reaches zero.
     count_in_left: i64,
     count_in_total: i64,
@@ -646,6 +650,7 @@ impl Engine {
             recording: false,
             record: rec_p,
             record_end: None,
+            recording_open: false,
             count_in_left: 0,
             count_in_total: 0,
             count_in_beat_frames: 1,
@@ -831,16 +836,25 @@ impl Engine {
         self.flush_record_end();
         // one recording state for the whole block: the one its commands left
         if self.recording && self.playing {
-            self.status.record_overflows.add(self.echo_lost as u64);
             let block_clock = self.transport_clock - frames as i64;
-            for i in 0..self.echo.len() {
-                let ev = self.echo[i].1;
-                let at = ev.frame as usize;
-                let frame = self.block_map.frame_at(at);
-                // an end still waiting for room goes first: an event cannot overtake it
-                if self.record_end.is_some() || self.record.push(Recorded::Event(RecordedEvent { frame, clock: block_clock + at as i64, event: ev })).is_err() {
-                    self.status.record_overflows.incr();
+            // an end still waiting for room goes first: nothing of a later recording overtakes
+            // it; then the recording's start, before its first event
+            if self.record_end.is_none() && !self.recording_open && self.record.push(Recorded::Start { frame: self.block_map.frame_at(0), clock: block_clock }).is_ok() {
+                self.recording_open = true;
+            }
+            if self.recording_open {
+                self.status.record_overflows.add(self.echo_lost as u64);
+                for i in 0..self.echo.len() {
+                    let ev = self.echo[i].1;
+                    let at = ev.frame as usize;
+                    let frame = self.block_map.frame_at(at);
+                    if self.record.push(Recorded::Event(RecordedEvent { frame, clock: block_clock + at as i64, event: ev })).is_err() {
+                        self.status.record_overflows.incr();
+                    }
                 }
+            } else {
+                // no room for the start (or an end still waits): the block is not recorded
+                self.status.record_overflows.add((self.echo.len() + self.echo_lost) as u64);
             }
         }
         self.echo.clear();
@@ -871,11 +885,14 @@ impl Engine {
     }
 
     /// Recording stops here (Rec off, Stop, Pause; handled at the start of a block, so the
-    /// clock is the end of the last block recorded): tell the recorder, after every event
-    /// already sent. Sent even when nothing was recording, so a take the UI started always
-    /// meets an end. When the queue is full it waits ([`Self::flush_record_end`]); an earlier
-    /// end still waiting is kept, it ends the earlier take.
+    /// clock is the end of the last block recorded): when a recording is open on the record
+    /// queue, its `End` follows every event already sent. When the queue is full it waits
+    /// ([`Self::flush_record_end`]), and nothing is queued before it.
     fn end_recording(&mut self) {
+        if !self.recording_open {
+            return; // nothing recorded since the last end (or ever): no take to end
+        }
+        self.recording_open = false;
         if self.record_end.is_none() {
             self.record_end = Some(self.transport_clock);
             self.status.pending_record_end.store(self.transport_clock, Ordering::Release);

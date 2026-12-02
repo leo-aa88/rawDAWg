@@ -108,9 +108,14 @@ pub struct RecordedEvent {
     pub event: TimedEvent,
 }
 
-/// What travels on the engine's record queue, in the order the engine made it.
+/// What travels on the engine's record queue, in the order the engine made it. A recording is
+/// a `Start`, its events, then an `End`: the reader opens and closes a take on these, so a take
+/// is exactly what the engine recorded, whatever the reader's own Rec switch says meanwhile.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Recorded {
+    /// Recording started with the block that begins at this project frame and transport clock:
+    /// the first block recorded after Rec on and Play (a count-in records nothing).
+    Start { frame: i64, clock: i64 },
     /// A live event the engine applied while recording.
     Event(RecordedEvent),
     /// Recording stopped (Rec switched off, Stop or Pause) at this transport clock: no event

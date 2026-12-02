@@ -29,23 +29,43 @@ pub(crate) struct RecordState {
     pub input_meter: [f32; 2],
     /// The input reached full scale since the meter was last reset (click to reset).
     pub input_clipped: bool,
-    /// The transport clock the engine last ended a recording at ([`Recorded::End`]): until its
-    /// clock runs past it, a playing status is from before that end (it is published after the
-    /// block), so it starts no take. `None` with a new engine.
-    pub ended_clock: Option<i64>,
-    /// A Rec switch the engine's command queue refused: sent again every poll until it is
-    /// taken, so the engine stops (or starts) recording without a second click.
-    pub switch_pending: Option<bool>,
+    /// Rec switches the engine has not taken yet (its command queue refused them), sent again
+    /// every poll, in order, so the engine stops or starts recording without a second click.
+    pub switches: PendingSwitches,
+}
+
+/// Rec switches waiting for room in the engine's command queue. A Rec off is kept until the
+/// engine takes it, also when Rec goes on again meanwhile: that Rec on follows it, so the
+/// recording before the switch ends before the next one starts. Off then on then off again
+/// (none taken) leaves one off: nothing was recorded between them.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingSwitches {
+    pub off: bool,
+    /// A Rec on, after the pending off when there is one.
+    pub on: bool,
 }
 
 impl RecordState {
-    /// Send the Rec switch still to be delivered ([`Self::switch_pending`]) to `engine`; it stays
-    /// pending while the command queue refuses it.
-    pub(crate) fn deliver_switch(&mut self, engine: &mut rawdawg_audio_engine::EngineHandle) {
-        if let Some(armed) = self.switch_pending
-            && engine.send(EngineCommand::SetRecording(armed)).is_ok()
-        {
-            self.switch_pending = None;
+    /// Ask for Rec on or off: kept until the engine takes it ([`Self::deliver_switches`]).
+    pub(crate) fn switch(&mut self, armed: bool) {
+        if armed {
+            self.switches.on = true;
+        } else {
+            self.switches = PendingSwitches { off: true, on: false };
+        }
+    }
+
+    /// Send the pending Rec switches to `engine`, the off first; what the command queue refuses
+    /// stays pending, and nothing after it is sent.
+    pub(crate) fn deliver_switches(&mut self, engine: &mut rawdawg_audio_engine::EngineHandle) {
+        if self.switches.off {
+            if engine.send(EngineCommand::SetRecording(false)).is_err() {
+                return;
+            }
+            self.switches.off = false;
+        }
+        if self.switches.on && engine.send(EngineCommand::SetRecording(true)).is_ok() {
+            self.switches.on = false;
         }
     }
 }
@@ -89,67 +109,41 @@ impl App {
 
     pub(crate) fn set_record_armed(&mut self, armed: bool) {
         self.record.armed = armed;
-        self.record.switch_pending = Some(armed);
+        self.record.switch(armed);
         if let AudioState::Running(s) = &mut self.audio {
-            self.record.deliver_switch(&mut s.handle);
+            self.record.deliver_switches(&mut s.handle);
         }
     }
 
-    /// Called every UI frame: start, feed and finish the take from the engine's record queue.
-    /// A take ends only where the engine ended the recording ([`Recorded::End`], in the queue
-    /// after every event it recorded): switching Rec off or stopping here only asks the engine.
+    /// Called every UI frame: deliver pending Rec switches, then open, feed and close takes
+    /// from the engine's record queue. The engine says where each recording starts and ends
+    /// ([`Recorded::Start`], [`Recorded::End`], in order with its events): a take is what it
+    /// recorded, whatever the Rec button says by the time the queue is read.
     pub(crate) fn poll_record(&mut self) {
-        let (playing, frame, clock, rate) = match &self.audio {
-            AudioState::Running(s) => {
-                let st = &s.handle.status;
-                (
-                    st.playing.load(std::sync::atomic::Ordering::Relaxed),
-                    st.position_frame.load(std::sync::atomic::Ordering::Relaxed),
-                    st.transport_clock.load(std::sync::atomic::Ordering::Relaxed),
-                    Some(s.sample_rate),
-                )
-            }
-            _ => (false, 0, 0, None),
-        };
-        let Some(rate) = rate else { return };
-        let mut recorded = Vec::new();
-        if let AudioState::Running(s) = &mut self.audio {
-            self.record.deliver_switch(&mut s.handle);
-            while let Some(r) = s.handle.poll_record() {
-                recorded.push(r);
-            }
-        }
-        self.record_poll(playing, frame, clock, rate, recorded);
+        let AudioState::Running(s) = &mut self.audio else { return };
+        let rate = s.sample_rate;
+        self.record.deliver_switches(&mut s.handle);
+        let recorded: Vec<Recorded> = std::iter::from_fn(|| s.handle.poll_record()).collect();
+        self.record_poll(recorded, rate);
     }
 
-    /// [`Self::poll_record`] once it read the engine: its status as last published (`playing`,
-    /// the playhead's `frame`, its `clock`), then what its record queue held. A take starts
-    /// while Rec is on and the transport runs, unless that status is from before the last end
-    /// of a recording (see [`RecordState::ended_clock`]); the queue feeds and ends it.
-    pub(crate) fn record_poll(&mut self, playing: bool, frame: i64, clock: i64, rate: rawdawg_types::units::SampleRate, recorded: Vec<Recorded>) {
-        if self.record.armed && playing && self.record.take.is_none() && self.record.ended_clock.is_none_or(|end| clock > end) {
-            self.start_take(frame, rate);
-        }
+    /// What the engine recorded (at `rate`), in its order: a start opens a take, an event goes
+    /// into it, an end closes it there.
+    pub(crate) fn record_poll(&mut self, recorded: Vec<Recorded>, rate: rawdawg_types::units::SampleRate) {
         for r in recorded {
-            self.take_recorded(r, rate);
-        }
-    }
-
-    /// One thing the engine recorded, in its order: an event goes into the take (one starts
-    /// at it while Rec is on: recording again after an end), an end finishes the take there.
-    fn take_recorded(&mut self, recorded: Recorded, rate: rawdawg_types::units::SampleRate) {
-        match recorded {
-            Recorded::Event(ev) => {
-                if self.record.take.is_none() && self.record.armed {
-                    self.start_take(ev.frame, rate);
+            match r {
+                Recorded::Start { frame, clock } => {
+                    // the engine ends a recording before it starts the next: a take still
+                    // open here lost its end with an engine that went away
+                    self.finish_take(clock);
+                    self.start_take(frame, rate);
                 }
-                if let Some(take) = self.record.take.as_mut() {
-                    take.push(ev);
+                Recorded::Event(ev) => {
+                    if let Some(take) = self.record.take.as_mut() {
+                        take.push(ev);
+                    }
                 }
-            }
-            Recorded::End { clock } => {
-                self.record.ended_clock = Some(clock);
-                self.finish_take(clock);
+                Recorded::End { clock } => self.finish_take(clock),
             }
         }
     }
@@ -159,12 +153,8 @@ impl App {
     /// engine's last transport clock (`clock`), so a note held when it ended lasts until then,
     /// across a loop wrap too.
     pub(crate) fn end_midi_take(&mut self, recorded: Vec<Recorded>, clock: i64, rate: rawdawg_types::units::SampleRate) {
-        for r in recorded {
-            self.take_recorded(r, rate);
-        }
+        self.record_poll(recorded, rate);
         self.finish_take(clock);
-        // the next engine's clock starts again
-        self.record.ended_clock = None;
     }
 
     /// Start a MIDI take with the playhead at `frame` of a stream at `sr`.
