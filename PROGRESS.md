@@ -838,6 +838,8 @@ Mutation checks (each alone, restored after): the take with the exact inverse fa
 
 Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (750 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46925427378 on `01ba9fa` was still running (dependency audit passed) when this was pushed, which cancels it.
 
+CI run 46927342180 on `b5274d3`: the dependency audit failed: `pin-project-lite` 0.2.18 in `Cargo.lock` was yanked from crates.io (not a change of this PR; `main` locks it too). `cargo update -p pin-project-lite` → 0.2.19, the only lock change; `cargo deny --locked check` exit 0 locally (`docs/verification/dependency-audit.md`, run of 2026-12-02).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

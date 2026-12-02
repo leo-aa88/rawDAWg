@@ -5,6 +5,16 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
+## Run of 2026-12-02 (PR #43, branch `claude/rawdawg-windows-asio-aab542`)
+
+CI's "Dependency audit" failed on `b5274d3` (run 46927342180): `pin-project-lite` 0.2.18 in
+`Cargo.lock` had been yanked from crates.io (`error[yanked]`; `main` locks the same version).
+`cargo update -p pin-project-lite` moved it to 0.2.19 (Apache-2.0 OR MIT, unchanged), the only
+change to `Cargo.lock`. `cargo deny --locked check` (0.20.2, current advisory database) exited 0
+afterwards: advisories ok, bans ok, licenses ok, sources ok; three `license-not-encountered`
+warnings, as before. CI also warned that the exceptions for RUSTSEC-2026-0370, -0371 and -0372
+matched no crate (warnings, not the failure); they are kept until the advisory database settles.
+
 ## Run of 2026-11-28 (branch `feat/save-as-window`)
 
 `cargo deny --offline check` exited 0: **advisories ok, bans ok, licenses ok, sources ok** (same
