@@ -520,6 +520,8 @@ pub struct Engine {
     param_cursor: usize,
     /// Next recorded controller of the schedule to play.
     ctrl_cursor: usize,
+    /// Index entries the last controller catch-up read ([`Engine::last_chase_reads`]).
+    chase_reads: usize,
     /// Emit the automation values in force at the playhead on the next block (after seek/start/swap).
     chase_params: bool,
     playing: bool,
@@ -620,6 +622,22 @@ const MONITOR_RING: usize = 8192;
 
 const MAX_SPANS: usize = 8;
 
+/// `slice.partition_point(pred)`, counting the elements it reads into `reads` (a binary
+/// search: about log2 of the length).
+fn partition_point_counted(slice: &[u32], pred: impl Fn(u32) -> bool, reads: &mut usize) -> usize {
+    let (mut lo, mut hi) = (0usize, slice.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        *reads += 1;
+        if pred(slice[mid]) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// See `Engine::block_map`.
 #[derive(Clone, Copy, Debug, Default)]
 struct BlockMap {
@@ -662,6 +680,7 @@ impl Engine {
             cursor: 0,
             param_cursor: 0,
             ctrl_cursor: 0,
+            chase_reads: 0,
             chase_params: false,
             playing: false,
             mode: TransportMode::Pattern,
@@ -1250,22 +1269,24 @@ impl Engine {
                         self.status.dropped_events.incr();
                     }
                 }
-                // recorded controllers the same way: the latest of each (channel, CC / bend /
-                // pressure) before the playhead, so a bend held there is in place when playback
-                // starts, seeks or loops back. One with none before it keeps its value
-                let mut seen: [(u16, u8, u8); 64] = [(u16::MAX, 0, 0); 64];
-                let mut n_seen = 0usize;
-                let mut i = self.ctrl_cursor;
-                while i > 0 && n_seen < seen.len() {
-                    i -= 1;
-                    let c = self.schedule().controllers[i];
-                    let key = c.key();
-                    if seen[..n_seen].contains(&key) {
-                        continue;
-                    }
-                    seen[n_seen] = key;
-                    n_seen += 1;
-                    if !self.stage.push(c.channel_index as usize, c.event(block_offset as u32)) {
+                // recorded controllers: the latest of each (channel, CC / bend / pressure) before
+                // the playhead, so a bend held there is in place when playback starts, seeks or
+                // loops back. One binary search per controller in the schedule's index (at most
+                // MAX_CHASED_CONTROLLERS of them), however long the recording before it. One with
+                // none before it keeps its value
+                self.chase_reads = 0;
+                for k in 0..self.schedule().controller_chase.len() {
+                    let mut reads = 0usize;
+                    let latest = {
+                        let s = self.schedule();
+                        let list = &s.controller_chase[k];
+                        let n = partition_point_counted(list, |ix| (ix as usize) < self.ctrl_cursor, &mut reads);
+                        (n > 0).then(|| s.controllers[list[n - 1] as usize])
+                    };
+                    self.chase_reads += reads;
+                    if let Some(c) = latest
+                        && !self.stage.push(c.channel_index as usize, c.event(block_offset as u32))
+                    {
                         self.status.dropped_events.incr();
                     }
                 }
@@ -2054,6 +2075,12 @@ impl Engine {
         let ns = t0.elapsed().as_nanos() as u64;
         self.status.last_block_ns.store(ns, Ordering::Relaxed);
         self.status.max_block_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    /// How many index entries the last catch-up of recorded controllers (at a start, seek or
+    /// loop) read: bounded by the controllers restored times the log of their events.
+    pub fn last_chase_reads(&self) -> usize {
+        self.chase_reads
     }
 
     pub fn position_frame(&self) -> i64 {

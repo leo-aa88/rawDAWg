@@ -3078,3 +3078,86 @@ fn a_recorded_pitch_bend_sounds_the_same_whatever_the_block_size() {
         assert!(err <= 1e-5, "{block}-frame blocks differ from 2 048-frame blocks by {err}");
     }
 }
+
+#[test]
+fn restoring_recorded_controllers_reads_a_bounded_index_however_long_the_recording() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6155753843: the catch-up at a seek walked back through every recorded controller
+    // before the playhead until it had seen each key, so one old mod wheel behind 100 000 bends
+    // cost 100 000 reads in the audio callback (and again at every loop wrap)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840 * 64);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    let mut controllers = vec![ctl(10, ControllerKind::Cc { cc: 1, value: 0.7 })];
+    controllers.extend((0..100_000).map(|i| ctl(100 + i * 2, ControllerKind::PitchBend { value: (i % 100) as f32 / 100.0 - 0.5 })));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    // tick 200 001: the last bend before it is number 99 950 (tick 199 999), value -0.5 + 50/100
+    handle.send(EngineCommand::SeekTick(200_001)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let at_seek: Vec<EventKind> = seen.lock().unwrap().iter().filter(|(f, _)| *f == 200_001 * 25).map(|(_, k)| *k).collect();
+    assert!(at_seek.contains(&EventKind::Control { cc: 1, value: 0.7 }), "the old mod wheel restored: {at_seek:?}");
+    assert!(at_seek.contains(&EventKind::PitchBend { value: 0.0 }), "the latest bend restored: {at_seek:?}");
+    // two controllers, one binary search each: about log2 of their events, not their count
+    let reads = engine.last_chase_reads();
+    assert!(reads <= 2 * 18, "the catch-up read {reads} index entries");
+}
+
+#[test]
+fn a_song_clip_entering_its_pattern_late_starts_with_the_expression_recorded_before_it() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use rawdawg_types::events::EventKind;
+    // review 6155753843: a clip entering its pattern at a source offset dropped the controllers
+    // before that point: a bend at tick 240 and a note at 960, the clip entering at 480, played
+    // the note unbent (or with whatever bend was left). At the clip's first frame the latest
+    // value of each controller before the entry is set, before a controller recorded at the
+    // entry itself and before the notes
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(960, 480, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers =
+        vec![ctl(100, ControllerKind::Cc { cc: 1, value: 0.2 }), ctl(240, ControllerKind::PitchBend { value: 0.5 }), ctl(480, ControllerKind::Cc { cc: 1, value: 0.8 })];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(3840),
+        length_ticks: Tick(2000),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(480), looped: false },
+    });
+    let play = |seek: i64, blocks: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+        engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, blocks);
+        seen.lock().unwrap().clone()
+    };
+    // through the clip's start (frame 96 000): mod wheel 0.2 then the entry's own 0.8, the bend,
+    // then the note at tick 3 840 + 480 (frame 108 000), bent
+    let events = play(0, 440);
+    let start: Vec<EventKind> = events.iter().filter(|(f, _)| *f == 96_000).map(|(_, k)| *k).collect();
+    let cc: Vec<f32> = start.iter().filter_map(|k| if let EventKind::Control { cc: 1, value } = k { Some(*value) } else { None }).collect();
+    assert_eq!(cc, [0.2, 0.8], "the value before the entry, then the one recorded at it");
+    assert!(start.contains(&EventKind::PitchBend { value: 0.5 }), "the bend in force at the entry: {start:?}");
+    let on = events.iter().position(|(_, k)| matches!(k, EventKind::NoteOn { .. })).expect("the note");
+    assert_eq!(events[on].0, 108_000);
+    let bend = events.iter().position(|(_, k)| *k == EventKind::PitchBend { value: 0.5 }).unwrap();
+    assert!(bend < on, "bent before it starts");
+    // from a seek inside the clip, before the note: the same state at the seek
+    let events = play(3840 + 300, 2);
+    let at_seek: Vec<EventKind> = events.iter().filter(|(f, _)| *f == (3840 + 300) * 25).map(|(_, k)| *k).collect();
+    assert!(at_seek.contains(&EventKind::PitchBend { value: 0.5 }) && at_seek.contains(&EventKind::Control { cc: 1, value: 0.8 }), "{at_seek:?}");
+}

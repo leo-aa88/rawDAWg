@@ -51,9 +51,28 @@ impl ScheduledController {
     }
 }
 
+/// How many controllers (keys, [`ScheduledController::key`]) a seek or loop restores; more in
+/// one schedule are played but not restored (counted in `Schedule::unchased_controllers`).
+pub const MAX_CHASED_CONTROLLERS: usize = 256;
+
 /// Controllers in playing order: by frame, recorded order kept within a frame (stable).
 fn sort_controllers(controllers: &mut [ScheduledController]) {
     controllers.sort_by_key(|c| c.frame);
+}
+
+/// For each controller key, the indices of its events in `controllers` (ascending), so a seek
+/// finds the latest of each before the playhead with one binary search per key; and how many
+/// keys past [`MAX_CHASED_CONTROLLERS`] are left out. Built with the plan, off the audio thread.
+fn index_controllers(controllers: &[ScheduledController]) -> (Vec<Vec<u32>>, usize) {
+    let mut by_key: std::collections::BTreeMap<(u16, u8, u8), Vec<u32>> = std::collections::BTreeMap::new();
+    for (i, c) in controllers.iter().enumerate() {
+        by_key.entry(c.key()).or_default().push(i as u32);
+    }
+    let left_out = by_key.len().saturating_sub(MAX_CHASED_CONTROLLERS);
+    if left_out > 0 {
+        log::warn!("{left_out} recorded controller(s) past {MAX_CHASED_CONTROLLERS} are not restored at a seek or loop");
+    }
+    (by_key.into_values().take(MAX_CHASED_CONTROLLERS).collect(), left_out)
 }
 
 /// A scheduled parameter value (automation), absolute project frame.
@@ -79,6 +98,11 @@ pub struct Schedule {
     /// Recorded controllers sorted by frame (the patterns' expression lanes, placed as their
     /// notes are).
     pub controllers: Vec<ScheduledController>,
+    /// Per controller key, its events' indices in `controllers`: what a seek or loop restores
+    /// from (at most [`MAX_CHASED_CONTROLLERS`] keys).
+    pub controller_chase: Vec<Vec<u32>>,
+    /// Controller keys past [`MAX_CHASED_CONTROLLERS`]: played, not restored at a seek.
+    pub unchased_controllers: usize,
     /// Automation events sorted by frame (song automation clips; pattern automation in both modes).
     pub params: Vec<ScheduledParam>,
     /// Loop region in frames (pattern length in pattern mode; loop range or song end in song mode).
@@ -109,6 +133,7 @@ impl Schedule {
         }
         finish(&mut notes);
         sort_controllers(&mut controllers);
+        let (controller_chase, unchased_controllers) = index_controllers(&controllers);
         // the pattern's own automation, looping with it
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -119,7 +144,16 @@ impl Schedule {
             emit_curve(curve, ci as u16, &placement, &|t| constant.tick_to_frame(Tick(t), rate), &mut params);
         }
         params.sort_by_key(|p| (p.frame, p.slot, p.id.0));
-        Self { notes, controllers, params, loop_start_frame: 0, loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1), loop_enabled: true }
+        Self {
+            notes,
+            controllers,
+            controller_chase,
+            unchased_controllers,
+            params,
+            loop_start_frame: 0,
+            loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1),
+            loop_enabled: true,
+        }
     }
 
     /// Value of a curve at `tick` (step/linear between points; held outside).
@@ -169,6 +203,28 @@ impl Schedule {
             let reps = if *looped { ((clip.length_ticks.0 + source_offset_ticks.0 + plen - 1) / plen).max(1) } else { 1 };
             for lane in &pat.lanes {
                 let Some(ci) = project.channels.iter().position(|c| c.id == lane.channel_id) else { continue };
+                // a clip entering the pattern past its start (a source offset) starts with the
+                // expression recorded before that point, the latest of each controller, at the
+                // clip's first frame: before an event recorded at the entry itself (pushed first,
+                // the sort keeps the order) and before its notes (event rank)
+                let mut entry: std::collections::BTreeMap<(u16, u8, u8), (i64, ScheduledController)> = std::collections::BTreeMap::new();
+                let clip_frame = tempo.tick_to_frame(clip.start_tick, rate);
+                for rep in 0..reps {
+                    for c in lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0)) {
+                        let local = c.tick.0 + rep * plen - source_offset_ticks.0;
+                        if local >= 0 {
+                            continue;
+                        }
+                        let at = ScheduledController { frame: clip_frame, channel_index: ci as u16, midi_channel: c.channel, kind: c.kind };
+                        match entry.get(&at.key()) {
+                            Some((later, _)) if *later > local => {}
+                            _ => {
+                                entry.insert(at.key(), (local, at));
+                            }
+                        }
+                    }
+                }
+                controllers.extend(entry.into_values().map(|(_, c)| c));
                 for rep in 0..reps {
                     for n in &lane.notes {
                         let local_on = n.tick.0 + rep * plen - source_offset_ticks.0;
@@ -196,6 +252,7 @@ impl Schedule {
         }
         finish(&mut notes);
         sort_controllers(&mut controllers);
+        let (controller_chase, unchased_controllers) = index_controllers(&controllers);
         // automation clips → parameter events (curves in Off mode are skipped)
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -233,7 +290,7 @@ impl Schedule {
             Some(l) if l.enabled => (tempo.tick_to_frame(l.start_tick, rate), tempo.tick_to_frame(l.end_tick, rate), true),
             _ => (0, tempo.tick_to_frame(end_tick, rate).max(1), false),
         };
-        Self { notes, controllers, params, loop_start_frame: ls, loop_end_frame: le.max(ls + 1), loop_enabled: en }
+        Self { notes, controllers, controller_chase, unchased_controllers, params, loop_start_frame: ls, loop_end_frame: le.max(ls + 1), loop_enabled: en }
     }
 }
 
