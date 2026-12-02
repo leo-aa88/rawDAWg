@@ -748,6 +748,16 @@ Mutation checks (restored after): the engine of `2000dd8` failed both the Seek/S
 
 Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (737 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. Pushed as `d828d01` on the owner's word ("Push now"); it cancelled CI run 46825612938 on `2000dd8` (dependency audit had passed). CI run 46828106609 on `d828d01` in progress when recorded.
 
+### Review 6146045732 on PR #43 (2026-12-02, IO-03, ADR 0010 › Scope › Recording)
+
+The review's conflicts are against the reviewer's local `26b26ad`; GitHub reports the PR mergeable.
+
+1. **Pattern mode sought with the song's tempo map** while its schedule and a Pattern take use the tempo at tick 0 (from before this PR; last round's count-in test had taken it for granted, in Pattern mode). The plan now holds Pattern mode's map (`Plan::pattern_tempo`, a constant map of the tempo at tick 0, built off the audio thread) and `Plan::tempo_for(mode)`; the engine converts with it for the seek, the reported playhead, the count-in, the metronome and the reported tempo, and the offline renderer for its start and end; a mode switch keeps the playhead's tick. Tests: engine `pattern_mode_converts_ticks_and_frames_with_the_tempo_its_schedule_plays` (120 BPM then 60 from tick 960, a Pattern seek to tick 1 920: frame 48 000, its note plays, a count-in at 120 BPM, Song keeps tick 1 920 at frame 72 000, an offline Pattern render from there starts with the note), `a_pattern_take_after_a_seek_lands_where_the_pattern_played_despite_a_song_tempo_change` (a note on the first frame after the seek saved at tick 1 920, not 2 880); the count-in check of `transport_commands_taken_in_one_block_move_the_playhead_in_their_order` now runs in Song mode. User guide: Pattern mode's tempo.
+
+Mutation checks (each alone, restored after): one map for both modes failed the engine and the app test; a mode switch keeping the frame and the offline renderer using the song's map failed the engine test.
+
+Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (739 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46828106609 on `d828d01` was still running (dependency audit passed) when this was pushed, which cancels it.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1461,7 +1471,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6145920113 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
+Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6146045732 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
 
 Save As window (PR #37, branch `feat/save-as-window`): the scope cut of 2026-12-01 is pushed (`c643702`, CI green) with the follow-up of its independent review (ADR 0009 "Scope"); the fix for review 6129201082 (failing closed before locking when target, target parent or source paths cannot be canonicalized, checking symlink ancestry and target parent volume, aligning Windows `volume_has_trash` with `trash` 5.4.0 by refusing driveless volumes, and failing closed in `check_save_as_target`) is committed and pushed; check the CI run and record it here; on an Ubuntu desktop, check that a project rawDAWg trashed shows in the file manager's trash and restores (gate "Save As window on desktops"); then the owner's re-review against the written scope, and the desktop checks in "Open gates" (Save As window on desktops) during the next GUI-01 pass. Follow-up of its own, when the owner wants it (issue #47): the project lock hardening kept on `feat/project-lock-protocol` (`7c93f7a`), with its own ADR and scope (an OS file lock held for the session is the alternative to weigh against the owner-record protocol built there).
 

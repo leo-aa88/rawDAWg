@@ -298,7 +298,11 @@ decision 2026-12-01):
   one block in the same order: a seek moves the playhead when it is taken, like Stop, so a
   Stop after it returns to the start and a count-in after it is timed at the new position;
   only the release of the notes the transport was playing waits for the end of the block's
-  commands (`Engine::handle_command`; review 6145920113). An end refused by the record
+  commands (`Engine::handle_command`; review 6145920113). *Each mode converts ticks and frames
+  with the tempo map its schedule plays*: Song the project's, Pattern the tempo at tick 0
+  throughout (as the pattern schedule and a Pattern take do), for the seek, the reported
+  playhead, the count-in, the metronome and the offline renderer (`Plan::tempo_for`); a mode
+  switch keeps the playhead's tick (review 6146045732). An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).

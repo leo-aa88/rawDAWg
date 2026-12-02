@@ -8515,6 +8515,29 @@ fn a_mode_click_the_busy_engine_refused_leaves_the_toolbar_in_the_engines_mode()
 }
 
 #[test]
+fn a_pattern_take_after_a_seek_lands_where_the_pattern_played_despite_a_song_tempo_change() {
+    // the review's case (6146045732): 120 BPM from tick 0 and 60 BPM from tick 960; in Pattern
+    // mode a seek to tick 1 920 took the engine to frame 72 000 (the song's map), where the
+    // Pattern take, read at the tempo of tick 0, saw tick 2 880: a note played on the first
+    // frame was saved there
+    let mut h = Harness::new(None);
+    h.app.project.tempo.push(rawdawg_project::TempoPoint { tick: rawdawg_types::units::Tick(960), us_per_quarter: rawdawg_types::units::UsPerQuarter(1_000_000) });
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.seek(1920);
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.note(1, 60, true, 0);
+    rig.note(1, 60, false, 2400);
+    rig.render(20);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert_eq!(rig.notes(&h), [(60, 1920, 96)], "on the tick the pattern played, at 120 BPM");
+}
+
+#[test]
 fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
     use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
     use rawdawg_project::ClipContent;

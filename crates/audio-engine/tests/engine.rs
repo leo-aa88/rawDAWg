@@ -2510,13 +2510,14 @@ fn transport_commands_taken_in_one_block_move_the_playhead_in_their_order() {
     };
     assert_eq!(at(EngineCommand::SeekTick(960), EngineCommand::Stop), (false, 0), "Stop last: back at the start");
     assert_eq!(at(EngineCommand::Stop, EngineCommand::SeekTick(960)), (false, 960), "the seek last: where it was clicked");
-    // 120 BPM in bar 1, 60 BPM from bar 2: a one-beat count-in after a seek to bar 2 lasts a
-    // beat at 60 BPM (48 000 frames), not at 120 (24 000)
+    // Song mode, 120 BPM in bar 1, 60 BPM from bar 2: a one-beat count-in after a seek to bar 2
+    // lasts a beat at 60 BPM (48 000 frames), not at 120 (24 000)
     let mut p = Project::new_default("t", serde_json::json!({}));
     p.tempo.push(TempoPoint { tick: Tick(3840), us_per_quarter: UsPerQuarter(1_000_000) });
     let limits = EngineLimits::DEFAULT;
     let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
     engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
     handle.send(EngineCommand::SeekTick(3840)).unwrap();
     handle.send(EngineCommand::PlayWithCountIn { beats: 1 }).unwrap();
     render_peak(&mut engine, 256, 1);
@@ -2537,4 +2538,45 @@ fn transport_commands_taken_in_one_block_move_the_playhead_in_their_order() {
     render_peak(&mut engine, 256, 60);
     assert!(handle.status.position_tick.load(Relaxed) < 1000);
     assert_eq!(handle.status.active_voices.load(Relaxed), 0, "released by the seek");
+}
+
+#[test]
+fn pattern_mode_converts_ticks_and_frames_with_the_tempo_its_schedule_plays() {
+    use rawdawg_project::TempoPoint;
+    use rawdawg_types::units::UsPerQuarter;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6146045732: Pattern mode plays (and a Pattern take is read) at the tempo at tick 0,
+    // but a seek, the playhead and a count-in used the song's tempo map. 120 BPM from tick 0,
+    // 60 BPM from tick 960, a seek to tick 1 920 in Pattern mode: frame 72 000 by the song's
+    // map, skipping the pattern's note at tick 1 920 (frame 48 000 at 120 BPM)
+    let mut p = project_with_notes(&[(1920, 480, 69)]);
+    p.tempo.push(TempoPoint { tick: Tick(960), us_per_quarter: UsPerQuarter(1_000_000) });
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(engine.position_frame(), 48_000 + 256, "the seek at 120 BPM");
+    assert_eq!(handle.status.position_tick.load(Relaxed), 1920 + 10, "the playhead reported at 120 BPM");
+    assert_eq!(handle.status.active_voices.load(Relaxed), 1, "the note at the seek plays");
+    // a count-in there is timed at 120 BPM too
+    handle.send(EngineCommand::Stop).unwrap();
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::PlayWithCountIn { beats: 1 }).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(handle.status.count_in_frames.load(Relaxed), 24_000 - 256);
+    // switching to Song keeps the playhead's tick (each mode its own map): tick 1 920 is
+    // frame 72 000 there
+    handle.send(EngineCommand::Stop).unwrap();
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!((engine.position_frame(), handle.status.position_tick.load(Relaxed)), (72_000, 1920));
+    // the offline renderer starts a Pattern render at the same frame: the note at tick 1 920
+    // sounds at the start of a render from there
+    let opts = OfflineOptions { start_tick: Tick(1920), end_tick: Some(Tick(2400)), tail_seconds: 0.0, ..Default::default() };
+    let (l, _r, _stats) = render_project(&p, &opts).unwrap();
+    assert_eq!(l.len(), 12_000, "480 ticks at 120 BPM");
+    assert!(peak(&l[..6_000]) > 0.1, "the note plays from the start");
 }

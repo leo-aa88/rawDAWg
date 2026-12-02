@@ -726,11 +726,16 @@ impl Engine {
         // Release: a recording start of an earlier plan was queued before this (see plan_in_use)
         self.status.plan_revision.store(self.plan.revision, Ordering::Release);
         self.status.output_latency.store(self.plan.output_latency, Ordering::Relaxed);
-        self.status.tempo_bpm.store(self.plan.tempo.tempo_at(rawdawg_types::units::Tick(self.current_tick())).bpm().0);
+        self.publish_tempo();
         // Keep playing and keep the list of sounding scheduled notes: carried-over
         // processors still hold those voices and need their note-offs. Channels that
         // were rebuilt start silent and simply ignore the eventual note-off.
         self.reseek_cursor();
+    }
+
+    /// The tempo at the playhead, in the current mode, for the UI.
+    fn publish_tempo(&self) {
+        self.status.tempo_bpm.store(self.plan.tempo_for(self.mode).tempo_at(rawdawg_types::units::Tick(self.current_tick())).bpm().0);
     }
 
     fn schedule(&self) -> &Schedule {
@@ -753,7 +758,7 @@ impl Engine {
     }
 
     fn current_tick(&self) -> i64 {
-        self.plan.tempo.frame_to_tick_floor(self.position, self.sample_rate).0
+        self.plan.tempo_for(self.mode).frame_to_tick_floor(self.position, self.sample_rate).0
     }
 
     /// Deliver a live event to a channel's instrument at `offset` frames into this block (and
@@ -1059,13 +1064,18 @@ impl Engine {
                 // the playhead moves now, in command order: a Stop after it returns to the start,
                 // a count-in after it is timed at the new position. Only the release of the
                 // scheduled notes waits for the end of the commands, as for Stop
-                self.position = self.plan.tempo.tick_to_frame(rawdawg_types::units::Tick(t.max(0)), self.sample_rate);
+                self.position = self.plan.tempo_for(self.mode).tick_to_frame(rawdawg_types::units::Tick(t.max(0)), self.sample_rate);
                 self.pending_stop_release = true;
                 self.reseek_cursor();
             }
             EngineCommand::SetMode(m) => {
                 if m != self.mode {
+                    // the playhead keeps its tick: the modes convert ticks and frames with their
+                    // own tempo maps (Plan::tempo_for)
+                    let tick = rawdawg_types::units::Tick(self.current_tick());
                     self.mode = m;
+                    self.position = self.plan.tempo_for(m).tick_to_frame(tick, self.sample_rate);
+                    self.publish_tempo();
                     self.pending_stop_release = true;
                     self.reseek_cursor();
                 }
@@ -1092,8 +1102,8 @@ impl Engine {
                 if !self.playing && self.count_in_left <= 0 {
                     let tick = rawdawg_types::units::Tick(self.current_tick());
                     let beat_ticks = self.plan.meter.meter_at(tick).beat_ticks();
-                    let f0 = self.plan.tempo.tick_to_frame(tick, self.sample_rate);
-                    let f1 = self.plan.tempo.tick_to_frame(rawdawg_types::units::Tick(tick.0 + beat_ticks.0), self.sample_rate);
+                    let f0 = self.plan.tempo_for(self.mode).tick_to_frame(tick, self.sample_rate);
+                    let f1 = self.plan.tempo_for(self.mode).tick_to_frame(rawdawg_types::units::Tick(tick.0 + beat_ticks.0), self.sample_rate);
                     self.count_in_beat_frames = (f1 - f0).max(1);
                     self.count_in_total = self.count_in_beat_frames * i64::from(beats.min(64));
                     self.count_in_left = self.count_in_total;
@@ -1582,7 +1592,7 @@ impl Engine {
         let frames = l.len();
         let start = self.position - frames as i64; // position already advanced
         let beat_ticks = self.plan.meter.meter_at(rawdawg_types::units::Tick(self.current_tick())).beat_ticks();
-        let mut first_tick = self.plan.tempo.first_tick_at_or_after_frame(start, self.sample_rate);
+        let mut first_tick = self.plan.tempo_for(self.mode).first_tick_at_or_after_frame(start, self.sample_rate);
         // round up to beat boundary
         let rem = first_tick.0.rem_euclid(beat_ticks.0);
         if rem != 0 {
@@ -1592,7 +1602,7 @@ impl Engine {
         let mut n_clicks = 0;
         let mut t = first_tick;
         while n_clicks < 8 {
-            let f = self.plan.tempo.tick_to_frame(t, self.sample_rate);
+            let f = self.plan.tempo_for(self.mode).tick_to_frame(t, self.sample_rate);
             if f >= start + frames as i64 {
                 break;
             }
@@ -1606,7 +1616,7 @@ impl Engine {
         let mut ci = 0;
         for i in 0..frames {
             if ci < n_clicks && click_frames[ci] as usize == i {
-                let tick_pos = self.plan.tempo.frame_to_tick_floor(start + i as i64, self.sample_rate);
+                let tick_pos = self.plan.tempo_for(self.mode).frame_to_tick_floor(start + i as i64, self.sample_rate);
                 let bar_start = self.plan.meter.position(tick_pos).beat == 0;
                 self.metronome.set_frequency(if bar_start { 1760.0 } else { 1320.0 });
                 self.metronome.reset_phase(0.0);
