@@ -3811,25 +3811,98 @@ fn a_restore_of_many_resets_leaves_a_small_stage_room_for_the_note_at_the_seek()
     use rawdawg_types::events::EventKind;
     // review 6159062388: a reset of all controllers expands into eight defaults with no budget:
     // with the stage set to 16 events a channel, the resets of a few MIDI channels filled it
-    // before the note at the seek position. Restored controllers now take at most half of a
-    // channel's stage and at most 256 writes; the rest is counted
+    // before the note at the seek position. Review 6159616101: and a restore still took the room
+    // of a bend due at that very frame, which was then lost. Restored and played controllers now
+    // each have a quarter of a channel's stage (half stays for notes); a restore that does not
+    // fit goes on at the next block; a bend at the seek frame arrives after the restored values
     let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
     let mut p = project_with_notes(&[(300, 240, 60)]);
     p.patterns[0].length_ticks = Tick(3840);
-    p.patterns[0].lanes[0].controllers = (0..16u8)
+    let mut controllers: Vec<ControllerEvent> = (0..16u8)
         .map(|ch| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(10), channel: ch, kind: ControllerKind::Cc { cc: 121, value: 0.0 } })
         .collect();
+    controllers.push(ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(300), channel: 0, kind: ControllerKind::PitchBend { value: 0.7 } });
+    p.patterns[0].lanes[0].controllers = controllers;
     let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
     engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
     engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
     handle.send(EngineCommand::SeekTick(300)).unwrap();
     handle.send(EngineCommand::Play).unwrap();
     render_peak(&mut engine, 256, 1);
     let at: Vec<EventKind> = seen.lock().unwrap().iter().filter(|(f, _)| *f == 300 * 25).map(|(_, k)| *k).collect();
-    assert!(at.iter().any(|k| matches!(k, EventKind::NoteOn { pitch: 60, .. })), "the note at the seek plays: {at:?}");
-    let restored = at.iter().filter(|k| !matches!(k, EventKind::NoteOn { .. })).count();
-    assert!(restored <= 8, "restored controllers took at most half the stage: {restored}");
-    assert!(handle.status.dropped_events.get() >= (16 * 8 - restored) as u64, "the rest counted");
-    assert!(engine.last_chase_reads() <= 16 * 2, "a binary search per controller: {}", engine.last_chase_reads());
+    let note = at.iter().position(|k| matches!(k, EventKind::NoteOn { pitch: 60, .. })).unwrap_or_else(|| panic!("the note at the seek plays: {at:?}"));
+    let last_bend = at[..note].iter().rev().find(|k| matches!(k, EventKind::PitchBend { .. }));
+    assert_eq!(last_bend, Some(&EventKind::PitchBend { value: 0.7 }), "the bend recorded at the seek frame, after the restored values, before the note: {at:?}");
+    let restored = at.iter().filter(|k| !matches!(k, EventKind::NoteOn { .. })).count() - 1;
+    assert!(restored <= 4, "restored controllers took at most a quarter of the stage: {restored}");
+    assert!(engine.last_chase_reads() <= 17 * 2, "a binary search per controller: {}", engine.last_chase_reads());
+    // the rest of the restore follows in the next blocks: every channel's pedal up arrives
+    render_peak(&mut engine, 256, 40);
+    let pedals = seen.lock().unwrap().iter().filter(|(_, k)| *k == EventKind::Control { cc: 64, value: 0.0 }).count();
+    assert_eq!(pedals, 16, "the whole restore, over several blocks");
+}
+
+#[test]
+fn a_large_arrangement_compiles_without_a_scan_per_clip() {
+    use rawdawg_audio_engine::schedule::{Schedule, SongClips};
+    use rawdawg_project::{Clip, ClipContent, Track};
+    // review 6159616101: whether a clip continues another was found by scanning every clip,
+    // for each lane of each clip, in the size check and the placement: 100 000 one-note clips
+    // made some 2 * 10^10 visits. One index of where the clips stop, built once, answers it
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(0, 5, 60)]);
+    p.patterns[0].length_ticks = Tick(10);
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let pid = p.patterns[0].id;
+    let clip = |i: i64, offset: i64, looped: bool| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(i * 10),
+        length_ticks: Tick(10),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(offset), looped },
+    };
+    // 100 000 clips each starting the pattern (source offset 0), and 100 000 pieces of one long
+    // looped clip split every 10 ticks (each continuing the one before)
+    for (name, clips) in [("fresh clips", (0..100_000).map(|i| clip(i, 0, false)).collect::<Vec<_>>()), ("split pieces", (0..100_000).map(|i| clip(i, i * 10, true)).collect())] {
+        let mut q = p.clone();
+        q.clips = clips;
+        let started = std::time::Instant::now();
+        assert_eq!(Schedule::song_events(&q), 100_000, "{name}");
+        let plan = compile(&q, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        let took = started.elapsed();
+        assert_eq!(plan.song_schedule.notes.len(), 100_000, "{name}");
+        assert!(took < std::time::Duration::from_secs(3), "{name}: {took:?}");
+        let index = SongClips::of(&q);
+        let continuing = index.continues.iter().filter(|c| **c).count();
+        assert_eq!(continuing, if name == "split pieces" { 99_999 } else { 0 }, "{name}");
+        // the pieces all keep the first piece's precedence
+        if name == "split pieces" {
+            assert!(index.precedence.iter().all(|p| *p == index.precedence[0]));
+        }
+    }
+}
+
+#[test]
+fn a_played_controller_refused_for_room_is_restored_at_the_next_block() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6159616101: a controller due in a block but refused by the stage advanced the
+    // cursor and was lost until the next seek. Six controllers at one frame with a stage of 16
+    // (a quarter, 4, for played controllers): two do not fit, and the next blocks restore them
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    p.patterns[0].lanes[0].controllers =
+        (20..26u8).map(|cc| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value: 0.5 } }).collect();
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 16);
+    let got: std::collections::BTreeSet<u8> = seen.lock().unwrap().iter().filter_map(|(_, k)| if let EventKind::Control { cc, .. } = k { Some(*cc) } else { None }).collect();
+    assert_eq!(got, (20..26).collect(), "every controller reaches the instrument");
 }

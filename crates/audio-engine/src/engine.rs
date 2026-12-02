@@ -400,24 +400,39 @@ fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
 struct EventStage {
     events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (capacity fixed)
     capacity: usize,
+    /// Recorded controllers staged this block per channel, restored and played: each kind has a
+    /// quarter of the channel's room, so a restore never takes the room of the controllers due
+    /// in the block, and neither takes the half kept for notes.
+    restored: Vec<usize>,
+    played: Vec<usize>,
     /// Merge space for sorting one channel's events without allocating (capacity fixed).
     scratch: Vec<TimedEvent>,
 }
 
 impl EventStage {
     fn new(channels: usize, capacity: usize) -> Self {
-        Self { events: (0..channels).map(|_| Vec::with_capacity(capacity)).collect(), capacity, scratch: Vec::with_capacity(capacity) }
+        Self {
+            events: (0..channels).map(|_| Vec::with_capacity(capacity)).collect(),
+            capacity,
+            restored: vec![0; channels],
+            played: vec![0; channels],
+            scratch: Vec::with_capacity(capacity),
+        }
     }
     fn ensure_channels(&mut self, channels: usize) {
         // Called off-RT (on plan compile); RT path only uses existing Vecs.
         while self.events.len() < channels {
             self.events.push(Vec::with_capacity(self.capacity));
         }
+        self.restored.resize(self.events.len(), 0);
+        self.played.resize(self.events.len(), 0);
     }
     fn clear(&mut self) {
         for e in &mut self.events {
             e.clear();
         }
+        self.restored.fill(0);
+        self.played.fill(0);
     }
     /// Drop the staged events of `source` (all when `None`) on every channel, its note-offs
     /// excepted ([`survives_cancel`]). In place.
@@ -444,12 +459,16 @@ impl EventStage {
         }
     }
 
-    /// Stage a recorded controller (played or restored): only into the first half of the
-    /// channel's room, so controllers never leave a block's notes without a slot.
-    fn push_controller(&mut self, channel: usize, ev: TimedEvent) -> bool {
-        match self.events.get_mut(channel) {
-            Some(v) if v.len() < v.capacity() / 2 => {
+    /// Stage a recorded controller, `restored` (a catch-up) or played (due in the block), within
+    /// its quarter of the channel's room: the two kinds never take each other's room, and
+    /// together leave half of it to notes.
+    fn push_controller(&mut self, channel: usize, ev: TimedEvent, restored: bool) -> bool {
+        let quarter = (self.capacity / 4).max(1);
+        let count = if restored { self.restored.get_mut(channel) } else { self.played.get_mut(channel) };
+        match (self.events.get_mut(channel), count) {
+            (Some(v), Some(n)) if *n < quarter && v.len() < v.capacity() => {
                 v.push(ev);
+                *n += 1;
                 true
             }
             _ => false,
@@ -539,6 +558,9 @@ pub struct Engine {
     ctrl_chase: bool,
     /// Recorded controllers this block may still play ([`MAX_CONTROLLERS_PER_BLOCK`]).
     ctrl_budget: usize,
+    /// Where an unfinished restore goes on: the index of the controller key it stopped at, and
+    /// for a reset of all controllers the default it stopped at.
+    chase_next: (usize, usize),
     /// This block has restored the recorded controllers once (a restore asked for again in the
     /// same block, at another loop wrap, waits for the next): its own bound, apart from the
     /// controllers played, so a restore never takes their room.
@@ -711,6 +733,7 @@ impl Engine {
             ctrl_chase: false,
             ctrl_budget: MAX_CONTROLLERS_PER_BLOCK,
             ctrl_chased: false,
+            chase_next: (0, 0),
             chase_params: false,
             playing: false,
             mode: TransportMode::Pattern,
@@ -805,6 +828,7 @@ impl Engine {
         self.param_cursor = self.schedule().params.partition_point(|p| p.frame < self.position);
         self.ctrl_cursor = self.schedule().controllers.partition_point(|c| c.frame < self.position);
         self.ctrl_chase = true;
+        self.chase_next = (0, 0);
         self.chase_params = true;
         let pos = self.position;
         let sched = self.schedule();
@@ -812,15 +836,15 @@ impl Engine {
     }
 
     /// Stage one restored controller value at `block_offset`: at most
-    /// [`crate::schedule::MAX_CHASED_CONTROLLERS`] in one restore (`writes`), and only into the
-    /// first half of its channel's stage (the rest keeps room for notes); what does not fit is
-    /// counted.
-    fn stage_restored(&mut self, c: crate::schedule::ScheduledController, block_offset: usize, writes: &mut usize) {
-        if *writes >= crate::schedule::MAX_CHASED_CONTROLLERS || !self.stage.push_controller(c.channel_index as usize, c.event(block_offset as u32)) {
-            self.status.dropped_events.incr();
-            return;
+    /// [`crate::schedule::MAX_CHASED_CONTROLLERS`] in one block (`writes`), and only into the
+    /// restore's quarter of its channel's stage. `false` when it does not fit: the restore goes on
+    /// at the next block.
+    fn stage_restored(&mut self, c: crate::schedule::ScheduledController, block_offset: usize, writes: &mut usize) -> bool {
+        if *writes >= crate::schedule::MAX_CHASED_CONTROLLERS || !self.stage.push_controller(c.channel_index as usize, c.event(block_offset as u32), true) {
+            return false;
         }
         *writes += 1;
+        true
     }
 
     /// The playhead's tick on the schedule's sample-rounded timeline (a seek to a tick reads
@@ -1345,17 +1369,25 @@ impl Engine {
                 // At most MAX_CHASED_CONTROLLERS writes, each a few binary searches, and never
                 // more than half of a channel's stage (the rest stays for its notes); what does
                 // not fit is counted
+                // A restore that runs out of room (its quarter of a channel's stage, or its writes)
+                // goes on from that controller at the next block, worked out afresh there
                 let mut writes = 0usize;
-                for k in 0..n_keys {
+                let mut resume = None;
+                let (from_key, from_default) = self.chase_next;
+                'keys: for k in from_key.min(n_keys)..n_keys {
                     if latest[k] == u32::MAX {
                         continue;
                     }
                     let c = self.schedule().controllers[latest[k] as usize];
                     if c.is_controller_reset() {
-                        for d in c.reset_writes() {
+                        // its defaults one by one: an unfinished one goes on from the default it
+                        // stopped at, so a restore always gets further
+                        let skip = if k == from_key { from_default } else { 0 };
+                        for (n, d) in c.reset_writes().into_iter().enumerate().skip(skip) {
                             let own = self.schedule().controller_chase_keys.binary_search(&d.key()).ok().is_some_and(|j| latest[j] != u32::MAX);
-                            if !own {
-                                self.stage_restored(d, block_offset, &mut writes);
+                            if !own && !self.stage_restored(d, block_offset, &mut writes) {
+                                resume = Some((k, n));
+                                break 'keys;
                             }
                         }
                         continue;
@@ -1364,7 +1396,17 @@ impl Engine {
                     let reset_after = c.reset_default().is_some()
                         && self.schedule().controller_chase_keys.binary_search(&reset_key).ok().is_some_and(|j| latest[j] != u32::MAX && latest[j] > latest[k]);
                     let c = if reset_after { c.reset_default().unwrap_or(c) } else { c };
-                    self.stage_restored(c, block_offset, &mut writes);
+                    if !self.stage_restored(c, block_offset, &mut writes) {
+                        resume = Some((k, 0));
+                        break;
+                    }
+                }
+                match resume {
+                    Some(at) => {
+                        self.chase_next = at;
+                        self.ctrl_chase = true;
+                    }
+                    None => self.chase_next = (0, 0),
                 }
             }
             // automation events in [start, end)
@@ -1404,8 +1446,10 @@ impl Engine {
                 }
                 self.ctrl_budget -= 1;
                 let at = (c.frame - start) as u32 + block_offset as u32;
-                if !self.stage.push_controller(c.channel_index as usize, c.event(at)) {
+                if !self.stage.push_controller(c.channel_index as usize, c.event(at), false) {
+                    // no room for it: counted, and its state restored at the next block
                     self.status.dropped_events.incr();
+                    self.ctrl_chase = true;
                 }
             }
             // note-ons in [start, end)

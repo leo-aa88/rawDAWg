@@ -274,7 +274,8 @@ impl Schedule {
     /// them every event; a late entry adds the state [`entry_state`] carries in.
     pub fn song_events(project: &Project) -> u128 {
         let mut total: u128 = 0;
-        for clip in project.clips.iter().filter(|c| clip_plays(project, c)) {
+        let index = SongClips::of(project);
+        for (i, clip) in project.clips.iter().enumerate().filter(|(i, _)| index.plays[*i]) {
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
             let Some(pat) = project.pattern(*pattern_id) else { continue };
             let plen = pat.length_ticks.0.max(1);
@@ -288,7 +289,7 @@ impl Schedule {
                     n => pass_events(l, passes.end - 1, plen, offset, length).saturating_add(((n - 2) as u128).saturating_mul(playable_events(l, plen))),
                 };
                 total = total.saturating_add(first).saturating_add(rest);
-                if !continues_clip(project, clip) {
+                if !index.continues[i] {
                     total = total.saturating_add(entry_state(l, plen, offset, *looped, 0, 0).len() as u128);
                 }
             }
@@ -304,9 +305,12 @@ impl Schedule {
             return Err(format!("the song would play {events} notes and controllers (clips repeating their patterns); at most {MAX_SCHEDULED_EVENTS} are played"));
         }
         let mut notes = Vec::new();
-        let mut controllers = Vec::new();
+        // each with its clip's precedence ([`SongClips::precedence`]), for controllers at one frame
+        let mut tagged: Vec<((usize, usize), ScheduledController)> = Vec::new();
         let mut end_tick = Tick::ZERO;
-        for clip in project.clips.iter().filter(|c| clip_plays(project, c)) {
+        let index = SongClips::of(project);
+        for (i, clip) in project.clips.iter().enumerate().filter(|(i, _)| index.plays[*i]) {
+            let precedence = index.precedence[i];
             let clip_end = clip.start_tick + clip.length_ticks;
             if clip_end > end_tick {
                 end_tick = clip_end;
@@ -330,8 +334,8 @@ impl Schedule {
                 // before the entry's place in the pattern, or, for one entered on a later pass
                 // of a looped clip, the latest anywhere in it
                 let clip_frame = tempo.tick_to_frame(clip.start_tick, rate);
-                if !continues_clip(project, clip) {
-                    controllers.extend(entry_state(lane, plen, source_offset_ticks.0, *looped, ci as u16, clip_frame));
+                if !index.continues[i] {
+                    tagged.extend(entry_state(lane, plen, source_offset_ticks.0, *looped, ci as u16, clip_frame).into_iter().map(|c| (precedence, c)));
                 }
                 // the controllers a pass can place, picked once: the passes walk only these
                 let playable: Vec<&rawdawg_project::ControllerEvent> = lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0)).collect();
@@ -355,19 +359,23 @@ impl Schedule {
                             continue;
                         }
                         let frame = tempo.tick_to_frame(Tick(clip.start_tick.0 + local), rate);
-                        controllers.push(ScheduledController { frame, channel_index: ci as u16, midi_channel: c.channel, kind: c.kind });
+                        tagged.push((precedence, ScheduledController { frame, channel_index: ci as u16, midi_channel: c.channel, kind: c.kind }));
                     }
                 }
             }
         }
         finish(&mut notes);
+        // at one frame in precedence order (the last of one controller is the one kept), each
+        // clip's in its own order
+        tagged.sort_by_key(|(p, c)| (c.frame, *p));
+        let mut controllers: Vec<ScheduledController> = tagged.into_iter().map(|(_, c)| c).collect();
         sort_controllers(&mut controllers);
         let (controller_chase_keys, controller_chase, unchased_controllers) = index_controllers(&controllers);
         // automation clips → parameter events (curves in Off mode are skipped)
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
-        for clip in &project.clips {
-            if !clip_plays(project, clip) {
+        for (i, clip) in project.clips.iter().enumerate() {
+            if !index.plays[i] {
                 continue;
             }
             let ClipContent::Automation { curve_id, source_offset_ticks, looped } = &clip.content else { continue };
@@ -382,8 +390,8 @@ impl Schedule {
             emit_curve(curve, ci as u16, &placement, &|t| tempo.tick_to_frame(Tick(t), rate), &mut params);
         }
         // pattern automation plays inside every clip of its pattern, like the pattern's notes
-        for clip in &project.clips {
-            if !clip_plays(project, clip) {
+        for (i, clip) in project.clips.iter().enumerate() {
+            if !index.plays[i] {
                 continue;
             }
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
@@ -480,19 +488,60 @@ fn entry_state(lane: &rawdawg_project::Lane, plen: i64, offset: i64, looped: boo
     state.into_iter().map(|(_, c)| c).collect()
 }
 
-/// Whether `clip` carries on where another playing clip of the same pattern stops, in the song
-/// and in the source (what Split makes of a clip): its entry is a seam, not a new start, so it
-/// gets no entry state ([`entry_state`]); the song's own timeline, the other clips' controllers
-/// included, holds there as it does in the clip before the split.
-pub fn continues_clip(project: &Project, clip: &rawdawg_project::Clip) -> bool {
-    let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { return false };
-    project.clips.iter().any(|before| {
-        before.id != clip.id
-            && clip_plays(project, before)
-            && before.start_tick.0 + before.length_ticks.0 == clip.start_tick.0
-            && matches!(&before.content, ClipContent::Pattern { pattern_id: p, source_offset_ticks: o, looped: l }
-                if p == pattern_id && l == looped && o.0 + before.length_ticks.0 == source_offset_ticks.0)
-    })
+/// What the Song schedule knows of each clip of the project (by index), built once in one pass
+/// over the clips, so neither the size check nor the placement scans the arrangement per clip.
+pub struct SongClips {
+    /// It plays: not muted, nor on a muted track ([`clip_plays`]).
+    pub plays: Vec<bool>,
+    /// It carries on where another playing clip of the same pattern stops, in the song and in
+    /// the source (what Split makes): its entry is a seam, not a new start, so it gets no entry
+    /// state ([`entry_state`]) and the song's merged timeline holds across it.
+    pub continues: Vec<bool>,
+    /// Which of two controllers at one frame (same instrument, channel and controller) wins: the
+    /// higher, the later in the list. The clip's track's place in the playlist (lower tracks win),
+    /// then the place in the project of the clip it was split from (a split piece keeps its
+    /// clip's), so a split never changes which value is heard.
+    pub precedence: Vec<(usize, usize)>,
+}
+
+impl SongClips {
+    pub fn of(project: &Project) -> Self {
+        let tracks: std::collections::HashMap<rawdawg_types::TrackId, (usize, bool)> = project.tracks.iter().enumerate().map(|(i, t)| (t.id, (i, t.mute))).collect();
+        let clips = &project.clips;
+        let plays: Vec<bool> = clips.iter().map(|c| !c.muted && !tracks.get(&c.track_id).is_some_and(|t| t.1)).collect();
+        // where each playing pattern clip stops: in the song, in its source, its pattern and loop
+        let mut stops: std::collections::HashMap<(i64, i64, rawdawg_types::PatternId, bool), usize> = std::collections::HashMap::new();
+        for (i, c) in clips.iter().enumerate() {
+            if let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content
+                && plays[i]
+                && c.length_ticks.0 > 0
+            {
+                stops.entry((c.start_tick.0 + c.length_ticks.0, source_offset_ticks.0 + c.length_ticks.0, *pattern_id, *looped)).or_insert(i);
+            }
+        }
+        let before: Vec<Option<usize>> = clips
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match &c.content {
+                ClipContent::Pattern { pattern_id, source_offset_ticks, looped } if source_offset_ticks.0 > 0 => {
+                    stops.get(&(c.start_tick.0, source_offset_ticks.0, *pattern_id, *looped)).copied().filter(|j| *j != i)
+                }
+                _ => None,
+            })
+            .collect();
+        // the clip each one was split from: a clip before it starts earlier (it has length), so
+        // in order of start each one's is known when it is reached
+        let mut order: Vec<usize> = (0..clips.len()).collect();
+        order.sort_by_key(|i| clips[*i].start_tick.0);
+        let mut root: Vec<usize> = (0..clips.len()).collect();
+        for i in order {
+            if let Some(j) = before[i] {
+                root[i] = root[j];
+            }
+        }
+        let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), root[i])).collect();
+        Self { plays, continues: before.iter().map(Option::is_some).collect(), precedence }
+    }
 }
 
 /// The passes of a source of `period` ticks (a pattern, a curve) a clip plays: the repetitions

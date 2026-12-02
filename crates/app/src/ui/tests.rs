@@ -8661,6 +8661,58 @@ fn a_recorded_pitch_bend_is_committed_and_played_back_with_its_note() {
 }
 
 #[test]
+fn splitting_a_clip_keeps_which_of_two_clips_bends_at_one_frame_wins() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use rawdawg_types::units::{SampleRate, Tick};
+    // review 6159616101: two clips on one instrument bend at the same tick (600), A to 0.2 and
+    // B to 0.8, with a note there. The value heard followed the project's clip order (the last
+    // placed won), and Split appends the right half: [A, B] became [A-left, B, A-right] and A's
+    // bend won after the split. Which wins is now the clips' tracks (the lower one) and, on one
+    // track, the place of the clip a piece was split from: a split changes nothing
+    for (a_track, b_track, winner) in [(0usize, 1usize, 0.8f32), (1, 0, 0.2)] {
+        let mut h = Harness::new(None);
+        let channel = h.app.selected_channel.expect("a channel");
+        let ctl = |value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(600), channel: 0, kind: ControllerKind::PitchBend { value } };
+        let mut a = h.app.project.patterns[0].clone();
+        a.length_ticks = Tick(1000);
+        a.lanes = vec![rawdawg_project::Lane { channel_id: channel, notes: vec![], controllers: vec![ctl(0.2)] }];
+        let mut b = a.clone();
+        b.id = rawdawg_types::PatternId::new();
+        b.lanes[0].controllers = vec![ctl(0.8)];
+        let (a_id, b_id) = (a.id, b.id);
+        h.app.project.patterns = vec![a, b];
+        let tracks: Vec<_> = (0..2).map(|_| rawdawg_types::TrackId::new()).collect();
+        h.app.project.tracks = tracks.iter().map(|id| Track { id: *id, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }).collect();
+        let clip = |track, pattern_id| Clip {
+            id: rawdawg_types::ClipId::new(),
+            track_id: track,
+            start_tick: Tick(0),
+            length_ticks: Tick(1000),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(0), looped: false },
+        };
+        let clip_a = clip(tracks[a_track], a_id);
+        h.app.project.clips = vec![clip_a.clone(), clip(tracks[b_track], b_id)];
+        let heard = |h: &Harness| {
+            let song = rawdawg_audio_engine::schedule::Schedule::for_song(&h.app.project, &h.app.project.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+            let at: Vec<_> = song.controllers.iter().filter(|c| c.frame == 600 * 25).map(|c| c.kind).collect();
+            assert_eq!(at.len(), 1, "one bend kept at the frame: {at:?}");
+            at[0]
+        };
+        assert_eq!(heard(&h), ControllerKind::PitchBend { value: winner }, "before the split");
+        // the playlist's own Split at 480
+        let mut cmds = Vec::new();
+        super::playlist::split_clips_at(&mut h.app, &mut cmds, &[clip_a], 480);
+        assert!(!cmds.is_empty());
+        for cmd in cmds {
+            h.app.apply(cmd);
+        }
+        assert_eq!(h.app.project.clips.len(), 3, "split: the right half appended");
+        assert_eq!(heard(&h), ControllerKind::PitchBend { value: winner }, "after the split (A on track {a_track}, B on track {b_track})");
+    }
+}
+
+#[test]
 fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
     use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
     use rawdawg_project::ClipContent;

@@ -366,13 +366,19 @@ decision 2026-12-01):
   pedals up), whether those were set before it or not (review 6158602133), and a later value
   replaces a default; the reset itself is not sent, so its pedal-up cannot release notes a later
   pedal-down holds (reviews 6157135988, 6157979554). A restore writes each controller once,
-  at most `MAX_CHASED_CONTROLLERS` writes, found by binary search over the sorted keys, and
-  only into the first half of a channel's event stage, so a note at the restore's frame always
-  has room; what does not fit is counted (review 6159062388). A clip that carries on where
-  another playing clip of the same pattern stops, in the song and in the source (what Split
-  makes), gets no entry state: the song's merged timeline, other clips' controllers on the same
-  instrument included, holds across the seam (`continues_clip`); only a clip that truly starts
-  late does. For the reconstruction to match playback the native instruments keep MIDI's
+  at most `MAX_CHASED_CONTROLLERS` writes a block, found by binary search over the sorted keys
+  (review 6159062388). Restored and played controllers each have a quarter of a channel's event
+  stage, so a restore never takes the room of the controllers due in the block, and both leave
+  half to notes; a restore that does not fit goes on at the next block from where it stopped
+  (worked out afresh there), and a played controller refused for room is restored at the next
+  block (review 6159616101). A clip that carries on where another playing clip of the same
+  pattern stops, in the song and in the source (what Split makes), gets no entry state: the
+  song's merged timeline, other clips' controllers on the same instrument included, holds across
+  the seam; only a clip that truly starts late does. Two clips setting one controller at one
+  frame: the lower track in the playlist wins, and on one track the clip earlier in the project,
+  a split piece keeping its clip's place, so a split never changes the value heard
+  (`SongClips`, built once per schedule: whether each clip plays, continues another, and its
+  precedence; review 6159616101). For the reconstruction to match playback the native instruments keep MIDI's
   split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
   the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
   pressure and the pedal; only the engine's own Reset does it all. Controls of one
