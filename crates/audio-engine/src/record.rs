@@ -22,7 +22,9 @@ pub struct Take {
     pub channel: ChannelId,
     /// Pattern length in ticks (recording wraps inside it in pattern mode).
     pub length_ticks: i64,
-    /// Song mode: ticks are made relative to this project tick.
+    /// Song mode: the bar where recording started. Ticks stay absolute while the take records
+    /// (a loop can bring the playhead back before this bar); [`Self::song_origin`] makes them
+    /// relative to the clip's start when the take is committed.
     pub origin_tick: i64,
     pub wrap: bool,
     tempo: TempoMap,
@@ -57,7 +59,7 @@ impl Take {
     }
 
     fn tick_of(&self, frame: i64) -> i64 {
-        let t = self.tempo.frame_to_tick_floor((frame - self.offset_frames).max(0), self.rate).0 - self.origin_tick;
+        let t = self.tempo.frame_to_tick_floor((frame - self.offset_frames).max(0), self.rate).0;
         if self.wrap { t.rem_euclid(self.length_ticks) } else { t.max(0) }
     }
 
@@ -134,6 +136,24 @@ impl Take {
         }
     }
 
+    /// Song mode, once finished: make the take's ticks relative to the start of the clip that
+    /// will hold it, and return that start. It is the bar where recording started, or the
+    /// earlier bar of its earliest event (played after a loop wrap back before it): no event
+    /// is moved. `bar` is the bar length in ticks.
+    pub fn song_origin(&mut self, bar: i64) -> i64 {
+        let bar = bar.max(1);
+        let earliest = self.notes.iter().map(|n| n.tick.0).chain(self.controllers.iter().map(|c| c.tick.0)).min().unwrap_or(self.origin_tick);
+        let origin = self.origin_tick.min(earliest.div_euclid(bar) * bar);
+        for n in &mut self.notes {
+            n.tick.0 -= origin;
+        }
+        for c in &mut self.controllers {
+            c.tick.0 -= origin;
+        }
+        self.origin_tick = origin;
+        origin
+    }
+
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty() && self.controllers.is_empty() && self.open.is_empty()
     }
@@ -165,6 +185,26 @@ mod tests {
         assert_eq!(t.notes[0].tick.0, 970, "off-grid timing preserved (not snapped)");
         assert_eq!(t.notes[0].duration_ticks.0, 480);
         assert_eq!(t.notes[0].pitch, 60);
+    }
+
+    #[test]
+    fn a_song_take_starts_at_its_start_bar_or_the_earlier_bar_of_its_earliest_event() {
+        let song = |origin: i64| Take::new(PatternId::new(), ChannelId::new(), i64::MAX / 4, origin, false, TempoMap::constant(UsPerQuarter(500_000)), SampleRate(48_000), 0.0);
+        // started in bar 3 (tick 7 680), played in bar 4: the clip starts at bar 3, as before
+        let mut t = song(7680);
+        t.push(on(25 * 12_000, 1, 60));
+        t.push(off(25 * 12_480, 1, 60));
+        assert_eq!(t.song_origin(3840), 7680);
+        assert_eq!((t.notes[0].tick.0, t.notes[0].duration_ticks.0), (12_000 - 7680, 480));
+        // a loop brought the playhead back to bar 2: nothing is clamped onto bar 3
+        let mut t = song(7680);
+        t.push(on(25 * 8_000, 1, 60));
+        t.push(off(25 * 8_100, 1, 60));
+        t.push(on(25 * 3_900, 2, 62));
+        t.push(off(25 * 4_000, 2, 62));
+        assert_eq!(t.song_origin(3840), 3840);
+        let ticks: Vec<_> = t.notes.iter().map(|n| n.tick.0 + 3840).collect();
+        assert_eq!(ticks, [8_000, 3_900], "each note where it sounded");
     }
 
     #[test]

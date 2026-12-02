@@ -7740,3 +7740,54 @@ fn a_stream_that_ends_finishes_the_midi_take_where_it_ended_and_keeps_the_metron
     // the metronome survives for the engine that opens later
     assert!(h.app.engine_controls().contains(&EngineCommand::SetMetronome(true)));
 }
+
+#[test]
+fn a_song_take_keeps_what_was_played_after_the_loop_wrapped_back_before_its_start_bar() {
+    use rawdawg_audio_engine::Engine;
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    use rawdawg_project::ClipContent;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    use rawdawg_types::limits::EngineLimits;
+    use rawdawg_types::units::SampleRate;
+    // the review's case: a Song loop over bars 2–3 (ticks 3 840–11 520), recording started in
+    // bar 3 (tick 7 680), a note played after the wrap at tick 3 900. The take made ticks
+    // relative to bar 3 and clamped what came before it to 0: the note was saved in bar 3
+    let mut h = Harness::new(None);
+    h.app.project.r#loop = Some(rawdawg_project::LoopRange { start_tick: Tick(3840), end_tick: Tick(11_520), enabled: true });
+    h.app.transport_mode = TransportMode::Song;
+    let ch = h.app.selected_channel.expect("a channel");
+    let patterns_before = h.app.project.patterns.len();
+    // 120 BPM at 48 kHz: 25 frames per tick. The playhead starts at tick 11 400 (frame 285 000)
+    h.app.start_take(285_000, SampleRate(48_000));
+    assert_eq!(h.app.record.take.as_ref().map(|t| t.origin_tick), Some(7680), "recording starts in bar 3");
+    let limits = EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    for cmd in [EngineCommand::SetMode(TransportMode::Song), EngineCommand::SetRecording(true), EngineCommand::SeekTick(11_400), EngineCommand::Play] {
+        handle.send(cmd).unwrap();
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    engine.render_block(&mut l, &mut r);
+    // a CC at tick 11 450 (before the wrap at stream frame 3 000), then a note from tick 3 900
+    // to 4 320 after it
+    let src = EventSource::MidiDevice(0);
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: 74, value: 0.5 }), 1_250));
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 4_500));
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 15_000));
+    for _ in 0..80 {
+        engine.render_block(&mut l, &mut r);
+    }
+    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_recorded()).collect();
+    let clock = handle.status.transport_clock.load(std::sync::atomic::Ordering::Relaxed);
+    h.app.end_midi_take(recorded, clock);
+    assert_eq!(h.app.project.patterns.len(), patterns_before + 1, "the take is a new pattern");
+    let take = h.app.project.patterns.last().expect("the take");
+    let clip = h.app.project.clips.iter().find(|c| matches!(c.content, ClipContent::Pattern { pattern_id, .. } if pattern_id == take.id)).expect("its clip");
+    assert_eq!(clip.start_tick.0, 3840, "the clip starts at bar 2, where the earliest event is");
+    let lane = &take.lanes[0];
+    assert_eq!(lane.notes.iter().map(|n| (clip.start_tick.0 + n.tick.0, n.duration_ticks.0)).collect::<Vec<_>>(), [(3900, 420)], "the note where it sounded");
+    assert_eq!(lane.controllers.iter().map(|c| clip.start_tick.0 + c.tick.0).collect::<Vec<_>>(), [11_450], "the CC where it sounded");
+    assert!(clip.start_tick.0 + clip.length_ticks.0 >= 11_520, "the clip covers the CC: {clip:?}");
+}

@@ -75,19 +75,24 @@ impl App {
 
     /// Called every UI frame: start/feed/finish the take from the engine's echo queue.
     pub(crate) fn poll_record(&mut self) {
-        let (playing, frame, clock) = match &self.audio {
+        let (playing, frame, clock, rate) = match &self.audio {
             AudioState::Running(s) => {
                 let st = &s.handle.status;
                 (
                     st.playing.load(std::sync::atomic::Ordering::Relaxed),
                     st.position_frame.load(std::sync::atomic::Ordering::Relaxed),
                     st.transport_clock.load(std::sync::atomic::Ordering::Relaxed),
+                    Some(s.sample_rate),
                 )
             }
-            _ => (false, 0, 0),
+            _ => (false, 0, 0, None),
         };
-        if self.record.armed && playing && self.record.take.is_none() {
-            self.start_take(frame);
+        if let Some(rate) = rate
+            && self.record.armed
+            && playing
+            && self.record.take.is_none()
+        {
+            self.start_take(frame, rate);
         }
         // drain the echo queue (events the engine applied, with their frames)
         let mut events = Vec::new();
@@ -117,17 +122,12 @@ impl App {
         self.finish_take(clock);
     }
 
-    fn start_take(&mut self, frame: i64) {
+    /// Start a MIDI take with the playhead at `frame` of a stream at `sr`.
+    pub(crate) fn start_take(&mut self, frame: i64, sr: rawdawg_types::units::SampleRate) {
         if self.held_for_saving() {
             return;
         }
         let Some(channel) = self.selected_channel else { return };
-        let Some(sr) = (match &self.audio {
-            AudioState::Running(s) => Some(s.sample_rate),
-            _ => None,
-        }) else {
-            return;
-        };
         let Ok(tempo) = self.project.tempo_map() else { return };
         match self.transport_mode {
             TransportMode::Pattern => {
@@ -171,8 +171,10 @@ impl App {
                 }
             }
             Some((pid, name)) => {
-                // size the new pattern to whole bars covering the take
+                // the clip starts at the bar where recording started, or earlier when a loop
+                // brought the playhead back before it; the pattern is whole bars covering the take
                 let bar = self.project.meter_map().ok().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4);
+                let origin = take.song_origin(bar);
                 let last = take.notes.iter().map(|n| n.tick.0 + n.duration_ticks.0).chain(take.controllers.iter().map(|c| c.tick.0)).max().unwrap_or(0);
                 let length = ((last / bar) + 1).max(1) * bar;
                 let steps = (length / (PPQ / 4)).clamp(1, 1024) as u16;
@@ -202,7 +204,7 @@ impl App {
                     clip: Clip {
                         id: ClipId::new(),
                         track_id,
-                        start_tick: Tick(take.origin_tick),
+                        start_tick: Tick(origin),
                         length_ticks: Tick(length),
                         muted: false,
                         content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick::ZERO, looped: false },

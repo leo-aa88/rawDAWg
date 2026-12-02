@@ -487,6 +487,10 @@ pub struct Engine {
     /// At most one loop wrap per block is expected; more spans are dropped (counted).
     spans: [(i64, usize, usize); MAX_SPANS],
     span_count: usize,
+    /// Where this block's transport went, for any block offset (unlike `spans`, which keeps
+    /// at most `MAX_SPANS`): the first span (project start frame, length), then, when the block
+    /// wrapped the loop, passes of the loop (start frame, length; 0: no wrap) one after another.
+    block_map: BlockMap,
     /// Post-fader copies of every mixer channel's block (offline stem export only; `None` live).
     stems: Option<Vec<AudioBuffer>>,
     /// Live input monitoring: the capture stream's monitor queue and a bounded ring that
@@ -541,6 +545,22 @@ const MONITOR_RING: usize = 8192;
 
 const MAX_SPANS: usize = 8;
 
+/// See `Engine::block_map`.
+#[derive(Clone, Copy, Debug, Default)]
+struct BlockMap {
+    first_start: i64,
+    first_len: usize,
+    loop_start: i64,
+    loop_len: usize,
+}
+
+impl BlockMap {
+    /// The project frame the playhead was on at block offset `at`.
+    fn frame_at(&self, at: usize) -> i64 {
+        if at < self.first_len || self.loop_len == 0 { self.first_start + at as i64 } else { self.loop_start + ((at - self.first_len) % self.loop_len) as i64 }
+    }
+}
+
 impl Engine {
     /// Create an engine with an empty plan. Non-RT.
     pub fn new(rate: SampleRate, max_frames: usize, limits: &EngineLimits) -> (Engine, EngineHandle) {
@@ -593,6 +613,7 @@ impl Engine {
             count_in_beat_frames: 1,
             spans: [(0, 0, 0); MAX_SPANS],
             span_count: 0,
+            block_map: BlockMap::default(),
             stems: None,
             monitor: None,
             monitor_target: None,
@@ -765,34 +786,22 @@ impl Engine {
     /// what is still staged once every input of the block was taken (a cancellation drops its
     /// source's events from both), and the releases cancellations staged. Called after
     /// [`Self::schedule_block`] scheduled the block's `frames`: an event's offset is mapped to a
-    /// project frame through the transport spans the block played, so an event after a loop
-    /// wrap inside the block lands after the loop start, not past the loop end; its clock is
-    /// the block's first clock frame plus the offset.
+    /// project frame through where the block's transport went (`block_map`, every loop wrap of
+    /// the block included), so an event after a wrap lands inside the loop, not past its end;
+    /// its clock is the block's first clock frame plus the offset.
     fn send_echo(&mut self, frames: usize) {
         if self.recording && self.playing {
             let block_clock = self.transport_clock - frames as i64;
             for i in 0..self.echo.len() {
                 let ev = self.echo[i].1;
                 let at = ev.frame as usize;
-                let frame = self.project_frame_at(at, frames);
+                let frame = self.block_map.frame_at(at);
                 if self.record.push(RecordedEvent { frame, clock: block_clock + at as i64, event: ev }).is_err() {
                     self.status.record_overflows.incr();
                 }
             }
         }
         self.echo.clear();
-    }
-
-    /// The project frame the playhead was on at block offset `at` of the block
-    /// [`Self::schedule_block`] just scheduled (`frames` long): inside the span that covers it.
-    /// With the spans of a block of more than `MAX_SPANS` loop wraps dropped, an offset past the
-    /// last span kept continues it.
-    fn project_frame_at(&self, at: usize, frames: usize) -> i64 {
-        let spans = &self.spans[..self.span_count];
-        match spans.iter().rev().find(|(_, offset, _)| *offset <= at) {
-            Some(&(start, offset, _)) => start + (at - offset) as i64,
-            None => self.position - frames as i64 + at as i64,
-        }
     }
 
     /// The offset a live event of `source` asked for at `requested`, moved after the source's
@@ -1037,6 +1046,7 @@ impl Engine {
     /// Handles loop wrap inside the block (notes crossing the end are truncated).
     fn schedule_block(&mut self, frames: usize) {
         self.span_count = 0;
+        self.block_map = BlockMap { first_start: self.position, first_len: frames, loop_start: 0, loop_len: 0 };
         if !self.playing {
             return;
         }
@@ -1122,6 +1132,9 @@ impl Engine {
                     self.status.dropped_events.incr();
                 }
             }
+            if block_offset == 0 {
+                self.block_map.first_len = span_end;
+            }
             if span_end > 0 {
                 if self.span_count < MAX_SPANS {
                     self.spans[self.span_count] = (start, block_offset, span_end);
@@ -1140,6 +1153,9 @@ impl Engine {
                     self.release_scheduled(n, at.saturating_sub(1));
                 }
                 self.position = self.schedule().loop_start_frame;
+                // every later span of the block is a pass of the loop from its start
+                self.block_map.loop_start = self.position;
+                self.block_map.loop_len = (sched_end - self.position).max(1) as usize;
                 self.reseek_cursor();
                 if span_end == 0 {
                     break;

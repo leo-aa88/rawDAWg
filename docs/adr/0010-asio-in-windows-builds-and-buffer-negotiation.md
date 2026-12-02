@@ -217,7 +217,12 @@ contains the selected channels, and a device without them is refused with what i
   event is placed on the project frame the playhead was on at its offset, read from the
   transport spans the block played: in a block that wraps the loop, an event after the wrap
   lands after the loop start, not past the loop end where a Song take would never replay it
-  (review 6143176671; also on `main`). The new engine gets the transport mode the
+  (review 6143176671; also on `main`), through every wrap of the block, also those past the
+  spans kept for audio clips (`MAX_SPANS`): the block's first span, then passes of the loop
+  (review 6143530339). A Song take keeps absolute ticks until it is committed and its clip
+  starts at the bar where recording started or the earlier bar of its earliest event, so an
+  event played after a wrap back before that bar is no longer clamped onto it (review
+  6143530339; also on `main`). The new engine gets the transport mode the
   toolbar shows, the Loop toggle when the user set it, the metronome (kept by the app,
   `App::metronome`, not read back from an engine that may be gone), the record arm and input
   monitoring (`App::engine_controls`). Playback does not resume on its own (review

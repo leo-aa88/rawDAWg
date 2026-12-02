@@ -2297,3 +2297,39 @@ fn a_live_event_after_a_song_loop_wrap_inside_a_block_is_recorded_after_the_loop
     assert_eq!(ticks, [95_931 / 25, 48_091 / 25]);
     assert!(ticks.iter().chain([&take.notes[0].tick.0]).all(|t| (1920..3840).contains(t)), "everything sits inside the loop: {ticks:?}");
 }
+
+#[test]
+fn a_block_that_wraps_a_short_loop_more_often_than_its_span_table_holds_records_every_event_inside_the_loop() {
+    use rawdawg_types::events::EventKind;
+    // the review's probe: a one-tick Song loop (25 frames at 120 BPM and 48 kHz) wraps ten
+    // times in a 256-frame block; the span table keeps eight. An event on a dropped span was
+    // recorded from the last span kept, at or past the loop end
+    let mut p = project_with_notes(&[]);
+    p.r#loop = Some(rawdawg_project::LoopRange { start_tick: Tick(1920), end_tick: Tick(1921), enabled: true });
+    let ch = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    // block 1: 48 000 → 48 025 ten times, then 48 000 → 48 006
+    assert_eq!(engine.position_frame(), 48_006);
+    // block 2: 19 frames to the loop end, then passes from offsets 19, 44, … 169 (the eight
+    // spans kept), 194 (the first dropped), 219 and 244
+    let src = EventSource::MidiDevice(0);
+    let sent = [(10, 48_016), (194, 48_000), (200, 48_006), (255, 48_011)];
+    for (i, (offset, _)) in sent.iter().enumerate() {
+        let ev = TimedEvent::new(0, src, 0, EventKind::Control { cc: 1 + i as u8, value: 0.5 });
+        assert!(live.send_event(ch, ev, 256 + offset));
+    }
+    render_peak(&mut engine, 256, 1);
+    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_recorded()).collect();
+    let frames: Vec<(u64, i64)> = recorded.iter().map(|r| (r.clock as u64 - 256, r.frame)).collect();
+    assert_eq!(frames, sent.map(|(o, f)| (o, f)), "each event on the pass of the loop it played in");
+    assert!(recorded.iter().all(|r| (48_000..48_025).contains(&r.frame)), "inside the loop: {frames:?}");
+}
