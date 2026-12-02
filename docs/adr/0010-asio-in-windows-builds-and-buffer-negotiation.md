@@ -246,10 +246,26 @@ decision 2026-12-01):
   off, Stop, Pause), in order with the events. The UI opens a take at a start and finishes it
   at an end (`App::record_poll`), whatever its own Rec button says by the time it reads them:
   a recording read only after Rec went off is kept (reviews 6143723061, 6144078607). The start
-  carries the transport mode the engine recorded in, and the take is of that mode, not of the
-  toolbar's when it is read. While a save holds the project, what the engine recorded is set
-  aside in order and taken up once the save is done, so a recording that starts meanwhile is
-  kept (`RecordState::deferred`; review 6144251366). A stream that ends
+  carries the transport mode the engine recorded in and its plan's revision: the take is of
+  that mode, and is read with the tempo map of that revision (`RecordState::plan_tempos`, the
+  maps of the last 32 revisions compiled), not with the toolbar's mode and the project's tempo
+  when it is read (reviews 6144251366, 6144336559).
+- *Project persistence and recording sessions are mutually exclusive* (owner decision
+  2026-12-02). A recording session lasts from Play with Rec on (its count-in included), or Rec
+  on while playing, until the engine ended the recording and the take is committed
+  (`App::recording_session`, which first takes up what the engine already recorded). Enforced
+  by the handlers, whatever calls them (`recording_blocks`, `saving_now`), not by disabled
+  widgets:
+
+  | Operation | During a recording or its count-in | While saving |
+  |---|---|---|
+  | Save, Save As, Open, New, Close | refused | refused |
+  | Start recording (Rec on while playing, Play with Rec on) | (already recording) | refused |
+  | Stop recording (Rec off, Stop) | taken | (not recording) |
+
+  An open that follows a save ("Save and open", "Save and close") meets the same check, so no
+  recording can be carried into another project (review 6144336559). Autosave is not part of
+  it (it writes recovery copies, not the project). A stream that ends
   hands over what its engine left, read after the stream stopped, that end included
   (`audio::stop_and_read`, `EngineHandle::poll_record_after_stop`; reviews 6141387610,
   6142010769, 6143872357); a take still open then ends at the engine's last clock.

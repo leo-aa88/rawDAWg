@@ -1,6 +1,29 @@
 //! GUI shell (M1): dark workspace skeleton, transport, typing/MIDI/on-screen
 //! keyboards, synth parameter panel, settings, status.
 
+/// The running engine's handle as `Option<&mut EngineHandle>` (in tests also `App::test_engine`),
+/// borrowing only the fields it reads, so the caller can use the app's other fields beside it.
+macro_rules! engine_handle {
+    ($app:expr) => {
+        match &mut $app.audio {
+            $crate::ui::AudioState::Running(s) => Some(&mut s.handle),
+            _ => test_engine!($app),
+        }
+    };
+}
+#[cfg(test)]
+macro_rules! test_engine {
+    ($app:expr) => {
+        $app.test_engine.as_mut()
+    };
+}
+#[cfg(not(test))]
+macro_rules! test_engine {
+    ($app:expr) => {
+        None
+    };
+}
+
 mod automation;
 mod channels;
 mod effect_panel;
@@ -222,6 +245,10 @@ pub(crate) struct App {
     /// Tests only: when set, opening audio records the request here and opens nothing.
     #[cfg(test)]
     pub audio_opens: Option<Vec<StreamConfigRequest>>,
+    /// Tests only: an engine the test renders itself, used as a running stream's engine is
+    /// (commands, the record queue, the status) while no stream runs.
+    #[cfg(test)]
+    pub test_engine: Option<rawdawg_audio_engine::EngineHandle>,
     /// Set after the one automatic retry with the device-default buffer.
     buffer_fallback_tried: bool,
     /// Waiting for the system's default output to come back: a stream applied as "System
@@ -367,6 +394,8 @@ impl App {
             live_log: Vec::new(),
             #[cfg(test)]
             audio_opens: None,
+            #[cfg(test)]
+            test_engine: None,
             buffer_fallback_tried: false,
             follow_default: None,
             loop_set_by_user: false,
@@ -548,6 +577,10 @@ impl App {
         let AudioState::Running(sys) = &mut self.audio else { return };
         project.sample_rate_hz = sys.sample_rate;
         self.plan_revision += 1;
+        // a take is read with the tempo its recording started under (its plan's revision)
+        if let Ok(tempo) = project.tempo_map() {
+            self.record.plan_tempos.remember(self.plan_revision, tempo);
+        }
         // retired plans are dropped here (off RT): hosted plugins hand their audio halves back
         sys.handle.collect_retired();
         for m in self.other_mirrors.values_mut() {
@@ -623,8 +656,12 @@ impl App {
             EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } if event.source == EventSource::Mouse => self.held_notes.track(event),
             _ => {}
         }
-        if let AudioState::Running(sys) = &mut self.audio {
-            let _ = sys.handle.send(cmd);
+        if matches!(cmd, EngineCommand::Stop | EngineCommand::Pause) {
+            // a recording asked to start (Play with Rec on) is not starting any more
+            self.record.start_sent = false;
+        }
+        if let Some(engine) = engine_handle!(self) {
+            let _ = engine.send(cmd);
         }
     }
 
@@ -1733,7 +1770,7 @@ impl App {
     /// Load the project folder at `path` (no lock, no recovery check: see `open_project_checked`).
     /// Returns whether it opened.
     pub(crate) fn open_project(&mut self, path: PathBuf) -> bool {
-        if self.saving_blocks() {
+        if self.saving_blocks() || self.recording_blocks() {
             return false;
         }
         let path = crate::prefs::absolute(&path);

@@ -534,7 +534,7 @@ impl App {
     /// Save to the current folder (revision stamped; autosaves cleared on success).
     pub(crate) fn save_project_checked(&mut self) {
         // one save at a time: a Save As running (its trash step included) holds every other save
-        if self.saving_blocks() {
+        if self.saving_blocks() || self.recording_blocks() {
             return;
         }
         if let Some(r) = &self.files.read_only {
@@ -581,7 +581,7 @@ impl App {
         }
         // the project is held as it is until the save is done: what is written is what is open
         // and nothing is half-way into it: recording, writing automation, a drag on a control
-        if self.record.take.is_some() || self.record.audio.is_some() {
+        if self.recording_blocks() {
             self.files.error = Some("Stop recording first: Save As writes the project as it is".into());
             return;
         }
@@ -853,6 +853,13 @@ impl App {
             self.status_line = "Saving… rawDAWg closes when the save is done".into();
             return;
         }
+        // a recording session holds rawDAWg open until its take is in (a "Save and close" that
+        // finished meanwhile included): nothing closes on a recording
+        if close_requested && self.recording_blocks() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.files.closing = false;
+            return;
+        }
         // closing the main window gives up a Save As in progress first (also one "Save and
         // close" opened: asking again is the answer to a second close)
         if close_requested && self.files.dialog == Some(FileDialog::SaveAs) {
@@ -892,11 +899,12 @@ impl App {
         }
     }
 
-    /// A recording or an audio take is under way: switching projects waits until it is stopped
-    /// (the take belongs to this project and is written into its folder). Says so when it does.
+    /// A recording session is on ([`Self::recording_session`]): project persistence (Save,
+    /// Save As, Open, New, Close) waits until the engine ended the recording and its take is
+    /// committed (the two are exclusive; the take belongs to this project). Says so when it does.
     pub(crate) fn recording_blocks(&mut self) -> bool {
-        if self.record.take.is_some() || self.record.audio.is_some() {
-            self.status_line = "Stop recording first: the take belongs to this project".into();
+        if self.recording_session() {
+            self.status_line = "Recording… stop recording first: saving, opening and closing wait until the take is in".into();
             true
         } else {
             false

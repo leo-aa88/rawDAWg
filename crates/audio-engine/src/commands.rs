@@ -114,10 +114,10 @@ pub struct RecordedEvent {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Recorded {
     /// Recording started with the block that begins at this project frame and transport clock,
-    /// played in this transport mode: the first block recorded after Rec on and Play (a
-    /// count-in records nothing). The take is of this mode, whatever the toolbar shows by the
-    /// time the reader takes it.
-    Start { frame: i64, clock: i64, mode: TransportMode },
+    /// played in this transport mode with the plan of this revision (its tempo map): the first
+    /// block recorded after Rec on and Play (a count-in records nothing). The take is of this
+    /// mode and tempo, whatever the toolbar and the project say by the time the reader takes it.
+    Start { frame: i64, clock: i64, mode: TransportMode, revision: u64 },
     /// A live event the engine applied while recording.
     Event(RecordedEvent),
     /// Recording stopped (Rec switched off, Stop or Pause) at this transport clock: no event

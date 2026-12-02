@@ -841,7 +841,7 @@ impl Engine {
             // it; then the recording's start, before its first event
             if self.record_end.is_none()
                 && !self.recording_open
-                && self.record.push(Recorded::Start { frame: self.block_map.frame_at(0), clock: block_clock, mode: self.mode }).is_ok()
+                && self.record.push(Recorded::Start { frame: self.block_map.frame_at(0), clock: block_clock, mode: self.mode, revision: self.plan.revision }).is_ok()
             {
                 self.recording_open = true;
             }

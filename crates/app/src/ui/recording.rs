@@ -32,10 +32,32 @@ pub(crate) struct RecordState {
     /// Rec switches the engine has not taken yet (its command queue refused them), sent again
     /// every poll, in order, so the engine stops or starts recording without a second click.
     pub switches: PendingSwitches,
-    /// What the engine recorded while a save held the project (with the sample rate of the
-    /// engine that recorded it), in its order: taken up once the save is done, so a recording
-    /// that starts meanwhile is not lost.
-    pub deferred: Vec<(Recorded, rawdawg_types::units::SampleRate)>,
+    /// Play was sent with Rec on, or Rec turned on while playing: a recording is starting
+    /// (a count-in, or the block before the engine's start reaches the queue). Until the
+    /// engine's start is read, or Stop, Pause or Rec off, it counts as a recording session.
+    pub start_sent: bool,
+    /// The tempo map of each plan revision recently sent to the engine: a take is read with
+    /// the one its recording started under ([`Recorded::Start`]'s revision).
+    pub plan_tempos: PlanTempos,
+}
+
+/// The tempo maps of the last plan revisions compiled (bounded; older ones are dropped).
+#[derive(Default)]
+pub(crate) struct PlanTempos(std::collections::VecDeque<(u64, rawdawg_transport::TempoMap)>);
+
+impl PlanTempos {
+    const KEPT: usize = 32;
+
+    pub(crate) fn remember(&mut self, revision: u64, tempo: rawdawg_transport::TempoMap) {
+        if self.0.len() == Self::KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((revision, tempo));
+    }
+
+    fn get(&self, revision: u64) -> Option<&rawdawg_transport::TempoMap> {
+        self.0.iter().rev().find(|(r, _)| *r == revision).map(|(_, t)| t)
+    }
 }
 
 /// Rec switches waiting for room in the engine's command queue. A Rec off is kept until the
@@ -102,8 +124,17 @@ impl App {
         self.prefs.count_in_bars * numerator
     }
 
-    /// Play from the toolbar/space: count in first when recording is armed.
+    /// Play from the toolbar/space: count in first when recording is armed. With Rec on this
+    /// starts a recording, which waits while the project is being saved (project persistence
+    /// and recording are exclusive).
     pub(crate) fn play_pressed(&mut self) {
+        if self.record.armed {
+            if self.saving_now() {
+                self.status_line = "Saving… record once the save is done".into();
+                return;
+            }
+            self.record.start_sent = true;
+        }
         if self.record.armed && self.prefs.count_in_bars > 0 {
             self.send(EngineCommand::PlayWithCountIn { beats: self.count_in_beats() });
         } else {
@@ -111,12 +142,48 @@ impl App {
         }
     }
 
+    /// Rec on or off. Rec on waits while the project is being saved (project persistence and
+    /// recording are exclusive); Rec off is always taken.
     pub(crate) fn set_record_armed(&mut self, armed: bool) {
+        if armed && self.saving_now() {
+            self.status_line = "Saving… record once the save is done".into();
+            return;
+        }
         self.record.armed = armed;
         self.record.switch(armed);
-        if let AudioState::Running(s) = &mut self.audio {
-            self.record.deliver_switches(&mut s.handle);
+        if !armed {
+            self.record.start_sent = false;
+        } else if self.engine_running() {
+            self.record.start_sent = true;
         }
+        if let Some(engine) = engine_handle!(self) {
+            self.record.deliver_switches(engine);
+        }
+    }
+
+    /// A Save or Save As is writing the project (its worker, or the hold it keeps).
+    pub(crate) fn saving_now(&self) -> bool {
+        self.files.save_job.is_some() || self.history.is_held()
+    }
+
+    /// The engine's transport runs or counts in.
+    fn engine_running(&mut self) -> bool {
+        engine_handle!(self).is_some_and(|e| e.status.playing.load(std::sync::atomic::Ordering::Relaxed) || e.status.count_in_frames.load(std::sync::atomic::Ordering::Relaxed) > 0)
+    }
+
+    /// A recording session is on: from Play with Rec on (its count-in included), or Rec on while
+    /// playing, until the engine ended the recording and its take is committed. What the engine
+    /// already recorded is taken up first, so a recording it ended is committed, not waited on.
+    /// Project persistence (Save, Save As, Open, New, Close) waits for it.
+    pub(crate) fn recording_session(&mut self) -> bool {
+        self.poll_record();
+        let running = self.engine_running();
+        let engine_recording = engine_handle!(self).is_some_and(|e| e.status.recording.load(std::sync::atomic::Ordering::Relaxed));
+        self.record.take.is_some()
+            || self.record.audio.is_some()
+            || self.record.start_sent
+            || self.record.switches != PendingSwitches::default()
+            || (running && (self.record.armed || engine_recording))
     }
 
     /// Called every UI frame: deliver pending Rec switches, then open, feed and close takes
@@ -124,32 +191,28 @@ impl App {
     /// ([`Recorded::Start`], [`Recorded::End`], in order with its events): a take is what it
     /// recorded, whatever the Rec button says by the time the queue is read.
     pub(crate) fn poll_record(&mut self) {
-        let (recorded, rate) = match &mut self.audio {
-            AudioState::Running(s) => {
-                self.record.deliver_switches(&mut s.handle);
-                (std::iter::from_fn(|| s.handle.poll_record()).collect(), s.sample_rate)
-            }
-            // what was set aside during a save is still taken up
-            _ => (Vec::new(), rawdawg_types::units::SampleRate(48_000)),
+        let rate = match &self.audio {
+            AudioState::Running(s) => s.sample_rate,
+            _ => rawdawg_types::units::SampleRate(48_000),
         };
+        let Some(engine) = engine_handle!(self) else { return };
+        self.record.deliver_switches(engine);
+        let recorded: Vec<Recorded> = std::iter::from_fn(|| engine.poll_record()).collect();
         self.record_poll(recorded, rate);
     }
 
     /// What the engine recorded (at `rate`), in its order: a start opens a take, an event goes
-    /// into it, an end closes it there. While a save holds the project it is set aside, in
-    /// order, and taken up at the first poll after the save.
+    /// into it, an end closes it there.
     pub(crate) fn record_poll(&mut self, recorded: Vec<Recorded>, rate: rawdawg_types::units::SampleRate) {
-        self.record.deferred.extend(recorded.into_iter().map(|r| (r, rate)));
-        if self.record.deferred.is_empty() || self.history.is_held() {
-            return;
-        }
-        for (r, rate) in std::mem::take(&mut self.record.deferred) {
+        for r in recorded {
             match r {
-                Recorded::Start { frame, clock, mode } => {
+                Recorded::Start { frame, clock, mode, revision } => {
+                    // the recording that was starting has started: its take covers it now
+                    self.record.start_sent = false;
                     // the engine ends a recording before it starts the next: a take still
                     // open here lost its end with an engine that went away
                     self.finish_take(clock);
-                    self.start_take(frame, rate, mode);
+                    self.start_take(frame, rate, mode, revision);
                 }
                 Recorded::Event(ev) => {
                     if let Some(take) = self.record.take.as_mut() {
@@ -169,16 +232,26 @@ impl App {
         // the take still open ends with the engine (an end after a closed take changes nothing)
         recorded.push(Recorded::End { clock });
         self.record_poll(recorded, rate);
+        // nothing is starting on an engine that is gone (a new one does not resume playback)
+        self.record.start_sent = false;
     }
 
     /// Start a MIDI take of the recording the engine started at `frame` of a stream at `sr`, in
-    /// transport `mode` (the mode it recorded in, not the toolbar's now).
-    fn start_take(&mut self, frame: i64, sr: rawdawg_types::units::SampleRate, mode: TransportMode) {
+    /// transport `mode` with the plan of `revision` (the mode and tempo it recorded with, not the
+    /// toolbar's and the project's now; the project's tempo when that revision is no longer
+    /// kept).
+    fn start_take(&mut self, frame: i64, sr: rawdawg_types::units::SampleRate, mode: TransportMode, revision: u64) {
         if self.held_for_saving() {
             return;
         }
         let Some(channel) = self.selected_channel else { return };
-        let Ok(tempo) = self.project.tempo_map() else { return };
+        let tempo = match self.record.plan_tempos.get(revision) {
+            Some(t) => t.clone(),
+            None => match self.project.tempo_map() {
+                Ok(t) => t,
+                Err(_) => return,
+            },
+        };
         match mode {
             TransportMode::Pattern => {
                 let Some(pid) = self.project.selected_pattern.or_else(|| self.project.patterns.first().map(|p| p.id)) else { return };
