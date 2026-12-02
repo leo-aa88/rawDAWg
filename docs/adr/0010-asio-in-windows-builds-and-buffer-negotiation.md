@@ -348,7 +348,15 @@ decision 2026-12-01):
   bounded work however long the recording: the plan carries an index of each controller's
   events (`Schedule::controller_chase`), and the catch-up does one binary search per
   controller, at most `MAX_CHASED_CONTROLLERS` (256) of them (`Engine::last_chase_reads`;
-  review 6155753843); an event the block's stage cannot hold is counted (`dropped_events`). The sound does not depend on the block size: a synth voice takes
+  review 6155753843); an event the block's stage cannot hold is counted (`dropped_events`).
+  Dense recordings stay bounded (review 6156087506): of several values of one controller at
+  one frame only the last is scheduled; a block stages at most `MAX_CONTROLLERS_PER_BLOCK`
+  (256) controllers, played and restored together, so the stage keeps its room for notes; past
+  it the rest of the span is skipped in one binary search, counted, and the next block
+  restores each controller's latest value. The Song schedule counts the notes and controllers
+  its clips would place before placing any and is refused past `MAX_SCHEDULED_EVENTS` (2^21),
+  a recoverable compile error; a lane with nothing to place walks no repetitions, and a
+  trimmed clip's entry state is found in the pattern, not by walking the passes before it. The sound does not depend on the block size: a synth voice takes
   up a controller at its own 16-sample control boundary, counted from its start, however the
   block is split (`Voice::render_add`).
 - *Real-time rules*: none of this allocates, locks or blocks on the audio thread; what does

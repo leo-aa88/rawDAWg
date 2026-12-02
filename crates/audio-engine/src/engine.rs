@@ -522,6 +522,11 @@ pub struct Engine {
     ctrl_cursor: usize,
     /// Index entries the last controller catch-up read ([`Engine::last_chase_reads`]).
     chase_reads: usize,
+    /// Restore each recorded controller's latest value before the playhead (at a start, seek or
+    /// loop, or after controllers were skipped past the block's budget).
+    ctrl_chase: bool,
+    /// Recorded controllers this block may still stage ([`MAX_CONTROLLERS_PER_BLOCK`]).
+    ctrl_budget: usize,
     /// Emit the automation values in force at the playhead on the next block (after seek/start/swap).
     chase_params: bool,
     playing: bool,
@@ -638,6 +643,11 @@ fn partition_point_counted(slice: &[u32], pred: impl Fn(u32) -> bool, reads: &mu
     lo
 }
 
+/// Recorded controllers one block stages at most (played and restored together): the event
+/// stage keeps the rest of its room (4 096 per channel by default) for notes, and the callback
+/// reads no more of them. It holds a full catch-up ([`crate::schedule::MAX_CHASED_CONTROLLERS`]).
+pub const MAX_CONTROLLERS_PER_BLOCK: usize = crate::schedule::MAX_CHASED_CONTROLLERS;
+
 /// See `Engine::block_map`.
 #[derive(Clone, Copy, Debug, Default)]
 struct BlockMap {
@@ -681,6 +691,8 @@ impl Engine {
             param_cursor: 0,
             ctrl_cursor: 0,
             chase_reads: 0,
+            ctrl_chase: false,
+            ctrl_budget: MAX_CONTROLLERS_PER_BLOCK,
             chase_params: false,
             playing: false,
             mode: TransportMode::Pattern,
@@ -774,6 +786,7 @@ impl Engine {
     fn reseek_cursor(&mut self) {
         self.param_cursor = self.schedule().params.partition_point(|p| p.frame < self.position);
         self.ctrl_cursor = self.schedule().controllers.partition_point(|c| c.frame < self.position);
+        self.ctrl_chase = true;
         self.chase_params = true;
         let pos = self.position;
         let sched = self.schedule();
@@ -1221,6 +1234,7 @@ impl Engine {
     /// Handles loop wrap inside the block (notes crossing the end are truncated).
     fn schedule_block(&mut self, frames: usize) {
         self.span_count = 0;
+        self.ctrl_budget = MAX_CONTROLLERS_PER_BLOCK;
         // a block the transport does not play (stopped, counting in) plays no span: its start is
         // the playhead, but nothing of the song sounds in it (the metronome clicks none of its
         // beats, also when a count-in ends inside it and playback starts with the next block)
@@ -1269,11 +1283,15 @@ impl Engine {
                         self.status.dropped_events.incr();
                     }
                 }
-                // recorded controllers: the latest of each (channel, CC / bend / pressure) before
-                // the playhead, so a bend held there is in place when playback starts, seeks or
-                // loops back. One binary search per controller in the schedule's index (at most
-                // MAX_CHASED_CONTROLLERS of them), however long the recording before it. One with
-                // none before it keeps its value
+            }
+            // recorded controllers: the latest of each (channel, CC / bend / pressure) before the
+            // playhead, so a bend held there is in place when playback starts, seeks or loops
+            // back. One binary search per controller in the schedule's index (at most
+            // MAX_CHASED_CONTROLLERS of them), however long the recording before it; within the
+            // block's controller budget, the rest in the next block. One with none before it
+            // keeps its value
+            if self.ctrl_chase && self.ctrl_budget >= self.schedule().controller_chase.len() {
+                self.ctrl_chase = false;
                 self.chase_reads = 0;
                 for k in 0..self.schedule().controller_chase.len() {
                     let mut reads = 0usize;
@@ -1284,10 +1302,11 @@ impl Engine {
                         (n > 0).then(|| s.controllers[list[n - 1] as usize])
                     };
                     self.chase_reads += reads;
-                    if let Some(c) = latest
-                        && !self.stage.push(c.channel_index as usize, c.event(block_offset as u32))
-                    {
-                        self.status.dropped_events.incr();
+                    if let Some(c) = latest {
+                        self.ctrl_budget -= 1;
+                        if !self.stage.push(c.channel_index as usize, c.event(block_offset as u32)) {
+                            self.status.dropped_events.incr();
+                        }
                     }
                 }
             }
@@ -1307,15 +1326,26 @@ impl Engine {
                 }
             }
             // recorded controllers in [start, end), before the note-ons of the same frame (a bend
-            // recorded with a note is in place when it starts)
+            // recorded with a note is in place when it starts). At most the block's controller
+            // budget: past it the rest of the span is skipped in one step (counted), and the next
+            // block restores each controller's latest value, so the stage keeps room for notes
+            // and the callback's work stays bounded however dense the recording
             while let Some(c) = self.schedule().controllers.get(self.ctrl_cursor).copied() {
                 if c.frame >= end {
+                    break;
+                }
+                if self.ctrl_budget == 0 {
+                    let skipped = self.schedule().controllers[self.ctrl_cursor..].partition_point(|c| c.frame < end);
+                    self.ctrl_cursor += skipped;
+                    self.status.dropped_events.add(skipped as u64);
+                    self.ctrl_chase = true;
                     break;
                 }
                 self.ctrl_cursor += 1;
                 if c.frame < start {
                     continue;
                 }
+                self.ctrl_budget -= 1;
                 let at = (c.frame - start) as u32 + block_offset as u32;
                 if !self.stage.push(c.channel_index as usize, c.event(at)) {
                     self.status.dropped_events.incr();

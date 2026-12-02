@@ -554,7 +554,7 @@ fn automation_curve_schedules_sampled_param_events_and_renders_a_ramp() {
     // master gain: 0 at bar 1, linear to 1 at bar 2 (tick 3840), step down to 0.25 at bar 3 start
     let (p, _) =
         automation_song(vec![(0, 0.0, Interpolation::Linear), (3840, 1.0, Interpolation::Linear), (3841, 0.25, Interpolation::Step)], rawdawg_project::AutomationMode::Read);
-    let s = Schedule::for_song(&p, &p.tempo_map().unwrap(), SampleRate(48_000));
+    let s = Schedule::for_song(&p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
     assert!(!s.params.is_empty());
     assert_eq!(s.params[0].frame, 0);
     assert_eq!(s.params[0].value, 0.0);
@@ -575,7 +575,7 @@ fn automation_curve_schedules_sampled_param_events_and_renders_a_ramp() {
     assert!(late > 0.1 && after < late * 0.5, "step down to 0.25 after bar 2: late {late} after {after}");
     // Off mode produces no events
     let (p_off, _) = automation_song(vec![(0, 0.0, Interpolation::Linear), (3840, 1.0, Interpolation::Linear)], rawdawg_project::AutomationMode::Off);
-    assert!(Schedule::for_song(&p_off, &p_off.tempo_map().unwrap(), SampleRate(48_000)).params.is_empty());
+    assert!(Schedule::for_song(&p_off, &p_off.tempo_map().unwrap(), SampleRate(48_000)).unwrap().params.is_empty());
 }
 
 #[test]
@@ -1473,14 +1473,14 @@ fn pattern_automation_loops_with_the_pattern_and_follows_its_clips_in_song_mode(
         muted: false,
         content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(1920), looped: true },
     });
-    let s = Schedule::for_song(&p, &tempo, rate);
+    let s = Schedule::for_song(&p, &tempo, rate).unwrap();
     let events: Vec<(i64, f32)> = s.params.iter().map(|q| (q.frame, q.value)).collect();
     // clip at bar 3 (frame 192000), entering half way: loud; the pattern restarts at frame
     // 240000 (quiet), its step comes at 288000 (loud), it restarts at 336000 (quiet)
     assert_eq!(events, vec![(192_000, 1.0), (240_000, 0.2), (288_000, 1.0), (336_000, 0.2)]);
     // an Off pattern curve plays nowhere
     p.automation[0].mode = rawdawg_project::AutomationMode::Off;
-    assert!(Schedule::for_song(&p, &tempo, rate).params.is_empty());
+    assert!(Schedule::for_song(&p, &tempo, rate).unwrap().params.is_empty());
     assert!(Schedule::for_pattern(&p, pid, &tempo, rate).params.is_empty());
 }
 
@@ -3145,12 +3145,14 @@ fn a_song_clip_entering_its_pattern_late_starts_with_the_expression_recorded_bef
         render_peak(&mut engine, 256, blocks);
         seen.lock().unwrap().clone()
     };
-    // through the clip's start (frame 96 000): mod wheel 0.2 then the entry's own 0.8, the bend,
-    // then the note at tick 3 840 + 480 (frame 108 000), bent
+    // through the clip's start (frame 96 000): the mod wheel recorded at the entry itself (0.8:
+    // the value before the entry, 0.2, would be replaced at the same sample, so only the last
+    // of the frame is kept), the bend from before the entry, then the note at tick 3 840 + 480
+    // (frame 108 000), bent
     let events = play(0, 440);
     let start: Vec<EventKind> = events.iter().filter(|(f, _)| *f == 96_000).map(|(_, k)| *k).collect();
     let cc: Vec<f32> = start.iter().filter_map(|k| if let EventKind::Control { cc: 1, value } = k { Some(*value) } else { None }).collect();
-    assert_eq!(cc, [0.2, 0.8], "the value before the entry, then the one recorded at it");
+    assert_eq!(cc, [0.8], "the value recorded at the entry wins over the one before it");
     assert!(start.contains(&EventKind::PitchBend { value: 0.5 }), "the bend in force at the entry: {start:?}");
     let on = events.iter().position(|(_, k)| matches!(k, EventKind::NoteOn { .. })).expect("the note");
     assert_eq!(events[on].0, 108_000);
@@ -3160,4 +3162,77 @@ fn a_song_clip_entering_its_pattern_late_starts_with_the_expression_recorded_bef
     let events = play(3840 + 300, 2);
     let at_seek: Vec<EventKind> = events.iter().filter(|(f, _)| *f == (3840 + 300) * 25).map(|(_, k)| *k).collect();
     assert!(at_seek.contains(&EventKind::PitchBend { value: 0.5 }) && at_seek.contains(&EventKind::Control { cc: 1, value: 0.8 }), "{at_seek:?}");
+}
+
+#[test]
+fn dense_recorded_controllers_leave_room_for_notes_and_bounded_work_per_block() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6156087506: playback staged every recorded controller of a block, however many,
+    // and visited each one even once the stage was full: 4 096 updates of one CC at a note's
+    // frame filled the default 4 096-slot stage, and the note-on was dropped
+    let limits = EngineLimits::DEFAULT;
+    let ctl = |tick: i64, channel: u8, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel, kind };
+    let play = |p: &Project, blocks: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(70_000)));
+        engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, blocks);
+        let dropped = handle.status.dropped_events.get();
+        (seen.lock().unwrap().clone(), dropped)
+    };
+    // one CC written 4 096 times at the note's frame (tick 100, frame 2 500): the last value and
+    // the note
+    let mut p = project_with_notes(&[(100, 480, 60)]);
+    p.patterns[0].lanes[0].controllers = (0..4096).map(|i| ctl(100, 0, ControllerKind::Cc { cc: 1, value: i as f32 / 4095.0 })).collect();
+    let (events, _) = play(&p, 12);
+    let at: Vec<EventKind> = events.iter().filter(|(f, _)| *f == 2_500).map(|(_, k)| *k).collect();
+    assert_eq!(at.iter().filter(|k| matches!(k, EventKind::Control { .. })).collect::<Vec<_>>(), [&EventKind::Control { cc: 1, value: 1.0 }], "one value: the last");
+    assert!(at.iter().any(|k| matches!(k, EventKind::NoteOn { pitch: 60, .. })), "the note plays: {}", at.len());
+    // 2 048 different controllers (CC 0–127 on MIDI channels 0–15) at the note's frame: the note
+    // plays, at most the block's budget of controllers is staged, the rest is counted
+    let mut p = project_with_notes(&[(100, 480, 60)]);
+    p.patterns[0].lanes[0].controllers = (0..16u8).flat_map(|ch| (0..128u8).map(move |cc| (ch, cc))).map(|(ch, cc)| ctl(100, ch, ControllerKind::Cc { cc, value: 0.5 })).collect();
+    let (events, dropped) = play(&p, 12);
+    let block_of_note: Vec<&(i64, EventKind)> = events.iter().filter(|(f, _)| (2_304..2_560).contains(f)).collect();
+    assert!(block_of_note.iter().any(|(_, k)| matches!(k, EventKind::NoteOn { pitch: 60, .. })), "the note plays");
+    let staged = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { .. })).count();
+    assert!(staged <= rawdawg_audio_engine::engine::MAX_CONTROLLERS_PER_BLOCK, "{staged} controllers staged in one block");
+    assert!(dropped >= (2048 - staged) as u64, "the rest counted: {dropped}");
+    // the next block restores the latest values it can (the first 256 controllers)
+    let next: usize = events.iter().filter(|(f, k)| (2_560..2_816).contains(f) && matches!(k, EventKind::Control { .. })).count();
+    assert_eq!(next, rawdawg_audio_engine::schedule::MAX_CHASED_CONTROLLERS, "restored in the next block");
+}
+
+#[test]
+fn a_song_whose_clips_repeat_a_tiny_pattern_too_often_is_refused_before_anything_is_placed() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6156087506: a one-tick pattern with a controller, looped by a clip 2^40 ticks long,
+    // made the Song schedule place one controller per tick: memory ran out while compiling
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(1);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 0.5 } }];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(1 << 40),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: true },
+    });
+    let started = std::time::Instant::now();
+    let err = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).err().expect("refused");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "at once, before placing anything");
+    assert!(matches!(err, rawdawg_audio_engine::CompileError::Invalid(ref m) if m.contains("notes and controllers")), "{err}");
+    // an empty lane looped as long walks no repetitions either
+    p.patterns[0].lanes[0].controllers.clear();
+    let started = std::time::Instant::now();
+    assert!(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_ok());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }

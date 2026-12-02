@@ -755,7 +755,7 @@ pub fn compile_with(
     let meter = project.meter_map().map_err(|e| CompileError::Invalid(e.to_string()))?;
     let pattern_schedule =
         project.selected_pattern.or_else(|| project.patterns.first().map(|p| p.id)).map(|pid| Schedule::for_pattern(project, pid, &tempo, rate)).unwrap_or_default();
-    let song_schedule = Schedule::for_song(project, &tempo, rate);
+    let song_schedule = Schedule::for_song(project, &tempo, rate).map_err(CompileError::Invalid)?;
     let loop_frames = (song_schedule.loop_start_frame, song_schedule.loop_end_frame);
     let (audio_clips, stream_worker) = audio_clip_nodes(project, &tempo, rate, master_index, assets, loop_frames);
     let _ = Db::UNITY;

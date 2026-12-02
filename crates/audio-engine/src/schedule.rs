@@ -55,9 +55,24 @@ impl ScheduledController {
 /// one schedule are played but not restored (counted in `Schedule::unchased_controllers`).
 pub const MAX_CHASED_CONTROLLERS: usize = 256;
 
-/// Controllers in playing order: by frame, recorded order kept within a frame (stable).
-fn sort_controllers(controllers: &mut [ScheduledController]) {
+/// Notes and controllers one schedule may hold: past it the Song schedule is refused (a
+/// recoverable compile error), before anything is placed.
+pub const MAX_SCHEDULED_EVENTS: u128 = 1 << 21;
+
+/// Controllers in playing order: by frame, recorded order kept within a frame (stable). Of
+/// several values of one controller at one frame only the last is kept: the others would be
+/// replaced at the same sample, so a flood of them costs the audio thread nothing.
+fn sort_controllers(controllers: &mut Vec<ScheduledController>) {
     controllers.sort_by_key(|c| c.frame);
+    let mut keep = vec![true; controllers.len()];
+    let mut last_at: std::collections::HashMap<((u16, u8, u8), i64), usize> = std::collections::HashMap::new();
+    for (i, c) in controllers.iter().enumerate() {
+        if let Some(earlier) = last_at.insert((c.key(), c.frame), i) {
+            keep[earlier] = false;
+        }
+    }
+    let mut k = keep.iter();
+    controllers.retain(|_| *k.next().expect("one flag per controller"));
 }
 
 /// For each controller key, the indices of its events in `controllers` (ascending), so a seek
@@ -179,8 +194,28 @@ impl Schedule {
         })
     }
 
-    /// Song mode: pattern clips placed on tracks, using the full tempo map.
-    pub fn for_song(project: &Project, tempo: &TempoMap, rate: SampleRate) -> Self {
+    /// How many notes and controllers the Song schedule would place (an upper bound, counted
+    /// without placing any): each pattern clip's repetitions times its lanes' events.
+    pub fn song_events(project: &Project) -> u128 {
+        let mut total: u128 = 0;
+        for clip in project.clips.iter().filter(|c| !c.muted) {
+            let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
+            let Some(pat) = project.pattern(*pattern_id) else { continue };
+            let plen = pat.length_ticks.0.max(1);
+            let reps: u128 = if *looped { (((clip.length_ticks.0.max(0) + source_offset_ticks.0.max(0) + plen - 1) / plen).max(1)) as u128 } else { 1 };
+            let events: u128 = pat.lanes.iter().map(|l| (l.notes.len() + l.controllers.len()) as u128).sum();
+            total = total.saturating_add(reps.saturating_mul(events));
+        }
+        total
+    }
+
+    /// Song mode: pattern clips placed on tracks, using the full tempo map. Refused, before
+    /// anything is placed, when it would hold more than [`MAX_SCHEDULED_EVENTS`].
+    pub fn for_song(project: &Project, tempo: &TempoMap, rate: SampleRate) -> Result<Self, String> {
+        let events = Self::song_events(project);
+        if events > MAX_SCHEDULED_EVENTS {
+            return Err(format!("the song would play {events} notes and controllers (clips repeating their patterns); at most {MAX_SCHEDULED_EVENTS} are played"));
+        }
         let mut notes = Vec::new();
         let mut controllers = Vec::new();
         let mut end_tick = Tick::ZERO;
@@ -203,28 +238,40 @@ impl Schedule {
             let reps = if *looped { ((clip.length_ticks.0 + source_offset_ticks.0 + plen - 1) / plen).max(1) } else { 1 };
             for lane in &pat.lanes {
                 let Some(ci) = project.channels.iter().position(|c| c.id == lane.channel_id) else { continue };
+                // nothing to place: no walk through the clip's repetitions
+                if lane.notes.is_empty() && lane.controllers.is_empty() {
+                    continue;
+                }
                 // a clip entering the pattern past its start (a source offset) starts with the
                 // expression recorded before that point, the latest of each controller, at the
                 // clip's first frame: before an event recorded at the entry itself (pushed first,
-                // the sort keeps the order) and before its notes (event rank)
-                let mut entry: std::collections::BTreeMap<(u16, u8, u8), (i64, ScheduledController)> = std::collections::BTreeMap::new();
+                // the sort keeps the order) and before its notes (event rank). Found in the
+                // pattern itself, not by walking the repetitions before the entry: the latest
+                // before the entry's place in the pattern, or, for one entered on a later pass
+                // of a looped clip, the latest anywhere in it
+                let offset = source_offset_ticks.0.max(0);
+                let into = if *looped { offset.rem_euclid(plen) } else { offset };
+                let earlier_pass = *looped && offset >= plen;
+                let mut entry: std::collections::BTreeMap<(u16, u8, u8), (bool, i64, ScheduledController)> = std::collections::BTreeMap::new();
                 let clip_frame = tempo.tick_to_frame(clip.start_tick, rate);
-                for rep in 0..reps {
+                if offset > 0 {
                     for c in lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0)) {
-                        let local = c.tick.0 + rep * plen - source_offset_ticks.0;
-                        if local >= 0 {
+                        let this_pass = c.tick.0 < into;
+                        if !this_pass && !earlier_pass {
                             continue;
                         }
                         let at = ScheduledController { frame: clip_frame, channel_index: ci as u16, midi_channel: c.channel, kind: c.kind };
+                        // this pass's events are later than the earlier pass's; within one, the later tick
+                        let rank = (this_pass, c.tick.0);
                         match entry.get(&at.key()) {
-                            Some((later, _)) if *later > local => {}
+                            Some((p, t, _)) if (*p, *t) > rank => {}
                             _ => {
-                                entry.insert(at.key(), (local, at));
+                                entry.insert(at.key(), (this_pass, c.tick.0, at));
                             }
                         }
                     }
                 }
-                controllers.extend(entry.into_values().map(|(_, c)| c));
+                controllers.extend(entry.into_values().map(|(_, _, c)| c));
                 for rep in 0..reps {
                     for n in &lane.notes {
                         let local_on = n.tick.0 + rep * plen - source_offset_ticks.0;
@@ -290,7 +337,7 @@ impl Schedule {
             Some(l) if l.enabled => (tempo.tick_to_frame(l.start_tick, rate), tempo.tick_to_frame(l.end_tick, rate), true),
             _ => (0, tempo.tick_to_frame(end_tick, rate).max(1), false),
         };
-        Self { notes, controllers, controller_chase, unchased_controllers, params, loop_start_frame: ls, loop_end_frame: le.max(ls + 1), loop_enabled: en }
+        Ok(Self { notes, controllers, controller_chase, unchased_controllers, params, loop_start_frame: ls, loop_end_frame: le.max(ls + 1), loop_enabled: en })
     }
 }
 
