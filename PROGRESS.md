@@ -715,7 +715,7 @@ The review's conflicts are against the reviewer's local `26b26ad`; GitHub report
 
 Mutation checks (each alone, restored after): Stop or Pause keeping the count-in, the toolbar's Stop and Space looking only at playing, Discard and close unguarded: each failed its test. Survived: Save and close unguarded (its save refuses during a recording and the prompt stays with the same note; the check is kept so no answer changes anything first).
 
-Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (733 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46818697055 on `f057301` was still running when this was pushed.
+Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (733 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46818697055 on `f057301` was cancelled by this push (superseded, not failed); run 46820825359 on `4053b48` in progress when recorded.
 
 ## Commands and results (this machine, 2026-11-24)
 
