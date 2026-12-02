@@ -3878,10 +3878,6 @@ fn a_large_arrangement_compiles_without_a_scan_per_clip() {
         let index = SongClips::of(&q);
         let continuing = index.continues.iter().filter(|c| **c).count();
         assert_eq!(continuing, if name == "split pieces" { 99_999 } else { 0 }, "{name}");
-        // the pieces all keep the first piece's precedence
-        if name == "split pieces" {
-            assert!(index.precedence.iter().all(|p| *p == index.precedence[0]));
-        }
     }
 }
 
@@ -3905,4 +3901,109 @@ fn a_played_controller_refused_for_room_is_restored_at_the_next_block() {
     render_peak(&mut engine, 256, 16);
     let got: std::collections::BTreeSet<u8> = seen.lock().unwrap().iter().filter_map(|(_, k)| if let EventKind::Control { cc, .. } = k { Some(*cc) } else { None }).collect();
     assert_eq!(got, (20..26).collect(), "every controller reaches the instrument");
+}
+
+#[test]
+fn a_value_refused_during_an_unfinished_restore_is_still_restored() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6160233863: a played value refused for room only asked for "a restore", which went
+    // on from where an unfinished one had stopped, past the refused controller: its new value
+    // never arrived. Stage of 16 (a quarter, 4, for restored and for played controllers): CC
+    // 20–25 set at tick 10; a seek to 300 restores 20–23 and stops at 24; in that block CC 30–33
+    // take the played quarter and a new CC 20 value (0.9) is refused. It is restored all the same
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let cc = |tick: i64, cc: u8, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc, value } };
+    let mut controllers: Vec<ControllerEvent> = (20..26).map(|n| cc(10, n, 0.5)).collect();
+    controllers.extend((30..34).map(|n| cc(301, n, 0.5)));
+    controllers.push(cc(302, 20, 0.9));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let first: Vec<EventKind> = seen.lock().unwrap().iter().map(|(_, k)| *k).collect();
+    assert!(!first.contains(&EventKind::Control { cc: 20, value: 0.9 }), "the new CC 20 found no room in its block: {first:?}");
+    render_peak(&mut engine, 256, 8);
+    let last_20 = seen.lock().unwrap().iter().rev().find_map(|(_, k)| if let EventKind::Control { cc: 20, value } = k { Some(*value) } else { None });
+    assert_eq!(last_20, Some(0.9), "CC 20's newest value reaches the instrument");
+    let got: std::collections::BTreeSet<u8> = seen.lock().unwrap().iter().filter_map(|(_, k)| if let EventKind::Control { cc, .. } = k { Some(*cc) } else { None }).collect();
+    assert!((20..26).all(|n| got.contains(&n)), "and the rest of the restore: {got:?}");
+}
+
+#[test]
+fn a_loop_wrap_inside_a_block_restores_the_controllers_at_the_wrap() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, LoopRange, Track};
+    use rawdawg_types::events::EventKind;
+    // review 6160233863 (independent review): the restore marked all 256 controllers pending but
+    // cleared only the ones there are, so it ran again at the start of every block and the
+    // restore a loop wrap asks for waited for the next block. Song loop 960–3840, bend +0.5 at
+    // 480 and -0.5 at 2 000, a note at 960; 255-frame blocks (the wrap falls inside one): at
+    // each wrap the note starts after the +0.5 the loop start has
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(960, 240, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::PitchBend { value } };
+    p.patterns[0].lanes[0].controllers = vec![ctl(480, 0.5), ctl(2000, -0.5)];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(3840),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: false },
+    });
+    p.r#loop = Some(LoopRange { start_tick: Tick(960), end_tick: Tick(3840), enabled: true });
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    // two passes and a half: 96 000 + 2 * 72 000 frames
+    render_peak(&mut engine, 255, 250_000 / 255);
+    let events = seen.lock().unwrap().clone();
+    let ons: Vec<usize> = events.iter().enumerate().filter(|(_, (_, k))| matches!(k, EventKind::NoteOn { .. })).map(|(i, _)| i).collect();
+    assert!(ons.len() >= 3, "the note at every pass: {}", ons.len());
+    for &on in &ons[1..] {
+        let bend = events[..on].iter().rev().find_map(|(_, k)| if let EventKind::PitchBend { value } = k { Some(*value) } else { None });
+        assert_eq!(bend, Some(0.5), "the loop start's bend restored at the wrap, before the note");
+    }
+}
+
+#[test]
+fn a_controller_reset_refused_for_room_writes_its_defaults_when_restored() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6160233863 (independent review): a refused reset of all controllers was restored on
+    // its own, and skipped every default whose controller had an earlier value of its own, as if
+    // that controller's restore would write it, though only the reset was pending: the bend and
+    // the pedal stayed. Stage of 16 (4 played a block): bend +0.5 and pedal down at 100; at 300
+    // CC 2–5 fill the played quarter and a reset at 301 is refused
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    let mut controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(100, ControllerKind::Cc { cc: 64, value: 1.0 })];
+    controllers.extend((2..6).map(|cc| ctl(300, ControllerKind::Cc { cc, value: 0.5 })));
+    controllers.push(ctl(301, ControllerKind::Cc { cc: 121, value: 0.0 }));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 40);
+    let events = seen.lock().unwrap().clone();
+    assert!(!events.iter().any(|(_, k)| matches!(k, EventKind::Control { cc: 121, .. })), "the reset found no room (and is never sent as such)");
+    let last_bend = events.iter().rev().find_map(|(_, k)| if let EventKind::PitchBend { value } = k { Some(*value) } else { None });
+    let last_pedal = events.iter().rev().find_map(|(_, k)| if let EventKind::Control { cc: 64, value } = k { Some(*value) } else { None });
+    assert_eq!((last_bend, last_pedal), (Some(0.0), Some(0.0)), "its defaults written when it was restored");
 }

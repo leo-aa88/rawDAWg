@@ -558,9 +558,13 @@ pub struct Engine {
     ctrl_chase: bool,
     /// Recorded controllers this block may still play ([`MAX_CONTROLLERS_PER_BLOCK`]).
     ctrl_budget: usize,
-    /// Where an unfinished restore goes on: the index of the controller key it stopped at, and
-    /// for a reset of all controllers the default it stopped at.
-    chase_next: (usize, usize),
+    /// The controllers (by their index in the schedule's chase keys, at most
+    /// `MAX_CHASED_CONTROLLERS`) still to restore: all after a seek, a loop or a skip, one whose
+    /// value due in a block found no room. Each is cleared when its state is written.
+    chase_pending: [u64; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
+    /// A reset of all controllers whose defaults did not all fit: its key and the default it
+    /// stopped at (`usize::MAX` when none).
+    chase_partial: (usize, usize),
     /// This block has restored the recorded controllers once (a restore asked for again in the
     /// same block, at another loop wrap, waits for the next): its own bound, apart from the
     /// controllers played, so a restore never takes their room.
@@ -733,7 +737,8 @@ impl Engine {
             ctrl_chase: false,
             ctrl_budget: MAX_CONTROLLERS_PER_BLOCK,
             ctrl_chased: false,
-            chase_next: (0, 0),
+            chase_pending: [0; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
+            chase_partial: (usize::MAX, 0),
             chase_params: false,
             playing: false,
             mode: TransportMode::Pattern,
@@ -827,12 +832,36 @@ impl Engine {
     fn reseek_cursor(&mut self) {
         self.param_cursor = self.schedule().params.partition_point(|p| p.frame < self.position);
         self.ctrl_cursor = self.schedule().controllers.partition_point(|c| c.frame < self.position);
-        self.ctrl_chase = true;
-        self.chase_next = (0, 0);
+        self.restore_all_controllers();
         self.chase_params = true;
         let pos = self.position;
         let sched = self.schedule();
         self.cursor = sched.notes.partition_point(|n| n.on_frame < pos);
+    }
+
+    /// Restore every recorded controller (a seek, a loop, a skip of the block's controllers).
+    fn restore_all_controllers(&mut self) {
+        // one bit per controller there is: a bit past them would never be cleared, and the
+        // restore would run again every block (and a loop wrap's restore wait for the next)
+        let n = self.schedule().controller_chase.len().min(crate::schedule::MAX_CHASED_CONTROLLERS);
+        for (w, word) in self.chase_pending.iter_mut().enumerate() {
+            let bits = n.saturating_sub(w * 64).min(64);
+            *word = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        }
+        self.chase_partial = (usize::MAX, 0);
+        self.ctrl_chase = true;
+    }
+
+    /// Restore one recorded controller at the next block (its value due in a block found no
+    /// room). A controller past the index (`MAX_CHASED_CONTROLLERS`) cannot be: it was counted.
+    fn restore_controller(&mut self, key: (u16, u8, u8)) {
+        if let Ok(k) = self.schedule().controller_chase_keys.binary_search(&key) {
+            self.chase_pending[k / 64] |= 1 << (k % 64);
+            if k == self.chase_partial.0 {
+                self.chase_partial = (usize::MAX, 0);
+            }
+            self.ctrl_chase = true;
+        }
     }
 
     /// Stage one restored controller value at `block_offset`: at most
@@ -1362,52 +1391,57 @@ impl Engine {
                     }
                     self.chase_reads += reads;
                 }
-                // the state they leave, one write per controller: a value, or its default when a
-                // reset of all controllers on its channel came after it; a reset writes the
-                // defaults of what it covers that has no value of its own here; the reset itself
-                // is never sent (its pedal-up would release notes a later pedal-down holds).
-                // At most MAX_CHASED_CONTROLLERS writes, each a few binary searches, and never
-                // more than half of a channel's stage (the rest stays for its notes); what does
-                // not fit is counted
-                // A restore that runs out of room (its quarter of a channel's stage, or its writes)
-                // goes on from that controller at the next block, worked out afresh there
+                // the state they leave, one write per controller still to restore (`chase_pending`:
+                // all of them after a seek, a loop or a skip, and any whose value due in a block
+                // found no room): a value, or its default when a reset of all controllers on its
+                // channel came after it; a reset writes the defaults of what it covers that has no
+                // value of its own here; the reset itself is never sent (its pedal-up would
+                // release notes a later pedal-down holds). Within the restore's quarter of each
+                // channel's stage and MAX_CHASED_CONTROLLERS writes a block, each a few binary
+                // searches; what does not fit stays to restore at the next block (worked out
+                // afresh there), a reset from the default it stopped at, so a restore always gets
+                // further
                 let mut writes = 0usize;
-                let mut resume = None;
-                let (from_key, from_default) = self.chase_next;
-                'keys: for k in from_key.min(n_keys)..n_keys {
-                    if latest[k] == u32::MAX {
+                let (partial_key, partial_default) = self.chase_partial;
+                'keys: for k in 0..n_keys {
+                    if self.chase_pending[k / 64] & (1 << (k % 64)) == 0 {
                         continue;
                     }
-                    let c = self.schedule().controllers[latest[k] as usize];
-                    if c.is_controller_reset() {
-                        // its defaults one by one: an unfinished one goes on from the default it
-                        // stopped at, so a restore always gets further
-                        let skip = if k == from_key { from_default } else { 0 };
-                        for (n, d) in c.reset_writes().into_iter().enumerate().skip(skip) {
-                            let own = self.schedule().controller_chase_keys.binary_search(&d.key()).ok().is_some_and(|j| latest[j] != u32::MAX);
-                            if !own && !self.stage_restored(d, block_offset, &mut writes) {
-                                resume = Some((k, n));
-                                break 'keys;
+                    if latest[k] != u32::MAX {
+                        let c = self.schedule().controllers[latest[k] as usize];
+                        if c.is_controller_reset() {
+                            let skip = if k == partial_key { partial_default } else { 0 };
+                            for (n, d) in c.reset_writes().into_iter().enumerate().skip(skip) {
+                                // a controller set after the reset keeps its value; one set before it
+                                // takes the default, written by its own restore when that is
+                                // pending, else here (a refused reset restored on its own)
+                                let own = self
+                                    .schedule()
+                                    .controller_chase_keys
+                                    .binary_search(&d.key())
+                                    .ok()
+                                    .is_some_and(|j| latest[j] != u32::MAX && (latest[j] > latest[k] || self.chase_pending[j / 64] & (1 << (j % 64)) != 0));
+                                if !own && !self.stage_restored(d, block_offset, &mut writes) {
+                                    self.chase_partial = (k, n);
+                                    break 'keys;
+                                }
+                            }
+                        } else {
+                            let reset_key = (c.channel_index, c.midi_channel, 121);
+                            let reset_after = c.reset_default().is_some()
+                                && self.schedule().controller_chase_keys.binary_search(&reset_key).ok().is_some_and(|j| latest[j] != u32::MAX && latest[j] > latest[k]);
+                            let c = if reset_after { c.reset_default().unwrap_or(c) } else { c };
+                            if !self.stage_restored(c, block_offset, &mut writes) {
+                                break;
                             }
                         }
-                        continue;
                     }
-                    let reset_key = (c.channel_index, c.midi_channel, 121);
-                    let reset_after = c.reset_default().is_some()
-                        && self.schedule().controller_chase_keys.binary_search(&reset_key).ok().is_some_and(|j| latest[j] != u32::MAX && latest[j] > latest[k]);
-                    let c = if reset_after { c.reset_default().unwrap_or(c) } else { c };
-                    if !self.stage_restored(c, block_offset, &mut writes) {
-                        resume = Some((k, 0));
-                        break;
+                    self.chase_pending[k / 64] &= !(1 << (k % 64));
+                    if k == partial_key {
+                        self.chase_partial = (usize::MAX, 0);
                     }
                 }
-                match resume {
-                    Some(at) => {
-                        self.chase_next = at;
-                        self.ctrl_chase = true;
-                    }
-                    None => self.chase_next = (0, 0),
-                }
+                self.ctrl_chase = self.chase_pending.iter().any(|w| *w != 0);
             }
             // automation events in [start, end)
             while let Some(p) = self.schedule().params.get(self.param_cursor).copied() {
@@ -1437,7 +1471,7 @@ impl Engine {
                     let skipped = self.schedule().controllers[self.ctrl_cursor..].partition_point(|c| c.frame < end);
                     self.ctrl_cursor += skipped;
                     self.status.dropped_events.add(skipped as u64);
-                    self.ctrl_chase = true;
+                    self.restore_all_controllers();
                     break;
                 }
                 self.ctrl_cursor += 1;
@@ -1447,9 +1481,10 @@ impl Engine {
                 self.ctrl_budget -= 1;
                 let at = (c.frame - start) as u32 + block_offset as u32;
                 if !self.stage.push_controller(c.channel_index as usize, c.event(at), false) {
-                    // no room for it: counted, and its state restored at the next block
+                    // no room for it: counted, and its controller restored at the next block
+                    // (whatever a restore under way has already passed)
                     self.status.dropped_events.incr();
-                    self.ctrl_chase = true;
+                    self.restore_controller(c.key());
                 }
             }
             // note-ons in [start, end)

@@ -8713,6 +8713,72 @@ fn splitting_a_clip_keeps_which_of_two_clips_bends_at_one_frame_wins() {
 }
 
 #[test]
+fn a_split_on_one_track_keeps_its_place_against_a_clip_ending_at_the_same_point() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use rawdawg_types::units::{SampleRate, Tick};
+    // review 6160233863: precedence followed the clip a piece was traced back to by where clips
+    // stop, and another clip stopping at the same point could stand in for it. Clips [D, B, A]:
+    // A and B on one track bend at 600 (0.2 and 0.8; A, later in the list, wins), D on another
+    // track plays A's pattern up to 480. Split A at 480: A-left ends where D does, and A-right
+    // took D's place before B: B won. The right half now goes just after the left in the list
+    // and with B after A ([D, A, B]: B wins), where appending the right half would put it last
+    for a_last in [true, false] {
+        let mut h = Harness::new(None);
+        let channel = h.app.selected_channel.expect("a channel");
+        let ctl = |value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(600), channel: 0, kind: ControllerKind::PitchBend { value } };
+        let mut a = h.app.project.patterns[0].clone();
+        a.length_ticks = Tick(1000);
+        a.lanes = vec![rawdawg_project::Lane { channel_id: channel, notes: vec![], controllers: vec![ctl(0.2)] }];
+        let mut b = a.clone();
+        b.id = rawdawg_types::PatternId::new();
+        b.lanes[0].controllers = vec![ctl(0.8)];
+        let (a_id, b_id) = (a.id, b.id);
+        h.app.project.patterns = vec![a, b];
+        let tracks: Vec<_> = (0..2).map(|_| rawdawg_types::TrackId::new()).collect();
+        h.app.project.tracks = tracks.iter().map(|id| Track { id: *id, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }).collect();
+        let clip = |track, pattern_id, len: i64| Clip {
+            id: rawdawg_types::ClipId::new(),
+            track_id: track,
+            start_tick: Tick(0),
+            length_ticks: Tick(len),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(0), looped: false },
+        };
+        let clip_a = clip(tracks[0], a_id, 1000);
+        let clip_b = clip(tracks[0], b_id, 1000);
+        h.app.project.clips = if a_last { vec![clip(tracks[1], a_id, 480), clip_b, clip_a.clone()] } else { vec![clip(tracks[1], a_id, 480), clip_a.clone(), clip_b] };
+        let winner = ControllerKind::PitchBend { value: if a_last { 0.2 } else { 0.8 } };
+        let heard = |h: &Harness| {
+            let song = rawdawg_audio_engine::schedule::Schedule::for_song(&h.app.project, &h.app.project.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+            let at: Vec<_> = song.controllers.iter().filter(|c| c.frame == 600 * 25).map(|c| c.kind).collect();
+            assert_eq!(at.len(), 1, "one bend kept at the frame: {at:?}");
+            at[0]
+        };
+        assert_eq!(heard(&h), winner, "before the split (A last: {a_last})");
+        let mut cmds = Vec::new();
+        super::playlist::split_clips_at(&mut h.app, &mut cmds, &[clip_a], 480);
+        for cmd in cmds {
+            h.app.apply(cmd);
+        }
+        assert_eq!(h.app.project.clips.len(), 4);
+        assert_eq!(heard(&h), winner, "after the split (A last: {a_last})");
+        // undone, the clips are as they were
+        h.app.undo();
+        assert_eq!(h.app.project.clips.len(), 3);
+        assert_eq!(heard(&h), winner);
+        // a clip removed and brought back by undo returns to its place in the list (not the end,
+        // where it would now win)
+        let order = |h: &Harness| h.app.project.clips.iter().map(|c| c.id).collect::<Vec<_>>();
+        let before = order(&h);
+        let removed = h.app.project.clips[1].id;
+        h.app.apply(rawdawg_project::Command::RemoveClip { id: removed });
+        h.app.undo();
+        assert_eq!(order(&h), before, "back in its place");
+        assert_eq!(heard(&h), winner, "the same clip wins");
+    }
+}
+
+#[test]
 fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
     use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
     use rawdawg_project::ClipContent;

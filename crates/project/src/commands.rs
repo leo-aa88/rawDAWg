@@ -169,6 +169,14 @@ pub enum Command {
     AddClip {
         clip: Clip,
     },
+    /// A clip at `index` in the project's clip list (clamped to its end): where it decides,
+    /// against other clips on its track, whose controller value plays at one moment (the later
+    /// in the list wins). Split puts the right half just after the left; undoing a removal puts
+    /// a clip back where it was.
+    InsertClip {
+        clip: Clip,
+        index: usize,
+    },
     RemoveClip {
         id: ClipId,
     },
@@ -670,10 +678,20 @@ impl Command {
                 p.clips.push(clip);
                 Ok(Command::RemoveClip { id })
             }
+            Command::InsertClip { clip, index } => {
+                check_clip(p, &clip)?;
+                if p.clips.iter().any(|c| c.id == clip.id) {
+                    return Err(CommandError::Invalid("clip id already exists".into()));
+                }
+                let id = clip.id;
+                p.clips.insert(index.min(p.clips.len()), clip);
+                Ok(Command::RemoveClip { id })
+            }
             Command::RemoveClip { id } => {
                 let idx = p.clips.iter().position(|c| c.id == id).ok_or_else(|| unknown("clip", id))?;
                 let clip = p.clips.remove(idx);
-                Ok(Command::AddClip { clip })
+                // undone, it comes back where it was
+                Ok(Command::InsertClip { clip, index: idx })
             }
             Command::UpdateClip { clip } => {
                 check_clip(p, &clip)?;
@@ -956,7 +974,7 @@ impl Command {
             Command::SetTrackMixer { .. } => "Route track",
             Command::SetTrackMute { .. } => "Mute track",
             Command::SetTrackSolo { .. } => "Solo track",
-            Command::AddClip { .. } => "Add clip",
+            Command::AddClip { .. } | Command::InsertClip { .. } => "Add clip",
             Command::RemoveClip { .. } => "Delete clip",
             Command::UpdateClip { .. } => "Edit clip",
             Command::AddMixerChannel { .. } => "Add mixer channel",

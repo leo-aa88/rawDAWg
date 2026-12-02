@@ -172,6 +172,19 @@ contains the selected channels, and a device without them is refused with what i
 
 ## Scope: what this change is built and reviewed against
 
+**Review triage** (owner decision 2026-12-02, after review 6160233863; the PR had run long):
+
+- *Fixed in this PR:* violations of an architectural invariant (the real-time rules, the
+  documented must-holds below), of data integrity (the project, undo, recovery), and of
+  playback correctness (what an instrument receives differs from what the project and the
+  rules here say).
+- *Deferred to issues:* maintainability problems unrelated to those, inefficient but bounded
+  abstractions, and cosmetic inconsistencies.
+- *Hardware validation:* the real Windows/ASIO run (HW-02, `docs/TESTING.md` §6.1) is required,
+  and cannot be done before merging (development is on WSL, without Windows hardware): it is
+  run by the owner on the first release built with this change, and ASIO is not called
+  validated until it passes. Automated tests, however many, do not replace it.
+
 **Must hold** (a counter-example is a defect):
 
 - *ASIO is in every Windows build* that rawDAWg ships (MSI, portable, release); a build
@@ -375,10 +388,13 @@ decision 2026-12-01):
   pattern stops, in the song and in the source (what Split makes), gets no entry state: the
   song's merged timeline, other clips' controllers on the same instrument included, holds across
   the seam; only a clip that truly starts late does. Two clips setting one controller at one
-  frame: the lower track in the playlist wins, and on one track the clip earlier in the project,
-  a split piece keeping its clip's place, so a split never changes the value heard
+  frame: the lower track in the playlist wins, and on one track the clip later in the project's
+  clip list; Split inserts the right half just after the left (`Command::InsertClip`) and
+  undoing a removal puts a clip back where it was, so neither changes the value heard
   (`SongClips`, built once per schedule: whether each clip plays, continues another, and its
-  precedence; review 6159616101). For the reconstruction to match playback the native instruments keep MIDI's
+  precedence; reviews 6159616101, 6160233863). A controller whose value due in a block found
+  no room is marked and restored at the next block, also when a restore is already under way
+  (`chase_pending`, one bit per indexed controller). For the reconstruction to match playback the native instruments keep MIDI's
   split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
   the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
   pressure and the pedal; only the engine's own Reset does it all. Controls of one
@@ -417,8 +433,9 @@ decision 2026-12-01):
 - *Past 256 controllers in one schedule* (channel × MIDI channel × CC, bend or pressure), the
   rest play but are not restored at a seek or loop (counted in `Schedule::unchased_controllers`
   and logged when the plan is built).
-- *Controllers skipped past a block's budget* (more than 256 in one block) are restored as
-  state in the next block, a block late; a pedal lift among them releases nothing, and a
+- *Controllers skipped past a block's budget* (more than 256 in one block), *or refused for
+  room in a channel's stage*, are restored as state in the next block, a block late; a pedal
+  lift among them releases nothing, and a
   restore asked for twice in one block (a short loop wrapping again) waits for the next block.
   Data entry, (N)RPN selects and channel-mode messages play where recorded and are not restored
   at a seek or loop.

@@ -498,9 +498,10 @@ pub struct SongClips {
     /// state ([`entry_state`]) and the song's merged timeline holds across it.
     pub continues: Vec<bool>,
     /// Which of two controllers at one frame (same instrument, channel and controller) wins: the
-    /// higher, the later in the list. The clip's track's place in the playlist (lower tracks win),
-    /// then the place in the project of the clip it was split from (a split piece keeps its
-    /// clip's), so a split never changes which value is heard.
+    /// higher. The clip's track's place in the playlist (lower tracks win), then its own place
+    /// in the project's clip list (the later wins). Split keeps that place for both halves (the
+    /// right inserted just after the left, `Command::InsertClip`), so a split never changes which
+    /// value is heard; nothing here guesses which clip a piece came from.
     pub precedence: Vec<(usize, usize)>,
 }
 
@@ -529,17 +530,7 @@ impl SongClips {
                 _ => None,
             })
             .collect();
-        // the clip each one was split from: a clip before it starts earlier (it has length), so
-        // in order of start each one's is known when it is reached
-        let mut order: Vec<usize> = (0..clips.len()).collect();
-        order.sort_by_key(|i| clips[*i].start_tick.0);
-        let mut root: Vec<usize> = (0..clips.len()).collect();
-        for i in order {
-            if let Some(j) = before[i] {
-                root[i] = root[j];
-            }
-        }
-        let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), root[i])).collect();
+        let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), i)).collect();
         Self { plays, continues: before.iter().map(Option::is_some).collect(), precedence }
     }
 }
