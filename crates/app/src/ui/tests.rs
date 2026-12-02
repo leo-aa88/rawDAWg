@@ -436,7 +436,7 @@ impl Harness {
             self.frame(vec![]);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        panic!("the Save As window's checks never answered");
+        panic!("the Save As window's checks never answered ({}; save running {})", self.app.files.save_as.busy_with(), self.app.files.save_job.is_some());
     }
 
     /// Frames until the Save As window read its folder and the sidebar.
@@ -7738,7 +7738,7 @@ fn a_refused_trash_keeps_rawdawg_open_to_say_where_the_old_project_is() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     // (the worker sends right after its trash call and a look for leftovers)
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    wait_for_the_save_worker_to_end(&h);
     let _ = h.take_commands(egui::ViewportId::ROOT);
     h.close_main_window();
     assert!(held_back(&mut h), "the close in the frame that brought the refusal is held back");
@@ -7804,7 +7804,7 @@ fn a_replace_that_kept_both_projects_is_said_before_rawdawg_closes() {
     while !done.load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    wait_for_the_save_worker_to_end(&h);
     let _ = h.take_commands(egui::ViewportId::ROOT);
     // the close comes in the very frame that brings that answer: held back, and both are named
     h.close_main_window();
@@ -7850,6 +7850,17 @@ fn project_switches_wait_while_a_take_is_recorded() {
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
+/// Wait, without running a frame, until the Save As worker thread has ended, so the next frame is
+/// the one that hears from it. A fixed pause is not enough on a busy machine: a worker that stops
+/// unexpectedly ends only after its panic message (with a backtrace, as CI prints) is written.
+fn wait_for_the_save_worker_to_end(h: &Harness) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.app.files.save_job.as_ref().is_some_and(|job| job.worker_ended()) {
+        assert!(std::time::Instant::now() < deadline, "the save worker never ended");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn a_save_worker_that_stops_unexpectedly_says_where_its_folders_are_before_closing() {
     let music = save_as_fixture("worker-panic");
@@ -7877,7 +7888,7 @@ fn a_save_worker_that_stops_unexpectedly_says_where_its_folders_are_before_closi
     while !done.load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    wait_for_the_save_worker_to_end(&h);
     let _ = h.take_commands(egui::ViewportId::ROOT);
     h.close_main_window();
     assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "said before closing");

@@ -227,6 +227,12 @@ impl SaveAsState {
         self.lister.pending || self.places_rx.is_some() || self.target_job.is_some() || self.replace_job.is_some()
     }
 
+    /// Which of the window's worker threads are still out (tests name it when one never answers).
+    #[cfg(test)]
+    pub fn busy_with(&self) -> String {
+        format!("listing {}, places {}, name check {}, replace check {}", self.lister.pending, self.places_rx.is_some(), self.target_job.is_some(), self.replace_job.is_some())
+    }
+
     /// Create the folder being named, select it, and read the folder again.
     pub fn create_folder(&mut self) {
         let Some(name) = self.new_folder.clone() else { return };
