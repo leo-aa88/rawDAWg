@@ -106,11 +106,18 @@ impl PendingTransport {
 }
 
 /// The commands that wait their turn in [`PendingTransport`]: what starts, stops or shapes a
-/// recording.
+/// recording, and what moves the playhead Stop resets (a seek clicked after a Stop must not
+/// reach the engine before it).
 pub(crate) fn is_transport(cmd: &EngineCommand) -> bool {
     matches!(
         cmd,
-        EngineCommand::Play | EngineCommand::PlayWithCountIn { .. } | EngineCommand::Stop | EngineCommand::Pause | EngineCommand::SetRecording(_) | EngineCommand::SetMode(_)
+        EngineCommand::Play
+            | EngineCommand::PlayWithCountIn { .. }
+            | EngineCommand::Stop
+            | EngineCommand::Pause
+            | EngineCommand::SetRecording(_)
+            | EngineCommand::SetMode(_)
+            | EngineCommand::SeekTick(_)
     )
 }
 
@@ -118,6 +125,11 @@ impl RecordState {
     /// Queue a transport command behind those waiting (`fences`: the session holds until the
     /// engine applied it). `false` when the queue is full.
     pub(crate) fn queue_transport(&mut self, cmd: EngineCommand, fences: bool) -> bool {
+        // seeks in a row (a ruler drag while the engine is busy): the last one is where it goes
+        if let (EngineCommand::SeekTick(_), Some((last @ EngineCommand::SeekTick(_), _))) = (&cmd, self.pending.0.back_mut()) {
+            *last = cmd;
+            return true;
+        }
         if self.pending.0.len() >= PendingTransport::MAX {
             return false;
         }

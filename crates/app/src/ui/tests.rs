@@ -8438,6 +8438,83 @@ fn a_stop_the_full_command_queue_refused_still_cancels_the_count_in_without_a_se
 }
 
 #[test]
+fn a_seek_after_a_stop_the_busy_engine_refused_is_not_undone_by_it() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6145736034): playing, the command queue full, Stop clicked (it waits);
+    // a block frees room, and a ruler click's seek went straight in ahead of the waiting Stop,
+    // which then set the playhead back to 0
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.play_pressed();
+    rig.render(4);
+    h.frame(vec![]);
+    let status = h.app.test_engine.as_ref().unwrap().status.clone();
+    assert!(status.playing.load(Relaxed));
+    let engine = h.app.test_engine.as_mut().unwrap();
+    while engine.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    click(&mut h, "Stop");
+    assert_eq!(h.app.record.pending.commands(), [EngineCommand::Stop], "refused: waits");
+    // the callback frees room before the app retries; the ruler click comes then (its seek
+    // follows the Stop into the engine, never ahead of it)
+    rig.render(1);
+    h.app.seek(960);
+    for _ in 0..40 {
+        rig.render(1);
+        h.frame(vec![]);
+    }
+    assert!(h.app.record.pending.is_empty());
+    assert!(!status.playing.load(Relaxed), "stopped");
+    assert_eq!(status.position_tick.load(Relaxed), 960, "the playhead where it was clicked, after the Stop");
+    // a ruler drag while the engine is busy waits as one seek, to where it ended
+    let engine = h.app.test_engine.as_mut().unwrap();
+    while engine.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    for t in [100, 200, 300] {
+        h.app.seek(t);
+    }
+    assert_eq!(h.app.record.pending.commands(), [EngineCommand::SeekTick(300)]);
+}
+
+#[test]
+fn a_mode_click_the_busy_engine_refused_leaves_the_toolbar_in_the_engines_mode() {
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6145736034): the backlog full, a click on the mode toggle was
+    // refused, yet the toolbar showed Song while the engine stayed in Pattern (and recorded
+    // Pattern takes under a toolbar saying Song)
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.frame(vec![]);
+    let engine = h.app.test_engine.as_mut().unwrap();
+    while engine.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    while h.app.record.pending.commands().len() < super::recording::PendingTransport::MAX {
+        assert!(h.app.send(EngineCommand::Pause));
+    }
+    // the toolbar's mode toggle (the leftmost "Pattern": the editor's tabs say it too)
+    let toggle = |h: &mut Harness| {
+        h.frame(vec![]);
+        let r = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Pattern" || t == "Song").map(|(_, r)| r).min_by(|a, b| a.left().total_cmp(&b.left())).expect("the mode toggle");
+        h.click_at(r.center(), egui::PointerButton::Primary);
+    };
+    toggle(&mut h);
+    assert!(h.app.status_line.starts_with("The audio engine is not taking commands"), "{}", h.app.status_line);
+    assert_eq!(h.app.transport_mode, TransportMode::Pattern, "the refused click changed nothing");
+    let status = h.app.test_engine.as_ref().unwrap().status.clone();
+    for _ in 0..40 {
+        rig.render(1);
+        h.frame(vec![]);
+    }
+    assert!(h.app.record.pending.is_empty());
+    assert_eq!(status.mode.load(Relaxed), TransportMode::Pattern as u8, "the engine in the toolbar's mode");
+    // once the engine takes commands again, the click switches both
+    toggle(&mut h);
+    rig.render(1);
+    h.frame(vec![]);
+    assert_eq!(h.app.transport_mode, TransportMode::Song);
+    assert_eq!(status.mode.load(Relaxed), TransportMode::Song as u8);
+}
+
+#[test]
 fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
     use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
     use rawdawg_project::ClipContent;

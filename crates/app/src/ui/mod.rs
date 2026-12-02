@@ -666,7 +666,8 @@ impl App {
         // a Rec switch, or Play, Stop or Pause while a recording is armed, starting or open,
         // starts or ends one: the session holds until the engine applied it (RecordState::fence)
         let fences = matches!(cmd, EngineCommand::SetRecording(_))
-            || (!matches!(cmd, EngineCommand::SetMode(_)) && (self.record.armed || self.record.start_sent || self.record.take.is_some()));
+            || (matches!(cmd, EngineCommand::Play | EngineCommand::PlayWithCountIn { .. } | EngineCommand::Stop | EngineCommand::Pause)
+                && (self.record.armed || self.record.start_sent || self.record.take.is_some()));
         let stops = matches!(cmd, EngineCommand::Stop | EngineCommand::Pause);
         if !self.record.queue_transport(cmd, fences) {
             self.status_line = "The audio engine is not taking commands: try again in a moment".into();
@@ -1269,10 +1270,12 @@ impl App {
         }
     }
 
-    /// Move the playhead (the engine's when it runs; ours either way).
+    /// Move the playhead (the engine's when it runs; ours either way), in order with the
+    /// transport commands given before it; nothing moves when the engine refuses the click.
     pub(crate) fn seek(&mut self, tick: i64) {
-        self.offline_playhead = tick.max(0);
-        self.send(EngineCommand::SeekTick(tick.max(0)));
+        if self.send(EngineCommand::SeekTick(tick.max(0))) {
+            self.offline_playhead = tick.max(0);
+        }
     }
 
     /// Restart audio with the given request (settings Apply / retry). Persists the
@@ -1491,8 +1494,12 @@ impl App {
             let mut song = self.transport_mode == TransportMode::Song;
             let mode_label = if song { "Song" } else { "Pattern" };
             if ui.toggle_value(&mut song, mode_label).on_hover_text("Pattern mode loops the selected pattern; Song mode plays the playlist").changed() {
-                self.transport_mode = if song { TransportMode::Song } else { TransportMode::Pattern };
-                self.send(EngineCommand::SetMode(self.transport_mode));
+                // the toolbar shows the mode once the engine is sure to get it (a click the busy
+                // engine's backlog refuses changes nothing)
+                let mode = if song { TransportMode::Song } else { TransportMode::Pattern };
+                if self.send(EngineCommand::SetMode(mode)) {
+                    self.transport_mode = mode;
+                }
             }
             let mut lp = self.loop_enabled;
             if ui.toggle_value(&mut lp, "Loop").on_hover_text("Repeat the pattern (or the loop range / song)").changed() {
