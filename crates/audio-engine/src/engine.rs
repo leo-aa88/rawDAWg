@@ -524,7 +524,6 @@ pub struct Engine {
     mode: TransportMode,
     position: i64,
     loop_enabled_override: Option<bool>,
-    pending_seek: Option<i64>,
     pending_stop_release: bool,
     /// Frames rendered so far (the stream clock timed live events are placed on).
     rendered: u64,
@@ -665,7 +664,6 @@ impl Engine {
             mode: TransportMode::Pattern,
             position: 0,
             loop_enabled_override: None,
-            pending_seek: None,
             pending_stop_release: false,
             rendered: 0,
             transport_clock: 0,
@@ -1058,8 +1056,12 @@ impl Engine {
                 self.pending_stop_release = true;
             }
             EngineCommand::SeekTick(t) => {
-                let f = self.plan.tempo.tick_to_frame(rawdawg_types::units::Tick(t.max(0)), self.sample_rate);
-                self.pending_seek = Some(f);
+                // the playhead moves now, in command order: a Stop after it returns to the start,
+                // a count-in after it is timed at the new position. Only the release of the
+                // scheduled notes waits for the end of the commands, as for Stop
+                self.position = self.plan.tempo.tick_to_frame(rawdawg_types::units::Tick(t.max(0)), self.sample_rate);
+                self.pending_stop_release = true;
+                self.reseek_cursor();
             }
             EngineCommand::SetMode(m) => {
                 if m != self.mode {
@@ -1308,7 +1310,7 @@ impl Engine {
         if !self.playing || self.mode != TransportMode::Song {
             return true;
         }
-        let pos = self.pending_seek.unwrap_or(self.position);
+        let pos = self.position;
         let (start, end) = (pos, pos + frames as i64);
         let mut ready = true;
         for clip in self.plan.audio_clips.iter_mut() {
@@ -1713,11 +1715,6 @@ impl Engine {
         if self.pending_stop_release {
             self.pending_stop_release = false;
             self.release_all_scheduled();
-        }
-        if let Some(f) = self.pending_seek.take() {
-            self.release_all_scheduled();
-            self.position = f;
-            self.reseek_cursor();
         }
         // 3. transport schedule
         self.schedule_block(frames);

@@ -738,6 +738,16 @@ Mutation checks (each alone, restored after): seeks sent directly, the toolbar's
 
 Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (736 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0.
 
+### Review 6145920113 on PR #43 (2026-12-02, IO-03, ADR 0010 › Scope › Recording)
+
+The review's conflicts are against the reviewer's local `26b26ad`; GitHub reports the PR mergeable.
+
+1. **The engine applied a seek after a Stop that followed it.** `SeekTick` stored `pending_seek`, applied after the block's commands, while Stop set the position at once: Seek then Stop in one block ended at the seek, and a count-in after a seek was timed at the old position (from before this PR; the retry list makes such batches normal after a stall). A seek now sets the position when it is taken; only the release of the scheduled notes waits for the end of the commands (`pending_stop_release`, as Stop); `pending_seek` is gone. Test: engine `transport_commands_taken_in_one_block_move_the_playhead_in_their_order` (Seek then Stop: stopped at 0; Stop then Seek: at 960; Seek to a 60 BPM bar then a one-beat count-in: 48 000 frames, from bar 2; a seek back ends the note the transport was playing).
+
+Mutation checks (restored after): the engine of `2000dd8` failed both the Seek/Stop order and, with those checks removed, the count-in timing (23 744 frames left instead of 47 744); a seek that does not release the playing notes failed the seek-back check (a forward seek past a note's end does not need it: the schedule ends that note itself, which a first version of the test did not tell apart).
+
+Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (737 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46825612938 on `2000dd8` still running when this was committed (dependency audit passed); this commit is held back so that run finishes.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1451,7 +1461,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6145736034 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
+Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6145920113 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
 
 Save As window (PR #37, branch `feat/save-as-window`): the scope cut of 2026-12-01 is pushed (`c643702`, CI green) with the follow-up of its independent review (ADR 0009 "Scope"); the fix for review 6129201082 (failing closed before locking when target, target parent or source paths cannot be canonicalized, checking symlink ancestry and target parent volume, aligning Windows `volume_has_trash` with `trash` 5.4.0 by refusing driveless volumes, and failing closed in `check_save_as_target`) is committed and pushed; check the CI run and record it here; on an Ubuntu desktop, check that a project rawDAWg trashed shows in the file manager's trash and restores (gate "Save As window on desktops"); then the owner's re-review against the written scope, and the desktop checks in "Open gates" (Save As window on desktops) during the next GUI-01 pass. Follow-up of its own, when the owner wants it (issue #47): the project lock hardening kept on `feat/project-lock-protocol` (`7c93f7a`), with its own ADR and scope (an OS file lock held for the session is the alternative to weigh against the owner-record protocol built there).
 

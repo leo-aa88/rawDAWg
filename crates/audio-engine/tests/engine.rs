@@ -2490,3 +2490,51 @@ fn stop_or_pause_during_a_count_in_cancels_it() {
         assert!(handle.status.count_in_frames.load(Relaxed) > 0);
     }
 }
+
+#[test]
+fn transport_commands_taken_in_one_block_move_the_playhead_in_their_order() {
+    use rawdawg_project::TempoPoint;
+    use rawdawg_types::units::UsPerQuarter;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6145920113: a seek waited for the end of the block's commands while Stop moved the
+    // playhead at once, so Seek then Stop in one block ended at the seek, and a count-in after a
+    // seek was timed at the old position
+    let at = |first: EngineCommand, second: EngineCommand| {
+        let (mut engine, mut handle, _live, _ch) = live_rig(256);
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, 4);
+        handle.send(first).unwrap();
+        handle.send(second).unwrap();
+        render_peak(&mut engine, 256, 1);
+        (handle.status.playing.load(Relaxed), handle.status.position_tick.load(Relaxed))
+    };
+    assert_eq!(at(EngineCommand::SeekTick(960), EngineCommand::Stop), (false, 0), "Stop last: back at the start");
+    assert_eq!(at(EngineCommand::Stop, EngineCommand::SeekTick(960)), (false, 960), "the seek last: where it was clicked");
+    // 120 BPM in bar 1, 60 BPM from bar 2: a one-beat count-in after a seek to bar 2 lasts a
+    // beat at 60 BPM (48 000 frames), not at 120 (24 000)
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.tempo.push(TempoPoint { tick: Tick(3840), us_per_quarter: UsPerQuarter(1_000_000) });
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::SeekTick(3840)).unwrap();
+    handle.send(EngineCommand::PlayWithCountIn { beats: 1 }).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(handle.status.count_in_frames.load(Relaxed), 48_000 - 256, "timed at the seek's tempo");
+    assert_eq!(engine.position_frame(), 96_000, "and counting in from bar 2");
+    // a seek back still ends the notes the transport was playing (their note-offs are far
+    // ahead of the new position, and they start again where they are scheduled)
+    let p = project_with_notes(&[(1000, 1000, 69)]);
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::Play).unwrap();
+    // into the note: tick 1 000 is frame 25 000, block 98
+    render_peak(&mut engine, 256, 110);
+    assert_eq!(handle.status.active_voices.load(Relaxed), 1, "the note sounds");
+    handle.send(EngineCommand::SeekTick(0)).unwrap();
+    // 60 blocks: the synth's release is over (about 35 blocks after a Stop), the note's next
+    // start (tick 1 000, about 98 blocks) not yet reached
+    render_peak(&mut engine, 256, 60);
+    assert!(handle.status.position_tick.load(Relaxed) < 1000);
+    assert_eq!(handle.status.active_voices.load(Relaxed), 0, "released by the seek");
+}

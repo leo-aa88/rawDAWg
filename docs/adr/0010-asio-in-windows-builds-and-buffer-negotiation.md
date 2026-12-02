@@ -294,7 +294,11 @@ decision 2026-12-01):
   6143872357, 6144078607, 6145569530, 6145736034). Seeks in a row wait as one, the last. The
   list is bounded (64): past that, while the engine takes nothing, a click is refused with a
   message and changes nothing, never dropped: the mode toggle and the playhead change only
-  once their command is accepted (review 6145736034). An end refused by the record
+  once their command is accepted (review 6145736034). The engine applies what reaches it in
+  one block in the same order: a seek moves the playhead when it is taken, like Stop, so a
+  Stop after it returns to the start and a count-in after it is timed at the new position;
+  only the release of the notes the transport was playing waits for the end of the block's
+  commands (`Engine::handle_command`; review 6145920113). An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).
