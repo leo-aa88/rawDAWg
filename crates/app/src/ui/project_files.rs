@@ -114,18 +114,21 @@ impl Default for TrashHandle {
 pub(crate) struct SaveJob {
     rx: std::sync::mpsc::Receiver<SaveOutcome>,
     plan: SavePlan,
+    /// The worker thread (dropping it lets the thread run on; tests wait for it to end).
+    #[cfg_attr(not(test), allow(dead_code))]
+    worker: std::thread::JoinHandle<()>,
 }
 
 impl SaveJob {
-    /// Whether the worker has ended without an answer (its channel closed). Tests only, for a
-    /// worker that sends none: an answer this finds would be taken from the channel and lost.
-    #[cfg(test)]
-    pub(crate) fn ended_without_answer(&self) -> bool {
-        matches!(self.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
-    }
-
     pub(crate) fn target(&self) -> &Path {
         &self.plan.dst
+    }
+
+    /// Whether the worker thread has ended: its answer (or, if it stopped unexpectedly, the
+    /// closed channel) is there for the next frame's `poll_save`.
+    #[cfg(test)]
+    pub(crate) fn worker_ended(&self) -> bool {
+        self.worker.is_finished()
     }
 }
 
@@ -604,7 +607,7 @@ impl App {
             let _ = tx.send((runner.0)(src, target, snapshot, replacing, trash));
         });
         match started {
-            Ok(_) => self.files.save_job = Some(SaveJob { rx, plan }),
+            Ok(worker) => self.files.save_job = Some(SaveJob { rx, plan, worker }),
             Err(e) => {
                 self.history.release();
                 self.files.error = Some(format!("Could not start saving: {e}"));
