@@ -2242,3 +2242,58 @@ fn stop_releases_a_sequenced_note_when_owed_midi_releases_fill_the_block() {
         assert_eq!(handle.status.dropped_events.get(), 0, "{owed} owed releases: nothing dropped");
     }
 }
+
+#[test]
+fn a_live_event_after_a_song_loop_wrap_inside_a_block_is_recorded_after_the_loop_start() {
+    use rawdawg_audio_engine::Take;
+    use rawdawg_types::events::EventKind;
+    // the review's probe: a Song loop from bar 1 beat 3 (tick 1920, frame 48 000) to bar 2
+    // (tick 3840, frame 96 000), and a block that wraps it part way through. A note and a CC
+    // after the wrap sound inside the loop; they used to be recorded past the loop end
+    let mut p = project_with_notes(&[]);
+    p.r#loop = Some(rawdawg_project::LoopRange { start_tick: Tick(1920), end_tick: Tick(3840), enabled: true });
+    let ch = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    // 25 frames per tick: block 1 plays frames 95 625..95 881; block 2 plays 95 881..96 000,
+    // wraps at its offset 119 and plays 48 000..48 137
+    handle.send(EngineCommand::SeekTick(3825)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(engine.position_frame(), 95_881);
+    let src = EventSource::MidiDevice(0);
+    // a pitch bend before the wrap in the same block, then the note and the CC after it
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::PitchBend { value: 0.25 }), 256 + 50));
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 200));
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: 74, value: 0.5 }), 256 + 210));
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(engine.position_frame(), 48_137, "the block wrapped the loop");
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 256 * 4 + 10));
+    render_peak(&mut engine, 256, 3);
+    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_recorded()).collect();
+    let at = |kind: fn(&EventKind) -> bool| recorded.iter().find(|r| kind(&r.event.kind)).map(|r| (r.frame, r.clock)).expect("recorded");
+    // offset 50 is before the wrap: on the first span
+    assert_eq!(at(|k| matches!(k, EventKind::PitchBend { .. })), (95_931, 306));
+    // offset 200 is 81 frames after the wrap; the clock counts every frame played (block 1's 256)
+    assert_eq!(at(|k| matches!(k, EventKind::NoteOn { .. })), (48_081, 456));
+    assert_eq!(at(|k| matches!(k, EventKind::Control { .. })), (48_091, 466));
+    // block 5 plays from 48 649
+    assert_eq!(at(|k| matches!(k, EventKind::NoteOff { .. })), (48_659, 1034));
+    // a Song take places them inside the loop, where they replay
+    let tempo = p.tempo_map().unwrap();
+    let mut take = Take::new(rawdawg_types::PatternId::new(), ch, i64::MAX / 4, 0, false, tempo, SampleRate(48_000), 0.0);
+    for r in recorded {
+        take.push(r);
+    }
+    assert_eq!(take.notes.len(), 1);
+    assert_eq!(take.notes[0].tick.0, 48_081 / 25);
+    assert_eq!(take.notes[0].duration_ticks.0, (48_081 + 578) / 25 - 48_081 / 25);
+    let ticks: Vec<i64> = take.controllers.iter().map(|c| c.tick.0).collect();
+    assert_eq!(ticks, [95_931 / 25, 48_091 / 25]);
+    assert!(ticks.iter().chain([&take.notes[0].tick.0]).all(|t| (1920..3840).contains(t)), "everything sits inside the loop: {ticks:?}");
+}

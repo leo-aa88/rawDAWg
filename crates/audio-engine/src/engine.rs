@@ -763,18 +763,36 @@ impl Engine {
 
     /// Send this block's echo to the recorder, with the project frames its events land on: only
     /// what is still staged once every input of the block was taken (a cancellation drops its
-    /// source's events from both), and the releases cancellations staged.
-    fn send_echo(&mut self) {
+    /// source's events from both), and the releases cancellations staged. Called after
+    /// [`Self::schedule_block`] scheduled the block's `frames`: an event's offset is mapped to a
+    /// project frame through the transport spans the block played, so an event after a loop
+    /// wrap inside the block lands after the loop start, not past the loop end; its clock is
+    /// the block's first clock frame plus the offset.
+    fn send_echo(&mut self, frames: usize) {
         if self.recording && self.playing {
+            let block_clock = self.transport_clock - frames as i64;
             for i in 0..self.echo.len() {
                 let ev = self.echo[i].1;
-                let at = i64::from(ev.frame);
-                if self.record.push(RecordedEvent { frame: self.position + at, clock: self.transport_clock + at, event: ev }).is_err() {
+                let at = ev.frame as usize;
+                let frame = self.project_frame_at(at, frames);
+                if self.record.push(RecordedEvent { frame, clock: block_clock + at as i64, event: ev }).is_err() {
                     self.status.record_overflows.incr();
                 }
             }
         }
         self.echo.clear();
+    }
+
+    /// The project frame the playhead was on at block offset `at` of the block
+    /// [`Self::schedule_block`] just scheduled (`frames` long): inside the span that covers it.
+    /// With the spans of a block of more than `MAX_SPANS` loop wraps dropped, an offset past the
+    /// last span kept continues it.
+    fn project_frame_at(&self, at: usize, frames: usize) -> i64 {
+        let spans = &self.spans[..self.span_count];
+        match spans.iter().rev().find(|(_, offset, _)| *offset <= at) {
+            Some(&(start, offset, _)) => start + (at - offset) as i64,
+            None => self.position - frames as i64 + at as i64,
+        }
     }
 
     /// The offset a live event of `source` asked for at `requested`, moved after the source's
@@ -1552,10 +1570,11 @@ impl Engine {
             self.position = f;
             self.reseek_cursor();
         }
-        // the recorder gets the live events this block plays, now that no input can drop them
-        self.send_echo();
         // 3. transport schedule
         self.schedule_block(frames);
+        // the recorder gets the live events this block plays, now that no input can drop them,
+        // placed on the transport spans the schedule played
+        self.send_echo(frames);
         // 4. channels → mixer buffers
         for m in &mut self.plan.mixer {
             m.buffer.clear(frames);

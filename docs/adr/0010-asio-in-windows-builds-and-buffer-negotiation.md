@@ -213,7 +213,11 @@ contains the selected channels, and a device without them is refused with what i
   ASIO's driver takes the callback lock), which gives one cutoff on every backend. A take ends
   on the engine's transport clock, not the playhead's frame: the playhead jumps back at a loop
   wrap, so a note held across the wrap and ended by a reopen (or by its own note-off, also on
-  `main`) was saved one tick long (review 6142445604; see ADR 0011, Compatibility). The new engine gets the transport mode the
+  `main`) was saved one tick long (review 6142445604; see ADR 0011, Compatibility). A recorded
+  event is placed on the project frame the playhead was on at its offset, read from the
+  transport spans the block played: in a block that wraps the loop, an event after the wrap
+  lands after the loop start, not past the loop end where a Song take would never replay it
+  (review 6143176671; also on `main`). The new engine gets the transport mode the
   toolbar shows, the Loop toggle when the user set it, the metronome (kept by the app,
   `App::metronome`, not read back from an engine that may be gone), the record arm and input
   monitoring (`App::engine_controls`). Playback does not resume on its own (review
