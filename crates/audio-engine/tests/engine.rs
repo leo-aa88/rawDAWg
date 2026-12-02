@@ -2693,3 +2693,71 @@ fn the_metronome_clicks_on_both_sides_of_a_loop_wrap_inside_a_block() {
     let fresh = &downbeat[delay..delay + after.len()];
     assert!(after.iter().zip(fresh).all(|(a, b)| (a - b).abs() < 1e-6), "a new downbeat click where the loop starts again: {after:?}");
 }
+
+#[test]
+fn the_metronome_clicks_on_the_rulers_beats_after_a_meter_change() {
+    use rawdawg_project::MeterPoint;
+    // review 6146515641: a bar of 7/8 then 4/4 from tick 3 360. The metronome rounded to
+    // multiples of the beat from tick 0: nothing at the 4/4 downbeat (3 360), a click at 3 840
+    // instead, and every 4/4 beat half a quarter off the ruler. 120 BPM: 25 frames a tick
+    let limits = EngineLimits::DEFAULT;
+    let render = |p: &Project, seek: i64, frames: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        let mut out = Vec::with_capacity(frames);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        while out.len() < frames {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    let mut plain = Project::new_default("t", serde_json::json!({}));
+    plain.patterns[0].length_ticks = Tick(3840 * 4);
+    // a downbeat click and a beat click as they start, on a plain 4/4 grid; the output comes
+    // later by the limiter's look-ahead (a click starts with a zero sample)
+    let bar = render(&plain, 0, 256);
+    let delay = bar.iter().position(|v| *v != 0.0).expect("a click") - 1;
+    let beat = render(&plain, 960, 256);
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    let mut p = plain.clone();
+    p.meter = vec![MeterPoint { tick: Tick(0), numerator: 7, denominator: 8 }, MeterPoint { tick: Tick(3360), numerator: 4, denominator: 4 }];
+    // from the 4/4 downbeat: a bar click at once, nothing at 3 840 (12 000 frames on), a beat
+    // click at 4 320 (24 000 frames on)
+    let out = render(&p, 3360, 24_000 + delay + 256);
+    assert!(same(&out[delay..delay + 200], &bar[delay..delay + 200]), "the downbeat clicks where the new bar starts");
+    assert!(peak(&out[delay + 11_900..delay + 23_900]) < 0.01, "no click off the ruler's grid");
+    assert!(same(&out[delay + 24_000..delay + 24_200], &beat[delay..delay + 200]), "the second beat of the 4/4 bar");
+
+    // one block across the change, its beats stepped through each meter: 400 BPM (7.5 frames a
+    // tick), a bar of 3/32 (beats of 120 ticks, 900 frames) then 4/4 from tick 360. In an
+    // 8 192-frame block: beats at frames 0, 900, 1 800, the 4/4 downbeat at 2 700, and the next
+    // beat only at 2 700 + 7 200; stepping by the 3/32 beat clicked again at 3 600
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 8192, &limits);
+    let fast = |mut p: Project| {
+        p.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter(150_000);
+        p
+    };
+    let block = |engine: &mut Engine, handle: &mut rawdawg_audio_engine::EngineHandle, p: &Project| {
+        engine.install_plan(compile(p, 1, 8192, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+        engine.render_block(&mut l, &mut r);
+        l
+    };
+    let fast_bar = block(&mut engine, &mut handle, &fast(plain.clone()));
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 8192, &limits);
+    let mut q = fast(plain.clone());
+    q.meter = vec![MeterPoint { tick: Tick(0), numerator: 3, denominator: 32 }, MeterPoint { tick: Tick(360), numerator: 4, denominator: 4 }];
+    let out = block(&mut engine, &mut handle, &q);
+    for at in [0, 900, 1800] {
+        assert!(peak(&out[delay + at..delay + at + 100]) > 0.1, "a 3/32 beat at frame {at}");
+    }
+    assert!(same(&out[delay + 2700..delay + 2700 + 1800], &fast_bar[delay..delay + 1800]), "the 4/4 downbeat, and no click a 3/32 beat after it");
+}

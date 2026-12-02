@@ -1589,23 +1589,20 @@ impl Engine {
     /// (at most its length; bounded, no allocation).
     fn beats_in(&self, span_start: i64, offset: usize, len: usize, clicks: &mut [(usize, bool); 8], n: &mut usize) {
         let tempo = self.plan.tempo_for(self.mode);
-        let mut t = tempo.first_tick_at_or_after_frame(span_start, self.sample_rate);
-        let beat = self.plan.meter.meter_at(t).beat_ticks().0.max(1);
-        // round up to a beat
-        let rem = t.0.rem_euclid(beat);
-        if rem != 0 {
-            t = rawdawg_types::units::Tick(t.0 - rem + beat);
-        }
+        let meter = &self.plan.meter;
+        // the beats of the ruler's grid: each meter's beats from where it starts
+        let mut t = meter.beat_at_or_after(tempo.first_tick_at_or_after_frame(span_start, self.sample_rate));
         while *n < clicks.len() {
             let f = tempo.tick_to_frame(t, self.sample_rate);
             if f >= span_start + len as i64 {
                 break;
             }
             if f >= span_start {
-                clicks[*n] = (offset + (f - span_start) as usize, self.plan.meter.position(t).beat == 0);
+                let at = meter.position(t);
+                clicks[*n] = (offset + (f - span_start) as usize, at.beat == 0 && at.tick == 0);
                 *n += 1;
             }
-            t = rawdawg_types::units::Tick(t.0 + beat);
+            t = meter.beat_at_or_after(rawdawg_types::units::Tick(t.0 + 1));
         }
     }
 

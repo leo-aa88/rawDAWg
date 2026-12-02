@@ -274,6 +274,20 @@ impl MeterMap {
     pub fn bar_start_containing(&self, tick: Tick) -> Tick {
         self.bar_start_tick(self.position(tick).bar)
     }
+
+    /// The first beat at or after `tick`, on the grid of the meter in force there, counted from
+    /// where that meter starts (the ruler's beats): after a 7/8 bar the 4/4 beats fall on the
+    /// new bar's start, not on multiples of a quarter from tick 0. A meter change is always on
+    /// a bar of the meter before it (checked in [`Self::new`]), so on one of its beats: the
+    /// beats of one meter lead exactly to the next. No allocation.
+    pub fn beat_at_or_after(&self, tick: Tick) -> Tick {
+        let i = self.index_for_tick(tick.0);
+        let e = &self.entries[i];
+        let beat = e.meter.beat_ticks().0.max(1);
+        let rel = tick.0 - e.tick.0;
+        let up = rel.div_euclid(beat) + i64::from(rel.rem_euclid(beat) != 0);
+        Tick(e.tick.0 + up * beat)
+    }
 }
 
 impl Default for MeterMap {
@@ -412,6 +426,21 @@ mod tests {
             MapError::Unordered(0)
         );
         assert_eq!(TempoMap::new(vec![TempoEntry { tick: Tick(0), us_per_quarter: UsPerQuarter(10) }]).unwrap_err(), MapError::InvalidTempo(10));
+    }
+
+    #[test]
+    fn beats_follow_each_meter_from_where_it_starts() {
+        // review 6146515641: 7/8 (beats of 480) then 4/4 from tick 3 360: the 4/4 beats are at
+        // 3 360, 4 320, 5 280, 6 240, not on multiples of 960 from tick 0
+        let mm = MeterMap::new(vec![MeterEntry { tick: Tick(0), meter: Meter::new(7, 8).unwrap() }, MeterEntry { tick: Tick(3360), meter: Meter::FOUR_FOUR }]).unwrap();
+        let beats: Vec<i64> =
+            std::iter::successors(Some(mm.beat_at_or_after(Tick(0))), |t| Some(mm.beat_at_or_after(Tick(t.0 + 1)))).take_while(|t| t.0 <= 6240).map(|t| t.0).collect();
+        assert_eq!(beats, [0, 480, 960, 1440, 1920, 2400, 2880, 3360, 4320, 5280, 6240], "across the change");
+        assert_eq!(mm.beat_at_or_after(Tick(3360)), Tick(3360), "the new bar's downbeat itself");
+        assert_eq!(mm.beat_at_or_after(Tick(3361)), Tick(4320));
+        assert_eq!(mm.beat_at_or_after(Tick(2881)), Tick(3360), "the change comes before the next 7/8 beat would");
+        assert_eq!(mm.beat_at_or_after(Tick(-1)), Tick(0), "a count-in uses the first meter");
+        assert_eq!(mm.beat_at_or_after(Tick(-481)), Tick(-480));
     }
 
     #[test]

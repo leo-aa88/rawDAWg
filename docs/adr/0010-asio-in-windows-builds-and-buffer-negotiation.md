@@ -308,7 +308,9 @@ decision 2026-12-01):
   seconds times a tempo cached for the UI (review 6146212520). The metronome clicks on the
   beats of the transport spans the block played (the first, then each pass of the loop after
   a wrap inside it), at their block offsets, as the recorder places events (review
-  6146376622). An end refused by the record
+  6146376622), and on the ruler's beats: each meter's beats from where that meter starts,
+  stepped beat by beat across a meter change (`MeterMap::beat_at_or_after`; review
+  6146515641). An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).

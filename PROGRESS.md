@@ -778,6 +778,16 @@ Mutation checks (each alone, restored after): the old end-minus-length stretch (
 
 Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (741 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46831444918 on `83489ac` (review 6146212520): Ubuntu 24.04, Windows 2022 and the dependency audit passed.
 
+### Review 6146515641 on PR #43 (2026-12-02, CORE-01, ADR 0010 › Scope › Recording)
+
+The review's conflicts are against the reviewer's local `26b26ad`; GitHub reports the PR mergeable. CI run 46834131059 on `e5d989b` was still running (dependency audit passed) when this was pushed, which cancels it.
+
+1. **The metronome's beats ignored where a meter starts.** It rounded to multiples of the beat from tick 0 and stepped a whole span by the beat length at its start (from before this PR): after a 7/8 bar, nothing at the 4/4 downbeat (3 360), a click at 3 840, every 4/4 beat half a quarter off the ruler. `MeterMap::beat_at_or_after(tick)` gives the first beat at or after a tick on the grid of the meter in force there, counted from where it starts (a meter change is always on a bar of the meter before it, so on one of its beats); the metronome steps beat to beat with it, also across a change inside a span. Tests: `beats_follow_each_meter_from_where_it_starts` (transport: 7/8 then 4/4, beats 0…2 880, 3 360, 4 320, 5 280, 6 240; count-in ticks), engine `the_metronome_clicks_on_the_rulers_beats_after_a_meter_change` (from the 4/4 downbeat: a bar click at once, silence at 3 840, a beat click at 4 320; one 8 192-frame block at 400 BPM across 3/32 → 4/4: beats at 0, 900, 1 800, the downbeat at 2 700 and no click 900 frames after it).
+
+Mutation checks (each alone, restored after): the grid counted from tick 0 failed both tests; stepping by the first meter's beat failed the engine test (after the single-block case was added: with 256-frame blocks no span holds two beats, so the first version did not tell it apart).
+
+Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (743 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1491,7 +1501,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6146376622 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
+Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6146515641 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
 
 Save As window (PR #37, branch `feat/save-as-window`): the scope cut of 2026-12-01 is pushed (`c643702`, CI green) with the follow-up of its independent review (ADR 0009 "Scope"); the fix for review 6129201082 (failing closed before locking when target, target parent or source paths cannot be canonicalized, checking symlink ancestry and target parent volume, aligning Windows `volume_has_trash` with `trash` 5.4.0 by refusing driveless volumes, and failing closed in `check_save_as_target`) is committed and pushed; check the CI run and record it here; on an Ubuntu desktop, check that a project rawDAWg trashed shows in the file manager's trash and restores (gate "Save As window on desktops"); then the owner's re-review against the written scope, and the desktop checks in "Open gates" (Save As window on desktops) during the next GUI-01 pass. Follow-up of its own, when the owner wants it (issue #47): the project lock hardening kept on `feat/project-lock-protocol` (`7c93f7a`), with its own ADR and scope (an OS file lock held for the session is the alternative to weigh against the owner-record protocol built there).
 
