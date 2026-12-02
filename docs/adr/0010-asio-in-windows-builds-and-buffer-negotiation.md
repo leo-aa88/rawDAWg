@@ -311,7 +311,10 @@ decision 2026-12-01):
   6146376622), and on the ruler's beats: each meter's beats from where that meter starts,
   stepped beat by beat across a meter change (`MeterMap::beat_at_or_after`; review
   6146515641). Every beat of a block clicks, whatever its size: a click is rendered as its
-  beat is found, with no list to fill (review 6146623830). An end refused by the record
+  beat is found, with no list to fill (review 6146623830). A block the transport did not play
+  (stopped, or counting in, also the one where the count-in ends and turns playback on) plays
+  no span, so its beats do not click: the first downbeat sounds once, where playback starts
+  (review 6146779041). An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).

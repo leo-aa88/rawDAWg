@@ -1190,7 +1190,10 @@ impl Engine {
     /// Handles loop wrap inside the block (notes crossing the end are truncated).
     fn schedule_block(&mut self, frames: usize) {
         self.span_count = 0;
-        self.block_map = BlockMap { first_start: self.position, first_len: frames, loop_start: 0, loop_len: 0 };
+        // a block the transport does not play (stopped, counting in) plays no span: its start is
+        // the playhead, but nothing of the song sounds in it (the metronome clicks none of its
+        // beats, also when a count-in ends inside it and playback starts with the next block)
+        self.block_map = BlockMap { first_start: self.position, first_len: if self.playing { frames } else { 0 }, loop_start: 0, loop_len: 0 };
         if !self.playing {
             return;
         }

@@ -2799,3 +2799,38 @@ fn the_metronome_clicks_every_beat_of_the_largest_block() {
     let worst = large.iter().zip(&small).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-6, "one 8 192-frame block sounds as the same timeline in 256-frame blocks (difference {worst})");
 }
+
+#[test]
+fn the_metronome_starts_with_the_first_block_played_after_a_count_in() {
+    // review 6146779041: the count-in ends inside its last block and turns playback on there;
+    // the metronome took that block (which played nothing of the song) as played and clicked
+    // tick 0 at its start, then again where playback started: two downbeats 256 frames apart.
+    // 120 BPM, a one-bar count-in (96 000 frames, 375 blocks of 256), the metronome on
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.patterns[0].length_ticks = Tick(3840 * 4);
+    let render = |count_in: bool, frames: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(if count_in { EngineCommand::PlayWithCountIn { beats: 4 } } else { EngineCommand::Play }).unwrap();
+        let mut out = Vec::with_capacity(frames);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        while out.len() < frames {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    // the downbeat as playback starts without a count-in (the output later by the limiter's
+    // look-ahead; a click starts with a zero sample)
+    let downbeat = render(false, 2048);
+    let delay = downbeat.iter().position(|v| *v != 0.0).expect("a click") - 1;
+    let out = render(true, 96_000 + 2048);
+    assert_eq!(peak(&out[delay + 95_744..delay + 96_000]), 0.0, "the count-in's last block clicks no downbeat");
+    let start = &out[delay + 96_000..delay + 96_000 + 1500];
+    let worst = start.iter().zip(&downbeat[delay..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-6, "one downbeat, where playback starts (difference {worst})");
+}
