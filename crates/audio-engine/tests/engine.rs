@@ -4007,3 +4007,91 @@ fn a_controller_reset_refused_for_room_writes_its_defaults_when_restored() {
     let last_pedal = events.iter().rev().find_map(|(_, k)| if let EventKind::Control { cc: 64, value } = k { Some(*value) } else { None });
     assert_eq!((last_bend, last_pedal), (Some(0.0), Some(0.0)), "its defaults written when it was restored");
 }
+
+#[test]
+fn a_busy_rack_does_not_hold_back_another_racks_restore() {
+    use rawdawg_project::{ControllerEvent, ControllerKind, Lane};
+    use rawdawg_types::events::EventKind;
+    // review 6160701540: the restore walked the controllers rack by rack and stopped at the
+    // first that did not fit its rack's room: with rack A's controllers refused and pending again
+    // every block, rack B's bend (after them in order) never arrived. Stage of 16 (a quarter, 4,
+    // for restored values per rack): A has CC 20–24 to restore and, every block after a seek,
+    // CC 30–33 fill its played quarter and new CC 20–23 values are refused; B has a bend
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let mut rack_b = p.channels[0].clone();
+    rack_b.id = rawdawg_types::ChannelId::new();
+    rack_b.instrument.id = rawdawg_types::InstanceId::new();
+    let b_id = rack_b.id;
+    p.channels.push(rack_b);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    let mut a: Vec<ControllerEvent> = (20..25).map(|cc| ctl(10, ControllerKind::Cc { cc, value: 0.5 })).collect();
+    // every 10 ticks (a block is 10.24): every block has its share of A's traffic
+    for m in 0..30 {
+        let t = 300 + 10 * m;
+        a.extend((30..34).map(|cc| ctl(t, ControllerKind::Cc { cc, value: (m % 2) as f32 })));
+        a.extend((20..24).map(|cc| ctl(t, ControllerKind::Cc { cc, value: (m % 3) as f32 / 2.0 })));
+    }
+    p.patterns[0].lanes[0].controllers = a;
+    p.patterns[0].lanes.push(Lane { channel_id: b_id, notes: vec![], controllers: vec![ctl(10, ControllerKind::PitchBend { value: 0.5 })] });
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen_b = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[1].processor = Box::new(EventSpy(seen_b.clone()));
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 24);
+    let bends: Vec<EventKind> = seen_b.lock().unwrap().iter().filter(|(_, k)| matches!(k, EventKind::PitchBend { .. })).map(|(_, k)| *k).collect();
+    assert_eq!(bends.first(), Some(&EventKind::PitchBend { value: 0.5 }), "rack B's bend restored despite rack A's traffic");
+}
+
+#[test]
+fn undoing_or_rolling_back_a_track_removal_keeps_the_clip_order_and_the_winning_value() {
+    use rawdawg_audio_engine::schedule::Schedule;
+    use rawdawg_project::{Clip, ClipContent, Command, ControllerEvent, ControllerKind, Track};
+    // review 6160701540: removing a track re-added its clips at the end of the list when undone,
+    // and the list's order decides, on one track, whose controller value plays at a shared moment.
+    // [U, A, B]: U on another track, A and B on one track bending at 600 (B, later, wins). A batch
+    // removing A then U's track, undone, gave [B, A, U]: A won. A batch that fails after them
+    // rolled back the same way
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(1000);
+    let ctl = |value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(600), channel: 0, kind: ControllerKind::PitchBend { value } };
+    let mut b_pat = p.patterns[0].clone();
+    b_pat.id = rawdawg_types::PatternId::new();
+    p.patterns[0].lanes[0].controllers = vec![ctl(0.2)];
+    b_pat.lanes[0].controllers = vec![ctl(0.8)];
+    let (a_pat, b_pat_id) = (p.patterns[0].id, b_pat.id);
+    p.patterns.push(b_pat);
+    let (t1, t2) = (rawdawg_types::TrackId::new(), rawdawg_types::TrackId::new());
+    // U's track above A and B's (the lower track wins a shared moment: A or B here)
+    for t in [t2, t1] {
+        p.tracks.push(Track { id: t, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    }
+    let clip = |track, pattern_id| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(1000),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(0), looped: false },
+    };
+    let (u, a, b) = (clip(t2, a_pat), clip(t1, a_pat), clip(t1, b_pat_id));
+    p.clips = vec![u.clone(), a.clone(), b.clone()];
+    let order = |p: &rawdawg_project::Project| p.clips.iter().map(|c| c.id).collect::<Vec<_>>();
+    let heard = |p: &rawdawg_project::Project| {
+        let song = Schedule::for_song(p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+        song.controllers.iter().filter(|c| c.frame == 600 * 25).map(|c| c.kind).collect::<Vec<_>>()
+    };
+    let before = (order(&p), heard(&p));
+    assert_eq!(before.1, [ControllerKind::PitchBend { value: 0.8 }], "B wins");
+    // the batch and its undo
+    let inverse = Command::Batch { commands: vec![Command::RemoveClip { id: a.id }, Command::RemoveTrack { id: t2 }] }.apply(&mut p).unwrap();
+    inverse.apply(&mut p).unwrap();
+    assert_eq!((order(&p), heard(&p)), before, "undone: the same order, the same winner");
+    // a batch failing after those two is rolled back to the same order
+    let failing = Command::Batch { commands: vec![Command::RemoveClip { id: a.id }, Command::RemoveTrack { id: t2 }, Command::RemoveClip { id: rawdawg_types::ClipId::new() }] };
+    assert!(failing.apply(&mut p).is_err());
+    assert_eq!((order(&p), heard(&p)), before, "rolled back: the same order, the same winner");
+}

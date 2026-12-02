@@ -562,9 +562,9 @@ pub struct Engine {
     /// `MAX_CHASED_CONTROLLERS`) still to restore: all after a seek, a loop or a skip, one whose
     /// value due in a block found no room. Each is cleared when its state is written.
     chase_pending: [u64; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
-    /// A reset of all controllers whose defaults did not all fit: its key and the default it
-    /// stopped at (`usize::MAX` when none).
-    chase_partial: (usize, usize),
+    /// For each pending reset of all controllers whose defaults did not all fit: the default it
+    /// goes on from (0 for any other controller).
+    chase_from: [u8; crate::schedule::MAX_CHASED_CONTROLLERS],
     /// This block has restored the recorded controllers once (a restore asked for again in the
     /// same block, at another loop wrap, waits for the next): its own bound, apart from the
     /// controllers played, so a restore never takes their room.
@@ -685,6 +685,15 @@ fn partition_point_counted(slice: &[u32], pred: impl Fn(u32) -> bool, reads: &mu
     lo
 }
 
+/// What became of one restored controller value ([`Engine::stage_restored`]).
+enum Restored {
+    Written,
+    /// Its channel's room for restored values is used up this block: the others go on.
+    NoRoom,
+    /// The block's restore writes are used up: the rest waits for the next block.
+    BlockFull,
+}
+
 /// Recorded controllers one block plays at most. A restore (at most
 /// [`crate::schedule::MAX_CHASED_CONTROLLERS`], once a block) has its own bound, so a block
 /// stages at most both: the event stage keeps the rest of its room (4 096 per channel by
@@ -738,7 +747,7 @@ impl Engine {
             ctrl_budget: MAX_CONTROLLERS_PER_BLOCK,
             ctrl_chased: false,
             chase_pending: [0; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
-            chase_partial: (usize::MAX, 0),
+            chase_from: [0; crate::schedule::MAX_CHASED_CONTROLLERS],
             chase_params: false,
             playing: false,
             mode: TransportMode::Pattern,
@@ -848,7 +857,7 @@ impl Engine {
             let bits = n.saturating_sub(w * 64).min(64);
             *word = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
         }
-        self.chase_partial = (usize::MAX, 0);
+        self.chase_from = [0; crate::schedule::MAX_CHASED_CONTROLLERS];
         self.ctrl_chase = true;
     }
 
@@ -857,23 +866,23 @@ impl Engine {
     fn restore_controller(&mut self, key: (u16, u8, u8)) {
         if let Ok(k) = self.schedule().controller_chase_keys.binary_search(&key) {
             self.chase_pending[k / 64] |= 1 << (k % 64);
-            if k == self.chase_partial.0 {
-                self.chase_partial = (usize::MAX, 0);
-            }
+            self.chase_from[k] = 0;
             self.ctrl_chase = true;
         }
     }
 
     /// Stage one restored controller value at `block_offset`: at most
     /// [`crate::schedule::MAX_CHASED_CONTROLLERS`] in one block (`writes`), and only into the
-    /// restore's quarter of its channel's stage. `false` when it does not fit: the restore goes on
-    /// at the next block.
-    fn stage_restored(&mut self, c: crate::schedule::ScheduledController, block_offset: usize, writes: &mut usize) -> bool {
-        if *writes >= crate::schedule::MAX_CHASED_CONTROLLERS || !self.stage.push_controller(c.channel_index as usize, c.event(block_offset as u32), true) {
-            return false;
+    /// restore's quarter of its channel's stage. What does not fit is restored at a later block.
+    fn stage_restored(&mut self, c: crate::schedule::ScheduledController, block_offset: usize, writes: &mut usize) -> Restored {
+        if *writes >= crate::schedule::MAX_CHASED_CONTROLLERS {
+            return Restored::BlockFull;
+        }
+        if !self.stage.push_controller(c.channel_index as usize, c.event(block_offset as u32), true) {
+            return Restored::NoRoom;
         }
         *writes += 1;
-        true
+        Restored::Written
     }
 
     /// The playhead's tick on the schedule's sample-rounded timeline (a seek to a tick reads
@@ -1401,8 +1410,10 @@ impl Engine {
                 // searches; what does not fit stays to restore at the next block (worked out
                 // afresh there), a reset from the default it stopped at, so a restore always gets
                 // further
+                // A controller whose rack (channel) has no room left this block stays pending and the
+                // others go on: one busy rack never holds back another's restore. Only the block's
+                // write cap ends the walk
                 let mut writes = 0usize;
-                let (partial_key, partial_default) = self.chase_partial;
                 'keys: for k in 0..n_keys {
                     if self.chase_pending[k / 64] & (1 << (k % 64)) == 0 {
                         continue;
@@ -1410,7 +1421,7 @@ impl Engine {
                     if latest[k] != u32::MAX {
                         let c = self.schedule().controllers[latest[k] as usize];
                         if c.is_controller_reset() {
-                            let skip = if k == partial_key { partial_default } else { 0 };
+                            let skip = usize::from(self.chase_from[k]);
                             for (n, d) in c.reset_writes().into_iter().enumerate().skip(skip) {
                                 // a controller set after the reset keeps its value; one set before it
                                 // takes the default, written by its own restore when that is
@@ -1421,9 +1432,19 @@ impl Engine {
                                     .binary_search(&d.key())
                                     .ok()
                                     .is_some_and(|j| latest[j] != u32::MAX && (latest[j] > latest[k] || self.chase_pending[j / 64] & (1 << (j % 64)) != 0));
-                                if !own && !self.stage_restored(d, block_offset, &mut writes) {
-                                    self.chase_partial = (k, n);
-                                    break 'keys;
+                                if !own {
+                                    match self.stage_restored(d, block_offset, &mut writes) {
+                                        Restored::Written => {}
+                                        Restored::NoRoom => {
+                                            // this reset goes on from this default when its rack has room
+                                            self.chase_from[k] = n as u8;
+                                            continue 'keys;
+                                        }
+                                        Restored::BlockFull => {
+                                            self.chase_from[k] = n as u8;
+                                            break 'keys;
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -1431,15 +1452,15 @@ impl Engine {
                             let reset_after = c.reset_default().is_some()
                                 && self.schedule().controller_chase_keys.binary_search(&reset_key).ok().is_some_and(|j| latest[j] != u32::MAX && latest[j] > latest[k]);
                             let c = if reset_after { c.reset_default().unwrap_or(c) } else { c };
-                            if !self.stage_restored(c, block_offset, &mut writes) {
-                                break;
+                            match self.stage_restored(c, block_offset, &mut writes) {
+                                Restored::Written => {}
+                                Restored::NoRoom => continue 'keys,
+                                Restored::BlockFull => break 'keys,
                             }
                         }
                     }
                     self.chase_pending[k / 64] &= !(1 << (k % 64));
-                    if k == partial_key {
-                        self.chase_partial = (usize::MAX, 0);
-                    }
+                    self.chase_from[k] = 0;
                 }
                 self.ctrl_chase = self.chase_pending.iter().any(|w| *w != 0);
             }

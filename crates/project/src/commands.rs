@@ -637,11 +637,14 @@ impl Command {
             }
             Command::RemoveTrack { id } => {
                 let idx = p.tracks.iter().position(|t| t.id == id).ok_or_else(|| unknown("track", id))?;
-                let clips: Vec<Clip> = p.clips.iter().filter(|c| c.track_id == id).cloned().collect();
+                // the track's clips with their places in the clip list: undone (or rolled back),
+                // each goes back where it was, in ascending order, so the list is as before (the
+                // place decides which clip's controller value plays at a shared moment)
+                let clips: Vec<(usize, Clip)> = p.clips.iter().enumerate().filter(|(_, c)| c.track_id == id).map(|(i, c)| (i, c.clone())).collect();
                 p.clips.retain(|c| c.track_id != id);
                 let track = p.tracks.remove(idx);
                 let mut cmds = vec![Command::AddTrack { track, index: Some(idx) }];
-                cmds.extend(clips.into_iter().map(|clip| Command::AddClip { clip }));
+                cmds.extend(clips.into_iter().map(|(index, clip)| Command::InsertClip { clip, index }));
                 Ok(Command::Batch { commands: cmds })
             }
             Command::RenameTrack { id, name } => {

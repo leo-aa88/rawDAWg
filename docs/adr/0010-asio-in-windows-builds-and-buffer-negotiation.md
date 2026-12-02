@@ -389,12 +389,15 @@ decision 2026-12-01):
   song's merged timeline, other clips' controllers on the same instrument included, holds across
   the seam; only a clip that truly starts late does. Two clips setting one controller at one
   frame: the lower track in the playlist wins, and on one track the clip later in the project's
-  clip list; Split inserts the right half just after the left (`Command::InsertClip`) and
-  undoing a removal puts a clip back where it was, so neither changes the value heard
+  clip list; Split inserts the right half just after the left (`Command::InsertClip`), and
+  undoing a clip's or a track's removal (or rolling back a failed batch) puts each clip back
+  where it was, so none of them changes the value heard
   (`SongClips`, built once per schedule: whether each clip plays, continues another, and its
   precedence; reviews 6159616101, 6160233863). A controller whose value due in a block found
   no room is marked and restored at the next block, also when a restore is already under way
-  (`chase_pending`, one bit per indexed controller). For the reconstruction to match playback the native instruments keep MIDI's
+  (`chase_pending`, one bit per indexed controller); a controller whose rack has no room left
+  stays pending while the other racks' go on, so one busy rack never holds back another's
+  restore (review 6160701540). For the reconstruction to match playback the native instruments keep MIDI's
   split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
   the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
   pressure and the pedal; only the engine's own Reset does it all. Controls of one
