@@ -646,7 +646,10 @@ impl App {
         self.live_fingerprints.insert(instance_id, rawdawg_audio_engine::fingerprint_state(type_id, state));
     }
 
-    pub(crate) fn send(&mut self, cmd: EngineCommand) {
+    /// Send `cmd` to the engine. A transport command (Play, Stop, Pause, a Rec switch, the mode)
+    /// waits its turn behind those the engine's full queue refused, and is sent again until it
+    /// is taken; `false` only when too many already wait (the click is refused, and says so).
+    pub(crate) fn send(&mut self, cmd: EngineCommand) -> bool {
         match &cmd {
             // a panic lets go of every key the display shows
             EngineCommand::Panic { source: None } => self.held_notes.clear(),
@@ -654,20 +657,29 @@ impl App {
             EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } if event.source == EventSource::Mouse => self.held_notes.track(event),
             _ => {}
         }
-        let transport = matches!(cmd, EngineCommand::Play | EngineCommand::PlayWithCountIn { .. } | EngineCommand::Stop | EngineCommand::Pause);
-        // a transport command while a recording is armed, starting or open starts or ends one:
-        // the session holds until the engine applied it (RecordState::fence)
-        let fences = transport && (self.record.armed || self.record.start_sent || self.record.take.is_some());
-        if matches!(cmd, EngineCommand::Stop | EngineCommand::Pause) {
+        if !recording::is_transport(&cmd) {
+            if let Some(engine) = engine_handle!(self) {
+                let _ = engine.send(cmd);
+            }
+            return true;
+        }
+        // a Rec switch, or Play, Stop or Pause while a recording is armed, starting or open,
+        // starts or ends one: the session holds until the engine applied it (RecordState::fence)
+        let fences = matches!(cmd, EngineCommand::SetRecording(_))
+            || (!matches!(cmd, EngineCommand::SetMode(_)) && (self.record.armed || self.record.start_sent || self.record.take.is_some()));
+        let stops = matches!(cmd, EngineCommand::Stop | EngineCommand::Pause);
+        if !self.record.queue_transport(cmd, fences) {
+            self.status_line = "The audio engine is not taking commands: try again in a moment".into();
+            return false;
+        }
+        if stops {
             // a recording asked to start (Play with Rec on) is not starting any more
             self.record.start_sent = false;
         }
-        if let Some(engine) = engine_handle!(self)
-            && engine.send(cmd).is_ok()
-            && fences
-        {
-            self.record.fence = Some(engine.commands_sent());
+        if let Some(engine) = engine_handle!(self) {
+            self.record.deliver_pending(engine);
         }
+        true
     }
 
     /// Apply a persistent command as one undo entry and recompile.

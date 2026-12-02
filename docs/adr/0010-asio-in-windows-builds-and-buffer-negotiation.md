@@ -286,9 +286,12 @@ decision 2026-12-01):
   hands over what its engine left, read after the stream stopped, that end included
   (`audio::stop_and_read`, `EngineHandle::poll_record_after_stop`; reviews 6141387610,
   6142010769, 6143872357); a take still open then ends at the engine's last clock.
-- *The boundary survives full queues*: a Rec switch refused by the command queue stays pending
-  and is sent again at every poll, in order: a pending off is never replaced by a later on,
-  which follows it (`RecordState::switches`; reviews 6143872357, 6144078607); an end refused by the record
+- *The boundary survives full queues*: a Rec switch or transport command (Play, Stop, Pause,
+  the mode) refused by the command queue stays pending and is sent again at every poll, in the
+  order given, and the recording session holds while one waits: a pending off is never replaced
+  by a later on, and a Play clicked after a refused Stop follows it (`RecordState::pending`;
+  reviews 6143872357, 6144078607, 6145569530). The list is bounded (64): past that, while the
+  engine takes nothing, a click is refused with a message, never dropped. An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).

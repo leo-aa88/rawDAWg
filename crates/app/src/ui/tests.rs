@@ -7826,7 +7826,7 @@ fn switching_rec_off_while_a_block_records_ends_the_take_where_the_engine_stoppe
             h.app.record_poll(recorded, rate);
         };
         let poll = |h: &mut Harness, handle: &mut rawdawg_audio_engine::EngineHandle| {
-            h.app.record.deliver_switches(handle);
+            h.app.record.deliver_pending(handle);
             read(h, handle);
         };
         h.app.set_record_armed(true);
@@ -7851,7 +7851,7 @@ fn switching_rec_off_while_a_block_records_ends_the_take_where_the_engine_stoppe
         assert!(h.app.record.take.is_some(), "the take waits for the engine to stop recording");
         // the switch reaches the engine; the next block ends the recording at clock 48 128,
         // the end of block 188
-        h.app.record.deliver_switches(&mut handle);
+        h.app.record.deliver_pending(&mut handle);
         engine.render_block(&mut l, &mut r);
         poll(&mut h, &mut handle);
         assert!(h.app.record.take.is_none(), "the take ended where the engine stopped recording");
@@ -7895,7 +7895,7 @@ fn a_take_the_engine_recorded_is_kept_when_rec_went_off_before_the_app_read_any_
     let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     let rate = SampleRate(48_000);
     let poll = |h: &mut Harness, handle: &mut rawdawg_audio_engine::EngineHandle| {
-        h.app.record.deliver_switches(handle);
+        h.app.record.deliver_pending(handle);
         let recorded = std::iter::from_fn(|| handle.poll_record()).collect();
         h.app.record_poll(recorded, rate);
     };
@@ -7907,7 +7907,7 @@ fn a_take_the_engine_recorded_is_kept_when_rec_went_off_before_the_app_read_any_
     engine.render_block(&mut l, &mut r);
     // Rec off before the app reads; the engine ends the recording at clock 256
     h.app.set_record_armed(false);
-    h.app.record.deliver_switches(&mut handle);
+    h.app.record.deliver_pending(&mut handle);
     engine.render_block(&mut l, &mut r);
     poll(&mut h, &mut handle);
     assert!(h.app.record.take.is_none(), "the take ended");
@@ -7938,7 +7938,7 @@ fn a_rec_switch_the_engine_refused_is_delivered_without_a_second_click() {
         let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
         let rate = SampleRate(48_000);
         let poll = |h: &mut Harness, handle: &mut rawdawg_audio_engine::EngineHandle| {
-            h.app.record.deliver_switches(handle);
+            h.app.record.deliver_pending(handle);
             let recorded = std::iter::from_fn(|| handle.poll_record()).collect();
             h.app.record_poll(recorded, rate);
         };
@@ -7953,18 +7953,18 @@ fn a_rec_switch_the_engine_refused_is_delivered_without_a_second_click() {
         // a full command queue, then Rec off (and on again)
         while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
         h.app.set_record_armed(false);
-        h.app.record.deliver_switches(&mut handle);
-        assert_eq!(h.app.record.switches, super::recording::PendingSwitches { off: true, on: false }, "refused: kept");
+        h.app.record.deliver_pending(&mut handle);
+        assert_eq!(h.app.record.pending.commands(), [EngineCommand::SetRecording(false)], "refused: kept");
         if then_on_again {
             h.app.set_record_armed(true);
-            h.app.record.deliver_switches(&mut handle);
-            assert_eq!(h.app.record.switches, super::recording::PendingSwitches { off: true, on: true }, "the on waits behind the off");
+            h.app.record.deliver_pending(&mut handle);
+            assert_eq!(h.app.record.pending.commands(), [EngineCommand::SetRecording(false), EngineCommand::SetRecording(true)], "the on waits behind the off");
         }
         // the engine takes the queue (still recording, to clock 512); the next poll delivers;
         // the block after it ends the recording at its start, clock 512
         engine.render_block(&mut l, &mut r);
         poll(&mut h, &mut handle);
-        assert_eq!(h.app.record.switches, Default::default(), "delivered");
+        assert!(h.app.record.pending.is_empty(), "delivered");
         assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 2, 64, 0.9), 512 + 10));
         for _ in 0..3 {
             engine.render_block(&mut l, &mut r);
@@ -8246,7 +8246,7 @@ fn a_save_waits_until_the_engine_applied_a_rec_off_sent_before_its_recording_rea
     h.app.set_record_armed(false);
     let engine = h.app.test_engine.as_ref().unwrap();
     assert!(!engine.status.playing.load(std::sync::atomic::Ordering::Relaxed) && engine.applied() == 0, "nothing published yet");
-    assert!(h.app.record.take.is_none() && !h.app.record.start_sent && h.app.record.switches == Default::default());
+    assert!(h.app.record.take.is_none() && !h.app.record.start_sent && h.app.record.pending.is_empty());
     h.app.start_save(dir.join("Copy.rawdawg"), None);
     assert!(h.app.status_line.starts_with("Recording…"), "Save As before the engine applied Rec off: {}", h.app.status_line);
     assert!(h.app.files.save_job.is_none() && !h.app.history.is_held(), "the save holds nothing");
@@ -8361,6 +8361,80 @@ fn stop_during_a_count_in_cancels_the_recording_and_lets_persistence_go_on() {
     assert!(!engine(&h).playing.load(Relaxed) && engine(&h).count_in_frames.load(Relaxed) == 0, "Space stopped it");
     h.frame(vec![]);
     assert!(!h.app.recording_session());
+}
+
+#[test]
+fn a_stop_the_full_command_queue_refused_still_cancels_the_count_in_without_a_second_click() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6145569530): an armed count-in, the engine's command queue full, one
+    // click on Stop. The refused Stop was dropped: the count-in ran out, playback and recording
+    // started, and persistence stayed refused
+    let dir = save_as_fixture("stop-queue-full");
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 1;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.render(10);
+    h.frame(vec![]);
+    let fill = |h: &mut Harness| {
+        let engine = h.app.test_engine.as_mut().unwrap();
+        while engine.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    };
+    fill(&mut h);
+    click(&mut h, "Stop");
+    assert_eq!(h.app.record.pending.commands(), [EngineCommand::Stop], "refused: kept");
+    // the engine takes its queue; the next frames send the Stop; past the count-in's end
+    // nothing plays or records, and Save As goes on
+    for _ in 0..20 {
+        rig.render(20);
+        h.frame(vec![]);
+    }
+    assert!(h.app.record.pending.is_empty(), "delivered");
+    let status = h.app.test_engine.as_ref().unwrap().status.clone();
+    assert!(!status.playing.load(Relaxed) && status.count_in_frames.load(Relaxed) == 0, "the count-in was stopped");
+    assert!(h.app.record.take.is_none() && !h.app.recording_session(), "nothing recorded, no session");
+    h.app.start_save(dir.join("Copy.rawdawg"), None);
+    assert!(h.app.files.save_job.is_some(), "Save As goes on: {}", h.app.status_line);
+    h.settle_trash();
+    // in order: Stop then Play, both refused, reach the engine as clicked (a new count-in, not
+    // a stopped one)
+    h.app.play_pressed();
+    rig.render(10);
+    h.frame(vec![]);
+    fill(&mut h);
+    click(&mut h, "Stop");
+    h.app.play_pressed();
+    assert_eq!(h.app.record.pending.commands(), [EngineCommand::Stop, EngineCommand::PlayWithCountIn { beats: 4 }]);
+    for _ in 0..4 {
+        rig.render(10);
+        h.frame(vec![]);
+    }
+    assert!(h.app.record.pending.is_empty());
+    let left = status.count_in_frames.load(Relaxed);
+    assert!(left > 96_000 - 40 * 256, "a new count-in, started after the Stop: {left}");
+    // Rec on and Play both refused, the engine still taking nothing: the recording waits to
+    // start, and Save As waits for it
+    h.app.send(EngineCommand::Stop);
+    h.app.set_record_armed(false);
+    rig.render(2);
+    h.frame(vec![]);
+    assert!(!h.app.recording_session());
+    fill(&mut h);
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.app.status_line.clear();
+    h.app.start_save(dir.join("Copy2.rawdawg"), None);
+    assert!(h.app.status_line.starts_with("Recording…"), "a recording waiting to start: {}", h.app.status_line);
+    // bounded: while the engine takes nothing, clicks past the limit are refused and say so
+    while h.app.record.pending.commands().len() < super::recording::PendingTransport::MAX {
+        assert!(h.app.send(EngineCommand::Pause));
+    }
+    assert!(!h.app.send(EngineCommand::Stop), "one too many");
+    assert!(h.app.status_line.starts_with("The audio engine is not taking commands"));
 }
 
 #[test]

@@ -29,9 +29,10 @@ pub(crate) struct RecordState {
     pub input_meter: [f32; 2],
     /// The input reached full scale since the meter was last reset (click to reset).
     pub input_clipped: bool,
-    /// Rec switches the engine has not taken yet (its command queue refused them), sent again
-    /// every poll, in order, so the engine stops or starts recording without a second click.
-    pub switches: PendingSwitches,
+    /// Rec switches and transport commands the engine has not taken yet (its command queue
+    /// refused them), sent again every poll, in order, so the engine stops or starts recording
+    /// without a second click.
+    pub pending: PendingTransport,
     /// Play was sent with Rec on, or Rec turned on while playing: a recording is starting
     /// (a count-in, or the block before the engine's start reaches the queue). Until the
     /// engine's start is read, or Stop, Pause or Rec off, it counts as a recording session.
@@ -81,41 +82,61 @@ fn transport_runs(status: &rawdawg_audio_engine::EngineStatus) -> bool {
     status.count_in_frames.load(std::sync::atomic::Ordering::Acquire) > 0 || status.playing.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Rec switches waiting for room in the engine's command queue. A Rec off is kept until the
-/// engine takes it, also when Rec goes on again meanwhile: that Rec on follows it, so the
-/// recording before the switch ends before the next one starts. Off then on then off again
-/// (none taken) leaves one off: nothing was recorded between them.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PendingSwitches {
-    pub off: bool,
-    /// A Rec on, after the pending off when there is one.
-    pub on: bool,
+/// Rec switches and transport commands (Play, Stop, Pause, the mode) waiting for room in the
+/// engine's command queue, in the order they were given: a Stop is kept until the engine takes
+/// it, and a Play or Rec switch given after it follows it, so the engine applies them as they
+/// were clicked. Each carries whether it fences the recording session ([`RecordState::fence`]).
+/// Bounded: while it is full the engine has taken nothing for that many clicks, and a new
+/// command is refused visibly ([`App::send`]), never dropped.
+#[derive(Default, Debug)]
+pub(crate) struct PendingTransport(std::collections::VecDeque<(EngineCommand, bool)>);
+
+impl PendingTransport {
+    pub(crate) const MAX: usize = 64;
+
+    /// The commands waiting, oldest first.
+    #[cfg(test)]
+    pub(crate) fn commands(&self) -> Vec<EngineCommand> {
+        self.0.iter().map(|(c, _)| c.clone()).collect()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The commands that wait their turn in [`PendingTransport`]: what starts, stops or shapes a
+/// recording.
+pub(crate) fn is_transport(cmd: &EngineCommand) -> bool {
+    matches!(
+        cmd,
+        EngineCommand::Play | EngineCommand::PlayWithCountIn { .. } | EngineCommand::Stop | EngineCommand::Pause | EngineCommand::SetRecording(_) | EngineCommand::SetMode(_)
+    )
 }
 
 impl RecordState {
-    /// Ask for Rec on or off: kept until the engine takes it ([`Self::deliver_switches`]).
-    pub(crate) fn switch(&mut self, armed: bool) {
-        if armed {
-            self.switches.on = true;
-        } else {
-            self.switches = PendingSwitches { off: true, on: false };
+    /// Queue a transport command behind those waiting (`fences`: the session holds until the
+    /// engine applied it). `false` when the queue is full.
+    pub(crate) fn queue_transport(&mut self, cmd: EngineCommand, fences: bool) -> bool {
+        if self.pending.0.len() >= PendingTransport::MAX {
+            return false;
         }
+        self.pending.0.push_back((cmd, fences));
+        true
     }
 
-    /// Send the pending Rec switches to `engine`, the off first; what the command queue refuses
-    /// stays pending, and nothing after it is sent. The recording session then holds until the
-    /// engine applied them ([`Self::fence`]).
-    pub(crate) fn deliver_switches(&mut self, engine: &mut rawdawg_audio_engine::EngineHandle) {
-        if self.switches.off {
-            if engine.send(EngineCommand::SetRecording(false)).is_err() {
+    /// Send the waiting transport commands to `engine`, oldest first; what the command queue
+    /// refuses stays, and nothing after it is sent. The recording session then holds until the
+    /// engine applied the fencing ones ([`Self::fence`]).
+    pub(crate) fn deliver_pending(&mut self, engine: &mut rawdawg_audio_engine::EngineHandle) {
+        while let Some((cmd, fences)) = self.pending.0.front() {
+            if engine.send(cmd.clone()).is_err() {
                 return;
             }
-            self.switches.off = false;
-            self.fence = Some(engine.commands_sent());
-        }
-        if self.switches.on && engine.send(EngineCommand::SetRecording(true)).is_ok() {
-            self.switches.on = false;
-            self.fence = Some(engine.commands_sent());
+            if *fences {
+                self.fence = Some(engine.commands_sent());
+            }
+            self.pending.0.pop_front();
         }
     }
 
@@ -190,15 +211,15 @@ impl App {
             self.status_line = "Saving… record once the save is done".into();
             return;
         }
+        let running = self.engine_running();
+        if !self.send(EngineCommand::SetRecording(armed)) {
+            return;
+        }
         self.record.armed = armed;
-        self.record.switch(armed);
         if !armed {
             self.record.start_sent = false;
-        } else if self.engine_running() {
+        } else if running {
             self.record.start_sent = true;
-        }
-        if let Some(engine) = engine_handle!(self) {
-            self.record.deliver_switches(engine);
         }
     }
 
@@ -224,7 +245,7 @@ impl App {
             || self.record.audio.is_some()
             || self.record.start_sent
             || self.record.fence.is_some()
-            || self.record.switches != PendingSwitches::default()
+            || !self.record.pending.is_empty()
             || (running && (self.record.armed || engine_recording))
     }
 
@@ -240,14 +261,14 @@ impl App {
         let Some(engine) = engine_handle!(self) else {
             // nothing records without an engine: a new one is told the Rec arm, and does not
             // start playing on its own (a take of the last one ended with it, end_midi_take)
-            self.record.switches = PendingSwitches::default();
+            self.record.pending = PendingTransport::default();
             self.record.start_sent = false;
             self.record.fence = None;
             return;
         };
-        self.record.deliver_switches(engine);
+        self.record.deliver_pending(engine);
         // read before the queue is drained: what the engine published them after is then read
-        let settled = self.record.fence.is_none_or(|f| engine.applied() >= f);
+        let settled = self.record.pending.is_empty() && self.record.fence.is_none_or(|f| engine.applied() >= f);
         let in_use = engine.plan_in_use();
         let recorded: Vec<Recorded> = std::iter::from_fn(|| engine.poll_record()).collect();
         let runs = transport_runs(&engine.status);
@@ -296,8 +317,10 @@ impl App {
         // the take still open ends with the engine (an end after a closed take changes nothing)
         recorded.push(Recorded::End { clock });
         self.record_poll(recorded, rate);
-        // nothing is starting on an engine that is gone (a new one does not resume playback)
+        // nothing is starting on an engine that is gone (a new one does not resume playback, and
+        // is told the Rec arm: what waited for the old one is not sent to it)
         self.record.start_sent = false;
+        self.record.pending = PendingTransport::default();
         self.record.fence = None;
     }
 
