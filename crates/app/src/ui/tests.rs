@@ -7904,3 +7904,108 @@ fn stopping_and_playing_again_at_once_starts_no_take_from_the_status_before_the_
     h.app.record_poll(false, 1024, 1024, rate, vec![Recorded::Event(again)]);
     assert!(h.app.record.take.is_some(), "the first event after the end starts the next take");
 }
+
+#[test]
+fn a_rec_switch_the_engine_refused_is_delivered_without_a_second_click() {
+    use rawdawg_audio_engine::Engine;
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    use rawdawg_types::limits::EngineLimits;
+    use rawdawg_types::units::SampleRate;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case: the command queue is full when Rec goes off. The switch was lost: the
+    // engine went on recording and the UI fed the take until some later Stop. The app gives
+    // its poll step what the engine says, as `poll_record` does
+    let mut h = Harness::new(None);
+    let ch = h.app.selected_channel.expect("a channel");
+    let pattern = h.app.project.patterns[0].id;
+    let limits = EngineLimits { max_control_messages_per_queue: 48, ..EngineLimits::DEFAULT };
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let rate = SampleRate(48_000);
+    let poll = |h: &mut Harness, handle: &mut rawdawg_audio_engine::EngineHandle| {
+        h.app.record.deliver_switch(handle);
+        let st = &handle.status;
+        let (playing, frame, clock) = (st.playing.load(Relaxed), st.position_frame.load(Relaxed), st.transport_clock.load(Relaxed));
+        let recorded = std::iter::from_fn(|| handle.poll_record()).collect();
+        h.app.record_poll(playing, frame, clock, rate, recorded);
+    };
+    h.app.set_record_armed(true);
+    handle.send(EngineCommand::Play).unwrap();
+    poll(&mut h, &mut handle);
+    engine.render_block(&mut l, &mut r);
+    poll(&mut h, &mut handle);
+    assert!(h.app.record.take.is_some(), "recording");
+    let src = EventSource::MidiDevice(0);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 10));
+    // a full command queue, then Rec off
+    while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    h.app.set_record_armed(false);
+    h.app.record.deliver_switch(&mut handle);
+    assert_eq!(h.app.record.switch_pending, Some(false), "refused: kept");
+    // the engine takes the queue; the next poll delivers the switch; the block after it ends
+    // the recording at its start (clock 512)
+    engine.render_block(&mut l, &mut r);
+    poll(&mut h, &mut handle);
+    assert_eq!(h.app.record.switch_pending, None, "delivered");
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 2, 64, 0.9), 512 + 10));
+    for _ in 0..3 {
+        engine.render_block(&mut l, &mut r);
+        poll(&mut h, &mut handle);
+    }
+    assert!(h.app.record.take.is_none(), "the take ended");
+    let notes: Vec<_> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).map(|n| (n.pitch, n.tick.0, n.duration_ticks.0)).collect();
+    assert_eq!(notes, [(60, 266 / 25, 512 / 25 - 266 / 25)], "the note before Rec off, held to it; none after");
+}
+
+#[test]
+fn a_stream_retired_with_an_end_of_recording_waiting_for_room_still_ends_the_take_there() {
+    use rawdawg_audio_engine::Engine;
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    use rawdawg_types::limits::EngineLimits;
+    use rawdawg_types::units::SampleRate;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case: a held note, a full record queue, Rec off while playing (the end
+    // waits for room), the transport goes on one more block, then the stream is retired. The
+    // end was lost with the engine: the take ended a block later, at the engine's last clock
+    let mut h = Harness::new(None);
+    let ch = h.app.selected_channel.expect("a channel");
+    let pattern = h.app.project.patterns[0].id;
+    let limits = EngineLimits { max_control_messages_per_queue: 48, ..EngineLimits::DEFAULT };
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let rate = SampleRate(48_000);
+    h.app.record.armed = true;
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    engine.render_block(&mut l, &mut r);
+    let st = &handle.status;
+    h.app.record_poll(st.playing.load(Relaxed), st.position_frame.load(Relaxed), st.transport_clock.load(Relaxed), rate, Vec::new());
+    assert!(h.app.record.take.is_some());
+    let src = EventSource::MidiDevice(0);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 10));
+    // 50 CCs over five blocks fill the 48 slots (the app does not read meanwhile)
+    for block in 1..6u64 {
+        for i in 0..10u64 {
+            assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: i as u8, value: 0.5 }), block * 256 + 20 + i));
+        }
+        engine.render_block(&mut l, &mut r);
+    }
+    // Rec off at clock 1536; the transport plays on to 1792
+    h.app.record.armed = false;
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    engine.render_block(&mut l, &mut r);
+    assert_eq!(handle.status.pending_record_end.load(Relaxed), 1536, "the end waits for room");
+    let end = crate::audio::stop_and_read(engine, &mut handle);
+    assert_eq!(end.clock, 1792);
+    h.app.end_midi_take(end.recorded, end.clock, rate);
+    let notes: Vec<_> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).map(|n| (n.pitch, n.tick.0, n.duration_ticks.0)).collect();
+    assert_eq!(notes, [(60, 266 / 25, 1536 / 25 - 266 / 25)], "held to Rec off, not to the engine's last block");
+}

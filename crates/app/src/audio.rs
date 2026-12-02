@@ -61,7 +61,7 @@ pub fn stop_and_read<R>(renderer: R, handle: &mut EngineHandle) -> EngineEnd {
     let status = &handle.status;
     let playhead_tick = status.position_tick.load(std::sync::atomic::Ordering::Acquire).max(0);
     let clock = status.transport_clock.load(std::sync::atomic::Ordering::Acquire);
-    let recorded = std::iter::from_fn(|| handle.poll_record()).collect();
+    let recorded = handle.poll_record_after_stop();
     EngineEnd { playhead_tick, clock, recorded }
 }
 

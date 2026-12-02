@@ -33,6 +33,21 @@ pub(crate) struct RecordState {
     /// clock runs past it, a playing status is from before that end (it is published after the
     /// block), so it starts no take. `None` with a new engine.
     pub ended_clock: Option<i64>,
+    /// A Rec switch the engine's command queue refused: sent again every poll until it is
+    /// taken, so the engine stops (or starts) recording without a second click.
+    pub switch_pending: Option<bool>,
+}
+
+impl RecordState {
+    /// Send the Rec switch still to be delivered ([`Self::switch_pending`]) to `engine`; it stays
+    /// pending while the command queue refuses it.
+    pub(crate) fn deliver_switch(&mut self, engine: &mut rawdawg_audio_engine::EngineHandle) {
+        if let Some(armed) = self.switch_pending
+            && engine.send(EngineCommand::SetRecording(armed)).is_ok()
+        {
+            self.switch_pending = None;
+        }
+    }
 }
 
 /// An audio take in progress: the disk writer, the target track and the aligned start.
@@ -74,7 +89,10 @@ impl App {
 
     pub(crate) fn set_record_armed(&mut self, armed: bool) {
         self.record.armed = armed;
-        self.send(EngineCommand::SetRecording(armed));
+        self.record.switch_pending = Some(armed);
+        if let AudioState::Running(s) = &mut self.audio {
+            self.record.deliver_switch(&mut s.handle);
+        }
     }
 
     /// Called every UI frame: start, feed and finish the take from the engine's record queue.
@@ -96,6 +114,7 @@ impl App {
         let Some(rate) = rate else { return };
         let mut recorded = Vec::new();
         if let AudioState::Running(s) = &mut self.audio {
+            self.record.deliver_switch(&mut s.handle);
             while let Some(r) = s.handle.poll_record() {
                 recorded.push(r);
             }

@@ -46,6 +46,10 @@ pub struct EngineStatus {
     pub metronome: AtomicBool,
     pub recording: AtomicBool,
     pub record_overflows: Counter,
+    /// The clock of an end of recording ([`Recorded::End`]) that waits for room in the record
+    /// queue, [`NO_RECORD_END`] when none does: read after the engine stopped, so a reader that
+    /// drains the queue then still gets the end ([`EngineHandle::poll_record_after_stop`]).
+    pub pending_record_end: AtomicI64,
     /// Latency from sources to the master output, frames.
     pub output_latency: std::sync::atomic::AtomicU32,
     /// Per processor slot meter (effects: gain reduction / correlation), −1000 = none.
@@ -102,6 +106,7 @@ impl Default for EngineStatus {
             tempo_bpm: AtomicF64::new(120.0),
             recording: AtomicBool::new(false),
             record_overflows: Counter::new(),
+            pending_record_end: AtomicI64::new(NO_RECORD_END),
             output_latency: std::sync::atomic::AtomicU32::new(0),
             slot_meters: (0..512).map(|_| AtomicF32::new(-1000.0)).collect(),
             mixer_peak_l: (0..128).map(|_| AtomicF32::new(0.0)).collect(),
@@ -170,6 +175,9 @@ pub const LIVE_CANCEL_RESERVE: usize = 32;
 /// block (timed events then play as soon as possible and count as late). Bounds the work of a
 /// callback even while producers keep refilling the queues.
 pub const MAX_INPUTS_PER_BLOCK: usize = 1024;
+
+/// [`EngineStatus::pending_record_end`] when no end of recording waits.
+pub const NO_RECORD_END: i64 = i64::MIN;
 
 /// Non-RT handle: sends commands and plans, reads status.
 pub struct EngineHandle {
@@ -242,6 +250,18 @@ impl EngineHandle {
     /// recording ([`Recorded::End`]), in the engine's order. What ends a take reads this.
     pub fn poll_record(&mut self) -> Option<Recorded> {
         self.record.pop()
+    }
+
+    /// Everything the engine recorded, once it stopped for good (its stream dropped): the
+    /// record queue, then the end of a recording that was still waiting for room in it (no
+    /// event after that end was queued, so it goes last).
+    pub fn poll_record_after_stop(&mut self) -> Vec<Recorded> {
+        let mut recorded: Vec<Recorded> = std::iter::from_fn(|| self.record.pop()).collect();
+        let pending = self.status.pending_record_end.swap(NO_RECORD_END, Ordering::AcqRel);
+        if pending != NO_RECORD_END {
+            recorded.push(Recorded::End { clock: pending });
+        }
+        recorded
     }
 
     /// Next recorded live event, skipping the ends of recordings: for readers that end no take.
@@ -444,6 +464,8 @@ pub struct Engine {
     /// Live events and releases staged in this block for the recorder, with their channel
     /// index: purged with the stage, sent once the block's input is settled. Preallocated.
     echo: Vec<(usize, TimedEvent)>,
+    /// Live events of this block the echo list had no room for.
+    echo_lost: usize,
     /// Per source, the last offset a live event got in this block: a source's events take
     /// strictly increasing offsets, so a release never sorts before its note (events of one
     /// frame are ordered by kind, releases first). Reset each block; bounded.
@@ -592,6 +614,7 @@ impl Engine {
             epoch_seen: 0,
             owed_releases: Vec::with_capacity(OWED_RELEASES),
             echo: Vec::with_capacity(ECHO_CAPACITY),
+            echo_lost: 0,
             plans: plan_c,
             status: status.clone(),
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
@@ -785,15 +808,15 @@ impl Engine {
         }
     }
 
-    /// Keep a staged live event for the recorder (while recording); bounded, counted when full.
+    /// Keep a staged live event for the recorder, whatever the recording state when it was
+    /// staged: the block's state is known once all its commands were taken, and
+    /// [`Self::send_echo`] decides then. Bounded; what does not fit is counted there, when the
+    /// block records.
     fn echo_event(&mut self, channel: usize, ev: TimedEvent) {
-        if !self.recording {
-            return;
-        }
         if self.echo.len() < self.echo.capacity() {
             self.echo.push((channel, ev));
         } else {
-            self.status.record_overflows.incr();
+            self.echo_lost += 1;
         }
     }
 
@@ -806,7 +829,9 @@ impl Engine {
     /// its clock is the block's first clock frame plus the offset.
     fn send_echo(&mut self, frames: usize) {
         self.flush_record_end();
+        // one recording state for the whole block: the one its commands left
         if self.recording && self.playing {
+            self.status.record_overflows.add(self.echo_lost as u64);
             let block_clock = self.transport_clock - frames as i64;
             for i in 0..self.echo.len() {
                 let ev = self.echo[i].1;
@@ -819,6 +844,7 @@ impl Engine {
             }
         }
         self.echo.clear();
+        self.echo_lost = 0;
     }
 
     /// The offset a live event of `source` asked for at `requested`, moved after the source's
@@ -852,16 +878,20 @@ impl Engine {
     fn end_recording(&mut self) {
         if self.record_end.is_none() {
             self.record_end = Some(self.transport_clock);
+            self.status.pending_record_end.store(self.transport_clock, Ordering::Release);
         }
         self.flush_record_end();
     }
 
-    /// Send the end of a recording that waits for room in the record queue.
+    /// Send the end of a recording that waits for room in the record queue. While it waits it
+    /// is published ([`EngineStatus::pending_record_end`]): a stream retired before the next
+    /// block still hands it over.
     fn flush_record_end(&mut self) {
         if let Some(clock) = self.record_end
             && self.record.push(Recorded::End { clock }).is_ok()
         {
             self.record_end = None;
+            self.status.pending_record_end.store(NO_RECORD_END, Ordering::Release);
         }
     }
 

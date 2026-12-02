@@ -2391,3 +2391,28 @@ fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recor
     assert!(matches!(rec.as_slice(), [Recorded::End { clock: 1536 }, Recorded::Event(e)] if e.clock == 7 * 256 + 5), "the end first, at the clock of Rec off: {rec:?}");
     assert_eq!(handle.status.record_overflows.get(), 3, "the CC recorded while the end waited is counted");
 }
+
+#[test]
+fn a_block_records_by_the_state_its_commands_leave_also_for_live_input_staged_before_them() {
+    use rawdawg_audio_engine::Recorded;
+    // the review's probe: playing with Rec off, then Rec on and a direct MIDI note due at
+    // offset 50 of the same block. The live queue is read before the commands: the note was
+    // staged while the engine still had Rec off, played, and never recorded
+    let src = EventSource::MidiDevice(0);
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 50));
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    assert!(render_peak(&mut engine, 256, 1) > 0.0, "the note plays in that block");
+    let rec: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert!(matches!(rec.as_slice(), [Recorded::Event(e)] if e.clock == 256 + 50 && matches!(e.event.kind, rawdawg_types::events::EventKind::NoteOn { .. })), "{rec:?}");
+    // and the other way: Rec off in the block of a note staged while recording: the block is
+    // not recorded (the recording ended at its start), so the note is not either
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 2, 62, 0.9), 512 + 50));
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let rec: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert_eq!(rec, [Recorded::End { clock: 512 }]);
+    assert_eq!(handle.status.record_overflows.get(), 0);
+}
