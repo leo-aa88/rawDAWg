@@ -1584,25 +1584,15 @@ impl Engine {
         }
     }
 
-    /// The beats in `len` frames of transport from project frame `span_start`, played at block
-    /// offset `offset`: their block offsets and whether each starts a bar, appended to `clicks`
-    /// (at most its length; bounded, no allocation).
-    fn beats_in(&self, span_start: i64, offset: usize, len: usize, clicks: &mut [(usize, bool); 8], n: &mut usize) {
-        let tempo = self.plan.tempo_for(self.mode);
-        let meter = &self.plan.meter;
-        // the beats of the ruler's grid: each meter's beats from where it starts
-        let mut t = meter.beat_at_or_after(tempo.first_tick_at_or_after_frame(span_start, self.sample_rate));
-        while *n < clicks.len() {
-            let f = tempo.tick_to_frame(t, self.sample_rate);
-            if f >= span_start + len as i64 {
-                break;
+    /// Metronome sound for block offsets `from..to`: the click under way, decaying.
+    fn metronome_ring(&mut self, l: &mut [f32], r: &mut [f32], from: usize, to: usize, decay: f32) {
+        for i in from..to {
+            if self.metronome_env > 1e-4 {
+                let s = self.metronome.next() * self.metronome_env;
+                self.metronome_env *= decay;
+                l[i] += s;
+                r[i] += s;
             }
-            if f >= span_start {
-                let at = meter.position(t);
-                clicks[*n] = (offset + (f - span_start) as usize, at.beat == 0 && at.tick == 0);
-                *n += 1;
-            }
-            t = meter.beat_at_or_after(rawdawg_types::units::Tick(t.0 + 1));
         }
     }
 
@@ -1612,39 +1602,43 @@ impl Engine {
             return;
         }
         let frames = l.len();
+        let decay = (-1.0 / (0.03 * self.sample_rate.as_f64() as f32)).exp();
         // the beats of the transport spans this block played: the first, then each pass of the
         // loop after a wrap inside the block (BlockMap), so a beat before or after the wrap
-        // clicks where it was played
+        // clicks where it was played. Each click is rendered as it is found: as many as the
+        // block holds (at most one a frame), none dropped
         let map = self.block_map;
-        let mut clicks: [(usize, bool); 8] = [(usize::MAX, false); 8];
-        let mut n_clicks = 0;
+        let mut done = 0usize;
         let (mut span_start, mut offset, mut len) = (map.first_start, 0usize, map.first_len.min(frames));
         loop {
             if len > 0 {
-                self.beats_in(span_start, offset, len, &mut clicks, &mut n_clicks);
+                // the ruler's beats: each meter's from where it starts (MeterMap::beat_at_or_after)
+                let first = self.plan.tempo_for(self.mode).first_tick_at_or_after_frame(span_start, self.sample_rate);
+                let mut t = self.plan.meter.beat_at_or_after(first);
+                loop {
+                    let f = self.plan.tempo_for(self.mode).tick_to_frame(t, self.sample_rate);
+                    if f >= span_start + len as i64 {
+                        break;
+                    }
+                    if f >= span_start {
+                        let at = offset + (f - span_start) as usize;
+                        self.metronome_ring(l, r, done, at, decay);
+                        done = at;
+                        let pos = self.plan.meter.position(t);
+                        self.metronome.set_frequency(if pos.beat == 0 && pos.tick == 0 { 1760.0 } else { 1320.0 });
+                        self.metronome.reset_phase(0.0);
+                        self.metronome_env = 0.5;
+                    }
+                    t = self.plan.meter.beat_at_or_after(rawdawg_types::units::Tick(t.0 + 1));
+                }
             }
             offset += len;
-            if offset >= frames || map.loop_len == 0 || n_clicks == clicks.len() {
+            if offset >= frames || map.loop_len == 0 {
                 break;
             }
             (span_start, len) = (map.loop_start, map.loop_len.min(frames - offset));
         }
-        let decay = (-1.0 / (0.03 * self.sample_rate.as_f64() as f32)).exp();
-        let mut ci = 0;
-        for i in 0..frames {
-            if ci < n_clicks && clicks[ci].0 == i {
-                self.metronome.set_frequency(if clicks[ci].1 { 1760.0 } else { 1320.0 });
-                self.metronome.reset_phase(0.0);
-                self.metronome_env = 0.5;
-                ci += 1;
-            }
-            if self.metronome_env > 1e-4 {
-                let s = self.metronome.next() * self.metronome_env;
-                self.metronome_env *= decay;
-                l[i] += s;
-                r[i] += s;
-            }
-        }
+        self.metronome_ring(l, r, done, frames, decay);
     }
 
     /// Render one block into `out_l`/`out_r` (already zeroed, equal length ≤ max_frames).

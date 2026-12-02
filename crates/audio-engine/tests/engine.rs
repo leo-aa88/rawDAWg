@@ -2761,3 +2761,41 @@ fn the_metronome_clicks_on_the_rulers_beats_after_a_meter_change() {
     }
     assert!(same(&out[delay + 2700..delay + 2700 + 1800], &fast_bar[delay..delay + 1800]), "the 4/4 downbeat, and no click a 3/32 beat after it");
 }
+
+#[test]
+fn the_metronome_clicks_every_beat_of_the_largest_block() {
+    use rawdawg_project::MeterPoint;
+    // review 6146623830: the metronome collected at most eight clicks a block and dropped the
+    // rest. 400 BPM (7.5 frames a tick) in 3/32 (beats of 120 ticks, 900 frames): an
+    // 8 192-frame block holds ten beats, at offsets 0 … 8 100; the ninth and tenth were silent.
+    // One such block must sound as the same timeline played in 256-frame blocks
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.patterns[0].length_ticks = Tick(3840 * 4);
+    p.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter(150_000);
+    p.meter = vec![MeterPoint { tick: Tick(0), numerator: 3, denominator: 32 }];
+    let render = |block: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 8192, &limits);
+        engine.install_plan(compile(&p, 1, 8192, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        let mut out = Vec::with_capacity(8192);
+        let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
+        while out.len() < 8192 {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    let large = render(8192);
+    let small = render(256);
+    assert_eq!(large.len(), small.len());
+    let delay = small.iter().position(|v| *v != 0.0).expect("a click") - 1;
+    // the ninth beat sounds in the small blocks: a new click at offset 7 200 (louder than the
+    // eighth's tail there)
+    assert!(peak(&small[delay + 7200..delay + 7300]) > 0.3, "the ninth beat, in 256-frame blocks");
+    let worst = large.iter().zip(&small).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-6, "one 8 192-frame block sounds as the same timeline in 256-frame blocks (difference {worst})");
+}
