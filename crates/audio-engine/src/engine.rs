@@ -1044,6 +1044,8 @@ impl Engine {
             }
             EngineCommand::Stop => {
                 self.end_recording();
+                // a count-in under way is stopped too: it would start playing (and recording)
+                self.count_in_left = 0;
                 self.playing = false;
                 self.pending_stop_release = true;
                 self.position = 0;
@@ -1051,6 +1053,7 @@ impl Engine {
             }
             EngineCommand::Pause => {
                 self.end_recording();
+                self.count_in_left = 0;
                 self.playing = false;
                 self.pending_stop_release = true;
             }

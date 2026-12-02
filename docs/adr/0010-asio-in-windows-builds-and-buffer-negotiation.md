@@ -275,7 +275,13 @@ decision 2026-12-01):
   | Stop recording (Rec off, Stop) | taken | (not recording) |
 
   An open that follows a save ("Save and open", "Save and close") meets the same check, so no
-  recording can be carried into another project (review 6144336559). Autosave is not part of
+  recording can be carried into another project (review 6144336559). A prompt's answer (Save
+  and close, Discard and close, Save and open) is checked before it changes anything: a
+  recording may have started while the prompt was open, and Discard would otherwise give up
+  the session's autosaves and mark the edits saved before the close is refused (review
+  6145421552). *Stop and Pause end a count-in* as they end playback: the engine drops the
+  count-in, and the toolbar's Stop and Space stop a transport that counts in (review
+  6145421552); a count-in stopped starts no recording. Autosave is not part of
   it (it writes recovery copies, not the project). A stream that ends
   hands over what its engine left, read after the stream stopped, that end included
   (`audio::stop_and_read`, `EngineHandle::poll_record_after_stop`; reviews 6141387610,

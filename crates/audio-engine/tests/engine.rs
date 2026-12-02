@@ -2463,3 +2463,30 @@ fn applied_commands_are_published_after_what_their_block_recorded() {
     // and the plan revision in use goes out after the starts recorded with earlier plans
     assert_eq!(handle.plan_in_use(), 1);
 }
+
+#[test]
+fn stop_or_pause_during_a_count_in_cancels_it() {
+    use rawdawg_audio_engine::Recorded;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6145421552: Stop during a count-in left it counting; at its end the transport
+    // started playing, and recording, though the user had stopped it
+    for stop in [EngineCommand::Stop, EngineCommand::Pause] {
+        let (mut engine, mut handle, _live, _ch) = live_rig(256);
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::PlayWithCountIn { beats: 4 }).unwrap();
+        render_peak(&mut engine, 256, 10);
+        assert!(handle.status.count_in_frames.load(Relaxed) > 0, "counting in");
+        handle.send(stop.clone()).unwrap();
+        render_peak(&mut engine, 256, 1);
+        assert_eq!(handle.status.count_in_frames.load(Relaxed), 0, "{stop:?} ends the count-in");
+        // past where the four beats would have ended (375 blocks)
+        let after = render_peak(&mut engine, 256, 400);
+        assert!(!handle.status.playing.load(Relaxed), "{stop:?}: nothing starts playing");
+        assert_eq!(after, 0.0, "{stop:?}: no click after it");
+        assert!(std::iter::from_fn(|| handle.poll_record()).all(|r| !matches!(r, Recorded::Start { .. })), "{stop:?}: nothing recorded");
+        // and Play with a count-in starts a new one
+        handle.send(EngineCommand::PlayWithCountIn { beats: 1 }).unwrap();
+        render_peak(&mut engine, 256, 1);
+        assert!(handle.status.count_in_frames.load(Relaxed) > 0);
+    }
+}

@@ -1386,11 +1386,22 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         });
     }
     // ---- unsaved changes on close
+    /// A prompt's answer waits while a recording session is on (it may have started while the
+    /// prompt was open): the prompt stays, saying why.
+    fn prompt_waits_for_recording(app: &mut App) -> bool {
+        let waits = app.recording_blocks();
+        if waits {
+            app.files.prompt_note = Some(app.status_line.clone());
+        }
+        waits
+    }
     if app.files.close_prompt {
         egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label("Save the project before closing?");
             ui.horizontal(|ui| {
-                if ui.button("Save and close").clicked() {
+                // a recording that started while the prompt was open: nothing is saved, given
+                // up or closed until it is in (checked before anything is changed)
+                if ui.button("Save and close").clicked() && !prompt_waits_for_recording(app) {
                     app.save_project_checked();
                     app.files.close_prompt = false;
                     if !app.history.is_dirty() {
@@ -1405,7 +1416,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                         app.files.prompt_note = Some(app.status_line.clone());
                     }
                 }
-                if ui.button("Discard and close").clicked() {
+                if ui.button("Discard and close").clicked() && !prompt_waits_for_recording(app) {
                     app.give_up_session_work();
                     app.history.mark_saved();
                     app.files.close_prompt = false;
@@ -1427,7 +1438,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         egui::Window::new("Unsaved changes").id(egui::Id::unique("open-unsaved-prompt")).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(format!("Save the current project before opening {name}?"));
             ui.horizontal(|ui| {
-                if ui.button("Save and open").clicked() {
+                if ui.button("Save and open").clicked() && !prompt_waits_for_recording(app) {
                     app.files.open_prompt = None;
                     app.save_project_checked();
                     if !app.history.is_dirty() {

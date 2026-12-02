@@ -8287,6 +8287,83 @@ fn a_save_waits_until_the_engine_applied_a_rec_off_sent_before_its_recording_rea
 }
 
 #[test]
+fn a_close_prompt_answered_during_a_count_in_discards_and_saves_nothing() {
+    // the review's case (6145421552): the close prompt opened while idle; Play with Rec on and a
+    // count-in started while it was open; Discard and close removed the session's autosaves and
+    // the never-saved project's folder and marked the edits saved, before the close was refused
+    let base = std::env::temp_dir().join(format!("rawdawg-ui-close-count-in-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut h = Harness::with_recovery_dir(None, None, base.join("unsaved"));
+    let mut rig = RecordRig::new(&mut h);
+    add_note(&mut h, 0);
+    h.frame(vec![]);
+    let folder = h.app.unsaved_dir().unwrap();
+    assert!(folder.join("recovery/autosave").is_dir());
+    h.close_main_window();
+    assert!(h.app.files.close_prompt);
+    h.app.prefs.count_in_bars = 1;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.render(10);
+    for answer in ["Discard and close", "Save and close"] {
+        h.app.files.prompt_note = None;
+        click(&mut h, answer);
+        assert!(folder.join("recovery/autosave").is_dir(), "{answer}: the work's folder is kept");
+        assert!(h.app.history.is_dirty(), "{answer}: the edits are still unsaved");
+        assert!(!h.app.files.closing && h.app.files.close_prompt, "{answer}: the prompt stays");
+        assert!(h.app.files.prompt_note.as_deref().is_some_and(|n| n.starts_with("Recording…")), "{answer}: says why");
+        assert!(h.app.files.dialog.is_none() && h.app.files.save_job.is_none(), "{answer}: no save");
+    }
+    // once stopped (Space, during the count-in), Discard and close goes on
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    rig.render(1);
+    h.app.set_record_armed(false);
+    rig.render(1);
+    click(&mut h, "Discard and close");
+    assert!(h.app.files.closing, "{}", h.app.status_line);
+    assert!(!folder.exists(), "the discarded work's folder goes");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stop_during_a_count_in_cancels_the_recording_and_lets_persistence_go_on() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6145421552): Stop was disabled during a count-in (it looked only at
+    // playing), Space pressed Play again, and the engine kept counting: at the end of the four
+    // beats it played and recorded, and persistence stayed refused
+    let dir = save_as_fixture("stop-count-in");
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 1;
+    h.app.set_record_armed(true);
+    h.frame(vec![]);
+    h.app.play_pressed();
+    rig.render(10);
+    let engine = |h: &Harness| h.app.test_engine.as_ref().unwrap().status.clone();
+    assert!(engine(&h).count_in_frames.load(Relaxed) > 0, "counting in");
+    click(&mut h, "Stop");
+    rig.render(1);
+    assert_eq!(engine(&h).count_in_frames.load(Relaxed), 0, "the toolbar's Stop ends the count-in");
+    rig.render(400);
+    assert!(!engine(&h).playing.load(Relaxed), "nothing plays after the count-in's end");
+    h.frame(vec![]);
+    assert!(h.app.record.take.is_none(), "nothing recorded");
+    assert!(!h.app.recording_session(), "Rec stays armed, nothing records");
+    h.app.start_save(dir.join("Copy.rawdawg"), None);
+    assert!(h.app.files.save_job.is_some(), "Save As goes on: {}", h.app.status_line);
+    h.settle_trash();
+    // Space stops a count-in too
+    h.app.play_pressed();
+    rig.render(10);
+    h.frame(vec![]);
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    rig.render(400);
+    assert!(!engine(&h).playing.load(Relaxed) && engine(&h).count_in_frames.load(Relaxed) == 0, "Space stopped it");
+    h.frame(vec![]);
+    assert!(!h.app.recording_session());
+}
+
+#[test]
 fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
     use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
     use rawdawg_project::ClipContent;

@@ -1116,7 +1116,7 @@ impl App {
             self.undo();
         }
         if space {
-            if self.is_playing() {
+            if self.transport_running() {
                 self.send(EngineCommand::Stop);
             } else {
                 self.play_pressed();
@@ -1227,6 +1227,18 @@ impl App {
             mapped: self.project.midi_mappings.iter().map(|m| crate::live_route::UiControl { device: m.device.clone(), channel: m.channel, cc: m.cc }).collect(),
         };
         self.live_route.set_destination(self.selected_channel, &ui_controls);
+    }
+
+    /// The transport plays or counts in: what Stop ends (the toolbar's Stop, Space).
+    pub(crate) fn transport_running(&self) -> bool {
+        let status = match &self.audio {
+            AudioState::Running(s) => Some(&s.handle.status),
+            #[cfg(test)]
+            _ => self.test_engine.as_ref().map(|e| &e.status),
+            #[cfg(not(test))]
+            _ => None,
+        };
+        status.is_some_and(|s| s.count_in_frames.load(std::sync::atomic::Ordering::Relaxed) > 0 || s.playing.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub(crate) fn is_playing(&self) -> bool {
@@ -1539,7 +1551,8 @@ impl App {
     fn toolbar_controls(&mut self, ui: &mut egui::Ui) {
         rawdawg_ui::params::wordmark(ui, 18.0);
         ui.separator();
-        let playing = self.is_playing();
+        // a count-in is stopped like playback (it would start playing, and recording)
+        let playing = self.transport_running();
         if ui.add_enabled(!playing, egui::Button::new("Play")).on_hover_text("Space").clicked() {
             self.play_pressed();
         }
