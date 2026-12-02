@@ -443,6 +443,18 @@ impl EventStage {
             _ => false,
         }
     }
+
+    /// Stage a recorded controller (played or restored): only into the first half of the
+    /// channel's room, so controllers never leave a block's notes without a slot.
+    fn push_controller(&mut self, channel: usize, ev: TimedEvent) -> bool {
+        match self.events.get_mut(channel) {
+            Some(v) if v.len() < v.capacity() / 2 => {
+                v.push(ev);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 const MAX_ACTIVE_SCHEDULED: usize = 2048;
@@ -797,6 +809,18 @@ impl Engine {
         let pos = self.position;
         let sched = self.schedule();
         self.cursor = sched.notes.partition_point(|n| n.on_frame < pos);
+    }
+
+    /// Stage one restored controller value at `block_offset`: at most
+    /// [`crate::schedule::MAX_CHASED_CONTROLLERS`] in one restore (`writes`), and only into the
+    /// first half of its channel's stage (the rest keeps room for notes); what does not fit is
+    /// counted.
+    fn stage_restored(&mut self, c: crate::schedule::ScheduledController, block_offset: usize, writes: &mut usize) {
+        if *writes >= crate::schedule::MAX_CHASED_CONTROLLERS || !self.stage.push_controller(c.channel_index as usize, c.event(block_offset as u32)) {
+            self.status.dropped_events.incr();
+            return;
+        }
+        *writes += 1;
     }
 
     /// The playhead's tick on the schedule's sample-rounded timeline (a seek to a tick reads
@@ -1301,44 +1325,46 @@ impl Engine {
                 self.ctrl_chase = false;
                 self.ctrl_chased = true;
                 self.chase_reads = 0;
-                // the latest of each, then sent in their recorded order (a reset of all
-                // controllers still cancels the values set before it)
-                let mut latest = [0u32; crate::schedule::MAX_CHASED_CONTROLLERS];
-                let mut n_latest = 0usize;
-                for k in 0..self.schedule().controller_chase.len() {
+                // the latest of each key before the playhead (its position in the schedule, or
+                // none), by key: the keys are sorted, so a key's list is found by binary search
+                let n_keys = self.schedule().controller_chase.len();
+                let mut latest = [u32::MAX; crate::schedule::MAX_CHASED_CONTROLLERS];
+                for (k, slot) in latest.iter_mut().enumerate().take(n_keys) {
                     let mut reads = 0usize;
                     let list = &self.schedule().controller_chase[k];
                     let n = partition_point_counted(list, |ix| (ix as usize) < self.ctrl_cursor, &mut reads);
-                    if n > 0 && n_latest < latest.len() {
-                        latest[n_latest] = list[n - 1];
-                        n_latest += 1;
+                    if n > 0 {
+                        *slot = list[n - 1];
                     }
                     self.chase_reads += reads;
                 }
-                latest[..n_latest].sort_unstable();
-                // the state they leave: a reset of all controllers is not sent (its pedal-up would
-                // release notes a later pedal-down holds) but writes the defaults of what it covers,
-                // set before it or not; a value is sent unless such a reset came after it, a default
-                // unless its controller was set after the reset (bounded: at most 256 x 256 checks)
-                for i in 0..n_latest {
-                    let c = self.schedule().controllers[latest[i] as usize];
+                // the state they leave, one write per controller: a value, or its default when a
+                // reset of all controllers on its channel came after it; a reset writes the
+                // defaults of what it covers that has no value of its own here; the reset itself
+                // is never sent (its pedal-up would release notes a later pedal-down holds).
+                // At most MAX_CHASED_CONTROLLERS writes, each a few binary searches, and never
+                // more than half of a channel's stage (the rest stays for its notes); what does
+                // not fit is counted
+                let mut writes = 0usize;
+                for k in 0..n_keys {
+                    if latest[k] == u32::MAX {
+                        continue;
+                    }
+                    let c = self.schedule().controllers[latest[k] as usize];
                     if c.is_controller_reset() {
                         for d in c.reset_writes() {
-                            let set_after = latest[i + 1..n_latest].iter().any(|&later| self.schedule().controllers[later as usize].key() == d.key());
-                            if !set_after && !self.stage.push(d.channel_index as usize, d.event(block_offset as u32)) {
-                                self.status.dropped_events.incr();
+                            let own = self.schedule().controller_chase_keys.binary_search(&d.key()).ok().is_some_and(|j| latest[j] != u32::MAX);
+                            if !own {
+                                self.stage_restored(d, block_offset, &mut writes);
                             }
                         }
                         continue;
                     }
+                    let reset_key = (c.channel_index, c.midi_channel, 121);
                     let reset_after = c.reset_default().is_some()
-                        && latest[i + 1..n_latest].iter().any(|&later| {
-                            let r = self.schedule().controllers[later as usize];
-                            r.is_controller_reset() && r.channel_index == c.channel_index && r.midi_channel == c.midi_channel
-                        });
-                    if !reset_after && !self.stage.push(c.channel_index as usize, c.event(block_offset as u32)) {
-                        self.status.dropped_events.incr();
-                    }
+                        && self.schedule().controller_chase_keys.binary_search(&reset_key).ok().is_some_and(|j| latest[j] != u32::MAX && latest[j] > latest[k]);
+                    let c = if reset_after { c.reset_default().unwrap_or(c) } else { c };
+                    self.stage_restored(c, block_offset, &mut writes);
                 }
             }
             // automation events in [start, end)
@@ -1378,7 +1404,7 @@ impl Engine {
                 }
                 self.ctrl_budget -= 1;
                 let at = (c.frame - start) as u32 + block_offset as u32;
-                if !self.stage.push(c.channel_index as usize, c.event(at)) {
+                if !self.stage.push_controller(c.channel_index as usize, c.event(at)) {
                     self.status.dropped_events.incr();
                 }
             }

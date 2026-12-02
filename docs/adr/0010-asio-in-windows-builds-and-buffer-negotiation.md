@@ -365,7 +365,14 @@ decision 2026-12-01):
   (`reset_writes`, MIDI's RP-015: bend centre, pressure and mod wheel off, expression full,
   pedals up), whether those were set before it or not (review 6158602133), and a later value
   replaces a default; the reset itself is not sent, so its pedal-up cannot release notes a later
-  pedal-down holds (reviews 6157135988, 6157979554). For the reconstruction to match playback the native instruments keep MIDI's
+  pedal-down holds (reviews 6157135988, 6157979554). A restore writes each controller once,
+  at most `MAX_CHASED_CONTROLLERS` writes, found by binary search over the sorted keys, and
+  only into the first half of a channel's event stage, so a note at the restore's frame always
+  has room; what does not fit is counted (review 6159062388). A clip that carries on where
+  another playing clip of the same pattern stops, in the song and in the source (what Split
+  makes), gets no entry state: the song's merged timeline, other clips' controllers on the same
+  instrument included, holds across the seam (`continues_clip`); only a clip that truly starts
+  late does. For the reconstruction to match playback the native instruments keep MIDI's
   split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
   the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
   pressure and the pedal; only the engine's own Reset does it all. Controls of one
