@@ -358,14 +358,20 @@ decision 2026-12-01):
   `MAX_CHASED_CONTROLLERS`, so a restore never takes the room of the block's own controllers
   and the stage keeps its room for notes; past the budget the rest of the span is skipped in
   one binary search, counted, and the next block restores each controller's latest value.
-  Only states are restored (`restorable`: values and switches), never an action such as all
-  notes off, at a seek and at a late clip's entry alike (review 6156885115). Controls of one
+  Only states are restored (`restorable`: values, switches and the reset of all controllers,
+  CC 121), never an action on voices such as all notes off or all sound off, at a seek and at
+  a late clip's entry alike (review 6156885115); restored in their recorded order, so a reset
+  still cancels the values set before it (review 6157135988). For the reconstruction to match
+  playback the native instruments keep MIDI's split: all sound off (CC 120) silences the voices
+  and leaves the controllers, reset all controllers (CC 121) centres the bend and releases mod
+  wheel, pressure, brightness and the pedal; only the engine's own Reset does both. Controls of one
   frame reach the processor in their recorded order (the block's final sort no longer breaks
   their ties by CC number), so an (N)RPN select precedes its data entry. The Song schedule
   counts the notes and controllers its clips would place before placing any, over the clips,
   lanes and passes it places (`clip_plays`: not on a muted track; `clip_passes`: the
   repetitions meeting the clip's source window, so a split's halves together cost what the
-  clip did, plus at most one entry value per controller), and is
+  clip did; the first and last pass count exactly what the clip keeps of them; a late entry
+  counts the values `entry_state` carries in, the function the placement uses), and is
   refused past `MAX_SCHEDULED_EVENTS` (2^21), a recoverable compile error; a lane with nothing
   to place walks no repetitions, and a trimmed clip's entry state is found in the pattern, not
   by walking the passes before it. The sound does not depend on the block size: a synth voice takes

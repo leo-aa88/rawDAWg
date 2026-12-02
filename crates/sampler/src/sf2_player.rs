@@ -347,6 +347,14 @@ impl Sf2Player {
         }
     }
 
+    /// All sound off (CC 120): every voice stops at once; bend and pedal keep their state.
+    fn sound_off(&mut self) {
+        for v in &mut self.voices {
+            v.key = None;
+            v.env.reset();
+        }
+    }
+
     fn handle_event(&mut self, ev: &TimedEvent) {
         let source = source_slot(ev.source);
         match ev.kind {
@@ -370,7 +378,15 @@ impl Sf2Player {
                 }
             }
             EventKind::Control { cc: 123, .. } => self.all_notes_off(Some(source)),
-            EventKind::Control { cc: 120, .. } | EventKind::Reset => self.reset(),
+            // all sound off (CC 120) silences the voices; the controllers stay (MIDI)
+            EventKind::Control { cc: 120, .. } => self.sound_off(),
+            // reset all controllers (CC 121): bend centre, pedal up
+            EventKind::Control { cc: 121, .. } => {
+                for kind in [EventKind::PitchBend { value: 0.0 }, EventKind::Control { cc: 64, value: 0.0 }] {
+                    self.handle_event(&TimedEvent { kind, ..*ev });
+                }
+            }
+            EventKind::Reset => self.reset(),
             EventKind::PitchBend { value } => {
                 self.bend[usize::from(ev.channel) % 16] = value;
                 let bend = value * self.patch.bend_range;

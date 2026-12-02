@@ -1301,18 +1301,24 @@ impl Engine {
                 self.ctrl_chase = false;
                 self.ctrl_chased = true;
                 self.chase_reads = 0;
+                // the latest of each, then sent in their recorded order (a reset of all
+                // controllers still cancels the values set before it)
+                let mut latest = [0u32; crate::schedule::MAX_CHASED_CONTROLLERS];
+                let mut n_latest = 0usize;
                 for k in 0..self.schedule().controller_chase.len() {
                     let mut reads = 0usize;
-                    let latest = {
-                        let s = self.schedule();
-                        let list = &s.controller_chase[k];
-                        let n = partition_point_counted(list, |ix| (ix as usize) < self.ctrl_cursor, &mut reads);
-                        (n > 0).then(|| s.controllers[list[n - 1] as usize])
-                    };
+                    let list = &self.schedule().controller_chase[k];
+                    let n = partition_point_counted(list, |ix| (ix as usize) < self.ctrl_cursor, &mut reads);
+                    if n > 0 && n_latest < latest.len() {
+                        latest[n_latest] = list[n - 1];
+                        n_latest += 1;
+                    }
                     self.chase_reads += reads;
-                    if let Some(c) = latest
-                        && !self.stage.push(c.channel_index as usize, c.event(block_offset as u32))
-                    {
+                }
+                latest[..n_latest].sort_unstable();
+                for &ix in &latest[..n_latest] {
+                    let c = self.schedule().controllers[ix as usize];
+                    if !self.stage.push(c.channel_index as usize, c.event(block_offset as u32)) {
                         self.status.dropped_events.incr();
                     }
                 }

@@ -3469,3 +3469,104 @@ fn splitting_a_looped_clip_charges_each_half_only_for_the_passes_it_plays() {
     assert!(compile(&late, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_ok());
     assert!(started.elapsed() < std::time::Duration::from_secs(1), "no walk through the passes before the entry");
 }
+
+#[test]
+fn a_clip_split_where_a_controller_reset_preceded_it_sounds_as_the_whole_clip() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6157135988: the state a late entry carries in left out the commands but not their
+    // effect: the synth's all-sound-off (CC 120) also centred the bend, so the whole clip played
+    // its note at tick 960 unbent and the right half of a split at 480 bent it (the bend at 100
+    // carried in). All sound off now leaves the controllers alone, as MIDI has it; a reset of
+    // all controllers (CC 121) is carried in, in recorded order, and still cancels the bend
+    for command in [120u8, 121] {
+        let mut p = project_with_notes(&[(960, 480, 60)]);
+        p.patterns[0].length_ticks = Tick(3840);
+        let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+        p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(240, ControllerKind::Cc { cc: command, value: 0.0 })];
+        let track = rawdawg_types::TrackId::new();
+        p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+        let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+            id: rawdawg_types::ClipId::new(),
+            track_id: track,
+            start_tick: Tick(start),
+            length_ticks: Tick(len),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: false },
+        };
+        let pid = p.patterns[0].id;
+        let mut whole = p.clone();
+        whole.clips.push(clip(0, 3840, 0, pid));
+        let mut split = p.clone();
+        split.clips.push(clip(0, 480, 0, pid));
+        split.clips.push(clip(480, 3360, 480, pid));
+        let opts = OfflineOptions { mode: TransportMode::Song, end_tick: Some(Tick(2400)), tail_seconds: 0.0, ..Default::default() };
+        let (a, _, _) = render_project(&whole, &opts).unwrap();
+        let (b, _, _) = render_project(&split, &opts).unwrap();
+        assert!(peak(&a) > 0.05, "the note sounds");
+        let err = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(err < 1e-6, "CC {command}: the split sounds as the whole clip (difference {err})");
+    }
+}
+
+#[test]
+fn a_seek_restores_values_and_controller_resets_in_their_recorded_order() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6157135988: a bend at 100 then a reset of all controllers at 240; a seek to 480
+    // restores both, the bend first, so the reset still cancels it
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(240, ControllerKind::Cc { cc: 121, value: 0.0 })];
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(64)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SeekTick(480)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let at: Vec<EventKind> = seen.lock().unwrap().iter().filter(|(f, _)| *f == 12_000).map(|(_, k)| *k).collect();
+    assert_eq!(at, [EventKind::PitchBend { value: 0.5 }, EventKind::Control { cc: 121, value: 0.0 }]);
+}
+
+#[test]
+fn the_songs_size_counts_what_partial_passes_keep_and_one_entry_value_per_controller() {
+    use rawdawg_audio_engine::schedule::{MAX_SCHEDULED_EVENTS, Schedule};
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6157135988: a late entry was charged one value per controller event, though it
+    // carries in one per controller: 1 025 samples of one bend over 2 046 passes is 2 097 150
+    // (two under the limit); split at a pass boundary the right half was charged 1 025 more
+    // and the song refused
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(1025);
+    p.patterns[0].lanes[0].controllers = (0..1025)
+        .map(|t| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(t), channel: 0, kind: ControllerKind::PitchBend { value: (t % 7) as f32 / 10.0 } })
+        .collect();
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(start),
+        length_ticks: Tick(len),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: true },
+    };
+    let pid = p.patterns[0].id;
+    let mut whole = p.clone();
+    whole.clips.push(clip(0, 2046 * 1025, 0, pid));
+    assert_eq!(Schedule::song_events(&whole), 2_097_150);
+    let mut split = p.clone();
+    split.clips.push(clip(0, 1023 * 1025, 0, pid));
+    split.clips.push(clip(1023 * 1025, 1023 * 1025, 1023 * 1025, pid));
+    assert_eq!(Schedule::song_events(&split), 2_097_151, "one bend value carried into the right half");
+    assert!(Schedule::song_events(&split) <= MAX_SCHEDULED_EVENTS);
+    // partial passes count what they keep: four controllers a pass at ticks 0–3, a clip entering
+    // at 2 for 5 ticks keeps 2 and 3, then 0, 1, 2 (5), plus the one bend carried in
+    let mut part = p.clone();
+    part.patterns[0].length_ticks = Tick(4);
+    part.patterns[0].lanes[0].controllers.truncate(4);
+    part.clips.push(clip(0, 5, 2, pid));
+    assert_eq!(Schedule::song_events(&part), 5 + 1);
+}

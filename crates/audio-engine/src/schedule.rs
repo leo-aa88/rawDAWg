@@ -72,11 +72,12 @@ impl ScheduledController {
         }
     }
 
-    /// A state a seek or loop restores: a value ([`Self::overwrites`]) or a switch (64–69). Not
-    /// a sequence message or an action: a restored all-notes-off would cut the notes at every
-    /// loop wrap.
+    /// A state a seek or loop restores: a value ([`Self::overwrites`]), a switch (64–69), or a
+    /// reset of all controllers (121), restored in recorded order with the values so it still
+    /// cancels the ones set before it. Not a sequence message or an action on voices: a
+    /// restored all-notes-off or all-sound-off would cut the notes at every loop wrap.
     pub fn restorable(&self) -> bool {
-        self.overwrites() || matches!(self.kind, rawdawg_project::ControllerKind::Cc { cc: 64..=69, .. })
+        self.overwrites() || matches!(self.kind, rawdawg_project::ControllerKind::Cc { cc: 64..=69 | 121, .. })
     }
 }
 
@@ -221,20 +222,26 @@ impl Schedule {
     /// without placing any): each pattern clip's repetitions times its lanes' events.
     /// The same clips and lanes the placement below walks ([`clip_plays`], a lane of an
     /// existing channel).
+    ///
+    /// The first and last pass count exactly what of them the clip keeps, the passes between
+    /// them every event; a late entry adds the state [`entry_state`] carries in.
     pub fn song_events(project: &Project) -> u128 {
         let mut total: u128 = 0;
         for clip in project.clips.iter().filter(|c| clip_plays(project, c)) {
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
             let Some(pat) = project.pattern(*pattern_id) else { continue };
             let plen = pat.length_ticks.0.max(1);
-            let passes = clip_passes(clip.length_ticks.0, source_offset_ticks.0, plen, *looped);
-            let reps = (passes.end - passes.start) as u128;
+            let (offset, length) = (source_offset_ticks.0, clip.length_ticks.0);
+            let passes = clip_passes(length, offset, plen, *looped);
             for l in pat.lanes.iter().filter(|l| project.channels.iter().any(|c| c.id == l.channel_id)) {
-                total = total.saturating_add(reps.saturating_mul((l.notes.len() + l.controllers.len()) as u128));
-                // the state carried in at a late entry: at most one per controller
-                if source_offset_ticks.0 > 0 {
-                    total = total.saturating_add(l.controllers.len() as u128);
-                }
+                let first = pass_events(l, passes.start, plen, offset, length);
+                let rest = match passes.end - passes.start {
+                    1 => 0,
+                    2 => pass_events(l, passes.start + 1, plen, offset, length),
+                    n => pass_events(l, passes.end - 1, plen, offset, length).saturating_add(((n - 2) as u128).saturating_mul((l.notes.len() + l.controllers.len()) as u128)),
+                };
+                total = total.saturating_add(first).saturating_add(rest);
+                total = total.saturating_add(entry_state(l, plen, offset, *looped, 0, 0).len() as u128);
             }
         }
         total
@@ -273,34 +280,8 @@ impl Schedule {
                 // pattern itself, not by walking the repetitions before the entry: the latest
                 // before the entry's place in the pattern, or, for one entered on a later pass
                 // of a looped clip, the latest anywhere in it
-                let offset = source_offset_ticks.0.max(0);
-                let into = if *looped { offset.rem_euclid(plen) } else { offset };
-                let earlier_pass = *looped && offset >= plen;
-                let mut entry: std::collections::BTreeMap<(u16, u8, u8), (bool, i64, ScheduledController)> = std::collections::BTreeMap::new();
                 let clip_frame = tempo.tick_to_frame(clip.start_tick, rate);
-                if offset > 0 {
-                    for c in lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0)) {
-                        let this_pass = c.tick.0 < into;
-                        if !this_pass && !earlier_pass {
-                            continue;
-                        }
-                        let at = ScheduledController { frame: clip_frame, channel_index: ci as u16, midi_channel: c.channel, kind: c.kind };
-                        // a state, not a command: an all-sound-off recorded before the entry is
-                        // not replayed at it (the same rule as a seek's restore)
-                        if !at.restorable() {
-                            continue;
-                        }
-                        // this pass's events are later than the earlier pass's; within one, the later tick
-                        let rank = (this_pass, c.tick.0);
-                        match entry.get(&at.key()) {
-                            Some((p, t, _)) if (*p, *t) > rank => {}
-                            _ => {
-                                entry.insert(at.key(), (this_pass, c.tick.0, at));
-                            }
-                        }
-                    }
-                }
-                controllers.extend(entry.into_values().map(|(_, _, c)| c));
+                controllers.extend(entry_state(lane, plen, source_offset_ticks.0, *looped, ci as u16, clip_frame));
                 for rep in passes.clone() {
                     for n in &lane.notes {
                         let local_on = n.tick.0 + rep * plen - source_offset_ticks.0;
@@ -368,6 +349,52 @@ impl Schedule {
         };
         Ok(Self { notes, controllers, controller_chase, unchased_controllers, params, loop_start_frame: ls, loop_end_frame: le.max(ls + 1), loop_enabled: en })
     }
+}
+
+/// What pass `rep` of a lane places in a clip entering its pattern (of `plen` ticks) at `offset`
+/// for `length` ticks: the notes and controllers the placement keeps from it.
+fn pass_events(lane: &rawdawg_project::Lane, rep: i64, plen: i64, offset: i64, length: i64) -> u128 {
+    let kept = |tick: i64| (0..length).contains(&(tick + rep * plen - offset));
+    let notes = lane.notes.iter().filter(|n| kept(n.tick.0)).count();
+    let controllers = lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0) && kept(c.tick.0)).count();
+    (notes + controllers) as u128
+}
+
+/// The expression a clip entering its pattern late (`offset` ticks in) starts with, at its first
+/// frame: of each restorable controller ([`ScheduledController::restorable`]) the latest value
+/// recorded before the entry, in recorded order (so a reset of all controllers still cancels the
+/// values set before it), before anything recorded at the entry itself. Found in the pattern,
+/// not by walking the passes before it: before the entry's place in the pattern, or, for a
+/// looped clip entered on a later pass, anywhere in it (this pass's events being later). Used by
+/// the placement and by [`Schedule::song_events`] alike.
+fn entry_state(lane: &rawdawg_project::Lane, plen: i64, offset: i64, looped: bool, channel_index: u16, clip_frame: i64) -> Vec<ScheduledController> {
+    let offset = offset.max(0);
+    if offset == 0 {
+        return Vec::new();
+    }
+    let into = if looped { offset.rem_euclid(plen) } else { offset };
+    let earlier_pass = looped && offset >= plen;
+    // per key: where its latest value was recorded (this pass, tick, index in the lane) and the value
+    type Latest = ((bool, i64, usize), ScheduledController);
+    let mut entry: std::collections::BTreeMap<(u16, u8, u8), Latest> = std::collections::BTreeMap::new();
+    for (i, c) in lane.controllers.iter().enumerate().filter(|(_, c)| (0..plen).contains(&c.tick.0)) {
+        let this_pass = c.tick.0 < into;
+        if !this_pass && !earlier_pass {
+            continue;
+        }
+        let at = ScheduledController { frame: clip_frame, channel_index, midi_channel: c.channel, kind: c.kind };
+        // a state, not a command: an all-sound-off recorded before the entry is not replayed
+        if !at.restorable() {
+            continue;
+        }
+        let rank = (this_pass, c.tick.0, i);
+        if entry.get(&at.key()).is_none_or(|(r, _)| *r < rank) {
+            entry.insert(at.key(), (rank, at));
+        }
+    }
+    let mut state: Vec<_> = entry.into_values().collect();
+    state.sort_by_key(|(rank, _)| *rank);
+    state.into_iter().map(|(_, c)| c).collect()
 }
 
 /// The passes of a source of `period` ticks (a pattern, a curve) a clip plays: the repetitions
