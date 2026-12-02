@@ -1584,41 +1584,59 @@ impl Engine {
         }
     }
 
+    /// The beats in `len` frames of transport from project frame `span_start`, played at block
+    /// offset `offset`: their block offsets and whether each starts a bar, appended to `clicks`
+    /// (at most its length; bounded, no allocation).
+    fn beats_in(&self, span_start: i64, offset: usize, len: usize, clicks: &mut [(usize, bool); 8], n: &mut usize) {
+        let tempo = self.plan.tempo_for(self.mode);
+        let mut t = tempo.first_tick_at_or_after_frame(span_start, self.sample_rate);
+        let beat = self.plan.meter.meter_at(t).beat_ticks().0.max(1);
+        // round up to a beat
+        let rem = t.0.rem_euclid(beat);
+        if rem != 0 {
+            t = rawdawg_types::units::Tick(t.0 - rem + beat);
+        }
+        while *n < clicks.len() {
+            let f = tempo.tick_to_frame(t, self.sample_rate);
+            if f >= span_start + len as i64 {
+                break;
+            }
+            if f >= span_start {
+                clicks[*n] = (offset + (f - span_start) as usize, self.plan.meter.position(t).beat == 0);
+                *n += 1;
+            }
+            t = rawdawg_types::units::Tick(t.0 + beat);
+        }
+    }
+
     fn metronome_block(&mut self, l: &mut [f32], r: &mut [f32]) {
         if !self.metronome_enabled || !self.playing {
             self.metronome_env = 0.0;
             return;
         }
         let frames = l.len();
-        let start = self.position - frames as i64; // position already advanced
-        let beat_ticks = self.plan.meter.meter_at(rawdawg_types::units::Tick(self.current_tick())).beat_ticks();
-        let mut first_tick = self.plan.tempo_for(self.mode).first_tick_at_or_after_frame(start, self.sample_rate);
-        // round up to beat boundary
-        let rem = first_tick.0.rem_euclid(beat_ticks.0);
-        if rem != 0 {
-            first_tick = rawdawg_types::units::Tick(first_tick.0 - rem + beat_ticks.0);
-        }
-        let mut click_frames: [i64; 8] = [i64::MAX; 8];
+        // the beats of the transport spans this block played: the first, then each pass of the
+        // loop after a wrap inside the block (BlockMap), so a beat before or after the wrap
+        // clicks where it was played
+        let map = self.block_map;
+        let mut clicks: [(usize, bool); 8] = [(usize::MAX, false); 8];
         let mut n_clicks = 0;
-        let mut t = first_tick;
-        while n_clicks < 8 {
-            let f = self.plan.tempo_for(self.mode).tick_to_frame(t, self.sample_rate);
-            if f >= start + frames as i64 {
+        let (mut span_start, mut offset, mut len) = (map.first_start, 0usize, map.first_len.min(frames));
+        loop {
+            if len > 0 {
+                self.beats_in(span_start, offset, len, &mut clicks, &mut n_clicks);
+            }
+            offset += len;
+            if offset >= frames || map.loop_len == 0 || n_clicks == clicks.len() {
                 break;
             }
-            if f >= start {
-                click_frames[n_clicks] = f - start;
-                n_clicks += 1;
-            }
-            t = rawdawg_types::units::Tick(t.0 + beat_ticks.0);
+            (span_start, len) = (map.loop_start, map.loop_len.min(frames - offset));
         }
         let decay = (-1.0 / (0.03 * self.sample_rate.as_f64() as f32)).exp();
         let mut ci = 0;
         for i in 0..frames {
-            if ci < n_clicks && click_frames[ci] as usize == i {
-                let tick_pos = self.plan.tempo_for(self.mode).frame_to_tick_floor(start + i as i64, self.sample_rate);
-                let bar_start = self.plan.meter.position(tick_pos).beat == 0;
-                self.metronome.set_frequency(if bar_start { 1760.0 } else { 1320.0 });
+            if ci < n_clicks && clicks[ci].0 == i {
+                self.metronome.set_frequency(if clicks[ci].1 { 1760.0 } else { 1320.0 });
                 self.metronome.reset_phase(0.0);
                 self.metronome_env = 0.5;
                 ci += 1;

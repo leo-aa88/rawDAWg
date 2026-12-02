@@ -305,7 +305,10 @@ decision 2026-12-01):
   switch keeps the playhead's tick (review 6146045732). Processors (hosted plugins) are told
   the same: each block, the playhead frame at its start (also when the loop wraps inside it),
   the musical position there on that map (fractional quarter notes) and the tempo there, not
-  seconds times a tempo cached for the UI (review 6146212520). An end refused by the record
+  seconds times a tempo cached for the UI (review 6146212520). The metronome clicks on the
+  beats of the transport spans the block played (the first, then each pass of the loop after
+  a wrap inside it), at their block offsets, as the recorder places events (review
+  6146376622). An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).

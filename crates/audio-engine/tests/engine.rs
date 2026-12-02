@@ -2660,3 +2660,36 @@ fn processors_are_told_the_position_and_tempo_of_the_block_start_on_the_modes_te
     assert_eq!(t.block_start_frame, 95_904);
     assert!(close(t.position_quarters, 95_904.0 / 24_000.0) && close(t.tempo_bpm, 120.0), "{t:?}");
 }
+
+#[test]
+fn the_metronome_clicks_on_both_sides_of_a_loop_wrap_inside_a_block() {
+    // review 6146376622: the metronome looked for beats between the block's end and its length
+    // before it, which after a wrap inside the block is the wrong stretch of the song. A pattern
+    // of 964 ticks at 120 BPM loops at frame 24 100; a block from frame 23 950 crosses the beat
+    // at 24 000 (offset 50), wraps at offset 150, and starts the next pass on its downbeat
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.patterns[0].length_ticks = Tick(964);
+    let block = |seek: i64| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        engine.render_block(&mut l, &mut r);
+        l
+    };
+    // a click as it starts on a downbeat, for comparison: the pattern's first block. The output
+    // comes later by the master limiter's look-ahead: a click starts with a zero sample, so the
+    // first one heard is one after the delay
+    let downbeat = block(0);
+    let delay = downbeat.iter().position(|v| *v != 0.0).expect("a click") - 1;
+    // tick 958 is frame 23 950
+    let l = block(958);
+    assert_eq!(peak(&l[..50 + delay]), 0.0, "nothing before the beat");
+    assert!(peak(&l[50 + delay..150 + delay]) > 0.1, "the beat at frame 24 000, before the wrap");
+    let after = &l[150 + delay..];
+    let fresh = &downbeat[delay..delay + after.len()];
+    assert!(after.iter().zip(fresh).all(|(a, b)| (a - b).abs() < 1e-6), "a new downbeat click where the loop starts again: {after:?}");
+}
