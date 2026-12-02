@@ -42,6 +42,7 @@
             "release_s": 0.18000000715255737,
             "sustain": 0.75
           },
+          "cc74_brightness": false,
           "filter": {
             "cutoff_hz": 20000.0,
             "enabled": true,
@@ -2390,6 +2391,21 @@
               "channel": 0,
               "kind": "cc",
               "cc": 64,
+              "value": 0.0
+            },
+            {
+              "id": "00000000-0000-0000-0000-0000ce000109",
+              "tick": 2880,
+              "channel": 0,
+              "kind": "pitch_bend",
+              "value": 0.0
+            },
+            {
+              "id": "00000000-0000-0000-0000-0000ce000205",
+              "tick": 3800,
+              "channel": 0,
+              "kind": "cc",
+              "cc": 1,
               "value": 0.0
             }
           ]

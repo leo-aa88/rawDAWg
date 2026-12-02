@@ -8564,6 +8564,102 @@ fn a_one_bar_count_in_after_a_meter_change_is_one_bar_of_the_meter_where_playbac
     h.app.set_record_armed(false);
 }
 
+/// A processor that keeps the note and controller events it was given, with the project
+/// frame each played on.
+struct EventSpy(std::sync::Arc<std::sync::Mutex<Vec<(i64, rawdawg_types::events::EventKind)>>>);
+
+impl rawdawg_dsp::processor::Processor for EventSpy {
+    fn type_id(&self) -> &'static str {
+        "test.event_spy"
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn descriptors(&self) -> &'static [rawdawg_types::params::ParamDescriptor] {
+        &[]
+    }
+    fn prepare(&mut self, _spec: &rawdawg_dsp::processor::PrepareSpec) -> Result<(), rawdawg_dsp::processor::PrepareError> {
+        Ok(())
+    }
+    fn process(&mut self, ctx: &mut rawdawg_dsp::processor::ProcessContext<'_>) {
+        use rawdawg_types::events::EventKind;
+        let mut seen = self.0.lock().unwrap();
+        for e in ctx.events.iter() {
+            if matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::PitchBend { .. }) {
+                seen.push((ctx.transport.block_start_frame + i64::from(e.frame), e.kind));
+            }
+        }
+    }
+    fn reset(&mut self) {}
+    fn param(&self, _id: rawdawg_types::ParamId) -> Option<f32> {
+        None
+    }
+    fn set_param(&mut self, _id: rawdawg_types::ParamId, _normalized: f32) -> bool {
+        false
+    }
+    fn save_state(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_recorded_pitch_bend_is_committed_and_played_back_with_its_note() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // the review's case (6155028980): a held note bent halfway while recorded; the take kept
+    // the bend in the pattern's expression lane, but playback never sent it: the note replayed
+    // unbent. Recorded at 120 BPM, 48 kHz (25 frames a tick), committed, compiled, played back
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let src = EventSource::MidiDevice(0);
+    rig.note(1, 60, true, 2_500);
+    assert!(rig.live.send_event(rig.channel, TimedEvent::new(0, src, 0, EventKind::PitchBend { value: 0.5 }), 12_500));
+    rig.note(1, 60, false, 25_000);
+    rig.render(110);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    let lane = h.app.project.pattern(rig.pattern).unwrap().lanes.iter().find(|l| !l.notes.is_empty()).expect("the take");
+    assert_eq!((lane.notes[0].tick.0, lane.controllers.iter().map(|c| c.tick.0).collect::<Vec<_>>()), (100, vec![500]), "committed");
+    // played back: the note, the bend between its on and off, at the frames they were played
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let ci = h.app.project.channels.iter().position(|c| c.id == rig.channel).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
+    engine.plan_mut().channels[ci].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..110 {
+        engine.render_block(&mut l, &mut r);
+    }
+    let events: Vec<(i64, &str)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(f, k)| {
+            (
+                *f,
+                match k {
+                    EventKind::NoteOn { .. } => "on",
+                    EventKind::NoteOff { .. } => "off",
+                    _ => "bend",
+                },
+            )
+        })
+        .collect();
+    assert_eq!(events, [(2_500, "on"), (12_500, "bend"), (25_000, "off")], "replayed with its bend");
+    assert!(seen.lock().unwrap().iter().any(|(_, k)| *k == EventKind::PitchBend { value: 0.5 }));
+}
+
 #[test]
 fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
     use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};

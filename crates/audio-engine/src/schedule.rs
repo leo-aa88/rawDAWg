@@ -17,6 +17,45 @@ pub struct ScheduledNote {
     pub id: u32,
 }
 
+/// A recorded controller (CC, pitch bend, channel pressure of a pattern's expression lane) to
+/// replay on a channel's instrument, absolute project frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScheduledController {
+    pub frame: i64,
+    pub channel_index: u16,
+    pub midi_channel: u8,
+    pub kind: rawdawg_project::ControllerKind,
+}
+
+impl ScheduledController {
+    /// What the controller sets: its channel and MIDI channel, and the CC number (0–127), 128
+    /// for pitch bend, 129 for channel pressure. A later value of the same key replaces it.
+    pub fn key(&self) -> (u16, u8, u8) {
+        let what = match self.kind {
+            rawdawg_project::ControllerKind::Cc { cc, .. } => cc.min(127),
+            rawdawg_project::ControllerKind::PitchBend { .. } => 128,
+            rawdawg_project::ControllerKind::ChannelPressure { .. } => 129,
+        };
+        (self.channel_index, self.midi_channel, what)
+    }
+
+    /// The live event that plays it at block offset `at`.
+    pub fn event(&self, at: u32) -> rawdawg_types::events::TimedEvent {
+        use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+        let kind = match self.kind {
+            rawdawg_project::ControllerKind::Cc { cc, value } => EventKind::Control { cc: cc.min(127), value: value.clamp(0.0, 1.0) },
+            rawdawg_project::ControllerKind::PitchBend { value } => EventKind::PitchBend { value: value.clamp(-1.0, 1.0) },
+            rawdawg_project::ControllerKind::ChannelPressure { value } => EventKind::ChannelPressure { value: value.clamp(0.0, 1.0) },
+        };
+        TimedEvent::new(at, EventSource::Transport, self.midi_channel, kind)
+    }
+}
+
+/// Controllers in playing order: by frame, recorded order kept within a frame (stable).
+fn sort_controllers(controllers: &mut [ScheduledController]) {
+    controllers.sort_by_key(|c| c.frame);
+}
+
 /// A scheduled parameter value (automation), absolute project frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScheduledParam {
@@ -37,6 +76,9 @@ pub const MAX_AUTOMATION_EVENTS: usize = 1 << 20;
 #[derive(Clone, Debug, Default)]
 pub struct Schedule {
     pub notes: Vec<ScheduledNote>,
+    /// Recorded controllers sorted by frame (the patterns' expression lanes, placed as their
+    /// notes are).
+    pub controllers: Vec<ScheduledController>,
     /// Automation events sorted by frame (song automation clips; pattern automation in both modes).
     pub params: Vec<ScheduledParam>,
     /// Loop region in frames (pattern length in pattern mode; loop range or song end in song mode).
@@ -52,6 +94,7 @@ impl Schedule {
         // pattern mode uses the tempo at the playhead start (tick 0 of the pattern)
         let constant = TempoMap::constant(tempo.tempo_at(Tick::ZERO));
         let mut notes = Vec::new();
+        let mut controllers = Vec::new();
         for lane in &pat.lanes {
             let Some(ci) = project.channels.iter().position(|c| c.id == lane.channel_id) else { continue };
             for n in &lane.notes {
@@ -59,8 +102,13 @@ impl Schedule {
                 let off = constant.tick_to_frame(n.end_tick(), rate).max(on + 1);
                 notes.push(ScheduledNote { on_frame: on, off_frame: off, channel_index: ci as u16, pitch: n.pitch, velocity: n.velocity, midi_channel: n.channel, id: 0 });
             }
+            // the lane's expression, inside the pattern (it loops with it)
+            for c in lane.controllers.iter().filter(|c| (0..pat.length_ticks.0.max(1)).contains(&c.tick.0)) {
+                controllers.push(ScheduledController { frame: constant.tick_to_frame(c.tick, rate), channel_index: ci as u16, midi_channel: c.channel, kind: c.kind });
+            }
         }
         finish(&mut notes);
+        sort_controllers(&mut controllers);
         // the pattern's own automation, looping with it
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -71,7 +119,7 @@ impl Schedule {
             emit_curve(curve, ci as u16, &placement, &|t| constant.tick_to_frame(Tick(t), rate), &mut params);
         }
         params.sort_by_key(|p| (p.frame, p.slot, p.id.0));
-        Self { notes, params, loop_start_frame: 0, loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1), loop_enabled: true }
+        Self { notes, controllers, params, loop_start_frame: 0, loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1), loop_enabled: true }
     }
 
     /// Value of a curve at `tick` (step/linear between points; held outside).
@@ -100,6 +148,7 @@ impl Schedule {
     /// Song mode: pattern clips placed on tracks, using the full tempo map.
     pub fn for_song(project: &Project, tempo: &TempoMap, rate: SampleRate) -> Self {
         let mut notes = Vec::new();
+        let mut controllers = Vec::new();
         let mut end_tick = Tick::ZERO;
         for clip in &project.clips {
             if clip.muted {
@@ -133,10 +182,20 @@ impl Schedule {
                         let off = tempo.tick_to_frame(off_tick, rate).max(on + 1);
                         notes.push(ScheduledNote { on_frame: on, off_frame: off, channel_index: ci as u16, pitch: n.pitch, velocity: n.velocity, midi_channel: n.channel, id: 0 });
                     }
+                    // the lane's expression, placed and repeated as its notes are
+                    for c in lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0)) {
+                        let local = c.tick.0 + rep * plen - source_offset_ticks.0;
+                        if local < 0 || local >= clip.length_ticks.0 {
+                            continue;
+                        }
+                        let frame = tempo.tick_to_frame(Tick(clip.start_tick.0 + local), rate);
+                        controllers.push(ScheduledController { frame, channel_index: ci as u16, midi_channel: c.channel, kind: c.kind });
+                    }
                 }
             }
         }
         finish(&mut notes);
+        sort_controllers(&mut controllers);
         // automation clips → parameter events (curves in Off mode are skipped)
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -174,7 +233,7 @@ impl Schedule {
             Some(l) if l.enabled => (tempo.tick_to_frame(l.start_tick, rate), tempo.tick_to_frame(l.end_tick, rate), true),
             _ => (0, tempo.tick_to_frame(end_tick, rate).max(1), false),
         };
-        Self { notes, params, loop_start_frame: ls, loop_end_frame: le.max(ls + 1), loop_enabled: en }
+        Self { notes, controllers, params, loop_start_frame: ls, loop_end_frame: le.max(ls + 1), loop_enabled: en }
     }
 }
 

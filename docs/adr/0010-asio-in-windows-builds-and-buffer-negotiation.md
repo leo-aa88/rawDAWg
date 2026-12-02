@@ -334,6 +334,19 @@ decision 2026-12-01):
   at the bar where recording started or the earlier bar of its earliest event
   (`Take::song_origin`; review 6143530339). *A Pattern take* wraps into the pattern, and a note
   held past the pattern's end is cut there (as on `main`).
+- *Recorded expression plays back* (review 6155028980; it was stored and never scheduled, from
+  before this PR). Scope: the controllers of a pattern's lanes (CC, pitch bend, channel
+  pressure) are compiled into both schedules (`Schedule::controllers`, `ScheduledController`):
+  in Pattern mode inside the pattern, looping with it; in Song mode placed, offset and repeated
+  with each clip as its notes are. Invariants: each plays on its instrument at the frame of its
+  tick, before a note-on of the same frame (event rank); when playback starts, seeks, loops back
+  or switches mode, the latest value of each controller (per channel, MIDI channel and CC /
+  bend / pressure) before the playhead is sent first, so a bend held there is in place.
+  Failure model: no allocation on the audio thread (prepared with the plan; the catch-up scans
+  at most 64 controllers' worth, as automation does); an event the block's stage cannot hold is
+  counted (`dropped_events`). The sound does not depend on the block size: a synth voice takes
+  up a controller at its own 16-sample control boundary, counted from its start, however the
+  block is split (`Voice::render_add`).
 - *Real-time rules*: none of this allocates, locks or blocks on the audio thread; what does
   not fit is counted, never silently lost.
 
@@ -352,6 +365,9 @@ decision 2026-12-01):
 - *Tempo and mode are those of the take's start*: a Pattern take maps frames with the tempo at
   tick 0, a Song take with the tempo map when it started; tempo edits and a Pattern/Song switch
   during a take are not followed (issue #52).
+- *A controller with no value before the playhead keeps the value it has* when playback starts
+  or loops back there (at a pattern's loop start, a bend left up at its end stays up until the
+  next recorded bend); nothing is reset to a default.
 - *Only live input is recorded*: mouse and preview auditions, transport notes and what hosted
   plugins generate are not.
 

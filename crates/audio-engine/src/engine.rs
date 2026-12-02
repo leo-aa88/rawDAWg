@@ -518,6 +518,8 @@ pub struct Engine {
     releasing: Vec<ScheduledNote>,
     cursor: usize,
     param_cursor: usize,
+    /// Next recorded controller of the schedule to play.
+    ctrl_cursor: usize,
     /// Emit the automation values in force at the playhead on the next block (after seek/start/swap).
     chase_params: bool,
     playing: bool,
@@ -659,6 +661,7 @@ impl Engine {
             releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
             cursor: 0,
             param_cursor: 0,
+            ctrl_cursor: 0,
             chase_params: false,
             playing: false,
             mode: TransportMode::Pattern,
@@ -751,6 +754,7 @@ impl Engine {
 
     fn reseek_cursor(&mut self) {
         self.param_cursor = self.schedule().params.partition_point(|p| p.frame < self.position);
+        self.ctrl_cursor = self.schedule().controllers.partition_point(|c| c.frame < self.position);
         self.chase_params = true;
         let pos = self.position;
         let sched = self.schedule();
@@ -1246,6 +1250,25 @@ impl Engine {
                         self.status.dropped_events.incr();
                     }
                 }
+                // recorded controllers the same way: the latest of each (channel, CC / bend /
+                // pressure) before the playhead, so a bend held there is in place when playback
+                // starts, seeks or loops back. One with none before it keeps its value
+                let mut seen: [(u16, u8, u8); 64] = [(u16::MAX, 0, 0); 64];
+                let mut n_seen = 0usize;
+                let mut i = self.ctrl_cursor;
+                while i > 0 && n_seen < seen.len() {
+                    i -= 1;
+                    let c = self.schedule().controllers[i];
+                    let key = c.key();
+                    if seen[..n_seen].contains(&key) {
+                        continue;
+                    }
+                    seen[n_seen] = key;
+                    n_seen += 1;
+                    if !self.stage.push(c.channel_index as usize, c.event(block_offset as u32)) {
+                        self.status.dropped_events.incr();
+                    }
+                }
             }
             // automation events in [start, end)
             while let Some(p) = self.schedule().params.get(self.param_cursor).copied() {
@@ -1259,6 +1282,21 @@ impl Engine {
                 let at = (p.frame - start) as u32 + block_offset as u32;
                 let ev = TimedEvent::new(at, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value });
                 if !self.stage.push(p.slot as usize, ev) {
+                    self.status.dropped_events.incr();
+                }
+            }
+            // recorded controllers in [start, end), before the note-ons of the same frame (a bend
+            // recorded with a note is in place when it starts)
+            while let Some(c) = self.schedule().controllers.get(self.ctrl_cursor).copied() {
+                if c.frame >= end {
+                    break;
+                }
+                self.ctrl_cursor += 1;
+                if c.frame < start {
+                    continue;
+                }
+                let at = (c.frame - start) as u32 + block_offset as u32;
+                if !self.stage.push(c.channel_index as usize, c.event(at)) {
                     self.status.dropped_events.incr();
                 }
             }

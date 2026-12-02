@@ -2937,3 +2937,144 @@ fn a_take_saves_a_note_played_on_a_rounded_tick_at_that_tick() {
     assert_eq!(tempo.tick_to_frame(note.tick, SampleRate(44_100)), 13_781, "and replayed on the frame it was played on");
     assert_eq!(take.controllers.iter().map(|c| c.tick.0).collect::<Vec<_>>(), [600], "the CC too");
 }
+
+/// A processor that keeps the events it was given, with the project frame each played on
+/// (tests of what an instrument hears).
+struct EventSpy(std::sync::Arc<std::sync::Mutex<Vec<(i64, rawdawg_types::events::EventKind)>>>);
+
+impl rawdawg_dsp::processor::Processor for EventSpy {
+    fn type_id(&self) -> &'static str {
+        "test.event_spy"
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn descriptors(&self) -> &'static [rawdawg_types::params::ParamDescriptor] {
+        &[]
+    }
+    fn prepare(&mut self, _spec: &rawdawg_dsp::processor::PrepareSpec) -> Result<(), rawdawg_dsp::processor::PrepareError> {
+        Ok(())
+    }
+    fn process(&mut self, ctx: &mut rawdawg_dsp::processor::ProcessContext<'_>) {
+        use rawdawg_types::events::EventKind;
+        let mut seen = self.0.lock().unwrap();
+        for e in ctx.events.iter() {
+            if matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::PitchBend { .. } | EventKind::Control { .. } | EventKind::ChannelPressure { .. })
+            {
+                seen.push((ctx.transport.block_start_frame + i64::from(e.frame), e.kind));
+            }
+        }
+    }
+    fn reset(&mut self) {}
+    fn param(&self, _id: rawdawg_types::ParamId) -> Option<f32> {
+        None
+    }
+    fn set_param(&mut self, _id: rawdawg_types::ParamId, _normalized: f32) -> bool {
+        false
+    }
+    fn save_state(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn recorded_controllers_play_back_in_pattern_and_song_mode() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use rawdawg_types::events::EventKind;
+    // review 6155028980: the expression a take records (CC, pitch bend, pressure) was stored in
+    // the pattern's lane but no schedule read it: a note bent while recorded replayed unbent.
+    // 120 BPM, 25 frames a tick: a note over ticks 0–1 920, bent up at 960 and back at 1 800, a
+    // mod wheel at 480
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(0, 1920, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers =
+        vec![ctl(480, ControllerKind::Cc { cc: 1, value: 0.25 }), ctl(960, ControllerKind::PitchBend { value: 0.5 }), ctl(1800, ControllerKind::PitchBend { value: 0.0 })];
+    let play = |p: &Project, mode: TransportMode, seek: i64, blocks: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+        engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        handle.send(EngineCommand::SetMode(mode)).unwrap();
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, blocks);
+        seen.lock().unwrap().clone()
+    };
+    let bend = |v: f32| EventKind::PitchBend { value: v };
+    let short = |events: Vec<(i64, EventKind)>| -> Vec<(i64, String)> {
+        events
+            .into_iter()
+            .map(|(f, k)| {
+                (
+                    f,
+                    match k {
+                        EventKind::NoteOn { pitch, .. } => format!("on {pitch}"),
+                        EventKind::NoteOff { pitch, .. } => format!("off {pitch}"),
+                        EventKind::PitchBend { value } => format!("bend {value}"),
+                        EventKind::Control { cc, value } => format!("cc{cc} {value}"),
+                        k => format!("{k:?}"),
+                    },
+                )
+            })
+            .collect()
+    };
+    // Pattern mode, from the start: each at its frame, the note between them
+    let events = short(play(&p, TransportMode::Pattern, 0, 200));
+    assert_eq!(
+        events,
+        [(0, "on 60".to_string()), (12_000, "cc1 0.25".into()), (24_000, "bend 0.5".into()), (45_000, "bend 0".into()), (48_000, "off 60".into())],
+        "replayed as recorded"
+    );
+    // a seek between the bends: the bend and the mod wheel in force there are set at once
+    let events = play(&p, TransportMode::Pattern, 1200, 10);
+    let at_start: Vec<_> = events.iter().filter(|(f, _)| *f == 30_000).map(|(_, k)| *k).collect();
+    assert!(at_start.contains(&bend(0.5)) && at_start.contains(&EventKind::Control { cc: 1, value: 0.25 }), "chased at the seek: {at_start:?}");
+    // Song mode: the pattern as a clip at bar 2 (tick 3 840): the same, 96 000 frames later
+    let mut song = p.clone();
+    let track = rawdawg_types::TrackId::new();
+    song.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    song.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(3840),
+        length_ticks: Tick(3840),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: song.patterns[0].id, source_offset_ticks: Tick(0), looped: false },
+    });
+    let events = short(play(&song, TransportMode::Song, 0, 600));
+    assert_eq!(
+        events,
+        [(96_000, "on 60".to_string()), (108_000, "cc1 0.25".into()), (120_000, "bend 0.5".into()), (141_000, "bend 0".into()), (144_000, "off 60".into())],
+        "replayed inside the clip"
+    );
+}
+
+#[test]
+fn a_recorded_pitch_bend_sounds_the_same_whatever_the_block_size() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    // review 6155028980, found replaying it: a voice took up a bend at its next control update
+    // (every 16 samples) counted from wherever the synth's render call began, and those calls
+    // begin at the block's start and at each event in it, so a bend inside a block was heard
+    // a few samples earlier or later depending on the block size (HL-04 failed on the demo)
+    let mut p = project_with_notes(&[(0, 3000, 60)]);
+    p.patterns[0].lanes[0].controllers = (0..12)
+        .map(|i| ControllerEvent {
+            id: rawdawg_types::ControllerEventId::new(),
+            tick: Tick(97 + i * 131),
+            channel: 0,
+            kind: ControllerKind::PitchBend { value: -0.5 + i as f32 / 12.0 },
+        })
+        .collect();
+    let render = |block: usize| render_project(&p, &OfflineOptions { block_frames: block, tail_seconds: 0.1, ..Default::default() }).unwrap().0;
+    let reference = render(2048);
+    for block in [32, 127, 256, 511] {
+        let other = render(block);
+        let err = reference.iter().zip(&other).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err <= 1e-5, "{block}-frame blocks differ from 2 048-frame blocks by {err}");
+    }
+}

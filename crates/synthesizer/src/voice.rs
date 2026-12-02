@@ -608,9 +608,41 @@ impl Voice {
 
     /// Render `out_l.len()` samples (≤ CONTROL_INTERVAL), **adding** into the outputs.
     /// Returns `false` when the voice finished and the slot can be freed.
-    #[inline(never)]
+    ///
+    /// Control values (pitch with its bend, modulation, filter) are updated every
+    /// `CONTROL_INTERVAL` samples counted from the voice's start, whatever slices the caller
+    /// renders in: a slice crossing that boundary is rendered in two parts. So an event (a
+    /// pitch bend) takes effect at the same sample however the block is split by other events
+    /// or by its size.
     #[allow(clippy::too_many_arguments)]
     pub fn render_add(
+        &mut self,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        patch: &Patch,
+        layers: &[LayerEngine; MAX_LAYERS],
+        tables: &BasicTables,
+        global_lfo: &[f32; MAX_LFOS],
+        tempo_bpm: f64,
+        graph: Option<&CompiledGraph>,
+        ws: &mut Workspace,
+    ) -> bool {
+        let len = out_l.len().min(out_r.len()).min(CONTROL_INTERVAL);
+        let mut pos = 0;
+        while pos < len {
+            let end = (pos + CONTROL_INTERVAL - self.control_counter.min(CONTROL_INTERVAL - 1)).min(len);
+            if !self.render_part(&mut out_l[pos..end], &mut out_r[pos..end], patch, layers, tables, global_lfo, tempo_bpm, graph, ws) {
+                return false;
+            }
+            pos = end;
+        }
+        true
+    }
+
+    /// [`Self::render_add`] for a slice that does not cross a control boundary.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_part(
         &mut self,
         out_l: &mut [f32],
         out_r: &mut [f32],
