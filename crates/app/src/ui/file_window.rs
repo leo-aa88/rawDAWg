@@ -94,10 +94,11 @@ impl Browser {
         self.has_focus = false;
         self.go(dir);
         let (tx, rx) = mpsc::channel();
-        self.places_rx = Some(rx);
-        let _ = std::thread::Builder::new().name("rawdawg-places".into()).spawn(move || {
+        let started = std::thread::Builder::new().name("rawdawg-places".into()).spawn(move || {
             let _ = tx.send(file_browser::places(&recent, project_parent.as_deref()));
         });
+        // (a thread that cannot be started: the sidebar keeps the places it has, and nothing waits)
+        self.places_rx = started.is_ok().then_some(rx);
     }
 
     /// Take what the worker threads answered. Whether the shown folder's contents arrived.
@@ -112,11 +113,14 @@ impl Browser {
                 _ => {}
             }
         }
-        if let Some(rx) = &self.places_rx
-            && let Ok(p) = rx.try_recv()
-        {
-            self.places = p;
-            self.places_rx = None;
+        match self.places_rx.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(p)) => {
+                self.places = p;
+                self.places_rx = None;
+            }
+            // its thread ended without answering: nothing more comes, and nothing waits for it
+            Some(Err(mpsc::TryRecvError::Disconnected)) => self.places_rx = None,
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
         arrived
     }
@@ -236,7 +240,19 @@ pub(crate) fn main_window_waits(ctx: &egui::Context, id: egui::Id, line: &str, c
 
 /// Escape pressed anew this frame (not the repeats of a held key).
 pub(crate) fn fresh_escape(ui: &egui::Ui) -> bool {
-    ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })))
+    fresh_key(ui, egui::Key::Escape)
+}
+
+/// `key` pressed anew this frame (not the repeats of a held key).
+pub(crate) fn fresh_key(ui: &egui::Ui, key: egui::Key) -> bool {
+    ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)))
+}
+
+/// Whether a widget has the keyboard as the window's frame begins (ask before drawing): this
+/// frame's keys are that widget's. A text field gives the keyboard up on Enter, so by the time
+/// the list is drawn nothing has it, and the list would take the same Enter for itself.
+pub(crate) fn keyboard_taken(ui: &egui::Ui) -> bool {
+    ui.memory(|m| m.focused().is_some())
 }
 
 /// How long a question is shown before its answers (other than Cancel) take a click. A question
@@ -365,13 +381,15 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// Up and Down move through the list, Enter opens a folder (or confirms), Backspace goes up a
-/// folder: while no text field has the keyboard.
+/// folder: while no text field has the keyboard. Enter counts when pressed anew, not while it
+/// is held: its repeats would walk into folder after folder, or ask a question, take its "no"
+/// and ask it again.
 fn list_keys(browser: &mut Browser, ui: &egui::Ui, events: &mut Vec<ListEvent>) {
     if ui.memory(|m| m.focused().is_some()) || browser.listing.is_none() {
         return;
     }
-    let (down, up, enter, back) =
-        ui.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Backspace)));
+    let (down, up, back) = ui.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Backspace)));
+    let enter = fresh_key(ui, egui::Key::Enter);
     if down && let Some(e) = browser.move_selection(1) {
         events.push(ListEvent::Picked(e));
     }
@@ -392,7 +410,8 @@ fn list_keys(browser: &mut Browser, ui: &egui::Ui, events: &mut Vec<ListEvent>) 
 
 /// The shown folder's list: folders and projects take clicks, files are listed greyed. `keys`:
 /// the list's keys work this frame (not on the frame the window opened, nor behind a question
-/// or a row above the list that takes the keyboard).
+/// or a row above the list that takes the keyboard, nor when a widget had the keyboard as the
+/// frame began: `keyboard_taken`).
 pub(crate) fn list(browser: &mut Browser, ui: &mut egui::Ui, salt: &str, keys: bool) -> Vec<ListEvent> {
     let entries = browser.visible();
     let mut events = Vec::new();
@@ -474,5 +493,18 @@ mod tests {
         assert_eq!(super::modified_label(t(951_782_400 + 3_600 + 120)), "2000-02-29 01:02");
         assert_eq!(super::modified_label(t(1_795_000_000)), "2026-11-18 11:06");
         assert_eq!(super::modified_label(None), "");
+    }
+
+    #[test]
+    fn a_sidebar_lookup_that_ends_without_answering_is_not_waited_for() {
+        let mut b = super::Browser::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        b.places_rx = Some(rx);
+        assert!(b.busy());
+        b.poll();
+        assert!(b.busy(), "still looking");
+        drop(tx);
+        b.poll();
+        assert!(!b.busy(), "its thread is gone: nothing more comes");
     }
 }

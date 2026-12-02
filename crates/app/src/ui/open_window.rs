@@ -176,15 +176,17 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
         Some(Action::Cancel) => app.close_file_dialog(),
         Some(Action::Open(path)) => choose(app, path),
         Some(Action::SaveAndOpen(next)) => {
+            let known = known_leftovers(app);
             let outcome = app.save_and_open(next);
-            after_request(app, outcome);
+            after_request(app, outcome, &known);
         }
         Some(Action::DiscardAndOpen(next)) => {
+            let known = known_leftovers(app);
             app.files.open_prompt = None;
             app.files.prompt_note = None;
             // the current work goes only once the other project opened (`open_project_checked`)
             let outcome = if app.open_project_checked(next) { OpenRequest::Opened } else { OpenRequest::Failed };
-            after_request(app, outcome);
+            after_request(app, outcome, &known);
         }
     }
 }
@@ -193,11 +195,18 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
 /// window and say why it does not open.
 pub(crate) fn choose(app: &mut App, path: PathBuf) {
     app.files.error = None;
+    let known = known_leftovers(app);
     let outcome = app.request_open(path);
-    after_request(app, outcome);
+    after_request(app, outcome, &known);
 }
 
-fn after_request(app: &mut App, outcome: OpenRequest) {
+/// The folders the leftover notice lists now (before an open is tried).
+fn known_leftovers(app: &App) -> Vec<PathBuf> {
+    app.files.leftovers.iter().map(|l| l.path.clone()).collect()
+}
+
+/// `known`: what the leftover notice listed before the open was tried.
+fn after_request(app: &mut App, outcome: OpenRequest, known: &[PathBuf]) {
     match outcome {
         // (opened: `open_project_checked` closed the window)
         OpenRequest::Opened | OpenRequest::Waiting => {}
@@ -206,9 +215,10 @@ fn after_request(app: &mut App, outcome: OpenRequest) {
         OpenRequest::Refused | OpenRequest::Failed => {
             app.files.error = Some(app.status_line.clone());
             app.files.focus_field = true;
-            // folders an interrupted Save As left beside it: their notice is a window of the
-            // main window, out of reach while this one is open
-            if !app.files.leftovers.is_empty() {
+            // folders an interrupted Save As left beside it, found by this open: their notice
+            // is a window of the main window, out of reach while this one is open (a notice
+            // that was there before is no reason to close: this failure is another one)
+            if app.files.leftovers.iter().any(|l| !known.contains(&l.path)) {
                 app.close_file_dialog();
             }
         }
@@ -229,6 +239,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     let st = &mut app.files.open;
     st.browser.poll();
     st.browser.take_moved();
+    // (asked before anything is drawn: Enter in the field is the field's, not the list's)
+    let keyboard_taken = file_window::keyboard_taken(ui);
     let mut action = None;
     match st.poll_lookup() {
         None => {}
@@ -283,14 +295,12 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     });
     egui::Panel::left("open-places").resizable(true).default_size(180.0).show(ui, |ui| {
         if ui.add_enabled_ui(browsing, |ui| sidebar(app, ui)).inner {
-            action = None;
-            activate(app);
+            action = activate(app);
         }
     });
     egui::CentralPanel::default().show(ui, |ui| {
-        if ui.add_enabled_ui(browsing, |ui| list(app, ui, !just_opened && browsing)).inner {
-            action = None;
-            activate(app);
+        if ui.add_enabled_ui(browsing, |ui| list(app, ui, !just_opened && browsing && !keyboard_taken)).inner {
+            action = activate(app);
         }
     });
     // a move to another folder leaves the error of what was tried in the one before
@@ -300,9 +310,26 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     action
 }
 
-/// Look up and open what is in the field (the error line says if that could not start).
-fn activate(app: &mut App) {
+/// Open what the field names. A listed project or a recent one, named there as the window
+/// wrote it, is opened by its own path: what its row shows, whatever its name looks like, and
+/// also when it stopped being a project since it was listed (the open says so). Anything else
+/// was typed and is looked up first (the error line says if that could not start).
+fn activate(app: &mut App) -> Option<Action> {
+    if let Some(path) = named_by_the_window(app) {
+        return Some(Action::Open(path));
+    }
     app.files.error = app.files.open.activate().err();
+    None
+}
+
+/// The selected project when the field holds its name, or the recent project whose path the
+/// field holds.
+fn named_by_the_window(app: &App) -> Option<PathBuf> {
+    let st = &app.files.open;
+    if let Some(e) = st.browser.selected_entry().filter(|e| e.kind == EntryKind::Project && e.name == st.text) {
+        return Some(e.path);
+    }
+    app.prefs.recent_projects.iter().find(|p| p.display().to_string() == st.text).cloned()
 }
 
 /// The sidebar: the recent projects (a click shows one in its folder, a double click opens it),
@@ -381,8 +408,9 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool, browsing: bo
         if field.changed() {
             app.files.error = None;
         }
-        // Enter in the field opens (not on the frame the window opened)
-        if !just_opened && browsing && ui.input(|i| i.key_pressed(egui::Key::Enter)) && (field.lost_focus() || field.has_focus()) {
+        // Enter in the field opens (not on the frame the window opened, nor the repeats of a
+        // held Enter: held on, it would ask, cancel and ask again)
+        if !just_opened && browsing && file_window::fresh_key(ui, egui::Key::Enter) && (field.lost_focus() || field.has_focus()) {
             open = true;
         }
     });
@@ -408,7 +436,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool, browsing: bo
     });
     ui.add_space(4.0);
     if open && action.is_none() {
-        activate(app);
+        action = activate(app);
     }
     action
 }

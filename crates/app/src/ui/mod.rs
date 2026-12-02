@@ -1818,6 +1818,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("New…").clicked() {
+                    self.leave_open_window();
                     self.files.dialog = Some(project_files::FileDialog::New);
                     ui.close();
                 }

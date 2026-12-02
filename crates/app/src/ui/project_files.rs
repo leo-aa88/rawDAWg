@@ -924,6 +924,16 @@ impl App {
         self.files.open_after_save = None;
     }
 
+    /// Another file dialog takes the Open window's place (possible only where that window is
+    /// drawn inside the main window, which then is not held): the unsaved-changes question asked
+    /// in the Open window ends with it, as when it is closed.
+    pub(crate) fn leave_open_window(&mut self) {
+        if self.files.dialog == Some(FileDialog::Open) {
+            self.files.open_prompt = None;
+            self.files.prompt_note = None;
+        }
+    }
+
     /// Commit what was held back while the project was held (controller changes, plugin windows'
     /// edits), now, instead of after their quiet time.
     pub(crate) fn commit_deferred_edits(&mut self) {

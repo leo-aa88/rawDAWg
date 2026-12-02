@@ -5277,6 +5277,12 @@ fn enter_confirms_only_from_the_field_and_never_on_the_frame_a_dialog_opens_nor_
     h.app.show_open_window();
     h.app.files.focus_field = false;
     h.app.files.open.text = demo.clone();
+    // (the folder's contents are there on that frame: without them the list takes no key anyway)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !h.app.files.open.browser.poll() {
+        assert!(std::time::Instant::now() < until, "the folder was never read");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     h.in_window_now(open, vec![enter(true)]);
     h.in_window_now(open, vec![enter(false)]);
     h.settle_open();
@@ -6835,6 +6841,17 @@ fn opening_a_project_an_interrupted_replace_left_missing_says_where_its_copies_a
     assert!(h.app.files.dialog.is_none() && h.window(open).is_none(), "the Open window closed for the notice");
     assert!(listed(&mut h), "the notice lists both copies");
     assert!(aside.is_dir() && copy.is_dir() && !song.exists(), "nothing moved");
+    // with that notice not answered yet, another choice that fails is said in the Open window,
+    // which stays for correcting it: the notice was there before and is not news
+    h.app.show_open_window();
+    h.settle_open();
+    type_and_enter(&mut h, open, "Nothing here");
+    h.settle_open();
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "the window stays");
+    assert!(h.window_texts(open).iter().any(|t| t.starts_with("Could not open")), "{:?}", h.window_texts(open));
+    assert_eq!(h.app.files.open.text, "Nothing here");
+    h.window_close(open);
+    assert!(listed(&mut h), "the notice is still there");
     drop(h);
     // started on it, also on its manifest or marker file
     for start in [song.clone(), song.join("project.json"), song.join("project.rawdawg")] {
@@ -6874,6 +6891,8 @@ fn a_save_as_holds_every_other_save_and_project_switch_until_its_old_project_is_
     assert!(h.app.status_line.contains("wait until the save is done"), "{}", h.app.status_line);
     h.app.request_open(music.join("Old.rawdawg"));
     h.app.new_project();
+    h.app.show_open_window();
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "File › Open… does not start meanwhile");
     assert_eq!(h.app.project_path.as_deref(), Some(current.as_path()), "no project switch");
     assert!(h.app.history.is_held(), "the project is held");
     // closing waits for it, then closes
@@ -7473,6 +7492,143 @@ fn open_window_closes_without_opening_by_escape_its_close_button_cancel_and_from
 }
 
 #[test]
+fn enter_in_a_file_windows_field_is_the_fields_alone_also_with_a_folder_selected() {
+    let music = save_as_fixture("field-enter");
+    let song = saved_song(&music, "Song", 2, 3);
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects = vec![music.join("Old.rawdawg")];
+    // Open: a folder selected in the list, then a name typed in the field and Enter: the name
+    // opens (the field gives the keyboard up on Enter, and the list must not take that Enter
+    // for the selected folder)
+    let open = super::open_window::viewport_id();
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_click(open, "Drafts");
+    assert_eq!(h.app.files.open.browser.selected.as_deref(), Some(music.join("Drafts").as_path()));
+    let field = h.window_node(open, "Project:").expect("the field's label").right_center() + egui::vec2(80.0, 0.0);
+    h.window_click_at(open, field, 1);
+    type_and_enter(&mut h, open, "Song");
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, music, "the list went nowhere");
+    assert_eq!(h.app.project_path.as_deref(), Some(song.as_path()), "{:?}", h.app.files.error);
+    // Save As: the same Enter saves in the folder shown, and the list stays in it
+    let save_as = super::save_as::viewport_id();
+    h.app.open_save_as();
+    h.settle_save_as();
+    h.window_click(save_as, "Drafts");
+    assert_eq!(h.app.files.save_as.browser.selected.as_deref(), Some(music.join("Drafts").as_path()));
+    let field = h.window_node(save_as, "Name:").expect("the field's label").right_center() + egui::vec2(80.0, 0.0);
+    h.window_click_at(save_as, field, 1);
+    h.window_key(save_as, egui::Key::A, egui::Modifiers::COMMAND);
+    h.window_type(save_as, "Copy");
+    h.window_key(save_as, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.save_as.browser.dir, music, "the list went nowhere");
+    assert!(music.join("Copy.rawdawg/project.json").is_file(), "{:?}", h.app.files.error);
+    assert!(h.app.files.dialog.is_none());
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_listed_or_recent_project_is_opened_by_its_own_path_and_says_so_when_it_is_none_any_more() {
+    let music = save_as_fixture("open-rows");
+    // (a name the field's reading of typed text would change: it trims)
+    let spaced = saved_song(&music, " Spaced", 1, 3);
+    let other = saved_song(&music, " Other one", 2, 3);
+    let emptied = saved_song(&music, "Emptied", 1, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects = vec![other.clone()];
+    choose_in_open_window(&mut h, |h, open| {
+        h.window_click(open, " Spaced.rawdawg");
+        h.window_click(open, "Open");
+    });
+    assert_eq!(h.app.project_path.as_deref(), Some(spaced.as_path()), "the row's own folder: {:?}", h.app.files.error);
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, " Other one"));
+    assert_eq!(h.app.project_path.as_deref(), Some(other.as_path()), "the recent project's own folder: {:?}", h.app.files.error);
+    // (a name Windows does not allow) a recent project whose path, read as typed text, would
+    // lose its last blank
+    #[cfg(unix)]
+    {
+        let trailing = music.join("Elsewhere").join("Trailing.rawdawg ");
+        std::fs::create_dir_all(music.join("Elsewhere")).unwrap();
+        std::fs::rename(saved_song(&music, "Trailing", 3, 3), &trailing).unwrap();
+        h.app.prefs.recent_projects = vec![trailing.clone()];
+        choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "Trailing.rawdawg "));
+        assert_eq!(h.app.project_path.as_deref(), Some(trailing.as_path()), "{:?}", h.app.files.error);
+        h.app.request_open(other.clone());
+    }
+    // a project that stopped being one after it was listed: the open says so, in the window;
+    // its folder is not gone into as if a folder had been chosen
+    h.app.show_open_window();
+    h.settle_open();
+    std::fs::remove_file(emptied.join("project.json")).unwrap();
+    h.window_double_click(open, "Emptied.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    assert_eq!(h.app.files.open.browser.dir, music, "not gone into");
+    assert!(h.window_texts(open).iter().any(|t| t.starts_with("Could not open")), "{:?}", h.window_texts(open));
+    assert_eq!(h.app.project_path.as_deref(), Some(other.as_path()), "the open project stays");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_held_enter_in_the_open_window_asks_about_unsaved_changes_once() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-held-enter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    saved_song(&root, "B", 2, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    add_note(&mut h, 960);
+    let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = lookups.clone();
+    h.app.files.open.resolve = std::sync::Arc::new(move |dir: &std::path::Path, typed: &str| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::file_browser::resolve_open(dir, typed)
+    });
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_type(open, "B");
+    // Enter pressed and held: the question appears, Cancel has the keyboard, and the key's
+    // repeats answer no at most; they do not ask again from the field
+    let enter = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
+    h.in_window(open, vec![enter(false)]);
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some(), "asked: {:?}", h.app.files.error);
+    for _ in 0..8 {
+        h.in_window(open, vec![enter(true)]);
+        h.settle_open();
+    }
+    assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1, "the held key asked again");
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
+    assert!(h.app.history.is_dirty() && h.app.files.dialog.is_some(), "nothing opened, saved or thrown away");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_lookup_in_the_open_window_that_stops_without_answering_says_so() {
+    let music = save_as_fixture("open-lookup-stops");
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects = vec![music.join("Old.rawdawg")];
+    h.app.files.open.resolve = std::sync::Arc::new(|_: &std::path::Path, _: &str| panic!("the lookup stops (a test: this panic is expected)"));
+    h.app.show_open_window();
+    h.settle_open();
+    type_and_enter(&mut h, open, "Old");
+    h.settle_open();
+    assert!(!h.app.files.open.busy(), "nothing waits for it");
+    assert!(h.window_texts(open).iter().any(|t| t == "The lookup stopped unexpectedly"), "{:?}", h.window_texts(open));
+    assert!(h.app.project_path.is_none() && h.app.files.dialog.is_some());
+    // and the window goes on: the same name, looked up properly, opens
+    h.app.files.open.resolve = std::sync::Arc::new(super::file_browser::resolve_open);
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Old.rawdawg").as_path()), "{:?}", h.app.files.error);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
 fn while_the_open_window_is_open_the_main_window_waits_for_it() {
     let music = save_as_fixture("open-modal");
     let mut h = Harness::new(Some("../../fixtures/demo-song.rawdawg"));
@@ -7669,7 +7825,11 @@ fn a_choice_in_the_open_window_that_cannot_be_opened_changes_nothing_and_says_wh
     let mut h = Harness::new(None);
     h.app.request_open(a.clone());
     let session = h.app.session;
+    // (an autosave this session wrote: a failed open must not forget it)
+    let autosaves = vec![a.join("recovery").join("autosave-of-this-session.json")];
+    h.app.files.session_autosaves = autosaves.clone();
     let refused = |h: &mut Harness, what: &str| {
+        assert_eq!(h.app.files.session_autosaves, autosaves, "{what}: the session's autosaves are still known");
         let texts = h.window_texts(open);
         assert!(texts.iter().any(|t| t.starts_with("Could not open")), "{what}: {texts:?}");
         assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "{what}: the window stays");
@@ -7758,25 +7918,39 @@ fn open_window_never_waits_for_the_disk_and_drops_an_answer_nobody_waits_for() {
     saved_song(&music, "Song", 2, 3);
     let open = super::open_window::viewport_id();
     let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    // (pressed and let go: a second press of a key still down is a repeat, which the field ignores)
+    let enter_up = || egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
     let mut h = Harness::new(None);
     h.app.request_open(a.clone());
     let release = gated_lookups(&mut h);
     let still_a = |h: &mut Harness, why: &str| {
-        // (long enough for a let-go lookup to answer, and for its answer to be taken)
-        for _ in 0..30 {
+        // until a let-go lookup has answered and its answer was taken, and some frames more
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while h.app.files.open.busy() && std::time::Instant::now() < deadline {
             h.frame(vec![]);
             std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for _ in 0..3 {
+            h.frame(vec![]);
         }
         assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "{why}");
         assert!(!h.app.files.open.busy(), "{why}");
     };
     // a lookup that does not answer: the window says so and goes on drawing; it takes no typing
     open_window_from_the_menu(&mut h);
+    let row = h.window_node(open, "A.rawdawg").expect("A in the list").center();
+    let field = h.window_node(open, "Project:").expect("the field's label").right_center() + egui::vec2(80.0, 0.0);
     h.in_window_now(open, vec![egui::Event::Text("Song".into()), key(egui::Key::Enter)]);
+    h.in_window_now(open, vec![enter_up()]);
     assert!(h.app.files.open.busy());
     assert!(window_texts_now(&mut h, open).iter().any(|t| t == "Looking for “Song”…"));
+    // (a click on a project would name it, a click in the field and a key would change the text)
+    fast_click(&mut h, open, row);
+    assert_eq!(h.app.files.open.text, "Song", "the list takes no click while it looks");
+    fast_click(&mut h, open, field);
     h.in_window_now(open, vec![egui::Event::Text("x".into())]);
     assert_eq!(h.app.files.open.text, "Song", "the text it is looking for stays as it is");
+    assert!(h.app.files.open.busy());
     // Escape gives the lookup up and keeps the window; the answer that comes later opens nothing
     h.in_window_now(open, vec![key(egui::Key::Escape)]);
     assert!(!h.app.files.open.busy() && h.app.files.dialog.is_some());
@@ -7785,6 +7959,7 @@ fn open_window_never_waits_for_the_disk_and_drops_an_answer_nobody_waits_for() {
     // the window closed while it looked: nothing opens afterwards, nor in the window opened next
     h.app.files.open.text = "Song".into();
     h.in_window_now(open, vec![key(egui::Key::Enter)]);
+    h.in_window_now(open, vec![enter_up()]);
     assert!(h.app.files.open.busy(), "{:?}", h.app.files.error);
     h.window_close(open);
     assert!(h.app.files.dialog.is_none());
@@ -7795,6 +7970,7 @@ fn open_window_never_waits_for_the_disk_and_drops_an_answer_nobody_waits_for() {
     // the answer was for another folder
     h.app.files.open.text = "Song".into();
     h.in_window_now(open, vec![key(egui::Key::Enter)]);
+    h.in_window_now(open, vec![enter_up()]);
     assert!(h.app.files.open.busy(), "{:?}", h.app.files.error);
     h.app.files.open.browser.go(music.join("Drafts"));
     release.send(()).unwrap();
@@ -7805,6 +7981,7 @@ fn open_window_never_waits_for_the_disk_and_drops_an_answer_nobody_waits_for() {
     h.settle_open();
     h.app.files.open.text = "Song".into();
     h.in_window_now(open, vec![key(egui::Key::Enter)]);
+    h.in_window_now(open, vec![enter_up()]);
     release.send(()).unwrap();
     h.settle_open();
     assert_eq!(h.app.project_path.as_deref(), Some(music.join("Song.rawdawg").as_path()));
@@ -7865,6 +8042,28 @@ fn inside_the_main_window_the_open_window_holds_nothing_up_and_escape_answers_th
     assert!(h.app.files.open_prompt.is_none() && h.app.files.dialog.is_some(), "the first Escape answers no");
     h.key(egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.app.files.dialog.is_none(), "the second closes the window");
+    assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(a.as_path()), 2));
+    // another file dialog taking the window's place (the main window is not held here) ends its
+    // question too: it is not asked again in the main window beside that dialog
+    for other in ["New…", "Save As…"] {
+        open_window_from_the_menu(&mut h);
+        click(&mut h, "B.rawdawg");
+        click(&mut h, "Open");
+        h.settle_open();
+        assert!(h.app.files.open_prompt.is_some(), "{other}: asked");
+        // (the window moved off the menu bar first)
+        let window = h.node("Open project").expect("the embedded window's title");
+        h.drag(egui::pos2(window.center().x, window.top() + 10.0), egui::pos2(window.center().x + 300.0, 300.0), egui::PointerButton::Primary);
+        let file = h.node("File").expect("File menu");
+        h.click_at(file.center(), egui::PointerButton::Primary);
+        let item = h.node(other).unwrap_or_else(|| panic!("{other} in the File menu"));
+        h.click_at(item.center(), egui::PointerButton::Primary);
+        h.settle_workers();
+        assert!(h.app.files.dialog.is_some_and(|d| d != super::project_files::FileDialog::Open), "{other}: {:?}", h.app.files.dialog);
+        assert!(h.app.files.open_prompt.is_none(), "{other}: the question ended with the Open window");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.app.files.dialog.is_none(), "{other}: closed");
+    }
     assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(a.as_path()), 2));
     // and a choice opens
     h.app.history.mark_saved();

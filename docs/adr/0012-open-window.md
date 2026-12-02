@@ -30,31 +30,43 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   `file_window.rs`: the browser's state and drawing, the viewport's builder, the main window's
   wait, and the rule for a question's answers (below). `save_as.rs` keeps what is Save As's own.
 - **Choosing.** A double click on a project, **Open**, or Enter (in the field, or in the list
-  with a project selected) opens; a double click or Enter on a folder goes into it. The field
-  takes a name in the shown folder (`Song`, `Song.rawdawg`), a relative or absolute path, `~/…`,
-  also a `project.json` or marker path. A click on a recent project shows its folder and puts
-  its path in the field; a double click opens it.
+  with something in the field: a selected project's name, or what was typed) opens; a double
+  click or Enter on a folder goes into it. The field takes a name in the shown folder (`Song`,
+  `Song.rawdawg`), a relative or absolute path, `~/…`, also a `project.json` or marker path. A
+  click on a recent project shows its folder and puts its path in the field; a double click
+  opens it. Enter counts when pressed anew, in the field and in the list: the repeats of a held
+  Enter would ask the unsaved-changes question, take its "no" and ask again. Enter in the field
+  is the field's alone (the list does not also take it for a selected folder).
 - **One judge.** The window never decides whether something is an openable project.
   `file_browser::resolve_open` only tells an existing folder without a `project.json` (a place
   to go) from a candidate (everything else, also a path that does not exist; a bare name gains
   `.rawdawg` when the name as typed is not there). Every candidate goes to `request_open`, and
-  `open_project_checked` accepts or refuses it with the messages it had. `resolve_open` reads
+  `open_project_checked` accepts or refuses it with the messages it had. A listed project or a
+  recent one that the field names as the window wrote it (the row's name, the recent project's
+  path) is no typed text: it goes to `request_open` by its own path, without a lookup, so a
+  name that typed text would be read differently (leading blanks, bytes that are no UTF-8)
+  opens what its row shows, and a project that stopped being one since it was listed is
+  refused by the open instead of being gone into. On Windows a typed drive (`C:`, `C:\`) is
+  that drive's root, never the drive's current folder. `resolve_open` reads
   the disk, so it runs on a worker thread once per activation; until it answers the window takes
   only Cancel, Escape and its close button, and an answer is used only for the folder and text
   it was asked for.
 - **Unsaved changes.** `request_open` asks as before (`files.open_prompt`). While the Open
   window is open the question is drawn **in it**, in place of the bottom row, and owns the
-  window's input; otherwise in the main window as before. Cancel has the keyboard; Enter and
-  Escape answer Cancel. **Save and open** and **Discard and open** take only a deliberate act (a
+  window's input; otherwise in the main window as before. Cancel has the keyboard when the
+  question appears; Escape answers Cancel, and so does Enter on any of the three buttons (Enter
+  never chooses an answer). **Save and open** and **Discard and open** take only a deliberate act (a
   pointer click, Space pressed anew on the button, an accessibility tool's click), and only
   0.7 s after the question appeared (`QUESTION_READY_AFTER`, the rule of Save As's Replace): the
   question is drawn where **Open** was, one answer throws work away and the other writes over
-  the saved project. The question ends with its window.
+  the saved project. The question ends with its window, also where the window is embedded and
+  another file dialog (New, Save As) takes its place.
 - **After the choice.** Opened: the window closes, and the read-only notice, the recovery offer
   and the leftover notice appear in the main window as before. Refused (a recording, a save
   being written) or failed: the window stays and says why; the current project is untouched. A
-  failed open that found Save As leftovers closes the window, so that notice (a main-window
-  window, out of reach behind the modal layer) is in front.
+  failed open that found Save As leftovers the notice did not list yet closes the window, so
+  that notice (a main-window window, out of reach behind the modal layer) is in front; a notice
+  that was already there closes nothing.
 - **The main window meanwhile** waits exactly as for Save As (`file_window_blocks_main_window`):
   a modal layer with **Show it** and **Cancel Open**, no shortcuts, no typed notes, held notes
   released, playback on; Escape there closes the Open window; closing the main window gives the
@@ -90,7 +102,12 @@ the preferences' schema, the project format.
 6. **The main window waits.** While the Open window is an OS window, the main window takes no
    edit, shortcut or typed note; held notes are released; playback goes on. At most one file
    window (Open or Save As) exists.
-7. **Save As is unchanged.** Its tests pass with field-path renames only.
+7. **Save As is unchanged**, except for three defects of the shared browser that it had on
+   `main` and that are fixed for both windows: Enter in the name field was also taken by the
+   list (with a folder selected the browser went into it, dropping a Save still waiting for its
+   name check); a held Enter repeated in the list; a sidebar lookup whose thread could not be
+   started, or ended without answering, was waited for as long as the window lived. Its tests
+   pass with field-path renames only.
 8. **Enter on the frame the window opens confirms nothing.**
 9. **Dark only**, in the window and its question.
 
@@ -108,8 +125,8 @@ the preferences' schema, the project format.
   window; File › Open… does not start while a save is being written.
 - The Open window or the main window is closed at any point, also while a check runs or the
   question is up: nothing opens.
-- A worker thread cannot be started or ends without answering: an error line, never a window
-  waiting forever.
+- A worker thread cannot be started or ends without answering: the lookup says so in an error
+  line, the sidebar shows the places it has; never a window waiting forever.
 - Save As leftovers beside a project that fails to open: the notice is reachable.
 
 ### Accepted limitations (recorded, not fixed here)
@@ -132,7 +149,10 @@ the preferences' schema, the project format.
 
 Headless UI tests in `crates/app/src/ui/tests.rs` (the `open_window_*` tests) drive the real
 window through the harness's OS-window helpers, each mutation-checked; `file_browser`'s unit
-tests cover `resolve_open`; the Save As suite passes with field-path renames only. The plan and
+tests cover `resolve_open` (its Windows drive cases run on Windows only, so in CI); the Save As
+suite passes with field-path renames only. An independent review of the first commit against
+this document (2026-12-01) found the defects recorded in `PROGRESS.md` ("File › Open window");
+their fixes are part of this decision's text above. The plan and
 its test table: `docs/plans/open-project-window.md`.
 
 ## Alternatives

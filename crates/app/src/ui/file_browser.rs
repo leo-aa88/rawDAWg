@@ -361,10 +361,9 @@ pub(crate) enum OpenTarget {
 /// as typed is the project of that name when that one is. Reads the disk (a few metadata
 /// calls): call it off the UI thread.
 pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
+    // ("Song/" is Song: `without_dots` rebuilds the path from its parts, and a root keeps its
+    // separator)
     let typed = typed.trim();
-    // "Song/" is Song
-    let trimmed = typed.trim_end_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
-    let typed = if trimmed.is_empty() { typed } else { trimmed };
     let home = || directories::UserDirs::new().map(|u| u.home_dir().to_path_buf());
     let path = match typed.strip_prefix("~/").or_else(|| typed.strip_prefix("~\\")) {
         Some(rest) => home().map_or_else(|| dir.join(typed), |h| h.join(rest)),
@@ -384,16 +383,29 @@ pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
     }
 }
 
-/// `a/./b/../c` → `a/c` (by the path's text: the browser shows where the user said to go).
+/// `a/./b/../c` → `a/c` (by the path's text: the browser shows where the user said to go). On
+/// Windows a drive without a root (`C:`, `C:Song`) is that drive's root: the drive's current
+/// folder, which is what Windows means by it, is nothing a file window shows.
 fn without_dots(path: &Path) -> PathBuf {
+    use std::path::Component;
     let mut out = PathBuf::new();
-    for c in path.components() {
+    let mut parts = path.components().peekable();
+    while let Some(c) = parts.next() {
         match c {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
                 // (the folder above a root is that root)
-                if !out.pop() && out.as_os_str().is_empty() {
-                    out.push("..");
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                // above where a relative path starts
+                _ => out.push(".."),
+            },
+            Component::Prefix(p) => {
+                out.push(p.as_os_str());
+                if matches!(p.kind(), std::path::Prefix::Disk(_)) && !matches!(parts.peek(), Some(Component::RootDir)) {
+                    out.push(std::path::MAIN_SEPARATOR_STR);
                 }
             }
             c => out.push(c),
@@ -626,6 +638,32 @@ mod tests {
         if let Some(u) = directories::UserDirs::new() {
             assert!(matches!(resolve_open(&root, "~"), OpenTarget::Folder(p) | OpenTarget::Candidate(p) if p == u.home_dir()));
             assert_eq!(resolve_open(&root, "~/rawdawg-no-such-project-here"), OpenTarget::Candidate(u.home_dir().join("rawdawg-no-such-project-here")));
+        }
+    }
+
+    #[test]
+    fn dots_in_a_typed_path_are_followed_by_its_text() {
+        for (typed, means) in [("/a/./b/../c", "/a/c"), ("/../a", "/a"), ("a/..", ""), ("a/../../b", "../b"), ("../../b", "../../b"), ("./a/", "a")] {
+            assert_eq!(without_dots(Path::new(typed)), PathBuf::from(means), "{typed:?}");
+        }
+    }
+
+    /// (Windows only: a drive's root keeps its separator, and a drive alone is its root.)
+    #[cfg(windows)]
+    #[test]
+    fn a_typed_drive_is_its_root() {
+        for (typed, means) in [("C:\\", "C:\\"), ("C:/", "C:\\"), ("C:", "C:\\"), ("C:Song", "C:\\Song"), ("C:\\a\\..\\..\\b", "C:\\b")] {
+            assert_eq!(without_dots(Path::new(typed)).as_os_str(), std::ffi::OsStr::new(means), "{typed:?}");
+        }
+        // the root of the drive the temporary folder is on is a folder to go into, typed either way
+        let root = tmp("drive");
+        if let Some(std::path::Component::Prefix(p)) = root.components().next()
+            && matches!(p.kind(), std::path::Prefix::Disk(_))
+        {
+            let drive = p.as_os_str().to_string_lossy().into_owned();
+            for typed in [format!("{drive}\\"), drive.clone()] {
+                assert_eq!(resolve_open(&root, &typed), OpenTarget::Folder(PathBuf::from(format!("{drive}\\"))), "{typed:?}");
+            }
         }
     }
 

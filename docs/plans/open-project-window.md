@@ -1,7 +1,9 @@
 # Implementation plan — File › Open in a window of its own
 
-Status: in progress · Date: 2026-12-01 · Requirements: DATA-01, CORE-06 (no specification text
-changes) · Builds on ADR 0009 (the Save As window, PR #37, merged as `a8c0120`)
+Status: implemented on branch `feat/open-window`, the four owner decisions with their defaults
+(ADR 0012 holds what was decided and what an independent review changed; the desktop gate is
+open) · Date: 2026-12-01 · Requirements: DATA-01, CORE-06 (no specification text changes) ·
+Builds on ADR 0009 (the Save As window, PR #37, merged as `a8c0120`)
 
 ## Goal
 
@@ -168,9 +170,9 @@ helpers; each is mutation-checked (the guarded line broken, the test seen to fai
 |---|---|---|
 | 1 | File › Open… opens an OS window (title, size, dialog type, centred) in the right start folder for a saved, a never-saved and a first-run project; never the per-user folder | design |
 | 2 | Browsing: double click, Up, crumbs, places, Show hidden, arrows, Backspace; files are listed and take no click; no "New folder" is drawn | inv. 2 |
-| 3 | A clean project opens by double click, by select + **Open**, by select + Enter, by typed `Song`, `Song.rawdawg`, a relative path, an absolute path, `~/…`, and a `project.json` / marker path; a typed folder path navigates | design |
+| 3 | A clean project opens by double click, by select + **Open**, by select + Enter, by typed `Song`, `Song.rawdawg`, a relative path, an absolute path, and a `project.json` / marker path (`~` and `~/…`: `resolve_open`'s unit test); a typed folder path navigates | design |
 | 4 | After opening: window closed, lock held and the old one released, recent list updated; a held project opens read-only and a crashed one offers recovery, in the main window | inv. 1 |
-| 5 | Enter on the opening frame, and Enter with nothing selected and the field unfocused, open nothing; Escape, the close button, **Cancel** and **Cancel Open** close without opening | inv. 4, 8 |
+| 5 | Enter on the opening frame, and Enter with nothing typed or selected, open nothing; Escape, the close button, **Cancel** and **Cancel Open** close without opening | inv. 4, 8 |
 | 6 | The main window waits: its clicks edit nothing, shortcuts and typed notes are off, held notes released, playback continues; **Show it** and focusing the main window send `Focus` to the Open window; above only while active | inv. 6 |
 | 7 | Unsaved changes: the question is in the window; Enter and Escape answer Cancel; a double click on **Open** and a triple click on a row answer nothing; **Discard and open** and **Save and open** are refused before the delay (the window's clock is injected) and taken after; never-saved goes through Save As and then opens; read-only keeps the question with the reason | inv. 3 |
 | 8 | Failed opens (missing path, a folder that is no project, malformed `project.json`): reason in the window, window still open, project, lock, history, session autosaves and engine unchanged | inv. 4 |

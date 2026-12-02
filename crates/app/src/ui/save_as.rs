@@ -227,6 +227,7 @@ impl App {
     /// Open File › Save As: in the open project's folder (never the hidden one of a project that
     /// was never saved), named after the project.
     pub(crate) fn open_save_as(&mut self) {
+        self.leave_open_window();
         let (dir, fallback) = self.save_as_start_folder();
         let name = super::export::safe_file_name(&self.project.name);
         let recent = self.prefs.recent_projects.clone();
@@ -357,6 +358,8 @@ pub(crate) fn main_window_waits(app: &mut App, ctx: &egui::Context) {
 fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_opened: bool) -> Option<Action> {
     app.files.save_as.poll();
     poll_replace_check(&mut app.files.save_as);
+    // (asked before anything is drawn: Enter in the name field is the field's, not the list's)
+    let keyboard_taken = file_window::keyboard_taken(ui);
     app.files.save_as.browser.has_focus = class != egui::ViewportClass::EmbeddedWindow && ui.input(|i| i.focused);
     let own_window = class != egui::ViewportClass::EmbeddedWindow;
     // the window's close button and Escape cancel (embedded, the main window routes Escape)
@@ -397,7 +400,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     });
     egui::Panel::left("save-as-places").resizable(true).default_size(180.0).show(ui, |ui| ui.add_enabled_ui(browsing, |ui| places(app, ui)));
     egui::CentralPanel::default().show(ui, |ui| {
-        if let Some(a) = ui.add_enabled_ui(browsing, |ui| list(app, ui, just_opened, browsing)).inner {
+        if let Some(a) = ui.add_enabled_ui(browsing, |ui| list(app, ui, just_opened, browsing && !keyboard_taken)).inner {
             action = Some(a);
         }
     });
@@ -483,12 +486,12 @@ fn new_folder_row(st: &mut SaveAsState, ui: &mut egui::Ui) {
 /// The list: Up and Down move through it, Enter opens a folder (or saves onto a project),
 /// Backspace goes up a folder, while no text field has the keyboard; a click on a project takes
 /// its name, a double click saves onto it.
-fn list(app: &mut App, ui: &mut egui::Ui, just_opened: bool, browsing: bool) -> Option<Action> {
+fn list(app: &mut App, ui: &mut egui::Ui, just_opened: bool, keys: bool) -> Option<Action> {
     let st = &mut app.files.save_as;
     new_folder_row(st, ui);
     // the list's keys only while browsing (not behind the replace question, nor while a folder
-    // is being named)
-    let keys = !just_opened && browsing && st.new_folder.is_none();
+    // is being named, nor when the keys are a field's or a button's)
+    let keys = !just_opened && keys && st.new_folder.is_none();
     let events = file_window::list(&mut st.browser, ui, "save-as", keys);
     st.left_folder();
     let mut action = None;
