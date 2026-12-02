@@ -7,11 +7,13 @@ mod effect_panel;
 mod evolve;
 mod export;
 mod file_browser;
+mod file_window;
 mod graph_editor;
 mod held;
 mod instrument_panel;
 mod keyboard;
 mod mixer;
+mod open_window;
 mod piano_roll;
 mod playlist;
 mod presets;
@@ -404,10 +406,7 @@ impl App {
                 }
             }
             Some("save-as") => app.open_save_as(),
-            Some("open-dialog") => {
-                app.files.path_input = app.project_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-                app.files.dialog = Some(project_files::FileDialog::Open);
-            }
+            Some("open-dialog") => app.show_open_window(),
             Some("settings") => {
                 app.show_settings = true;
                 app.prefs.input_enabled = true;
@@ -957,7 +956,7 @@ impl App {
     fn handle_typing(&mut self, ctx: &egui::Context) {
         let text_focused = ctx.memory(|m| m.focused().is_some());
         let modifiers = ctx.input(|i| i.modifiers);
-        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || self.save_as_blocks_main_window(ctx);
+        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || self.file_window_blocks_main_window(ctx);
         let mut to_send: Vec<TimedEvent> = Vec::new();
         if release_all {
             for (_, (id, pitch)) in self.held.drain() {
@@ -1007,8 +1006,8 @@ impl App {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             return;
         }
-        // Save As in its own window: no shortcuts here meanwhile (Escape above closed it)
-        if self.save_as_blocks_main_window(ctx) {
+        // Save As or Open in its own window: no shortcuts here meanwhile (Escape above closed it)
+        if self.file_window_blocks_main_window(ctx) {
             return;
         }
         let text_focused = ctx.memory(|m| m.focused().is_some());
@@ -1823,10 +1822,7 @@ impl App {
                     ui.close();
                 }
                 if ui.button("Open…").clicked() {
-                    // never the hidden per-user folder of a never-saved project
-                    self.files.path_input = self.project_path.as_ref().filter(|_| !self.is_never_saved()).map(|p| p.display().to_string()).unwrap_or_default();
-                    self.files.dialog = Some(project_files::FileDialog::Open);
-                    self.files.focus_field = true;
+                    self.show_open_window();
                     ui.close();
                 }
                 if ui.add_enabled(self.files.read_only.is_none(), egui::Button::new("Save (Ctrl+S)")).clicked() {
@@ -2050,14 +2046,16 @@ impl App {
     pub(crate) fn step(&mut self, ctx: &egui::Context) {
         theme::apply(ctx);
         self.deferred_save = mixer::split_save_around_rename_enter(self, ctx);
-        // while Save As is open in its own window, the main window waits for it
-        let waiting = self.save_as_blocks_main_window(ctx);
+        // while Save As or Open is open in its own window, the main window waits for it
+        let waiting = self.file_window_blocks_main_window(ctx);
         if !waiting && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
         }
         if waiting && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
-            // the main window came to the front: Save As goes in front of it again
-            ctx.send_viewport_cmd_to(save_as::viewport_id(), egui::ViewportCommand::Focus);
+            // the main window came to the front: the file window goes in front of it again
+            if let Some(id) = self.file_window_id(ctx) {
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+            }
         }
         self.poll_project_files(ctx);
         self.poll_plugins();
@@ -2176,7 +2174,7 @@ impl App {
         project_files::show(self, ui.ctx());
         mixer::rename_window(self, ui.ctx());
         if std::mem::take(&mut self.deferred_save)
-            && !self.save_as_blocks_main_window(ui.ctx())
+            && !self.file_window_blocks_main_window(ui.ctx())
             && ui.ctx().input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S)))
         {
             self.save_project_checked();
