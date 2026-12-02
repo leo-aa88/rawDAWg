@@ -2580,3 +2580,83 @@ fn pattern_mode_converts_ticks_and_frames_with_the_tempo_its_schedule_plays() {
     assert_eq!(l.len(), 12_000, "480 ticks at 120 BPM");
     assert!(peak(&l[..6_000]) > 0.1, "the note plays from the start");
 }
+
+/// A processor that keeps the transport it was last given (tests of what hosted plugins see).
+struct TransportSpy(std::sync::Arc<std::sync::Mutex<Option<rawdawg_dsp::processor::TransportView>>>);
+
+impl rawdawg_dsp::processor::Processor for TransportSpy {
+    fn type_id(&self) -> &'static str {
+        "test.transport_spy"
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn descriptors(&self) -> &'static [rawdawg_types::params::ParamDescriptor] {
+        &[]
+    }
+    fn prepare(&mut self, _spec: &rawdawg_dsp::processor::PrepareSpec) -> Result<(), rawdawg_dsp::processor::PrepareError> {
+        Ok(())
+    }
+    fn process(&mut self, ctx: &mut rawdawg_dsp::processor::ProcessContext<'_>) {
+        *self.0.lock().unwrap() = Some(*ctx.transport);
+    }
+    fn reset(&mut self) {}
+    fn param(&self, _id: rawdawg_types::ParamId) -> Option<f32> {
+        None
+    }
+    fn set_param(&mut self, _id: rawdawg_types::ParamId, _normalized: f32) -> bool {
+        false
+    }
+    fn save_state(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn processors_are_told_the_position_and_tempo_of_the_block_start_on_the_modes_tempo_map() {
+    use rawdawg_project::TempoPoint;
+    use rawdawg_types::units::UsPerQuarter;
+    // review 6146045732 → 6146212520: hosted plugins were given the quarter-note position as
+    // seconds times the tempo last published for the UI (refreshed on plan and mode changes
+    // only), one tempo for the whole timeline. 120 BPM to tick 960, 60 BPM after it
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.tempo.push(TempoPoint { tick: Tick(960), us_per_quarter: UsPerQuarter(1_000_000) });
+    let limits = EngineLimits::DEFAULT;
+    let rig = |p: &Project, max: usize| {
+        let (mut engine, handle) = Engine::new(SampleRate(48_000), max, &limits);
+        engine.install_plan(compile(p, 1, max, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        engine.plan_mut().channels[0].processor = Box::new(TransportSpy(seen.clone()));
+        (engine, handle, seen)
+    };
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    // a seek to tick 1 920 in Pattern, then Song: the block starts at frame 72 000, quarter 2,
+    // 60 BPM (not 1.5 s × 60 BPM = 1.5 quarters)
+    let (mut engine, mut handle, seen) = rig(&p, 256);
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let t = seen.lock().unwrap().expect("processed");
+    assert_eq!(t.block_start_frame, 72_000);
+    assert!(close(t.position_quarters, 2.0) && close(t.tempo_bpm, 60.0), "{t:?}");
+    // Song playback across the tempo step: block 99 starts at frame 25 344, tick 986.88
+    let (mut engine, mut handle, seen) = rig(&p, 256);
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 100);
+    let t = seen.lock().unwrap().expect("processed");
+    assert_eq!(t.block_start_frame, 99 * 256);
+    assert!(close(t.position_quarters, (960.0 + (99.0 * 256.0 - 24_000.0) / 50.0) / 960.0) && close(t.tempo_bpm, 60.0), "{t:?}");
+    // Pattern mode (one bar at 120 BPM, 96 000 frames) in 333-frame blocks: block 288 starts at
+    // 95 904 and wraps inside; it is told where it started, not where it ended minus its length
+    let (mut engine, mut handle, seen) = rig(&p, 512);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 333, 289);
+    let t = seen.lock().unwrap().expect("processed");
+    assert_eq!(t.block_start_frame, 95_904);
+    assert!(close(t.position_quarters, 95_904.0 / 24_000.0) && close(t.tempo_bpm, 120.0), "{t:?}");
+}

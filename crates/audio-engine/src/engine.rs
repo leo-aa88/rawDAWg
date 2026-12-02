@@ -1744,12 +1744,19 @@ impl Engine {
         }
         // 4b. input monitoring (off by default): captured blocks → the chosen mixer channel
         self.render_monitor(frames);
+        // what processors (hosted plugins) are told: the playhead at the block's start (after a
+        // loop wrap too) and the tempo there, both on the tempo map this mode plays
+        let block_start = self.block_map.frame_at(0);
+        let tempo = self.plan.tempo_for(self.mode);
+        let start_ticks = tempo.frame_to_tick_f64(block_start, self.sample_rate);
+        let bpm = tempo.tempo_at(rawdawg_types::units::Tick(start_ticks.floor() as i64)).bpm().0;
+        self.status.tempo_bpm.store(bpm);
         let plan = &mut self.plan;
         let transport = TransportView {
             playing: self.playing,
-            block_start_frame: self.position - frames as i64,
-            tempo_bpm: self.status.tempo_bpm.load(),
-            position_quarters: (self.position - frames as i64) as f64 / plan.sample_rate.as_f64() * self.status.tempo_bpm.load() / 60.0,
+            block_start_frame: block_start,
+            tempo_bpm: bpm,
+            position_quarters: start_ticks / rawdawg_types::units::PPQ as f64,
             meter_numerator: 4,
             meter_denominator: 4,
             sample_rate: plan.sample_rate.as_f64(),

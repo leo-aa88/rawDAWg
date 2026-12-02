@@ -758,6 +758,16 @@ Mutation checks (each alone, restored after): one map for both modes failed the 
 
 Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (739 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46828106609 on `d828d01` was still running (dependency audit passed) when this was pushed, which cancels it.
 
+### Review 6146212520 on PR #43 (2026-12-02, IO-03, ADR 0010 › Scope › Recording)
+
+The review's conflicts are against the reviewer's local `26b26ad`; GitHub reports the PR mergeable.
+
+1. **Hosted plugins were told a wrong musical position and a stale tempo.** The processors' `TransportView` took the quarter-note position as the block's seconds times `EngineStatus::tempo_bpm`, which is refreshed on plan and mode changes only: one tempo for the whole timeline (after a Pattern seek to tick 1 920 and a switch to Song, 1.5 quarters at frame 72 000 instead of 2), and the tempo before a Song tempo step while playing across it. It now takes the playhead frame at the block's start from the block map (the block's own start also when the loop wraps inside it, where `position - frames` was negative), the fractional tick there on `Plan::tempo_for(mode)` (`frame_to_tick_f64`) and the tempo at that tick; the UI's tempo status is published from the same value each block. Test: engine `processors_are_told_the_position_and_tempo_of_the_block_start_on_the_modes_tempo_map` (a spy processor: after Pattern seek and Song, frame 72 000, quarter 2, 60 BPM; Song playback past the step, block 99: quarter (960 + 26.88)/960, 60 BPM; a Pattern block wrapping inside: start 95 904, not −96).
+
+Mutation checks (each alone, restored after): the transport of `85b9133` (1.5 quarters, as the review says), the block start as `position - frames`, a fixed tempo, the song's map in Pattern mode: each failed the test.
+
+Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (740 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46829714119 on `85b9133` was still running (dependency audit passed) when this was pushed, which cancels it.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1471,7 +1481,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6146045732 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
+Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6146212520 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
 
 Save As window (PR #37, branch `feat/save-as-window`): the scope cut of 2026-12-01 is pushed (`c643702`, CI green) with the follow-up of its independent review (ADR 0009 "Scope"); the fix for review 6129201082 (failing closed before locking when target, target parent or source paths cannot be canonicalized, checking symlink ancestry and target parent volume, aligning Windows `volume_has_trash` with `trash` 5.4.0 by refusing driveless volumes, and failing closed in `check_save_as_target`) is committed and pushed; check the CI run and record it here; on an Ubuntu desktop, check that a project rawDAWg trashed shows in the file manager's trash and restores (gate "Save As window on desktops"); then the owner's re-review against the written scope, and the desktop checks in "Open gates" (Save As window on desktops) during the next GUI-01 pass. Follow-up of its own, when the owner wants it (issue #47): the project lock hardening kept on `feat/project-lock-protocol` (`7c93f7a`), with its own ADR and scope (an OS file lock held for the session is the alternative to weigh against the owner-record protocol built there).
 

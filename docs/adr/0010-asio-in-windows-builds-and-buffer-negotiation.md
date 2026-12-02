@@ -302,7 +302,10 @@ decision 2026-12-01):
   with the tempo map its schedule plays*: Song the project's, Pattern the tempo at tick 0
   throughout (as the pattern schedule and a Pattern take do), for the seek, the reported
   playhead, the count-in, the metronome and the offline renderer (`Plan::tempo_for`); a mode
-  switch keeps the playhead's tick (review 6146045732). An end refused by the record
+  switch keeps the playhead's tick (review 6146045732). Processors (hosted plugins) are told
+  the same: each block, the playhead frame at its start (also when the loop wraps inside it),
+  the musical position there on that map (fractional quarter notes) and the tempo there, not
+  seconds times a tempo cached for the UI (review 6146212520). An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).
