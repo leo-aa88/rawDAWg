@@ -1,7 +1,7 @@
 //! Real-time engine core. Owns the live plan; renders blocks; applies commands
 //! at block boundaries; publishes status through atomics.
 
-use crate::commands::{EngineCommand, LiveInput, PanicEpoch, RecordedEvent, TransportMode};
+use crate::commands::{EngineCommand, LiveInput, PanicEpoch, Recorded, RecordedEvent, TransportMode};
 use crate::plan::Plan;
 use crate::schedule::{Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
@@ -175,7 +175,7 @@ pub const MAX_INPUTS_PER_BLOCK: usize = 1024;
 pub struct EngineHandle {
     commands: QueueProducer<EngineCommand>,
     plans: HandoffProducer<Plan>,
-    record: QueueConsumer<RecordedEvent>,
+    record: QueueConsumer<Recorded>,
     live_input: Option<LiveInputSender>,
     /// Panics owed because a live event or panic did not fit in the command queue
     /// (`Panic { source: Some(_) }` or `GlobalPanic`), at the queue position after everything
@@ -238,9 +238,20 @@ impl EngineHandle {
         self.live_input.take()
     }
 
-    /// Next recorded live event (UI thread), if any.
-    pub fn poll_recorded(&mut self) -> Option<RecordedEvent> {
+    /// What the engine recorded next (UI thread), if anything: an event, or the end of a
+    /// recording ([`Recorded::End`]), in the engine's order. What ends a take reads this.
+    pub fn poll_record(&mut self) -> Option<Recorded> {
         self.record.pop()
+    }
+
+    /// Next recorded live event, skipping the ends of recordings: for readers that end no take.
+    pub fn poll_recorded(&mut self) -> Option<RecordedEvent> {
+        loop {
+            match self.record.pop()? {
+                Recorded::Event(ev) => return Some(ev),
+                Recorded::End { .. } => {}
+            }
+        }
     }
 
     /// Queue a command. On a full queue it is returned (counted), except a panic: a panic is
@@ -478,7 +489,10 @@ pub struct Engine {
     metronome: rawdawg_dsp::oscillator::SineOscillator,
     metronome_env: f32,
     recording: bool,
-    record: QueueProducer<RecordedEvent>,
+    record: QueueProducer<Recorded>,
+    /// The end of a recording the record queue had no room for (its clock): sent before any
+    /// later event, retried every block.
+    record_end: Option<i64>,
     /// Count-in: frames left and the beat length; playback starts when it reaches zero.
     count_in_left: i64,
     count_in_total: i64,
@@ -568,7 +582,7 @@ impl Engine {
         rawdawg_rt::clock::init();
         let (cmd_p, cmd_c) = ControlQueue::create::<EngineCommand>(limits.max_control_messages_per_queue as usize);
         let (plan_p, plan_c) = Handoff::create::<Plan>(4);
-        let (rec_p, rec_c) = ControlQueue::create::<RecordedEvent>(limits.max_control_messages_per_queue as usize);
+        let (rec_p, rec_c) = ControlQueue::create::<Recorded>(limits.max_control_messages_per_queue as usize);
         let (live_p, live_c) = ControlQueue::create::<QueuedLive>(limits.max_control_messages_per_queue as usize);
         let status = Arc::new(EngineStatus::default());
         let engine = Engine {
@@ -608,6 +622,7 @@ impl Engine {
             metronome_env: 0.0,
             recording: false,
             record: rec_p,
+            record_end: None,
             count_in_left: 0,
             count_in_total: 0,
             count_in_beat_frames: 1,
@@ -790,13 +805,15 @@ impl Engine {
     /// the block included), so an event after a wrap lands inside the loop, not past its end;
     /// its clock is the block's first clock frame plus the offset.
     fn send_echo(&mut self, frames: usize) {
+        self.flush_record_end();
         if self.recording && self.playing {
             let block_clock = self.transport_clock - frames as i64;
             for i in 0..self.echo.len() {
                 let ev = self.echo[i].1;
                 let at = ev.frame as usize;
                 let frame = self.block_map.frame_at(at);
-                if self.record.push(RecordedEvent { frame, clock: block_clock + at as i64, event: ev }).is_err() {
+                // an end still waiting for room goes first: an event cannot overtake it
+                if self.record_end.is_some() || self.record.push(Recorded::Event(RecordedEvent { frame, clock: block_clock + at as i64, event: ev })).is_err() {
                     self.status.record_overflows.incr();
                 }
             }
@@ -825,6 +842,27 @@ impl Engine {
             None => self.live_order_rest = Some(offset),
         }
         Some(offset)
+    }
+
+    /// Recording stops here (Rec off, Stop, Pause; handled at the start of a block, so the
+    /// clock is the end of the last block recorded): tell the recorder, after every event
+    /// already sent. Sent even when nothing was recording, so a take the UI started always
+    /// meets an end. When the queue is full it waits ([`Self::flush_record_end`]); an earlier
+    /// end still waiting is kept, it ends the earlier take.
+    fn end_recording(&mut self) {
+        if self.record_end.is_none() {
+            self.record_end = Some(self.transport_clock);
+        }
+        self.flush_record_end();
+    }
+
+    /// Send the end of a recording that waits for room in the record queue.
+    fn flush_record_end(&mut self) {
+        if let Some(clock) = self.record_end
+            && self.record.push(Recorded::End { clock }).is_ok()
+        {
+            self.record_end = None;
+        }
     }
 
     /// Hold a live event for a later block, at its place by arrival: an event held a second
@@ -919,12 +957,14 @@ impl Engine {
                 }
             }
             EngineCommand::Stop => {
+                self.end_recording();
                 self.playing = false;
                 self.pending_stop_release = true;
                 self.position = 0;
                 self.reseek_cursor();
             }
             EngineCommand::Pause => {
+                self.end_recording();
                 self.playing = false;
                 self.pending_stop_release = true;
             }
@@ -951,6 +991,9 @@ impl Engine {
                 }
             }
             EngineCommand::SetRecording(b) => {
+                if !b {
+                    self.end_recording();
+                }
                 self.recording = b;
                 self.status.recording.store(b, Ordering::Relaxed);
             }

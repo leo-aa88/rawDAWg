@@ -41,12 +41,12 @@ pub struct AudioSystem {
 
 /// What an engine left when it stopped, all read after it stopped: where the playhead was
 /// (to restart from), its transport clock (where a take ends: the playhead's frame jumps back
-/// at a loop wrap, the clock does not) and the events it applied that the recorder had not
-/// taken yet.
+/// at a loop wrap, the clock does not), what it recorded that the recorder had not taken yet
+/// (events and ends of recordings, in its order) and
 pub struct EngineEnd {
     pub playhead_tick: i64,
     pub clock: i64,
-    pub recorded: Vec<rawdawg_audio_engine::RecordedEvent>,
+    pub recorded: Vec<rawdawg_audio_engine::Recorded>,
 }
 
 /// Stop what renders the engine (`renderer`, dropped first), then read what the engine left
@@ -61,7 +61,7 @@ pub fn stop_and_read<R>(renderer: R, handle: &mut EngineHandle) -> EngineEnd {
     let status = &handle.status;
     let playhead_tick = status.position_tick.load(std::sync::atomic::Ordering::Acquire).max(0);
     let clock = status.transport_clock.load(std::sync::atomic::Ordering::Acquire);
-    let recorded = std::iter::from_fn(|| handle.poll_recorded()).collect();
+    let recorded = std::iter::from_fn(|| handle.poll_record()).collect();
     EngineEnd { playhead_tick, clock, recorded }
 }
 
@@ -421,8 +421,10 @@ mod tests {
         }
         let end = stop_and_read(engine, &mut handle);
         assert!(handle.status.position_frame.load(std::sync::atomic::Ordering::Relaxed) < 8_000, "the playhead wrapped");
-        for ev in end.recorded {
-            take.push(ev);
+        for r in end.recorded {
+            if let rawdawg_audio_engine::Recorded::Event(ev) = r {
+                take.push(ev);
+            }
         }
         take.finish(end.clock);
         let note = take.notes.iter().find(|n| n.pitch == 60).expect("the held note");
@@ -490,7 +492,7 @@ mod tests {
             let rendered = blocks.load(std::sync::atomic::Ordering::SeqCst);
             assert_eq!(end.recorded.len() as u64, rendered, "every block's note read, none after the drain");
             assert_eq!(end.clock, (rendered as i64 + 1) * 256, "the last clock is the end of the last block");
-            assert!(end.recorded.iter().all(|e| e.clock < end.clock), "no event after it");
+            assert!(end.recorded.iter().all(|r| matches!(r, rawdawg_audio_engine::Recorded::Event(e) if e.clock < end.clock)), "no event after it");
         }
     }
 

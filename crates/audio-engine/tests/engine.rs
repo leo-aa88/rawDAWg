@@ -2333,3 +2333,61 @@ fn a_block_that_wraps_a_short_loop_more_often_than_its_span_table_holds_records_
     assert_eq!(frames, sent.map(|(o, f)| (o, f)), "each event on the pass of the loop it played in");
     assert!(recorded.iter().all(|r| (48_000..48_025).contains(&r.frame)), "inside the loop: {frames:?}");
 }
+
+#[test]
+fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recorded() {
+    use rawdawg_audio_engine::Recorded;
+    use rawdawg_types::events::EventKind;
+    let src = EventSource::MidiDevice(0);
+    let cc = |n: u8| TimedEvent::new(0, src, 0, EventKind::Control { cc: n, value: 0.5 });
+    let drain = |handle: &mut rawdawg_audio_engine::EngineHandle| std::iter::from_fn(|| handle.poll_record()).collect::<Vec<_>>();
+    let ends = |rec: &[Recorded]| rec.iter().filter_map(|r| if let Recorded::End { clock } = r { Some(*clock) } else { None }).collect::<Vec<_>>();
+    // Rec off, Pause and Stop each end the recording at the clock of the last block recorded
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, cc(1), 256 + 10));
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let rec = drain(&mut handle);
+    assert!(matches!(rec.as_slice(), [Recorded::Event(e), Recorded::End { clock: 512 }] if e.clock == 266), "{rec:?}");
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Pause).unwrap();
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Stop).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(ends(&drain(&mut handle)), [1024, 1280], "Pause after the block from 768, Stop after the one from 1024");
+
+    // a full record queue: the end waits for room, and nothing recorded after it overtakes it
+    // (48 slots: the live queue keeps 32 for cancellations)
+    let limits = EngineLimits { max_control_messages_per_queue: 48, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle, mut live, ch) = live_rig_with(256, &limits);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    for block in 1..6u64 {
+        for i in 0..10u64 {
+            assert!(live.send_event(ch, cc(i as u8), block * 256 + i), "block {block} event {i}");
+        }
+        render_peak(&mut engine, 256, 1);
+    }
+    assert_eq!(handle.status.record_overflows.get(), 2, "48 of 50 fit");
+    // Rec off and on again in one block, with a CC in it: the end has no room yet
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    assert!(live.send_event(ch, cc(50), 6 * 256 + 5));
+    render_peak(&mut engine, 256, 1);
+    let full = drain(&mut handle);
+    assert_eq!(full.len(), 48);
+    assert!(ends(&full).is_empty(), "no room for the end yet");
+    assert!(live.send_event(ch, cc(60), 7 * 256 + 5));
+    render_peak(&mut engine, 256, 1);
+    let rec = drain(&mut handle);
+    assert!(matches!(rec.as_slice(), [Recorded::End { clock: 1536 }, Recorded::Event(e)] if e.clock == 7 * 256 + 5), "the end first, at the clock of Rec off: {rec:?}");
+    assert_eq!(handle.status.record_overflows.get(), 3, "the CC recorded while the end waited is counted");
+}

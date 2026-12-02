@@ -1243,9 +1243,10 @@ impl App {
         // playhead survives the device change, a MIDI take ends at the engine's last frame,
         // an audio take with the input that recorded it (its queue never goes to the new one)
         if let AudioState::Running(sys) = std::mem::replace(&mut self.audio, AudioState::Disabled) {
+            let rate = sys.sample_rate;
             let (_, _, end) = sys.retire();
             self.offline_playhead = end.playhead_tick;
-            self.end_midi_take(end.recorded, end.clock);
+            self.end_midi_take(end.recorded, end.clock, rate);
         }
         if self.record.audio.is_some() {
             self.finish_audio_take();
@@ -1354,7 +1355,7 @@ impl App {
     pub(crate) fn stream_ended(&mut self, ended: EndedStream) {
         let EndedStream { msg, applied, device_changed, playhead_tick, clock, recorded } = ended;
         self.offline_playhead = playhead_tick;
-        self.end_midi_take(recorded, clock);
+        self.end_midi_take(recorded, clock, rawdawg_types::units::SampleRate(applied.sample_rate_hz));
         if self.record.audio.is_some() {
             self.finish_audio_take();
         }
@@ -2204,8 +2205,8 @@ pub(crate) struct EndedStream {
     pub playhead_tick: i64,
     /// The engine's last transport clock (where a take ends).
     pub clock: i64,
-    /// Events the engine applied that the recorder had not taken yet.
-    pub recorded: Vec<rawdawg_audio_engine::RecordedEvent>,
+    /// What the engine recorded that the recorder had not taken yet, in its order.
+    pub recorded: Vec<rawdawg_audio_engine::Recorded>,
 }
 
 /// How often rawDAWg tries the system's default output again while it waits for one.

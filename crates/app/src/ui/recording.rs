@@ -3,7 +3,7 @@
 //! undoable commands, maps learned CCs to instrument parameters.
 
 use super::{App, AudioState, EditorView, EngineCommand, TransportMode};
-use rawdawg_audio_engine::Take;
+use rawdawg_audio_engine::{Recorded, Take};
 use rawdawg_dsp::processor::Processor;
 use rawdawg_project::{AutomationTarget, Clip, ClipContent, Command, Lane, MidiMapping, Pattern, Track};
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
@@ -29,6 +29,10 @@ pub(crate) struct RecordState {
     pub input_meter: [f32; 2],
     /// The input reached full scale since the meter was last reset (click to reset).
     pub input_clipped: bool,
+    /// The transport clock the engine last ended a recording at ([`Recorded::End`]): until its
+    /// clock runs past it, a playing status is from before that end (it is published after the
+    /// block), so it starts no take. `None` with a new engine.
+    pub ended_clock: Option<i64>,
 }
 
 /// An audio take in progress: the disk writer, the target track and the aligned start.
@@ -73,7 +77,9 @@ impl App {
         self.send(EngineCommand::SetRecording(armed));
     }
 
-    /// Called every UI frame: start/feed/finish the take from the engine's echo queue.
+    /// Called every UI frame: start, feed and finish the take from the engine's record queue.
+    /// A take ends only where the engine ended the recording ([`Recorded::End`], in the queue
+    /// after every event it recorded): switching Rec off or stopping here only asks the engine.
     pub(crate) fn poll_record(&mut self) {
         let (playing, frame, clock, rate) = match &self.audio {
             AudioState::Running(s) => {
@@ -87,39 +93,59 @@ impl App {
             }
             _ => (false, 0, 0, None),
         };
-        if let Some(rate) = rate
-            && self.record.armed
-            && playing
-            && self.record.take.is_none()
-        {
+        let Some(rate) = rate else { return };
+        let mut recorded = Vec::new();
+        if let AudioState::Running(s) = &mut self.audio {
+            while let Some(r) = s.handle.poll_record() {
+                recorded.push(r);
+            }
+        }
+        self.record_poll(playing, frame, clock, rate, recorded);
+    }
+
+    /// [`Self::poll_record`] once it read the engine: its status as last published (`playing`,
+    /// the playhead's `frame`, its `clock`), then what its record queue held. A take starts
+    /// while Rec is on and the transport runs, unless that status is from before the last end
+    /// of a recording (see [`RecordState::ended_clock`]); the queue feeds and ends it.
+    pub(crate) fn record_poll(&mut self, playing: bool, frame: i64, clock: i64, rate: rawdawg_types::units::SampleRate, recorded: Vec<Recorded>) {
+        if self.record.armed && playing && self.record.take.is_none() && self.record.ended_clock.is_none_or(|end| clock > end) {
             self.start_take(frame, rate);
         }
-        // drain the echo queue (events the engine applied, with their frames)
-        let mut events = Vec::new();
-        if let AudioState::Running(s) = &mut self.audio {
-            while let Some(ev) = s.handle.poll_recorded() {
-                events.push(ev);
-            }
-        }
-        if let Some(take) = self.record.take.as_mut() {
-            for ev in events {
-                take.push(ev);
-            }
-        }
-        if self.record.take.is_some() && (!playing || !self.record.armed) {
-            self.finish_take(clock);
+        for r in recorded {
+            self.take_recorded(r, rate);
         }
     }
 
-    /// End the MIDI take with the engine that recorded it: the events it applied and the
-    /// recorder had not taken yet, then the take finished at that engine's last transport
-    /// clock (`clock`), so a note held when it ended lasts until then, across a loop wrap too.
-    pub(crate) fn end_midi_take(&mut self, recorded: Vec<rawdawg_audio_engine::RecordedEvent>, clock: i64) {
-        let Some(take) = self.record.take.as_mut() else { return };
-        for ev in recorded {
-            take.push(ev);
+    /// One thing the engine recorded, in its order: an event goes into the take (one starts
+    /// at it while Rec is on: recording again after an end), an end finishes the take there.
+    fn take_recorded(&mut self, recorded: Recorded, rate: rawdawg_types::units::SampleRate) {
+        match recorded {
+            Recorded::Event(ev) => {
+                if self.record.take.is_none() && self.record.armed {
+                    self.start_take(ev.frame, rate);
+                }
+                if let Some(take) = self.record.take.as_mut() {
+                    take.push(ev);
+                }
+            }
+            Recorded::End { clock } => {
+                self.record.ended_clock = Some(clock);
+                self.finish_take(clock);
+            }
+        }
+    }
+
+    /// End the MIDI take with the engine that recorded it (at `rate`): what it recorded that the
+    /// recorder had not taken yet, in its order, then the take still open finished at that
+    /// engine's last transport clock (`clock`), so a note held when it ended lasts until then,
+    /// across a loop wrap too.
+    pub(crate) fn end_midi_take(&mut self, recorded: Vec<Recorded>, clock: i64, rate: rawdawg_types::units::SampleRate) {
+        for r in recorded {
+            self.take_recorded(r, rate);
         }
         self.finish_take(clock);
+        // the next engine's clock starts again
+        self.record.ended_clock = None;
     }
 
     /// Start a MIDI take with the playhead at `frame` of a stream at `sr`.

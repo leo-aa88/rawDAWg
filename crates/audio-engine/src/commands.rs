@@ -107,3 +107,14 @@ pub struct RecordedEvent {
     pub clock: i64,
     pub event: TimedEvent,
 }
+
+/// What travels on the engine's record queue, in the order the engine made it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Recorded {
+    /// A live event the engine applied while recording.
+    Event(RecordedEvent),
+    /// Recording stopped (Rec switched off, Stop or Pause) at this transport clock: no event
+    /// before it in the queue is later, none after it belongs to the take it ends. A take ends
+    /// here, where the engine stopped recording, not where the UI last looked.
+    End { clock: i64 },
+}

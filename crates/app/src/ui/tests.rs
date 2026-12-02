@@ -7727,7 +7727,14 @@ fn a_stream_that_ends_finishes_the_midi_take_where_it_ended_and_keeps_the_metron
         buffer: BufferReport::default(),
         system_default: true,
     };
-    h.app.stream_ended(super::EndedStream { msg: "no default output".into(), applied, device_changed: true, playhead_tick: 960, clock: 24_000, recorded: vec![on] });
+    h.app.stream_ended(super::EndedStream {
+        msg: "no default output".into(),
+        applied,
+        device_changed: true,
+        playhead_tick: 960,
+        clock: 24_000,
+        recorded: vec![rawdawg_audio_engine::Recorded::Event(on)],
+    });
     assert!(h.app.record.take.is_none(), "the take ended with its engine");
     assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(1), "the first reopen was tried (and failed: no output)");
     let notes: Vec<_> = h.app.project.patterns[0].lanes.iter().flat_map(|l| l.notes.iter()).cloned().collect();
@@ -7779,9 +7786,9 @@ fn a_song_take_keeps_what_was_played_after_the_loop_wrapped_back_before_its_star
     for _ in 0..80 {
         engine.render_block(&mut l, &mut r);
     }
-    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_recorded()).collect();
+    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
     let clock = handle.status.transport_clock.load(std::sync::atomic::Ordering::Relaxed);
-    h.app.end_midi_take(recorded, clock);
+    h.app.end_midi_take(recorded, clock, SampleRate(48_000));
     assert_eq!(h.app.project.patterns.len(), patterns_before + 1, "the take is a new pattern");
     let take = h.app.project.patterns.last().expect("the take");
     let clip = h.app.project.clips.iter().find(|c| matches!(c.content, ClipContent::Pattern { pattern_id, .. } if pattern_id == take.id)).expect("its clip");
@@ -7790,4 +7797,110 @@ fn a_song_take_keeps_what_was_played_after_the_loop_wrapped_back_before_its_star
     assert_eq!(lane.notes.iter().map(|n| (clip.start_tick.0 + n.tick.0, n.duration_ticks.0)).collect::<Vec<_>>(), [(3900, 420)], "the note where it sounded");
     assert_eq!(lane.controllers.iter().map(|c| clip.start_tick.0 + c.tick.0).collect::<Vec<_>>(), [11_450], "the CC where it sounded");
     assert!(clip.start_tick.0 + clip.length_ticks.0 >= 11_520, "the clip covers the CC: {clip:?}");
+}
+
+#[test]
+fn switching_rec_off_while_a_block_records_ends_the_take_where_the_engine_stopped_recording() {
+    use rawdawg_audio_engine::Engine;
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    use rawdawg_types::limits::EngineLimits;
+    use rawdawg_types::units::SampleRate;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case. The app reads the engine's status, then its record queue; the engine
+    // echoes a block's events before it publishes the block's clock. Rec switched off between
+    // the two finished the take on the status it read: a note echoed by the block in flight
+    // ended there (one tick), or, read before its echo, was lost. The test drives a real engine
+    // as the stream would and gives the app what its poll reads, in the racing order
+    for read_before_the_echo in [false, true] {
+        let mut h = Harness::new(None);
+        let ch = h.app.selected_channel.expect("a channel");
+        let pattern = h.app.project.patterns[0].id;
+        let limits = EngineLimits::DEFAULT;
+        let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        let mut live = handle.take_live_input().expect("one live input");
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let rate = SampleRate(48_000);
+        let status = |handle: &rawdawg_audio_engine::EngineHandle| {
+            let st = &handle.status;
+            (st.playing.load(Relaxed), st.position_frame.load(Relaxed), st.transport_clock.load(Relaxed))
+        };
+        let poll = |h: &mut Harness, (playing, frame, clock): (bool, i64, i64), handle: &mut rawdawg_audio_engine::EngineHandle| {
+            let recorded = std::iter::from_fn(|| handle.poll_record()).collect();
+            h.app.record_poll(playing, frame, clock, rate, recorded);
+        };
+        h.app.set_record_armed(true);
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        for _ in 0..187 {
+            engine.render_block(&mut l, &mut r);
+        }
+        poll(&mut h, status(&handle), &mut handle);
+        assert!(h.app.record.take.is_some(), "recording");
+        // block 188 starts at clock 47 872: a held note at its offset 50 (clock 47 922)
+        let start = status(&handle);
+        assert_eq!(start.2, 187 * 256);
+        assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9), 187 * 256 + 50));
+        // block 188 has taken its commands when Rec goes off: the switch reaches the engine
+        // after it
+        if read_before_the_echo {
+            // Rec off; the app reads the queue before the block echoes the note
+            h.app.set_record_armed(false);
+            poll(&mut h, start, &mut handle);
+            engine.render_block(&mut l, &mut r);
+        } else {
+            // the block echoes; Rec off; the app reads the status from before the block and
+            // the queue with the echo
+            engine.render_block(&mut l, &mut r);
+            h.app.set_record_armed(false);
+            poll(&mut h, start, &mut handle);
+        }
+        handle.send(EngineCommand::SetRecording(false)).unwrap();
+        assert!(h.app.record.take.is_some(), "the take waits for the engine to stop recording");
+        // the next block takes the Rec switch: the engine ends the recording at clock 48 128,
+        // the end of block 188
+        engine.render_block(&mut l, &mut r);
+        poll(&mut h, status(&handle), &mut handle);
+        assert!(h.app.record.take.is_none(), "the take ended where the engine stopped recording");
+        let notes: Vec<_> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).filter(|n| n.pitch == 60).cloned().collect();
+        let on = 187 * 256 + 50;
+        let end = 188 * 256;
+        assert_eq!(notes.len(), 1, "the note is in the take (read before its echo: {read_before_the_echo})");
+        assert_eq!(notes[0].tick.0, on / 25);
+        assert_eq!(notes[0].duration_ticks.0, end / 25 - on / 25, "held until the engine stopped recording, not one tick");
+        // the status the app reads next can still say playing from before the end: no new take
+        engine.render_block(&mut l, &mut r);
+        poll(&mut h, (true, 0, end), &mut handle);
+        assert!(h.app.record.take.is_none());
+        // Rec on again: the next status after the end starts a take
+        h.app.set_record_armed(true);
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        engine.render_block(&mut l, &mut r);
+        poll(&mut h, status(&handle), &mut handle);
+        assert!(h.app.record.take.is_some(), "a new take");
+    }
+}
+
+#[test]
+fn stopping_and_playing_again_at_once_starts_no_take_from_the_status_before_the_stop() {
+    use rawdawg_audio_engine::{Recorded, RecordedEvent};
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    use rawdawg_types::units::SampleRate;
+    // a take ended by Stop; the status read next is from the block before the stop (published
+    // after it): it must not start a take there. Play again: the take starts at its first event
+    let mut h = Harness::new(None);
+    let rate = SampleRate(48_000);
+    h.app.record.armed = true;
+    h.app.record_poll(true, 0, 256, rate, Vec::new());
+    assert!(h.app.record.take.is_some());
+    let on = RecordedEvent { frame: 300, clock: 300, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9) };
+    h.app.record_poll(true, 256, 512, rate, vec![Recorded::Event(on), Recorded::End { clock: 1024 }]);
+    assert!(h.app.record.take.is_none(), "Stop ended it");
+    h.app.record_poll(true, 768, 1024, rate, Vec::new());
+    assert!(h.app.record.take.is_none(), "a status from before the stop starts nothing");
+    let again = RecordedEvent { frame: 100, clock: 1100, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 2, 62, 0.9) };
+    h.app.record_poll(false, 1024, 1024, rate, vec![Recorded::Event(again)]);
+    assert!(h.app.record.take.is_some(), "the first event after the end starts the next take");
 }

@@ -222,7 +222,12 @@ contains the selected channels, and a device without them is refused with what i
   (review 6143530339). A Song take keeps absolute ticks until it is committed and its clip
   starts at the bar where recording started or the earlier bar of its earliest event, so an
   event played after a wrap back before that bar is no longer clamped onto it (review
-  6143530339; also on `main`). The new engine gets the transport mode the
+  6143530339; also on `main`). A take ends where the engine stopped recording, not where the
+  UI last looked: Rec off, Stop and Pause put `Recorded::End { clock }` on the record queue
+  after every event recorded before them (held for room when the queue is full, and never
+  overtaken), and the UI finishes the take only there. It used to finish at the clock it had
+  read before draining the queue, so a note echoed by the block in flight was saved one tick
+  long, or lost when read before its echo (review 6143723061; also on `main`). The new engine gets the transport mode the
   toolbar shows, the Loop toggle when the user set it, the metronome (kept by the app,
   `App::metronome`, not read back from an engine that may be gone), the record arm and input
   monitoring (`App::engine_controls`). Playback does not resume on its own (review
@@ -238,6 +243,9 @@ contains the selected channels, and a device without them is refused with what i
 - *Behaviour of real ASIO drivers* (sizes, latency reports, resets) is unverified until HW-02;
   the figures here come from CPAL's code and the timing model.
 - *The ASIO SDK licence* is an owner decision (Owner review, below).
+- *A Rec-off command lost to a full command queue* (4 096 slots, filled only while the engine
+  no longer takes them) leaves the take open until the engine next ends a recording (Stop,
+  Pause) or its stream ends (`App::stream_ended`).
 
 ## Alternatives considered
 
