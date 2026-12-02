@@ -227,9 +227,15 @@ impl Schedule {
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
             let Some(pat) = project.pattern(*pattern_id) else { continue };
             let plen = pat.length_ticks.0.max(1);
-            let reps: u128 = if *looped { (((clip.length_ticks.0.max(0) + source_offset_ticks.0.max(0) + plen - 1) / plen).max(1)) as u128 } else { 1 };
-            let events: u128 = pat.lanes.iter().filter(|l| project.channels.iter().any(|c| c.id == l.channel_id)).map(|l| (l.notes.len() + l.controllers.len()) as u128).sum();
-            total = total.saturating_add(reps.saturating_mul(events));
+            let passes = clip_passes(clip.length_ticks.0, source_offset_ticks.0, plen, *looped);
+            let reps = (passes.end - passes.start) as u128;
+            for l in pat.lanes.iter().filter(|l| project.channels.iter().any(|c| c.id == l.channel_id)) {
+                total = total.saturating_add(reps.saturating_mul((l.notes.len() + l.controllers.len()) as u128));
+                // the state carried in at a late entry: at most one per controller
+                if source_offset_ticks.0 > 0 {
+                    total = total.saturating_add(l.controllers.len() as u128);
+                }
+            }
         }
         total
     }
@@ -252,8 +258,8 @@ impl Schedule {
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
             let Some(pat) = project.pattern(*pattern_id) else { continue };
             let plen = pat.length_ticks.0.max(1);
-            // repetitions covering the clip when looped; a single pass otherwise
-            let reps = if *looped { ((clip.length_ticks.0 + source_offset_ticks.0 + plen - 1) / plen).max(1) } else { 1 };
+            // the repetitions meeting the clip's source window when looped; a single pass otherwise
+            let passes = clip_passes(clip.length_ticks.0, source_offset_ticks.0, plen, *looped);
             for lane in &pat.lanes {
                 let Some(ci) = project.channels.iter().position(|c| c.id == lane.channel_id) else { continue };
                 // nothing to place: no walk through the clip's repetitions
@@ -279,6 +285,11 @@ impl Schedule {
                             continue;
                         }
                         let at = ScheduledController { frame: clip_frame, channel_index: ci as u16, midi_channel: c.channel, kind: c.kind };
+                        // a state, not a command: an all-sound-off recorded before the entry is
+                        // not replayed at it (the same rule as a seek's restore)
+                        if !at.restorable() {
+                            continue;
+                        }
                         // this pass's events are later than the earlier pass's; within one, the later tick
                         let rank = (this_pass, c.tick.0);
                         match entry.get(&at.key()) {
@@ -290,7 +301,7 @@ impl Schedule {
                     }
                 }
                 controllers.extend(entry.into_values().map(|(_, _, c)| c));
-                for rep in 0..reps {
+                for rep in passes.clone() {
                     for n in &lane.notes {
                         let local_on = n.tick.0 + rep * plen - source_offset_ticks.0;
                         if local_on < 0 || local_on >= clip.length_ticks.0 {
@@ -359,6 +370,19 @@ impl Schedule {
     }
 }
 
+/// The passes of a source of `period` ticks (a pattern, a curve) a clip plays: the repetitions
+/// in the returned range meet its source window `[offset, offset + length)`; one pass (0) when
+/// not looped. What the Song schedule places and what [`Schedule::song_events`] counts: a clip
+/// entering late (a split's right half) neither walks nor is charged for the passes before it.
+pub fn clip_passes(length: i64, offset: i64, period: i64, looped: bool) -> std::ops::Range<i64> {
+    if !looped {
+        return 0..1;
+    }
+    let (len, off, p) = (length.max(0), offset.max(0), period.max(1));
+    let first = off / p;
+    first..((off + len + p - 1) / p).max(first + 1)
+}
+
 /// Whether a clip plays in Song mode: not muted, nor on a muted track. What the Song schedule
 /// places and what [`Schedule::song_events`] counts.
 pub fn clip_plays(project: &Project, clip: &rawdawg_project::Clip) -> bool {
@@ -386,7 +410,7 @@ fn emit_curve(curve: &rawdawg_project::AutomationCurve, slot: u16, at: &Placemen
     let id = rawdawg_types::ParamId(curve.target.param_id);
     let (start, offset, plen) = (at.start, at.offset, at.period.max(1));
     let clip_end = start + at.length;
-    let reps = if at.looped { ((at.length + offset + plen - 1) / plen).max(1) } else { 1 };
+    let passes = clip_passes(at.length, offset, plen, at.looped);
     let push = |frame: i64, value: f32, params: &mut Vec<ScheduledParam>| {
         if params.len() < MAX_AUTOMATION_EVENTS {
             params.push(ScheduledParam { frame, slot, id, value: value.clamp(0.0, 1.0) });
@@ -397,7 +421,7 @@ fn emit_curve(curve: &rawdawg_project::AutomationCurve, slot: u16, at: &Placemen
     if let Some(v) = Schedule::curve_value(curve, entry) {
         push(frame_of(start), v, params);
     }
-    for rep in 0..reps {
+    for rep in passes {
         // each repetition starts the curve again from its beginning
         let restart = start + rep * plen - offset;
         if rep > 0

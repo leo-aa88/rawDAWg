@@ -359,8 +359,13 @@ decision 2026-12-01):
   and the stage keeps its room for notes; past the budget the rest of the span is skipped in
   one binary search, counted, and the next block restores each controller's latest value.
   Only states are restored (`restorable`: values and switches), never an action such as all
-  notes off. The Song schedule counts the notes and controllers its clips would place before
-  placing any, over the clips and lanes it places (`clip_plays`: not on a muted track), and is
+  notes off, at a seek and at a late clip's entry alike (review 6156885115). Controls of one
+  frame reach the processor in their recorded order (the block's final sort no longer breaks
+  their ties by CC number), so an (N)RPN select precedes its data entry. The Song schedule
+  counts the notes and controllers its clips would place before placing any, over the clips,
+  lanes and passes it places (`clip_plays`: not on a muted track; `clip_passes`: the
+  repetitions meeting the clip's source window, so a split's halves together cost what the
+  clip did, plus at most one entry value per controller), and is
   refused past `MAX_SCHEDULED_EVENTS` (2^21), a recoverable compile error; a lane with nothing
   to place walks no repetitions, and a trimmed clip's entry state is found in the pattern, not
   by walking the passes before it. The sound does not depend on the block size: a synth voice takes

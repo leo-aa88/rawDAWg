@@ -210,7 +210,9 @@ impl TimedEvent {
 
     /// Deterministic order: frame, then kind rank, then source, channel and note/param id.
     /// Events equal under it (two writes of one parameter at one frame) are kept in arrival
-    /// order by the stable sorts above.
+    /// order by the stable sorts above. MIDI controls (CC, bend, pressure) of one source and
+    /// channel at one frame are equal under it, so they reach the processor as they were sent
+    /// or recorded: an (N)RPN select before its data entry, a pedal lift before a press.
     pub fn schedule_cmp(&self, other: &Self) -> Ordering {
         self.frame
             .cmp(&other.frame)
@@ -224,7 +226,6 @@ impl TimedEvent {
         match self.kind {
             EventKind::NoteOn { note_id, pitch, .. } | EventKind::NoteOff { note_id, pitch } => (u64::from(pitch) << 32) | u64::from(note_id),
             EventKind::NotePressure { note_id, .. } | EventKind::NoteExpression { note_id, .. } => u64::from(note_id),
-            EventKind::Control { cc, .. } => u64::from(cc),
             EventKind::Param { id, .. } | EventKind::ParamMod { id, .. } => u64::from(id.0),
             _ => 0,
         }

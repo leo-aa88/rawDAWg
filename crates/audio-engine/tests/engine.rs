@@ -3338,3 +3338,134 @@ fn a_muted_track_does_not_count_toward_the_songs_size() {
     assert!(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_ok(), "the track muted: nothing of it is placed");
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }
+
+#[test]
+fn a_late_clip_entry_carries_in_states_but_not_commands() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Note, Track};
+    use rawdawg_types::events::EventKind;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6156885115: the state a clip entering its pattern late starts with took every
+    // controller recorded before the entry, commands too: an all-sound-off (CC 120) at tick 240,
+    // the clip entering at 480, killed every voice of the instrument at the clip's first sample,
+    // a note of another clip still sounding there included. The bend before the entry (at 100)
+    // is still carried in
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(960, 480, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(240, ControllerKind::Cc { cc: 120, value: 0.0 })];
+    // another pattern on the same instrument: a long note across the late clip's start
+    let mut held = p.patterns[0].clone();
+    held.id = rawdawg_types::PatternId::new();
+    held.lanes[0].controllers.clear();
+    held.lanes[0].notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: 48, velocity: 0.9, channel: 0 }];
+    let held_id = held.id;
+    p.patterns.push(held);
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |start: i64, len: i64, pattern_id, offset: i64| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(start),
+        length_ticks: Tick(len),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: false },
+    };
+    p.clips.push(clip(2000, 3000, held_id, 0));
+    p.clips.push(clip(3840, 2000, p.patterns[0].id, 480));
+    let render = |spy: bool, blocks: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+        if spy {
+            engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        }
+        handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, blocks);
+        let voices = handle.status.active_voices.load(Relaxed);
+        (seen.lock().unwrap().clone(), voices)
+    };
+    // the clip starts at frame 96 000 (block 375): what the instrument gets there
+    let (events, _) = render(true, 380);
+    let at_entry: Vec<EventKind> = events.iter().filter(|(f, _)| *f == 96_000).map(|(_, k)| *k).collect();
+    assert!(at_entry.contains(&EventKind::PitchBend { value: 0.5 }), "the bend in force at the entry: {at_entry:?}");
+    assert!(!at_entry.iter().any(|k| matches!(k, EventKind::Control { cc: 120, .. })), "no all-sound-off replayed: {at_entry:?}");
+    // with the synth: the other clip's note still sounds just after the entry
+    let (_, voices) = render(false, 380);
+    assert_eq!(voices, 1, "the held note survives the late clip's start");
+}
+
+#[test]
+fn same_frame_midi_controls_reach_the_processor_in_their_recorded_order() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6156885115: the block's final sort ordered controls of one frame by CC number, so
+    // an RPN select and its data entry recorded as CC 101, 100, 6, 38 reached the processor as
+    // 6, 38, 100, 101: the data entry acted on the previous parameter. In recorded order now,
+    // still before a note-on of that frame
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(100, 480, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let cc = |cc: u8, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value } };
+    p.patterns[0].lanes[0].controllers = vec![cc(101, 0.0), cc(100, 0.0), cc(6, 2.0 / 127.0), cc(38, 0.0)];
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 12);
+    let at: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(f, _)| *f == 2_500)
+        .map(|(_, k)| match k {
+            EventKind::Control { cc, .. } => format!("cc{cc}"),
+            EventKind::NoteOn { .. } => "on".into(),
+            k => format!("{k:?}"),
+        })
+        .collect();
+    assert_eq!(at, ["cc101", "cc100", "cc6", "cc38", "on"]);
+}
+
+#[test]
+fn splitting_a_looped_clip_charges_each_half_only_for_the_passes_it_plays() {
+    use rawdawg_audio_engine::schedule::{MAX_SCHEDULED_EVENTS, Schedule};
+    use rawdawg_project::{Clip, ClipContent, Track};
+    // review 6156885115: the size check counted each looped clip's passes from the pattern's
+    // first, so the right half of a split (entering at an offset) was charged for the left
+    // half's passes too: 1 024 events over 1 500 passes is 1 536 000 in one clip, 2 304 000
+    // once split, over the limit. Placement walked those passes as well
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&(0..1024).map(|i| (i, 1, 60)).collect::<Vec<_>>());
+    p.patterns[0].length_ticks = Tick(1024);
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(start),
+        length_ticks: Tick(len),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: true },
+    };
+    let pid = p.patterns[0].id;
+    let mut whole = p.clone();
+    whole.clips.push(clip(0, 1500 * 1024, 0, pid));
+    let mut split = p.clone();
+    split.clips.push(clip(0, 750 * 1024, 0, pid));
+    split.clips.push(clip(750 * 1024, 750 * 1024, 750 * 1024, pid));
+    assert_eq!(Schedule::song_events(&whole), 1_536_000);
+    assert_eq!(Schedule::song_events(&split), 1_536_000, "the halves together cover the same passes");
+    assert!(Schedule::song_events(&split) <= MAX_SCHEDULED_EVENTS, "admissible after the split");
+    // a clip entering after 2^40 ticks of passes, ten ticks long: ten passes counted and walked
+    let mut late = p.clone();
+    late.patterns[0].length_ticks = Tick(1);
+    late.patterns[0].lanes[0].notes.truncate(1);
+    late.clips.push(clip(0, 10, 1 << 40, pid));
+    assert_eq!(Schedule::song_events(&late), 10);
+    let started = std::time::Instant::now();
+    assert!(compile(&late, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_ok());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "no walk through the passes before the entry");
+}
