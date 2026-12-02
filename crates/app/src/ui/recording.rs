@@ -75,11 +75,16 @@ impl App {
 
     /// Called every UI frame: start/feed/finish the take from the engine's echo queue.
     pub(crate) fn poll_record(&mut self) {
-        let (playing, frame) = match &self.audio {
+        let (playing, frame, clock) = match &self.audio {
             AudioState::Running(s) => {
-                (s.handle.status.playing.load(std::sync::atomic::Ordering::Relaxed), s.handle.status.position_frame.load(std::sync::atomic::Ordering::Relaxed))
+                let st = &s.handle.status;
+                (
+                    st.playing.load(std::sync::atomic::Ordering::Relaxed),
+                    st.position_frame.load(std::sync::atomic::Ordering::Relaxed),
+                    st.transport_clock.load(std::sync::atomic::Ordering::Relaxed),
+                )
             }
-            _ => (false, 0),
+            _ => (false, 0, 0),
         };
         if self.record.armed && playing && self.record.take.is_none() {
             self.start_take(frame);
@@ -97,19 +102,19 @@ impl App {
             }
         }
         if self.record.take.is_some() && (!playing || !self.record.armed) {
-            self.finish_take(frame);
+            self.finish_take(clock);
         }
     }
 
     /// End the MIDI take with the engine that recorded it: the events it applied and the
-    /// recorder had not taken yet, then the take finished at that engine's last frame (`frame`),
-    /// so a note held when it ended lasts until then.
-    pub(crate) fn end_midi_take(&mut self, recorded: Vec<rawdawg_audio_engine::RecordedEvent>, frame: i64) {
+    /// recorder had not taken yet, then the take finished at that engine's last transport
+    /// clock (`clock`), so a note held when it ended lasts until then, across a loop wrap too.
+    pub(crate) fn end_midi_take(&mut self, recorded: Vec<rawdawg_audio_engine::RecordedEvent>, clock: i64) {
         let Some(take) = self.record.take.as_mut() else { return };
         for ev in recorded {
             take.push(ev);
         }
-        self.finish_take(frame);
+        self.finish_take(clock);
     }
 
     fn start_take(&mut self, frame: i64) {
@@ -145,9 +150,10 @@ impl App {
         self.status_line = "Recording…".into();
     }
 
-    fn finish_take(&mut self, frame: i64) {
+    /// Finish the MIDI take at transport clock `clock`.
+    fn finish_take(&mut self, clock: i64) {
         let Some(mut take) = self.record.take.take() else { return };
-        take.finish(frame);
+        take.finish(clock);
         if take.is_empty() {
             self.status_line = "Recording stopped: nothing played".into();
             return;

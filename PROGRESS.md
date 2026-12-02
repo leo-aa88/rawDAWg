@@ -600,6 +600,12 @@ CI run 46763487351 on `e44672b`: Ubuntu, Windows and the dependency audit passed
 
 Commands (2026-12-01): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (711 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0.
 
+### Review 6142445604 on PR #43 (2026-12-01, IO-03, ADR 0010/0011)
+
+CI run 46770415289 on `b1ec8a8`: Ubuntu, Windows and the dependency audit passed.
+
+1. **A note held across a loop wrap was saved one tick long** (must hold: IO-03, ADR 0010 "a reopened stream keeps the session"). The take ended at the playhead's frame, which jumps back at the wrap. Checked on the code before the fix: the same happens on `main` to a note ended by its own note-off after a wrap (`Take` measured durations on the playhead's frames: 90 000 → 4 000 gave one tick). The engine now keeps a transport clock (frames played, never set back by a wrap or a seek; `EngineStatus::transport_clock`, `RecordedEvent::clock`); `Take` measures durations on it and still places notes by the playhead's frame; `Take::finish`, `poll_record`, `end_midi_take` and `stop_and_read` use the clock. Tests: `a_note_held_across_the_loop_wrap_is_measured_on_the_transport_clock` (note-off after a wrap: 240 ticks to the pattern end; held more than a pass: cut at the pattern end; finished after a wrap: 240; a song take keeps the whole 400), `a_note_held_across_a_real_loop_wrap_keeps_its_length_when_audio_stops_after_it` (a real engine, a one-bar pattern, a note from frame 90 112, audio stopped 4 096 frames after the wrap: 236 ticks to the pattern end). Mutation checks (4): durations on the playhead's frames, the take finished on the playhead's frame, the clock not advancing, the clock set back at the wrap: each failed its test.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1313,7 +1319,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6142010769 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
+Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6142445604 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
 
 Save As window (PR #37, branch `feat/save-as-window`): the scope cut of 2026-12-01 is pushed (`c643702`, CI green) with the follow-up of its independent review (ADR 0009 "Scope"); the fix for review 6129201082 (failing closed before locking when target, target parent or source paths cannot be canonicalized, checking symlink ancestry and target parent volume, aligning Windows `volume_has_trash` with `trash` 5.4.0 by refusing driveless volumes, and failing closed in `check_save_as_target`) is committed and pushed; check the CI run and record it here; on an Ubuntu desktop, check that a project rawDAWg trashed shows in the file manager's trash and restores (gate "Save As window on desktops"); then the owner's re-review against the written scope, and the desktop checks in "Open gates" (Save As window on desktops) during the next GUI-01 pass. Follow-up of its own, when the owner wants it (issue #47): the project lock hardening kept on `feat/project-lock-protocol` (`7c93f7a`), with its own ADR and scope (an OS file lock held for the session is the alternative to weigh against the owner-record protocol built there).
 

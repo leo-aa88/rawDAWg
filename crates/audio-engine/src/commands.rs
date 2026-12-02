@@ -95,9 +95,15 @@ pub enum LiveInput {
     Cancel { source: EventSource },
 }
 
-/// A live event as the engine applied it, with the absolute project frame it landed on.
+/// A live event as the engine applied it, with the project frame it landed on and the
+/// transport clock at that moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecordedEvent {
+    /// The playhead's project frame: where the event goes. It jumps back at a loop wrap (and a
+    /// seek), so two of them do not measure a duration.
     pub frame: i64,
+    /// Frames the transport has played, never set back ([`crate::EngineStatus::transport_clock`]):
+    /// durations are measured on it, also across loop wraps.
+    pub clock: i64,
     pub event: TimedEvent,
 }

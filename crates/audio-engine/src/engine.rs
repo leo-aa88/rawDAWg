@@ -26,6 +26,9 @@ pub struct EngineStatus {
     /// Playhead position in project frames.
     pub position_frame: AtomicI64,
     pub position_tick: AtomicI64,
+    /// Frames the transport has played since the engine began, never set back by a loop wrap
+    /// or a seek (published with the position): the clock recorded durations are measured on.
+    pub transport_clock: AtomicI64,
     pub plan_revision: AtomicU64,
     pub blocks: Counter,
     pub frames: AtomicU64,
@@ -82,6 +85,7 @@ impl Default for EngineStatus {
             mode: AtomicU8::new(0),
             position_frame: AtomicI64::new(0),
             position_tick: AtomicI64::new(0),
+            transport_clock: AtomicI64::new(0),
             plan_revision: AtomicU64::new(0),
             blocks: Counter::new(),
             frames: AtomicU64::new(0),
@@ -458,6 +462,8 @@ pub struct Engine {
     pending_stop_release: bool,
     /// Frames rendered so far (the stream clock timed live events are placed on).
     rendered: u64,
+    /// Frames the transport has played (see [`EngineStatus::transport_clock`]).
+    transport_clock: i64,
     /// Length of the block being rendered.
     block_frames: usize,
     /// Timed live events due in a later block (bounded; capacity reserved in `new`).
@@ -567,6 +573,7 @@ impl Engine {
             pending_seek: None,
             pending_stop_release: false,
             rendered: 0,
+            transport_clock: 0,
             block_frames: 0,
             pending_live: Vec::with_capacity(MAX_PENDING_LIVE),
             live_seq: 0,
@@ -761,7 +768,8 @@ impl Engine {
         if self.recording && self.playing {
             for i in 0..self.echo.len() {
                 let ev = self.echo[i].1;
-                if self.record.push(RecordedEvent { frame: self.position + i64::from(ev.frame), event: ev }).is_err() {
+                let at = i64::from(ev.frame);
+                if self.record.push(RecordedEvent { frame: self.position + at, clock: self.transport_clock + at, event: ev }).is_err() {
                     self.status.record_overflows.incr();
                 }
             }
@@ -1014,6 +1022,7 @@ impl Engine {
         if !self.playing {
             return;
         }
+        self.transport_clock += frames as i64;
         let mut block_offset = 0usize;
         let mut remaining = frames;
         while remaining > 0 {
@@ -1792,6 +1801,7 @@ impl Engine {
         self.status.mode.store(self.mode as u8, Ordering::Relaxed);
         self.status.position_frame.store(self.position, Ordering::Relaxed);
         self.status.position_tick.store(self.current_tick(), Ordering::Relaxed);
+        self.status.transport_clock.store(self.transport_clock, Ordering::Relaxed);
         self.status.blocks.incr();
         self.status.frames.fetch_add(frames as u64, Ordering::Relaxed);
         self.rendered += frames as u64;

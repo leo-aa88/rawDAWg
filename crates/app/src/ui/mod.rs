@@ -1245,7 +1245,7 @@ impl App {
         if let AudioState::Running(sys) = std::mem::replace(&mut self.audio, AudioState::Disabled) {
             let (_, _, end) = sys.retire();
             self.offline_playhead = end.playhead_tick;
-            self.end_midi_take(end.recorded, end.frame);
+            self.end_midi_take(end.recorded, end.clock);
         }
         if self.record.audio.is_some() {
             self.finish_audio_take();
@@ -1352,9 +1352,9 @@ impl App {
     /// once a later poll finds no engine), the audio take with its stream. Then the engine is
     /// gone and rawDAWg reopens what it may ([`Self::after_stream_failure`]).
     pub(crate) fn stream_ended(&mut self, ended: EndedStream) {
-        let EndedStream { msg, applied, device_changed, playhead_tick, frame, recorded } = ended;
+        let EndedStream { msg, applied, device_changed, playhead_tick, clock, recorded } = ended;
         self.offline_playhead = playhead_tick;
-        self.end_midi_take(recorded, frame);
+        self.end_midi_take(recorded, clock);
         if self.record.audio.is_some() {
             self.finish_audio_take();
         }
@@ -2202,8 +2202,8 @@ pub(crate) struct EndedStream {
     /// The backend ended it because its device changed or went away.
     pub device_changed: bool,
     pub playhead_tick: i64,
-    /// The engine's last project frame.
-    pub frame: i64,
+    /// The engine's last transport clock (where a take ends).
+    pub clock: i64,
     /// Events the engine applied that the recorder had not taken yet.
     pub recorded: Vec<rawdawg_audio_engine::RecordedEvent>,
 }
@@ -2395,7 +2395,7 @@ impl App {
                 applied,
                 device_changed,
                 playhead_tick: end.playhead_tick,
-                frame: end.frame,
+                clock: end.clock,
                 recorded: end.recorded,
             };
             self.stream_ended(ended);

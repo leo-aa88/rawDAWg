@@ -39,11 +39,13 @@ pub struct AudioSystem {
     pub input_error: Option<String>,
 }
 
-/// What an engine left when it stopped: where the playhead was, its last project frame and
-/// the events it applied that the recorder had not taken yet, all read after it stopped.
+/// What an engine left when it stopped, all read after it stopped: where the playhead was
+/// (to restart from), its transport clock (where a take ends: the playhead's frame jumps back
+/// at a loop wrap, the clock does not) and the events it applied that the recorder had not
+/// taken yet.
 pub struct EngineEnd {
     pub playhead_tick: i64,
-    pub frame: i64,
+    pub clock: i64,
     pub recorded: Vec<rawdawg_audio_engine::RecordedEvent>,
 }
 
@@ -58,9 +60,9 @@ pub fn stop_and_read<R>(renderer: R, handle: &mut EngineHandle) -> EngineEnd {
     drop(renderer);
     let status = &handle.status;
     let playhead_tick = status.position_tick.load(std::sync::atomic::Ordering::Acquire).max(0);
-    let frame = status.position_frame.load(std::sync::atomic::Ordering::Acquire);
+    let clock = status.transport_clock.load(std::sync::atomic::Ordering::Acquire);
     let recorded = std::iter::from_fn(|| handle.poll_recorded()).collect();
-    EngineEnd { playhead_tick, frame, recorded }
+    EngineEnd { playhead_tick, clock, recorded }
 }
 
 impl AudioSystem {
@@ -388,6 +390,46 @@ pub fn capture_smoke(device: Option<String>, channels: rawdawg_audio_io::capture
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_note_held_across_a_real_loop_wrap_keeps_its_length_when_audio_stops_after_it() {
+        use rawdawg_audio_engine::commands::EngineCommand;
+        use rawdawg_types::events::{EventSource, TimedEvent};
+        // the review's case on a real engine: a one-bar pattern at 120 BPM (96 000 frames), a
+        // note held from frame 90 112 across the wrap, audio stopped 4 096 frames into the next
+        // pass. The playhead's last frame is 4 096: the take ended there and kept one tick
+        let p = rawdawg_project::Project::new_default("wrap", serde_json::json!({}));
+        let (ch, pattern, len) = (p.channels[0].id, p.patterns[0].id, p.patterns[0].length_ticks.0);
+        assert_eq!(len, 3840, "one bar");
+        let limits = EngineLimits::DEFAULT;
+        let plan = rawdawg_audio_engine::plan::compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut take =
+            rawdawg_audio_engine::Take::new(pattern, ch, len, 0, true, rawdawg_transport::TempoMap::constant(rawdawg_types::units::UsPerQuarter(500_000)), SampleRate(48_000), 0.0);
+        // 352 blocks: the playhead at 90 112
+        for _ in 0..352 {
+            engine.render_block(&mut l, &mut r);
+        }
+        assert_eq!(handle.status.position_frame.load(std::sync::atomic::Ordering::Relaxed), 90_112);
+        handle.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9) }).unwrap();
+        // across the wrap at 96 000, to 4 096 frames into the next pass
+        for _ in 0..39 {
+            engine.render_block(&mut l, &mut r);
+        }
+        let end = stop_and_read(engine, &mut handle);
+        assert!(handle.status.position_frame.load(std::sync::atomic::Ordering::Relaxed) < 8_000, "the playhead wrapped");
+        for ev in end.recorded {
+            take.push(ev);
+        }
+        take.finish(end.clock);
+        let note = take.notes.iter().find(|n| n.pitch == 60).expect("the held note");
+        assert_eq!(note.tick.0, 3604, "pressed at frame 90 112");
+        assert_eq!(note.duration_ticks.0, len - 3604, "held to the pattern end (not one tick)");
+    }
+
     /// An engine rendering on its own thread, block after block, with one live note-on per
     /// block (echoed to the recorder), until it is dropped: dropping stops it after the block
     /// in progress and joins it, as dropping a CPAL stream does.
@@ -447,8 +489,8 @@ mod tests {
             let end = stop_and_read(renderer, &mut handle);
             let rendered = blocks.load(std::sync::atomic::Ordering::SeqCst);
             assert_eq!(end.recorded.len() as u64, rendered, "every block's note read, none after the drain");
-            assert_eq!(end.frame, (rendered as i64 + 1) * 256, "the last frame is the end of the last block");
-            assert!(end.recorded.iter().all(|e| e.frame < end.frame), "no event after the last frame");
+            assert_eq!(end.clock, (rendered as i64 + 1) * 256, "the last clock is the end of the last block");
+            assert!(end.recorded.iter().all(|e| e.clock < end.clock), "no event after it");
         }
     }
 

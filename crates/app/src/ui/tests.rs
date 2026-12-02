@@ -7712,7 +7712,7 @@ fn a_stream_that_ends_finishes_the_midi_take_where_it_ended_and_keeps_the_metron
         0.0,
     ));
     let before = h.app.project.patterns[0].lanes.iter().map(|l| l.notes.len()).sum::<usize>();
-    let on = RecordedEvent { frame: 0, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9) };
+    let on = RecordedEvent { frame: 0, clock: 0, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9) };
     let applied = ActualConfig {
         device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(),
         device_name: "Speakers".into(),
@@ -7723,7 +7723,7 @@ fn a_stream_that_ends_finishes_the_midi_take_where_it_ended_and_keeps_the_metron
         buffer: BufferReport::default(),
         system_default: true,
     };
-    h.app.stream_ended(super::EndedStream { msg: "no default output".into(), applied, device_changed: true, playhead_tick: 960, frame: 24_000, recorded: vec![on] });
+    h.app.stream_ended(super::EndedStream { msg: "no default output".into(), applied, device_changed: true, playhead_tick: 960, clock: 24_000, recorded: vec![on] });
     assert!(h.app.record.take.is_none(), "the take ended with its engine");
     assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(1), "the first reopen was tried (and failed: no output)");
     let notes: Vec<_> = h.app.project.patterns[0].lanes.iter().flat_map(|l| l.notes.iter()).cloned().collect();

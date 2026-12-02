@@ -272,6 +272,10 @@ real-time threads; they parse, lock briefly and push.
   both adapters give plugins note ids that carry the source
   (`rawdawg_types::events::host_note_id`), which also changes the ids a plugin sees for
   live notes (sequenced notes keep theirs).
+- `rawdawg_audio_engine`: `RecordedEvent` gains `clock` and `EngineStatus` gains
+  `transport_clock`, frames the transport has played, never set back by a loop wrap or a
+  seek; `Take` measures note durations on it and `Take::finish` takes that clock (it took
+  the playhead's frame, which made a note held across a loop wrap one tick long).
 - `rawdawg_types::events::sort_events_with` (stable, allocation-free); `sort_events` and
   `schedule_cmp` unchanged.
 - `rawdawg_midi::MidiInputManager::disable` returns the device's source with its releases.

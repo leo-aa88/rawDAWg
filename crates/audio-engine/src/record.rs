@@ -12,6 +12,9 @@ use rawdawg_types::units::{SampleRate, Tick};
 use rawdawg_types::{ChannelId, ControllerEventId, NoteId, PatternId};
 use std::collections::HashMap;
 
+/// A note held in a take: its frame, its transport clock, pitch, velocity and MIDI channel.
+type HeldNote = (i64, i64, u8, f32, u8);
+
 /// A recording in progress.
 #[derive(Debug)]
 pub struct Take {
@@ -26,7 +29,8 @@ pub struct Take {
     rate: SampleRate,
     /// Latency compensation subtracted from every event (frames).
     offset_frames: i64,
-    open: HashMap<(EventSource, u32), (i64, u8, f32, u8)>,
+    /// Notes held, by (source, note id).
+    open: HashMap<(EventSource, u32), HeldNote>,
     pub notes: Vec<Note>,
     pub controllers: Vec<ControllerEvent>,
     pub late_events: u32,
@@ -67,22 +71,22 @@ impl Take {
         }
         match e.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => {
-                self.open.insert((e.source, note_id), (frame, pitch, velocity, e.channel));
+                self.open.insert((e.source, note_id), (frame, ev.clock, pitch, velocity, e.channel));
                 true
             }
             EventKind::NoteOff { note_id, pitch } => {
                 let key = (e.source, note_id);
-                let Some((on_frame, on_pitch, velocity, channel)) = self.open.remove(&key) else { return false };
+                let Some((on_frame, on_clock, on_pitch, velocity, channel)) = self.open.remove(&key) else { return false };
                 // the note-on pitch is authoritative (a note-off always targets the id)
                 let _ = pitch;
-                self.close(on_frame, frame, on_pitch, velocity, channel);
+                self.close(on_frame, ev.clock - on_clock, on_pitch, velocity, channel);
                 true
             }
             EventKind::AllNotesOff { source } => {
                 let keys: Vec<_> = self.open.keys().filter(|(s, _)| source.is_none_or(|src| src == *s)).copied().collect();
                 for k in keys {
-                    if let Some((on_frame, pitch, velocity, channel)) = self.open.remove(&k) {
-                        self.close(on_frame, frame, pitch, velocity, channel);
+                    if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(&k) {
+                        self.close(on_frame, ev.clock - on_clock, pitch, velocity, channel);
                     }
                 }
                 !self.open.is_empty()
@@ -100,9 +104,11 @@ impl Take {
         true
     }
 
-    fn close(&mut self, on_frame: i64, off_frame: i64, pitch: u8, velocity: f32, channel: u8) {
+    /// A note that began at `on_frame` and lasted `held` frames of the transport clock (the
+    /// playhead's frames jump back at a loop wrap; the clock does not).
+    fn close(&mut self, on_frame: i64, held: i64, pitch: u8, velocity: f32, channel: u8) {
         let on_tick = self.tick_of(on_frame);
-        let raw_dur = (self.tick_of_unwrapped(off_frame) - self.tick_of_unwrapped(on_frame)).max(1);
+        let raw_dur = (self.tick_of_unwrapped(on_frame + held.max(0)) - self.tick_of_unwrapped(on_frame)).max(1);
         // a note reaching past the pattern end is truncated there (the loop retriggers it)
         let dur = if self.wrap { raw_dur.min(self.length_ticks - on_tick).max(1) } else { raw_dur };
         self.notes.push(Note { id: NoteId::new(), tick: Tick(on_tick), duration_ticks: Tick(dur), pitch, velocity: velocity.clamp(0.01, 1.0), channel: channel.min(15) });
@@ -114,15 +120,16 @@ impl Take {
 
     /// Notes still held, as (tick, pitch) for display.
     pub fn open_notes(&self) -> Vec<(i64, u8)> {
-        self.open.values().map(|(f, p, _, _)| (self.tick_of(*f), *p)).collect()
+        self.open.values().map(|(f, _, p, _, _)| (self.tick_of(*f), *p)).collect()
     }
 
-    /// Close everything still open at `frame` (recording stopped).
-    pub fn finish(&mut self, frame: i64) {
+    /// Close everything still open at transport clock `clock` (recording stopped; the
+    /// clock the engine published with its last block, [`crate::EngineStatus::transport_clock`]).
+    pub fn finish(&mut self, clock: i64) {
         let keys: Vec<_> = self.open.keys().copied().collect();
         for k in keys {
-            if let Some((on_frame, pitch, velocity, channel)) = self.open.remove(&k) {
-                self.close(on_frame, frame.max(on_frame + 1), pitch, velocity, channel);
+            if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(&k) {
+                self.close(on_frame, clock - on_clock, pitch, velocity, channel);
             }
         }
     }
@@ -142,10 +149,10 @@ mod tests {
         Take::new(PatternId::new(), ChannelId::new(), 3840, 0, wrap, TempoMap::constant(UsPerQuarter(500_000)), SampleRate(48_000), offset_ms)
     }
     fn on(frame: i64, id: u32, pitch: u8) -> RecordedEvent {
-        RecordedEvent { frame, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, id, pitch, 0.9) }
+        RecordedEvent { frame, clock: frame, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, id, pitch, 0.9) }
     }
     fn off(frame: i64, id: u32, pitch: u8) -> RecordedEvent {
-        RecordedEvent { frame, event: TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, id, pitch) }
+        RecordedEvent { frame, clock: frame, event: TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, id, pitch) }
     }
 
     #[test]
@@ -176,6 +183,33 @@ mod tests {
     }
 
     #[test]
+    fn a_note_held_across_the_loop_wrap_is_measured_on_the_transport_clock() {
+        // the engine's frames are the playhead's: back to 0 at the wrap of a one-bar loop
+        // (96 000 frames); its clock goes on. Measured on the frames, a note held across the
+        // wrap came out one tick long, from a note-off or from the end of the take alike
+        let ev = |frame: i64, clock: i64, event: TimedEvent| RecordedEvent { frame, clock, event };
+        let src = EventSource::MidiDevice(0);
+        let mut t = take(true, 0.0);
+        t.push(ev(90_000, 90_000, TimedEvent::note_on(0, src, 0, 1, 60, 0.9)));
+        t.push(ev(4_000, 100_000, TimedEvent::note_off(0, src, 0, 1, 60)));
+        assert_eq!((t.notes[0].tick.0, t.notes[0].duration_ticks.0), (3600, 240), "cut at the pattern end, as a note reaching past it");
+        // held for more than a whole pass: still cut at the pattern end (the playhead's frames
+        // would have measured 24 000 frames)
+        t.push(ev(24_000, 120_000, TimedEvent::note_on(0, src, 0, 2, 62, 0.9)));
+        t.push(ev(48_000, 240_000, TimedEvent::note_off(0, src, 0, 2, 62)));
+        assert_eq!((t.notes[1].tick.0, t.notes[1].duration_ticks.0), (960, 2880));
+        // a take that ends just after a wrap (audio stopped or reopened) ends on the clock too
+        t.push(ev(90_000, 300_000, TimedEvent::note_on(0, src, 0, 3, 64, 0.9)));
+        t.finish(310_000);
+        assert_eq!((t.notes[2].tick.0, t.notes[2].duration_ticks.0), (3600, 240));
+        // a song take (no wrap) keeps the whole duration the clock measured
+        let mut t = take(false, 0.0);
+        t.push(ev(90_000, 90_000, TimedEvent::note_on(0, src, 0, 1, 60, 0.9)));
+        t.push(ev(4_000, 100_000, TimedEvent::note_off(0, src, 0, 1, 60)));
+        assert_eq!(t.notes[0].duration_ticks.0, 400);
+    }
+
+    #[test]
     fn offset_compensation_and_finish_close_open_notes() {
         let mut t = take(false, 10.0); // 10 ms = 480 frames earlier
         t.push(on(24_000 + 480, 1, 60));
@@ -186,8 +220,8 @@ mod tests {
         assert!(t.open_notes().is_empty());
         // controllers are kept as raw events
         let mut t = take(false, 0.0);
-        t.push(RecordedEvent { frame: 1_000, event: TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 1, value: 0.5 }) });
-        t.push(RecordedEvent { frame: 2_000, event: TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::PitchBend { value: -0.25 }) });
+        t.push(RecordedEvent { frame: 1_000, clock: 1_000, event: TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 1, value: 0.5 }) });
+        t.push(RecordedEvent { frame: 2_000, clock: 2_000, event: TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::PitchBend { value: -0.25 }) });
         assert_eq!(t.controllers.len(), 2);
         assert_eq!(t.controllers[0].tick.0, 40);
         assert!(matches!(t.controllers[1].kind, ControllerKind::PitchBend { value } if (value + 0.25).abs() < 1e-6));

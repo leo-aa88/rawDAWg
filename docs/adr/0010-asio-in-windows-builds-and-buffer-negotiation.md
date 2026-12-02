@@ -210,7 +210,10 @@ contains the selected channels, and a device without them is refused with what i
   events before it publishes the block's end, so read while it still renders, the last frame
   could come before an echoed event, or an event could follow the drain (review 6142010769).
   Dropping a CPAL stream waits for a callback in progress (ALSA and WASAPI join their thread,
-  ASIO's driver takes the callback lock), which gives one cutoff on every backend. The new engine gets the transport mode the
+  ASIO's driver takes the callback lock), which gives one cutoff on every backend. A take ends
+  on the engine's transport clock, not the playhead's frame: the playhead jumps back at a loop
+  wrap, so a note held across the wrap and ended by a reopen (or by its own note-off, also on
+  `main`) was saved one tick long (review 6142445604; see ADR 0011, Compatibility). The new engine gets the transport mode the
   toolbar shows, the Loop toggle when the user set it, the metronome (kept by the app,
   `App::metronome`, not read back from an engine that may be gone), the record arm and input
   monitoring (`App::engine_controls`). Playback does not resume on its own (review
