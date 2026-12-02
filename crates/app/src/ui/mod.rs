@@ -666,8 +666,10 @@ impl App {
         // a Rec switch, or Play, Stop or Pause while a recording is armed, starting or open,
         // starts or ends one: the session holds until the engine applied it (RecordState::fence)
         let fences = matches!(cmd, EngineCommand::SetRecording(_))
-            || (matches!(cmd, EngineCommand::Play | EngineCommand::PlayWithCountIn { .. } | EngineCommand::Stop | EngineCommand::Pause)
-                && (self.record.armed || self.record.start_sent || self.record.take.is_some()));
+            || (matches!(
+                cmd,
+                EngineCommand::Play | EngineCommand::PlayWithCountIn { .. } | EngineCommand::PlayWithCountInBars { .. } | EngineCommand::Stop | EngineCommand::Pause
+            ) && (self.record.armed || self.record.start_sent || self.record.take.is_some()));
         let stops = matches!(cmd, EngineCommand::Stop | EngineCommand::Pause);
         if !self.record.queue_transport(cmd, fences) {
             self.status_line = "The audio engine is not taking commands: try again in a moment".into();

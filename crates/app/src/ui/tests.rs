@@ -8406,7 +8406,7 @@ fn a_stop_the_full_command_queue_refused_still_cancels_the_count_in_without_a_se
     fill(&mut h);
     click(&mut h, "Stop");
     h.app.play_pressed();
-    assert_eq!(h.app.record.pending.commands(), [EngineCommand::Stop, EngineCommand::PlayWithCountIn { beats: 4 }]);
+    assert_eq!(h.app.record.pending.commands(), [EngineCommand::Stop, EngineCommand::PlayWithCountInBars { bars: 1 }]);
     for _ in 0..4 {
         rig.render(10);
         h.frame(vec![]);
@@ -8535,6 +8535,33 @@ fn a_pattern_take_after_a_seek_lands_where_the_pattern_played_despite_a_song_tem
     rig.render(1);
     h.app.poll_record();
     assert_eq!(rig.notes(&h), [(60, 1920, 96)], "on the tick the pattern played, at 120 BPM");
+}
+
+#[test]
+fn a_one_bar_count_in_after_a_meter_change_is_one_bar_of_the_meter_where_playback_starts() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6154311609): a bar of 7/8 then 4/4 from tick 3 360; seek to the 4/4
+    // downbeat, a one-bar count-in, Rec on, Play. The app sent seven beats (the first meter's
+    // numerator) and the engine counted seven quarters: 3.5 s instead of 2 at 120 BPM
+    let mut h = Harness::new(None);
+    h.app.project.patterns[0].length_ticks = rawdawg_types::units::Tick(3840 * 4);
+    h.app.project.meter = vec![
+        rawdawg_project::MeterPoint { tick: rawdawg_types::units::Tick(0), numerator: 7, denominator: 8 },
+        rawdawg_project::MeterPoint { tick: rawdawg_types::units::Tick(3360), numerator: 4, denominator: 4 },
+    ];
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 1;
+    h.app.seek(3360);
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let status = h.app.test_engine.as_ref().unwrap().status.clone();
+    // four quarters: 96 000 frames, 375 blocks; playback starts with the last one's end
+    rig.render(374);
+    assert!(status.count_in_frames.load(Relaxed) > 0 && !status.playing.load(Relaxed), "still counting in");
+    rig.render(1);
+    assert!(status.playing.load(Relaxed), "the count-in was one bar of 4/4");
+    assert_eq!(status.count_in_frames.load(Relaxed), 0);
+    h.app.set_record_armed(false);
 }
 
 #[test]

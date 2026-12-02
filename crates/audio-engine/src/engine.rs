@@ -1098,6 +1098,11 @@ impl Engine {
                 self.recording = b;
                 self.status.recording.store(b, Ordering::Relaxed);
             }
+            EngineCommand::PlayWithCountInBars { bars } => {
+                // the bars of the meter where playback will start, as the ruler shows it there
+                let meter = self.plan.meter.meter_at(rawdawg_types::units::Tick(self.current_tick()));
+                self.handle_command(EngineCommand::PlayWithCountIn { beats: bars.saturating_mul(u32::from(meter.numerator)) });
+            }
             EngineCommand::PlayWithCountIn { beats } => {
                 if !self.playing && self.count_in_left <= 0 {
                     let tick = rawdawg_types::units::Tick(self.current_tick());

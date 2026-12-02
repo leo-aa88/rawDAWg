@@ -314,7 +314,9 @@ decision 2026-12-01):
   beat is found, with no list to fill (review 6146623830). A block the transport did not play
   (stopped, or counting in, also the one where the count-in ends and turns playback on) plays
   no span, so its beats do not click: the first downbeat sounds once, where playback starts
-  (review 6146779041). An end refused by the record
+  (review 6146779041). The count-in preference travels in bars
+  (`EngineCommand::PlayWithCountInBars`) and the engine counts them in the meter at the
+  playhead when it applies Play, after any seek before it (review 6154311609). An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).

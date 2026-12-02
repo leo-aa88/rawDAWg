@@ -113,6 +113,7 @@ pub(crate) fn is_transport(cmd: &EngineCommand) -> bool {
         cmd,
         EngineCommand::Play
             | EngineCommand::PlayWithCountIn { .. }
+            | EngineCommand::PlayWithCountInBars { .. }
             | EngineCommand::Stop
             | EngineCommand::Pause
             | EngineCommand::SetRecording(_)
@@ -192,12 +193,6 @@ pub(crate) fn aligned_start_frame(position_frame: i64, output_latency_frames: i6
 const MIDI_COMMIT_QUIET: Duration = Duration::from_millis(300);
 
 impl App {
-    /// Count-in beats for the current meter and preference.
-    pub(crate) fn count_in_beats(&self) -> u32 {
-        let numerator = self.project.meter.first().map(|m| u32::from(m.numerator)).unwrap_or(4);
-        self.prefs.count_in_bars * numerator
-    }
-
     /// Play from the toolbar/space: count in first when recording is armed. With Rec on this
     /// starts a recording, which waits while the project is being saved (project persistence
     /// and recording are exclusive).
@@ -210,7 +205,8 @@ impl App {
             self.record.start_sent = true;
         }
         if self.record.armed && self.prefs.count_in_bars > 0 {
-            self.send(EngineCommand::PlayWithCountIn { beats: self.count_in_beats() });
+            // in bars: the engine counts them in the meter where playback starts
+            self.send(EngineCommand::PlayWithCountInBars { bars: self.prefs.count_in_bars });
         } else {
             self.send(EngineCommand::Play);
         }

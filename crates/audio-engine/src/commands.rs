@@ -67,6 +67,12 @@ pub enum EngineCommand {
     PlayWithCountIn {
         beats: u32,
     },
+    /// Start playing after `bars` bars of metronome clicks, in the meter at the playhead when
+    /// the engine applies it (after any seek queued before it): one bar of 4/4 is four beats,
+    /// one of 7/8 seven eighths. No-op while playing.
+    PlayWithCountInBars {
+        bars: u32,
+    },
     /// Echo applied live events with their project frame to the record queue.
     SetRecording(bool),
     /// Parameter change for any processor instance (instruments or inserts).

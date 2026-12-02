@@ -2834,3 +2834,34 @@ fn the_metronome_starts_with_the_first_block_played_after_a_count_in() {
     let worst = start.iter().zip(&downbeat[delay..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-6, "one downbeat, where playback starts (difference {worst})");
 }
+
+#[test]
+fn a_count_in_in_bars_counts_the_bars_of_the_meter_where_playback_starts() {
+    use rawdawg_project::MeterPoint;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6154311609: the app turned the bar preference into beats with the project's first
+    // meter and the engine counted them in the meter at the playhead: one bar after a bar of
+    // 7/8, at the 4/4 downbeat (tick 3 360), was seven quarters (3.5 s at 120 BPM), its first
+    // click unaccented. In bars, the engine counts the bar where playback starts
+    let limits = EngineLimits::DEFAULT;
+    let mut plain = Project::new_default("t", serde_json::json!({}));
+    plain.patterns[0].length_ticks = Tick(3840 * 4);
+    let mut p = plain.clone();
+    p.meter = vec![MeterPoint { tick: Tick(0), numerator: 7, denominator: 8 }, MeterPoint { tick: Tick(3360), numerator: 4, denominator: 4 }];
+    let first_block = |p: &Project, seek: i64| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::PlayWithCountInBars { bars: 1 }).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        engine.render_block(&mut l, &mut r);
+        (handle.status.count_in_frames.load(Relaxed), l)
+    };
+    let (left, click) = first_block(&p, 3360);
+    assert_eq!(left, 96_000 - 256, "four quarters at 120 BPM");
+    let (_, accented) = first_block(&plain, 0);
+    assert!(click.iter().zip(&accented).all(|(a, b)| (a - b).abs() < 1e-6), "its first click accented, as a 4/4 bar's");
+    // in the 7/8 bar: seven eighths (12 000 frames each)
+    let (left, _) = first_block(&p, 0);
+    assert_eq!(left, 7 * 12_000 - 256);
+}

@@ -808,6 +808,16 @@ Mutation check (restored after): the block map describing an unplayed block as p
 
 Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (745 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0.
 
+### Review 6154311609 on PR #43 (2026-12-02, CORE-01, IO-03, ADR 0010 › Scope › Recording)
+
+The review's conflicts are against the reviewer's local `26b26ad`; GitHub reports the PR mergeable.
+
+1. **A one-bar count-in could run seven beats in 4/4.** The app turned the bar preference into beats with the project's first meter (`count_in_beats`) and the engine counted them in the meter at the playhead (from before this PR): one bar at the 4/4 downbeat after a bar of 7/8 was seven quarters, its first click unaccented. The app now sends `EngineCommand::PlayWithCountInBars { bars }` and the engine resolves it in the meter at the playhead when it applies it (after a seek queued before it), then counts in as `PlayWithCountIn { beats }` (kept); `count_in_beats` is gone; the new command waits and fences like Play. Tests: engine `a_count_in_in_bars_counts_the_bars_of_the_meter_where_playback_starts` (7/8 then 4/4: at tick 3 360 four quarters, its first click the same as a 4/4 bar's accented one; at tick 0 seven eighths), `a_one_bar_count_in_after_a_meter_change_is_one_bar_of_the_meter_where_playback_starts` (the app's one-bar preference, seek to 3 360, Rec, Play: still counting in after 374 blocks, playing after 375). User guide: the count-in's bars.
+
+Mutation checks (each alone, restored after): the engine resolving bars with the first meter failed both tests; the app sending beats from the first meter failed the app test.
+
+Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (747 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46918954374 on `00ec732` was still running (dependency audit passed) when this was pushed, which cancels it.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1521,7 +1531,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6146779041 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
+Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6154311609 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
 
 Save As window (PR #37, branch `feat/save-as-window`): the scope cut of 2026-12-01 is pushed (`c643702`, CI green) with the follow-up of its independent review (ADR 0009 "Scope"); the fix for review 6129201082 (failing closed before locking when target, target parent or source paths cannot be canonicalized, checking symlink ancestry and target parent volume, aligning Windows `volume_has_trash` with `trash` 5.4.0 by refusing driveless volumes, and failing closed in `check_save_as_target`) is committed and pushed; check the CI run and record it here; on an Ubuntu desktop, check that a project rawDAWg trashed shows in the file manager's trash and restores (gate "Save As window on desktops"); then the owner's re-review against the written scope, and the desktop checks in "Open gates" (Save As window on desktops) during the next GUI-01 pass. Follow-up of its own, when the owner wants it (issue #47): the project lock hardening kept on `feat/project-lock-protocol` (`7c93f7a`), with its own ADR and scope (an OS file lock held for the session is the alternative to weigh against the owner-record protocol built there).
 
