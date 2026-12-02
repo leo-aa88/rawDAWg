@@ -911,6 +911,17 @@ Mutation checks (each alone, restored after): the entry replaying the reset, the
 
 Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0 and `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0 (after a type alias); `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (770 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0; `cargo deny --locked check` exit 0.
 
+### Review 6158602133 on PR #43 (2026-12-02, IO-03, ADR 0010 › Scope › Recording)
+
+CI run 46961495131 on `ce7bbe7` (review 6157979554): Ubuntu 24.04, Windows 2022 and the dependency audit passed.
+
+1. **A reset before the first write to a controller vanished from a restore.** The seek's restore and a late entry defaulted only controllers that had a value before the reset, then dropped the reset: with a reset at 100, a note at 350 and a bend at 700, played past 700 and sought back to 300, the note played bent. A reset now writes the defaults of everything it covers (`ScheduledController::reset_writes`, the RP-015 set), set before it or not; a later value replaces a default; the engine's restore sends a reset's defaults unless their controller was set after it. Test: engine `a_reset_before_the_first_bend_is_restored_at_a_seek_and_at_a_late_entry` (the synth's note after the seek back at the pitch it has straight through, 261.6 Hz; a late clip entering after the reset starts with the bend centred and the pedal up). The seek test of the previous round now expects all eight defaults.
+2. **Placement rescanned the discarded controllers on every pass.** The lane's playable controllers are now picked once per lane and the passes walk only them. Test: engine `placing_a_loop_walks_only_its_playable_controllers` (one playable controller beside 100 000 at the pattern's end, 200 000 passes: 200 000 placed, compiled in under 3 s; 12.9 s with the filter in every pass).
+
+Mutation checks (each alone, restored after): the restore skipping a reset's defaults (the note at 293.7 Hz after the seek), the entry defaulting only controllers already set, and the filter in every pass each failed their test.
+
+Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (772 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0; `cargo deny --locked check` exit 0.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1624,7 +1635,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6157979554 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
+Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6158602133 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
 
 Save As window (PR #37, branch `feat/save-as-window`): the scope cut of 2026-12-01 is pushed (`c643702`, CI green) with the follow-up of its independent review (ADR 0009 "Scope"); the fix for review 6129201082 (failing closed before locking when target, target parent or source paths cannot be canonicalized, checking symlink ancestry and target parent volume, aligning Windows `volume_has_trash` with `trash` 5.4.0 by refusing driveless volumes, and failing closed in `check_save_as_target`) is committed and pushed; check the CI run and record it here; on an Ubuntu desktop, check that a project rawDAWg trashed shows in the file manager's trash and restores (gate "Save As window on desktops"); then the owner's re-review against the written scope, and the desktop checks in "Open gates" (Save As window on desktops) during the next GUI-01 pass. Follow-up of its own, when the owner wants it (issue #47): the project lock hardening kept on `feat/project-lock-protocol` (`7c93f7a`), with its own ADR and scope (an OS file lock held for the session is the alternative to weigh against the owner-record protocol built there).
 

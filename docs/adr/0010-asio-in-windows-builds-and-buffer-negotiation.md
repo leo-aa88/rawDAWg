@@ -361,11 +361,11 @@ decision 2026-12-01):
   Only states are restored (`restorable`: values, switches and the reset of all controllers,
   CC 121), never an action on voices such as all notes off or all sound off, at a seek and at
   a late clip's entry alike (review 6156885115). A restore sends the state the recorded events
-  leave, not the events: each controller's latest value, or, when a reset of all controllers
-  on its channel came after it, the default that reset leaves (`reset_default`, MIDI's RP-015:
-  bend centre, pressure and mod wheel off, expression full, pedals up); the reset itself is not
-  sent, so its pedal-up cannot release notes a later pedal-down holds (reviews 6157135988,
-  6157979554). For the reconstruction to match playback the native instruments keep MIDI's
+  leave, not the events: a reset of all controllers writes the defaults of everything it covers
+  (`reset_writes`, MIDI's RP-015: bend centre, pressure and mod wheel off, expression full,
+  pedals up), whether those were set before it or not (review 6158602133), and a later value
+  replaces a default; the reset itself is not sent, so its pedal-up cannot release notes a later
+  pedal-down holds (reviews 6157135988, 6157979554). For the reconstruction to match playback the native instruments keep MIDI's
   split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
   the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
   pressure and the pedal; only the engine's own Reset does it all. Controls of one
@@ -375,7 +375,8 @@ decision 2026-12-01):
   lanes and passes it places (`clip_plays`: not on a muted track; `clip_passes`: the
   repetitions meeting the clip's source window, so a split's halves together cost what the
   clip did; the first and last pass count exactly what the clip keeps of them, the others the
-  lane's playable events (a controller at the pattern's end belongs to no pass); a late entry
+  lane's playable events (a controller at the pattern's end belongs to no pass), and the
+  placement walks the passes over those alone, picked once per lane (review 6158602133); a late entry
   counts the values `entry_state` carries in, the function the placement uses), and is
   refused past `MAX_SCHEDULED_EVENTS` (2^21), a recoverable compile error; a lane with nothing
   to place walks no repetitions, and a trimmed clip's entry state is found in the pattern, not

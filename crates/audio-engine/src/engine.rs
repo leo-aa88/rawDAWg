@@ -1317,19 +1317,26 @@ impl Engine {
                 }
                 latest[..n_latest].sort_unstable();
                 // the state they leave: a reset of all controllers is not sent (its pedal-up would
-                // release notes a later pedal-down holds); a controller it touches whose value came
-                // before it is sent at its default instead (bounded: at most 256 x 256 checks)
+                // release notes a later pedal-down holds) but writes the defaults of what it covers,
+                // set before it or not; a value is sent unless such a reset came after it, a default
+                // unless its controller was set after the reset (bounded: at most 256 x 256 checks)
                 for i in 0..n_latest {
                     let c = self.schedule().controllers[latest[i] as usize];
                     if c.is_controller_reset() {
+                        for d in c.reset_writes() {
+                            let set_after = latest[i + 1..n_latest].iter().any(|&later| self.schedule().controllers[later as usize].key() == d.key());
+                            if !set_after && !self.stage.push(d.channel_index as usize, d.event(block_offset as u32)) {
+                                self.status.dropped_events.incr();
+                            }
+                        }
                         continue;
                     }
-                    let reset_after = latest[i + 1..n_latest].iter().any(|&later| {
-                        let r = self.schedule().controllers[later as usize];
-                        r.is_controller_reset() && r.channel_index == c.channel_index && r.midi_channel == c.midi_channel
-                    });
-                    let c = if reset_after { c.reset_default().unwrap_or(c) } else { c };
-                    if !self.stage.push(c.channel_index as usize, c.event(block_offset as u32)) {
+                    let reset_after = c.reset_default().is_some()
+                        && latest[i + 1..n_latest].iter().any(|&later| {
+                            let r = self.schedule().controllers[later as usize];
+                            r.is_controller_reset() && r.channel_index == c.channel_index && r.midi_channel == c.midi_channel
+                        });
+                    if !reset_after && !self.stage.push(c.channel_index as usize, c.event(block_offset as u32)) {
                         self.status.dropped_events.incr();
                     }
                 }

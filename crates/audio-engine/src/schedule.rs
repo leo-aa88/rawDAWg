@@ -93,6 +93,23 @@ impl ScheduledController {
         Some(Self { kind, ..*self })
     }
 
+    /// What a reset of all controllers (this one, CC 121) writes on its channel: the default
+    /// of every controller [`Self::reset_default`] covers, whether or not it was set before.
+    pub fn reset_writes(&self) -> [Self; 8] {
+        use rawdawg_project::ControllerKind::{Cc, ChannelPressure, PitchBend};
+        [
+            PitchBend { value: 0.0 },
+            ChannelPressure { value: 0.0 },
+            Cc { cc: 1, value: 0.0 },
+            Cc { cc: 11, value: 1.0 },
+            Cc { cc: 64, value: 0.0 },
+            Cc { cc: 65, value: 0.0 },
+            Cc { cc: 66, value: 0.0 },
+            Cc { cc: 67, value: 0.0 },
+        ]
+        .map(|kind| Self { kind, ..*self })
+    }
+
     /// A state a seek or loop restores: a value ([`Self::overwrites`]), a switch (64–69), or a
     /// reset of all controllers (121), restored in recorded order with the values so it still
     /// cancels the ones set before it. Not a sequence message or an action on voices: a
@@ -303,6 +320,8 @@ impl Schedule {
                 // of a looped clip, the latest anywhere in it
                 let clip_frame = tempo.tick_to_frame(clip.start_tick, rate);
                 controllers.extend(entry_state(lane, plen, source_offset_ticks.0, *looped, ci as u16, clip_frame));
+                // the controllers a pass can place, picked once: the passes walk only these
+                let playable: Vec<&rawdawg_project::ControllerEvent> = lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0)).collect();
                 for rep in passes.clone() {
                     for n in &lane.notes {
                         let local_on = n.tick.0 + rep * plen - source_offset_ticks.0;
@@ -317,7 +336,7 @@ impl Schedule {
                         notes.push(ScheduledNote { on_frame: on, off_frame: off, channel_index: ci as u16, pitch: n.pitch, velocity: n.velocity, midi_channel: n.channel, id: 0 });
                     }
                     // the lane's expression, placed and repeated as its notes are
-                    for c in lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0)) {
+                    for c in &playable {
                         let local = c.tick.0 + rep * plen - source_offset_ticks.0;
                         if local < 0 || local >= clip.length_ticks.0 {
                             continue;
@@ -425,11 +444,9 @@ fn entry_state(lane: &rawdawg_project::Lane, plen: i64, offset: i64, looped: boo
     let mut state: std::collections::BTreeMap<(u16, u8, u8), Placed> = std::collections::BTreeMap::new();
     for (rank, c) in before {
         if c.is_controller_reset() {
-            for (r, v) in state.values_mut().filter(|(_, v)| v.channel_index == c.channel_index && v.midi_channel == c.midi_channel) {
-                if let Some(default) = v.reset_default() {
-                    *r = rank;
-                    *v = default;
-                }
+            // the defaults of everything it covers, set before or not (a value after it replaces one)
+            for d in c.reset_writes() {
+                state.insert(d.key(), (rank, d));
             }
         } else {
             state.insert(c.key(), (rank, c));

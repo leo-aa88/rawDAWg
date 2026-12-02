@@ -3530,7 +3530,21 @@ fn a_seek_restores_the_state_a_controller_reset_left() {
     handle.send(EngineCommand::Play).unwrap();
     render_peak(&mut engine, 256, 1);
     let at: Vec<EventKind> = seen.lock().unwrap().iter().filter(|(f, _)| *f == 12_000).map(|(_, k)| *k).collect();
-    assert_eq!(at, [EventKind::PitchBend { value: 0.0 }]);
+    // the reset's defaults (review 6158602133: also for controllers not set before it), the
+    // bend among them
+    assert_eq!(
+        at,
+        [
+            EventKind::PitchBend { value: 0.0 },
+            EventKind::ChannelPressure { value: 0.0 },
+            EventKind::Control { cc: 1, value: 0.0 },
+            EventKind::Control { cc: 11, value: 1.0 },
+            EventKind::Control { cc: 64, value: 0.0 },
+            EventKind::Control { cc: 65, value: 0.0 },
+            EventKind::Control { cc: 66, value: 0.0 },
+            EventKind::Control { cc: 67, value: 0.0 },
+        ]
+    );
 }
 
 #[test]
@@ -3636,4 +3650,91 @@ fn a_controller_at_the_patterns_end_counts_and_walks_no_pass() {
     let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
     assert!(started.elapsed() < std::time::Duration::from_secs(1), "no walk through the passes");
     assert!(plan.song_schedule.controllers.is_empty(), "nothing placed");
+}
+
+#[test]
+fn a_reset_before_the_first_bend_is_restored_at_a_seek_and_at_a_late_entry() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6158602133: a reset of all controllers at 100, a note at 350, a bend at 700. Played
+    // past 700 and sought back to 300, the restore sent nothing (no controller had a value
+    // before the reset) and the synth kept the bend: the note at 350 played bent, though it
+    // plays centred when reached through tick 100. A reset now writes the defaults of what it
+    // covers, set before it or not
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(350, 300, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::Cc { cc: 121, value: 0.0 }), ctl(700, ControllerKind::PitchBend { value: 1.0 })];
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let note = |engine: &mut Engine| {
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut out = Vec::new();
+        while out.len() < 6_000 {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    // straight through: from 300 the note at 350 (1 250 frames on)
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    let straight = note(&mut engine);
+    // on past the bend at 700 (tick 800), then back to 300
+    while handle.status.position_tick.load(Relaxed) < 800 {
+        render_peak(&mut engine, 256, 1);
+    }
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    let after_seek = note(&mut engine);
+    let (f_straight, f_seek) = (dominant_frequency(&straight[2_000..], 48_000.0), dominant_frequency(&after_seek[2_000..], 48_000.0));
+    assert!(peak(&after_seek[2_000..]) > 0.05, "the note sounds");
+    assert!((f_straight - f_seek).abs() < 1.0, "the note at the pitch it has straight through: {f_straight} Hz, after the seek {f_seek} Hz");
+    // a late clip entering after the reset starts with the same defaults
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(3840),
+        length_ticks: Tick(2000),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(300), looped: false },
+    });
+    let song = rawdawg_audio_engine::schedule::Schedule::for_song(&p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+    let at_entry: Vec<_> = song.controllers.iter().filter(|c| c.frame == 96_000).map(|c| c.kind).collect();
+    assert!(at_entry.contains(&ControllerKind::PitchBend { value: 0.0 }) && at_entry.contains(&ControllerKind::Cc { cc: 64, value: 0.0 }), "{at_entry:?}");
+}
+
+#[test]
+fn placing_a_loop_walks_only_its_playable_controllers() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6158602133: the size check counted only playable controllers, but each pass of the
+    // placement filtered the whole lane again: one playable controller beside 100 000 at the
+    // pattern's end, over 200 000 passes, tested the discarded ones 2 * 10^10 times. The lane is
+    // filtered once now: work grows with the source plus what is placed
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(4);
+    let ctl = |tick: i64| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 0.5 } };
+    let mut controllers = vec![ctl(0)];
+    controllers.extend((0..100_000).map(|_| ctl(4)));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(4 * 200_000),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: true },
+    });
+    let started = std::time::Instant::now();
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let took = started.elapsed();
+    assert_eq!(plan.song_schedule.controllers.len(), 200_000, "one per pass");
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}: no walk through the discarded events on every pass");
 }
