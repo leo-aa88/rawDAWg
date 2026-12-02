@@ -2887,3 +2887,53 @@ fn a_count_in_at_a_meter_change_whose_frame_rounds_down_counts_the_new_meter() {
     assert_eq!(handle.status.position_tick.load(Relaxed), 600, "the playhead reads back as the tick sought");
     assert_eq!(handle.status.count_in_frames.load(Relaxed), 4 * 22_050 - 256, "a bar of 4/4: four quarters at 120 BPM");
 }
+
+#[test]
+fn a_take_saves_a_note_played_on_a_rounded_tick_at_that_tick() {
+    use rawdawg_audio_engine::{Recorded, Take};
+    use rawdawg_types::events::EventKind;
+    // review 6154783297: 44.1 kHz, 120 BPM, tick 600 is frame 13 781.25, scheduled at 13 781.
+    // After a seek to 600, a note and a CC played on the first frame were saved at tick 599
+    // (the exact inverse, floored), which replays at 13 758, 23 samples early
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.sample_rate_hz = SampleRate(44_100);
+    let ch = p.channels[0].id;
+    let (mut engine, mut handle) = Engine::new(SampleRate(44_100), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::SeekTick(600)).unwrap();
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    let src = EventSource::MidiDevice(0);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 0));
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: 1, value: 0.5 }), 0));
+    // released on tick 1 544 (frame 35 463.75, played at 35 464: a tick whose frame rounds up,
+    // so the duration is told apart from one measured from tick 599)
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 35_464 - 13_781));
+    render_peak(&mut engine, 256, 100);
+    let tempo = p.tempo_map().unwrap();
+    // the take as the app reads it: a Song take from where its recording started
+    let mut take = Take::new(rawdawg_types::PatternId::new(), ch, i64::MAX / 4, 0, false, tempo.clone(), SampleRate(44_100), 0.0);
+    let mut played_at = None;
+    for r in std::iter::from_fn(|| handle.poll_record()) {
+        match r {
+            Recorded::Start { frame, .. } => assert_eq!(frame, 13_781, "recording starts where the seek put the playhead"),
+            Recorded::Event(ev) => {
+                if matches!(ev.event.kind, EventKind::NoteOn { .. }) {
+                    played_at = Some(ev.frame);
+                }
+                take.push(ev);
+            }
+            Recorded::End { .. } => {}
+        }
+    }
+    take.finish(100 * 256);
+    assert_eq!(played_at, Some(13_781));
+    assert_eq!(take.notes.len(), 1);
+    let note = &take.notes[0];
+    assert_eq!((note.tick.0, note.duration_ticks.0), (600, 944), "saved on the tick played, to the tick released");
+    assert_eq!(tempo.tick_to_frame(note.tick, SampleRate(44_100)), 13_781, "and replayed on the frame it was played on");
+    assert_eq!(take.controllers.iter().map(|c| c.tick.0).collect::<Vec<_>>(), [600], "the CC too");
+}

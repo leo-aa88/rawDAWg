@@ -58,8 +58,10 @@ impl Take {
         }
     }
 
+    /// The tick a performed frame is saved at: on the sample-rounded timeline the schedule
+    /// replays (`TempoMap::tick_at_frame`), so it replays on the frame it was played on.
     fn tick_of(&self, frame: i64) -> i64 {
-        let t = self.tempo.frame_to_tick_floor((frame - self.offset_frames).max(0), self.rate).0;
+        let t = self.tick_of_unwrapped(frame);
         if self.wrap { t.rem_euclid(self.length_ticks) } else { t.max(0) }
     }
 
@@ -117,7 +119,7 @@ impl Take {
     }
 
     fn tick_of_unwrapped(&self, frame: i64) -> i64 {
-        self.tempo.frame_to_tick_floor((frame - self.offset_frames).max(0), self.rate).0
+        self.tempo.tick_at_frame((frame - self.offset_frames).max(0), self.rate).0
     }
 
     /// Notes still held, as (tick, pitch) for display.

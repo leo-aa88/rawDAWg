@@ -358,7 +358,7 @@ impl App {
             }
             TransportMode::Song => {
                 let bar = self.project.meter_map().ok().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4);
-                let now = tempo.frame_to_tick_floor(frame, sr).0;
+                let now = tempo.tick_at_frame(frame, sr).0;
                 let origin = now.div_euclid(bar) * bar;
                 let pid = PatternId::new();
                 let name = format!("Take {}", self.project.patterns.len() + 1);
@@ -554,7 +554,7 @@ impl App {
             }
         };
         let rate = rawdawg_types::SampleRate::new(sample_rate).unwrap_or(self.project.sample_rate_hz);
-        let start_tick = self.project.tempo_map().map(|t| t.frame_to_tick_floor(start_frame, rate).0).unwrap_or(0).max(0);
+        let start_tick = self.project.tempo_map().map(|t| t.tick_at_frame(start_frame, rate).0).unwrap_or(0).max(0);
         let out_frames = frames as f64 * self.project.sample_rate_hz.as_f64() / f64::from(sample_rate);
         let length_ticks = self
             .project

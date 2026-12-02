@@ -320,7 +320,9 @@ decision 2026-12-01):
   tick is read on the schedule's sample-rounded timeline (`TempoMap::tick_at_frame`: the last
   tick whose frame is at or before it), so a seek to a tick whose frame rounds down reads back
   as that tick, for the count-in's meter, the reported playhead and a mode switch (review
-  6154618656). An end refused by the record
+  6154618656). A take saves performed frames on the same timeline (`Take::tick_of`, both ends
+  of a duration; the Song take's start bar and an audio take's start too), so a note played
+  on a scheduled tick replays on the frame it was played on (review 6154783297). An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).
