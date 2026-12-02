@@ -2865,3 +2865,25 @@ fn a_count_in_in_bars_counts_the_bars_of_the_meter_where_playback_starts() {
     let (left, _) = first_block(&p, 0);
     assert_eq!(left, 7 * 12_000 - 256);
 }
+
+#[test]
+fn a_count_in_at_a_meter_change_whose_frame_rounds_down_counts_the_new_meter() {
+    use rawdawg_project::MeterPoint;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6154618656: 44.1 kHz, 120 BPM, a bar of 5/32 then 4/4 from tick 600 (frame
+    // 13 781.25, scheduled at 13 781). A seek to 600 landed on 13 781, read back as tick 599
+    // (the exact inverse, floored): the count-in took 5/32's bar, five 32nds (0.31 s)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.sample_rate_hz = SampleRate(44_100);
+    p.patterns[0].length_ticks = Tick(3840 * 4);
+    p.meter = vec![MeterPoint { tick: Tick(0), numerator: 5, denominator: 32 }, MeterPoint { tick: Tick(600), numerator: 4, denominator: 4 }];
+    let (mut engine, mut handle) = Engine::new(SampleRate(44_100), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::SeekTick(600)).unwrap();
+    handle.send(EngineCommand::PlayWithCountInBars { bars: 1 }).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(engine.position_frame(), 13_781);
+    assert_eq!(handle.status.position_tick.load(Relaxed), 600, "the playhead reads back as the tick sought");
+    assert_eq!(handle.status.count_in_frames.load(Relaxed), 4 * 22_050 - 256, "a bar of 4/4: four quarters at 120 BPM");
+}

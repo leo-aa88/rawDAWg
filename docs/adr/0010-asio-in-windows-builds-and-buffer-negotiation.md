@@ -316,7 +316,11 @@ decision 2026-12-01):
   no span, so its beats do not click: the first downbeat sounds once, where playback starts
   (review 6146779041). The count-in preference travels in bars
   (`EngineCommand::PlayWithCountInBars`) and the engine counts them in the meter at the
-  playhead when it applies Play, after any seek before it (review 6154311609). An end refused by the record
+  playhead when it applies Play, after any seek before it (review 6154311609). The playhead's
+  tick is read on the schedule's sample-rounded timeline (`TempoMap::tick_at_frame`: the last
+  tick whose frame is at or before it), so a seek to a tick whose frame rounds down reads back
+  as that tick, for the count-in's meter, the reported playhead and a mode switch (review
+  6154618656). An end refused by the record
   queue waits, is retried every block, is never overtaken by a later event, and is published
   for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
   6143872357).

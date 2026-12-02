@@ -757,8 +757,11 @@ impl Engine {
         self.cursor = sched.notes.partition_point(|n| n.on_frame < pos);
     }
 
+    /// The playhead's tick on the schedule's sample-rounded timeline (a seek to a tick reads
+    /// back as that tick, also when its frame was rounded down): what the count-in's meter, the
+    /// reported playhead and a mode switch go by.
     fn current_tick(&self) -> i64 {
-        self.plan.tempo_for(self.mode).frame_to_tick_floor(self.position, self.sample_rate).0
+        self.plan.tempo_for(self.mode).tick_at_frame(self.position, self.sample_rate).0
     }
 
     /// Deliver a live event to a channel's instrument at `offset` frames into this block (and
