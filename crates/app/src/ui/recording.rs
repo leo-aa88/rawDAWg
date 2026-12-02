@@ -32,6 +32,10 @@ pub(crate) struct RecordState {
     /// Rec switches the engine has not taken yet (its command queue refused them), sent again
     /// every poll, in order, so the engine stops or starts recording without a second click.
     pub switches: PendingSwitches,
+    /// What the engine recorded while a save held the project (with the sample rate of the
+    /// engine that recorded it), in its order: taken up once the save is done, so a recording
+    /// that starts meanwhile is not lost.
+    pub deferred: Vec<(Recorded, rawdawg_types::units::SampleRate)>,
 }
 
 /// Rec switches waiting for room in the engine's command queue. A Rec off is kept until the
@@ -120,23 +124,32 @@ impl App {
     /// ([`Recorded::Start`], [`Recorded::End`], in order with its events): a take is what it
     /// recorded, whatever the Rec button says by the time the queue is read.
     pub(crate) fn poll_record(&mut self) {
-        let AudioState::Running(s) = &mut self.audio else { return };
-        let rate = s.sample_rate;
-        self.record.deliver_switches(&mut s.handle);
-        let recorded: Vec<Recorded> = std::iter::from_fn(|| s.handle.poll_record()).collect();
+        let (recorded, rate) = match &mut self.audio {
+            AudioState::Running(s) => {
+                self.record.deliver_switches(&mut s.handle);
+                (std::iter::from_fn(|| s.handle.poll_record()).collect(), s.sample_rate)
+            }
+            // what was set aside during a save is still taken up
+            _ => (Vec::new(), rawdawg_types::units::SampleRate(48_000)),
+        };
         self.record_poll(recorded, rate);
     }
 
     /// What the engine recorded (at `rate`), in its order: a start opens a take, an event goes
-    /// into it, an end closes it there.
+    /// into it, an end closes it there. While a save holds the project it is set aside, in
+    /// order, and taken up at the first poll after the save.
     pub(crate) fn record_poll(&mut self, recorded: Vec<Recorded>, rate: rawdawg_types::units::SampleRate) {
-        for r in recorded {
+        self.record.deferred.extend(recorded.into_iter().map(|r| (r, rate)));
+        if self.record.deferred.is_empty() || self.history.is_held() {
+            return;
+        }
+        for (r, rate) in std::mem::take(&mut self.record.deferred) {
             match r {
-                Recorded::Start { frame, clock } => {
+                Recorded::Start { frame, clock, mode } => {
                     // the engine ends a recording before it starts the next: a take still
                     // open here lost its end with an engine that went away
                     self.finish_take(clock);
-                    self.start_take(frame, rate);
+                    self.start_take(frame, rate, mode);
                 }
                 Recorded::Event(ev) => {
                     if let Some(take) = self.record.take.as_mut() {
@@ -152,19 +165,21 @@ impl App {
     /// recorder had not taken yet, in its order, then the take still open finished at that
     /// engine's last transport clock (`clock`), so a note held when it ended lasts until then,
     /// across a loop wrap too.
-    pub(crate) fn end_midi_take(&mut self, recorded: Vec<Recorded>, clock: i64, rate: rawdawg_types::units::SampleRate) {
+    pub(crate) fn end_midi_take(&mut self, mut recorded: Vec<Recorded>, clock: i64, rate: rawdawg_types::units::SampleRate) {
+        // the take still open ends with the engine (an end after a closed take changes nothing)
+        recorded.push(Recorded::End { clock });
         self.record_poll(recorded, rate);
-        self.finish_take(clock);
     }
 
-    /// Start a MIDI take with the playhead at `frame` of a stream at `sr`.
-    pub(crate) fn start_take(&mut self, frame: i64, sr: rawdawg_types::units::SampleRate) {
+    /// Start a MIDI take of the recording the engine started at `frame` of a stream at `sr`, in
+    /// transport `mode` (the mode it recorded in, not the toolbar's now).
+    fn start_take(&mut self, frame: i64, sr: rawdawg_types::units::SampleRate, mode: TransportMode) {
         if self.held_for_saving() {
             return;
         }
         let Some(channel) = self.selected_channel else { return };
         let Ok(tempo) = self.project.tempo_map() else { return };
-        match self.transport_mode {
+        match mode {
             TransportMode::Pattern => {
                 let Some(pid) = self.project.selected_pattern.or_else(|| self.project.patterns.first().map(|p| p.id)) else { return };
                 let len = self.project.pattern(pid).map(|p| p.length_ticks.0).unwrap_or(PPQ * 4);

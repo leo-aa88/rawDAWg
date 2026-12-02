@@ -839,7 +839,10 @@ impl Engine {
             let block_clock = self.transport_clock - frames as i64;
             // an end still waiting for room goes first: nothing of a later recording overtakes
             // it; then the recording's start, before its first event
-            if self.record_end.is_none() && !self.recording_open && self.record.push(Recorded::Start { frame: self.block_map.frame_at(0), clock: block_clock }).is_ok() {
+            if self.record_end.is_none()
+                && !self.recording_open
+                && self.record.push(Recorded::Start { frame: self.block_map.frame_at(0), clock: block_clock, mode: self.mode }).is_ok()
+            {
                 self.recording_open = true;
             }
             if self.recording_open {

@@ -113,9 +113,11 @@ pub struct RecordedEvent {
 /// is exactly what the engine recorded, whatever the reader's own Rec switch says meanwhile.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Recorded {
-    /// Recording started with the block that begins at this project frame and transport clock:
-    /// the first block recorded after Rec on and Play (a count-in records nothing).
-    Start { frame: i64, clock: i64 },
+    /// Recording started with the block that begins at this project frame and transport clock,
+    /// played in this transport mode: the first block recorded after Rec on and Play (a
+    /// count-in records nothing). The take is of this mode, whatever the toolbar shows by the
+    /// time the reader takes it.
+    Start { frame: i64, clock: i64, mode: TransportMode },
     /// A live event the engine applied while recording.
     Event(RecordedEvent),
     /// Recording stopped (Rec switched off, Stop or Pause) at this transport clock: no event

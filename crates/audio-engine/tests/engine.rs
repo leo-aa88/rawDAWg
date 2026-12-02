@@ -2354,7 +2354,10 @@ fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recor
     handle.send(EngineCommand::SetRecording(false)).unwrap();
     render_peak(&mut engine, 256, 1);
     let rec = drain(&mut handle);
-    assert!(matches!(rec.as_slice(), [Recorded::Start { frame: 0, clock: 0 }, Recorded::Event(e), Recorded::End { clock: 512 }] if e.clock == 266), "{rec:?}");
+    assert!(
+        matches!(rec.as_slice(), [Recorded::Start { frame: 0, clock: 0, mode: TransportMode::Pattern }, Recorded::Event(e), Recorded::End { clock: 512 }] if e.clock == 266),
+        "{rec:?}"
+    );
     handle.send(EngineCommand::SetRecording(true)).unwrap();
     render_peak(&mut engine, 256, 1);
     handle.send(EngineCommand::Pause).unwrap();
@@ -2418,7 +2421,7 @@ fn a_block_records_by_the_state_its_commands_leave_also_for_live_input_staged_be
     assert!(render_peak(&mut engine, 256, 1) > 0.0, "the note plays in that block");
     let rec: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
     assert!(
-        matches!(rec.as_slice(), [Recorded::Start { frame: 256, clock: 256 }, Recorded::Event(e)] if e.clock == 256 + 50 && matches!(e.event.kind, rawdawg_types::events::EventKind::NoteOn { .. })),
+        matches!(rec.as_slice(), [Recorded::Start { frame: 256, clock: 256, mode: TransportMode::Pattern }, Recorded::Event(e)] if e.clock == 256 + 50 && matches!(e.event.kind, rawdawg_types::events::EventKind::NoteOn { .. })),
         "{rec:?}"
     );
     // and the other way: Rec off in the block of a note staged while recording: the block is

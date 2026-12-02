@@ -8038,3 +8038,107 @@ fn a_stream_retired_with_an_end_of_recording_waiting_for_room_still_ends_the_tak
     let notes: Vec<_> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).map(|n| (n.pitch, n.tick.0, n.duration_ticks.0)).collect();
     assert_eq!(notes, [(60, 266 / 25, 1536 / 25 - 266 / 25)], "held to Rec off, not to the engine's last block");
 }
+
+/// A real engine and the app's record polling, as `App::poll_record` does it (the test plays
+/// the stream: it renders blocks and polls in the order it chooses).
+struct RecordRig {
+    engine: rawdawg_audio_engine::Engine,
+    handle: rawdawg_audio_engine::EngineHandle,
+    live: rawdawg_audio_engine::LiveInputSender,
+    channel: rawdawg_types::ChannelId,
+    pattern: rawdawg_types::PatternId,
+}
+
+impl RecordRig {
+    fn new(h: &Harness) -> Self {
+        let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+        let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        let live = handle.take_live_input().expect("one live input");
+        Self { engine, handle, live, channel: h.app.selected_channel.expect("a channel"), pattern: h.app.project.patterns[0].id }
+    }
+    fn render(&mut self, blocks: usize) {
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        for _ in 0..blocks {
+            self.engine.render_block(&mut l, &mut r);
+        }
+    }
+    fn poll(&mut self, h: &mut Harness) {
+        h.app.record.deliver_switches(&mut self.handle);
+        let recorded = std::iter::from_fn(|| self.handle.poll_record()).collect();
+        h.app.record_poll(recorded, rawdawg_types::units::SampleRate(48_000));
+    }
+    fn note(&mut self, id: u32, pitch: u8, on: bool, stream_frame: u64) {
+        let src = rawdawg_types::events::EventSource::MidiDevice(0);
+        let ev = if on { rawdawg_types::events::TimedEvent::note_on(0, src, 0, id, pitch, 0.9) } else { rawdawg_types::events::TimedEvent::note_off(0, src, 0, id, pitch) };
+        assert!(self.live.send_event(self.channel, ev, stream_frame));
+    }
+    fn notes(&self, h: &Harness) -> Vec<(u8, i64, i64)> {
+        let mut n: Vec<_> = h.app.project.pattern(self.pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).map(|n| (n.pitch, n.tick.0, n.duration_ticks.0)).collect();
+        n.sort();
+        n
+    }
+}
+
+#[test]
+fn a_recording_that_starts_during_a_save_is_taken_up_once_the_save_is_done() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    // the review's case (6144251366): Play with Rec on, a Save As holds the project when the
+    // first recorded block arrives. The app took the engine's only start, could not open a
+    // take while held, and dropped the whole recording
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&h);
+    h.app.set_record_armed(true);
+    rig.handle.send(EngineCommand::Play).unwrap();
+    rig.poll(&mut h);
+    h.app.history.hold().expect("the save holds the project");
+    rig.note(1, 60, true, 50);
+    rig.render(1);
+    rig.poll(&mut h);
+    assert!(h.app.record.take.is_none(), "no take while the project is held");
+    rig.note(1, 60, false, 256 + 100);
+    rig.note(2, 64, true, 512 + 10);
+    rig.render(2);
+    rig.poll(&mut h);
+    // the save is done: the recording is taken up, from its start, and goes on
+    h.app.history.release();
+    rig.poll(&mut h);
+    assert!(h.app.record.take.is_some(), "the recording's take");
+    rig.note(2, 64, false, 768 + 10);
+    rig.render(1);
+    h.app.set_record_armed(false);
+    rig.poll(&mut h);
+    rig.render(1);
+    rig.poll(&mut h);
+    assert!(h.app.record.take.is_none());
+    assert_eq!(rig.notes(&h), [(60, 50 / 25, (356 - 50) / 25), (64, 522 / 25, 778 / 25 - 522 / 25)], "both notes, the one played during the save and the one after");
+}
+
+#[test]
+fn a_take_keeps_the_mode_it_was_recorded_in_when_the_toolbar_switches_before_it_is_read() {
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    // the review's case (6144251366): the first block records a note in Pattern mode; the
+    // toolbar switches to Song before the app reads it. The take used the toolbar's mode and
+    // made a Song take (a new pattern and clip) of a Pattern recording
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&h);
+    let patterns = h.app.project.patterns.len();
+    let clips = h.app.project.clips.len();
+    h.app.set_record_armed(true);
+    rig.handle.send(EngineCommand::Play).unwrap();
+    rig.poll(&mut h);
+    rig.note(1, 60, true, 50);
+    rig.note(1, 60, false, 200);
+    rig.render(1);
+    h.app.transport_mode = TransportMode::Song;
+    rig.poll(&mut h);
+    assert!(h.app.record.take.as_ref().is_some_and(|t| t.wrap), "a Pattern take (it wraps in the pattern)");
+    h.app.set_record_armed(false);
+    rig.poll(&mut h);
+    rig.render(1);
+    rig.poll(&mut h);
+    assert!(h.app.record.take.is_none());
+    assert_eq!((h.app.project.patterns.len(), h.app.project.clips.len()), (patterns, clips), "no Song take pattern or clip");
+    assert_eq!(rig.notes(&h), [(60, 2, 6)], "the note in the selected pattern, where it played");
+}

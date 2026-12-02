@@ -673,6 +673,17 @@ Mutation checks (5, each alone, restored after): a later on replacing the pendin
 
 Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast`: first run exit 101 (721 passed, 2 failed: `the_recorder_is_read_after_the_engine_stopped_so_its_last_frame_covers_every_event`, which counted the new start marker as an event (fixed: it now expects the start, then one note per block), and `a_project_that_cannot_be_replaced_says_why_and_a_refusing_trash_keeps_it`, the Save As load flake of earlier rounds, untouched here); both then passed alone, and the full run again exit 0 (723 passed, 0 failed, 5 ignored).
 
+### Review 6144251366 on PR #43 (2026-12-02, IO-03, ADR 0010 › Scope › Recording)
+
+The review's conflicts are against the reviewer's local `3ab7ec1`; `origin/main` has nothing new (still `9d9ac3e`) and GitHub reports the PR mergeable. Both findings are must-hold under the Recording scope.
+
+1. **A recording that started during a Save As was lost** (a take holds what the engine recorded). The app read the engine's only start while the save held the project, could not open a take, and dropped the rest. What the engine recorded is now set aside in order while the project is held and taken up at the first poll after the save (`RecordState::deferred`; `end_midi_take` appends the engine's end to it). Test: `a_recording_that_starts_during_a_save_is_taken_up_once_the_save_is_done` (the history held as Save As holds it; the first recorded block and a note during the hold; after the release the take opens from the start and records the next note too: both saved).
+2. **A take used the toolbar's mode when it was read, not the one it was recorded in.** `Recorded::Start` now carries the engine's transport mode and `start_take` uses it. Test: `a_take_keeps_the_mode_it_was_recorded_in_when_the_toolbar_switches_before_it_is_read` (a Pattern recording read after the toolbar went to Song: a Pattern take, no new pattern or clip).
+
+New test helper `RecordRig` (a real engine and the app's record polling). Mutation checks (4, each alone, restored after): no deferral during a save, the take's mode from the toolbar, the engine always reporting Pattern, a stream's end not closing the take: each failed its test.
+
+Commands (2026-12-02): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (725 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0. CI run 46801947449 on `8a3e55d`: dependency audit passed, Ubuntu and Windows still running when this was written.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1386,7 +1397,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6144078607 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
+Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, now against `main` since PR #37 merged, ADR 0010/0011): the Windows ASIO build passed CI (run 46349688879); the fix for review 6144251366 is pushed, check its CI run and the owner's re-review; then HW-02 on the owner's Scarlett Solo and microKEY2 with the CI-built package (`docs/TESTING.md` §6.1). Owner review: ASIO licence terms (Open gates).
 
 Save As window (PR #37, branch `feat/save-as-window`): the scope cut of 2026-12-01 is pushed (`c643702`, CI green) with the follow-up of its independent review (ADR 0009 "Scope"); the fix for review 6129201082 (failing closed before locking when target, target parent or source paths cannot be canonicalized, checking symlink ancestry and target parent volume, aligning Windows `volume_has_trash` with `trash` 5.4.0 by refusing driveless volumes, and failing closed in `check_save_as_target`) is committed and pushed; check the CI run and record it here; on an Ubuntu desktop, check that a project rawDAWg trashed shows in the file manager's trash and restores (gate "Save As window on desktops"); then the owner's re-review against the written scope, and the desktop checks in "Open gates" (Save As window on desktops) during the next GUI-01 pass. Follow-up of its own, when the owner wants it (issue #47): the project lock hardening kept on `feat/project-lock-protocol` (`7c93f7a`), with its own ADR and scope (an OS file lock held for the session is the alternative to weigh against the owner-record protocol built there).
 

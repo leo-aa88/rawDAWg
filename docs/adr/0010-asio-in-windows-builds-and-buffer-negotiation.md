@@ -245,7 +245,11 @@ decision 2026-12-01):
   queue before the first block it records, and `Recorded::End { clock }` after the last (Rec
   off, Stop, Pause), in order with the events. The UI opens a take at a start and finishes it
   at an end (`App::record_poll`), whatever its own Rec button says by the time it reads them:
-  a recording read only after Rec went off is kept (reviews 6143723061, 6144078607). A stream that ends
+  a recording read only after Rec went off is kept (reviews 6143723061, 6144078607). The start
+  carries the transport mode the engine recorded in, and the take is of that mode, not of the
+  toolbar's when it is read. While a save holds the project, what the engine recorded is set
+  aside in order and taken up once the save is done, so a recording that starts meanwhile is
+  kept (`RecordState::deferred`; review 6144251366). A stream that ends
   hands over what its engine left, read after the stream stopped, that end included
   (`audio::stop_and_read`, `EngineHandle::poll_record_after_stop`; reviews 6141387610,
   6142010769, 6143872357); a take still open then ends at the engine's last clock.
