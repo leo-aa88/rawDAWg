@@ -392,17 +392,19 @@ impl Synth {
         }
     }
 
-    /// All sound off (CC 120): every voice stops at once; the controllers (bend, mod wheel,
-    /// pressure, pedal) keep their values, as MIDI has it (Reset All Controllers is CC 121).
-    fn all_sound_off(&mut self) {
+    /// All sound off (CC 120) on MIDI `channel`: its voices stop at once, the other channels'
+    /// play on; the controllers (bend, mod wheel, pressure, pedal) keep their values, as MIDI
+    /// has it (Reset All Controllers is CC 121). The instrument-wide reset is `EventKind::Reset`.
+    fn all_sound_off(&mut self, channel: u8) {
         for v in self.voices.iter_mut() {
-            v.kill();
+            if v.key.is_some_and(|k| k.channel == channel) {
+                v.kill();
+            }
         }
-        if let Some(g) = &mut self.global_state {
-            g.reset();
+        self.held.remove_channel(channel);
+        if self.mono_active.is_some_and(|k| k.channel == channel) {
+            self.mono_active = None;
         }
-        self.held.clear();
-        self.mono_active = None;
     }
 
     fn hard_reset(&mut self) {
@@ -460,14 +462,15 @@ impl Synth {
                 }
                 CC_ALL_NOTES_OFF => self.all_notes_off(Some(source)),
                 // MIDI separates silencing the voices from resetting the controllers
-                CC_ALL_SOUND_OFF => self.all_sound_off(),
+                CC_ALL_SOUND_OFF => self.all_sound_off(ev.channel),
                 CC_RESET_ALL_CONTROLLERS => {
-                    // bend centre, mod wheel and pressure off, brightness neutral, pedal up
+                    // the defaults of MIDI's RP-015 this synth follows: bend centre, mod wheel and
+                    // pressure off, pedal up (the same set the engine restores a reset as,
+                    // rawdawg_audio_engine::schedule::RESET_DEFAULTS)
                     for kind in [
                         EventKind::PitchBend { value: 0.0 },
                         EventKind::ChannelPressure { value: 0.0 },
                         EventKind::Control { cc: CC_MOD_WHEEL, value: 0.0 },
-                        EventKind::Control { cc: CC_TIMBRE, value: 0.5 },
                         EventKind::Control { cc: CC_SUSTAIN, value: 0.0 },
                     ] {
                         self.handle_event(&TimedEvent { kind, ..*ev });

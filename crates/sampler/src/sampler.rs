@@ -336,13 +336,16 @@ impl Sampler {
         }
     }
 
-    /// All sound off (CC 120): every voice stops at once; bend and pedal keep their state.
-    fn sound_off(&mut self) {
+    /// All sound off (CC 120) on MIDI `channel`: its voices stop at once, the other channels'
+    /// play on; bend and pedal keep their state.
+    fn sound_off(&mut self, channel: u8) {
         for v in &mut self.voices {
-            v.key = None;
-            v.env.reset();
+            if v.key.is_some_and(|k| k.channel == channel) {
+                v.key = None;
+                v.env.reset();
+            }
         }
-        self.held.clear();
+        self.held.remove_channel(channel);
     }
 
     fn handle_event(&mut self, ev: &TimedEvent) {
@@ -369,7 +372,7 @@ impl Sampler {
             }
             EventKind::Control { cc: 123, .. } => self.all_notes_off(Some(source)),
             // all sound off (CC 120) silences the voices; the controllers stay (MIDI)
-            EventKind::Control { cc: 120, .. } => self.sound_off(),
+            EventKind::Control { cc: 120, .. } => self.sound_off(ev.channel),
             // reset all controllers (CC 121): bend centre, pedal up
             EventKind::Control { cc: 121, .. } => {
                 for kind in [EventKind::PitchBend { value: 0.0 }, EventKind::Control { cc: 64, value: 0.0 }] {

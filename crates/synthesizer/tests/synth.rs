@@ -528,3 +528,26 @@ fn all_generators_process_path_is_allocation_free() {
     assert_eq!(allocs, 0, "allocations with all generators active");
     assert!(h.synth.stats().nonfinite_samples == 0);
 }
+
+#[test]
+fn all_sound_off_silences_only_the_channel_it_addresses() {
+    // review 6157979554: All Sound Off (CC 120) on MIDI channel 0 stopped every voice of the
+    // synth, a note on channel 1 too. A on channel 0 (220 Hz), A on channel 1 (880 Hz), then
+    // CC 120 on channel 0: the 880 Hz note plays on
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let src = EventSource::MidiDevice(0);
+    let low = TimedEvent::note_on(0, src, 0, 1, 57, 0.9);
+    let high = TimedEvent::note_on(0, src, 1, 2, 81, 0.9);
+    h.block(256, &[low, high]);
+    for _ in 0..20 {
+        h.block(256, &[]);
+    }
+    let cut = TimedEvent::new(0, src, 0, EventKind::Control { cc: 120, value: 0.0 });
+    h.block(256, &[cut]);
+    let mut after = Vec::new();
+    for _ in 0..40 {
+        after.extend(h.block(256, &[]).0);
+    }
+    assert!(rms(&after) > 0.05, "channel 1 still sounds");
+    assert!((dominant_frequency(&after, SR) - 880.0).abs() < 5.0, "only its note: {}", dominant_frequency(&after, SR));
+}

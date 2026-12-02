@@ -72,6 +72,27 @@ impl ScheduledController {
         }
     }
 
+    /// A reset of all controllers (CC 121).
+    pub fn is_controller_reset(&self) -> bool {
+        matches!(self.kind, rawdawg_project::ControllerKind::Cc { cc: 121, .. })
+    }
+
+    /// The value a reset of all controllers (CC 121) on this channel leaves this controller at,
+    /// when it is one the reset touches (MIDI's RP-015: bend centre, pressure and mod wheel off,
+    /// expression full, the pedals up); `None` for the others (volume, pan, …), which keep theirs.
+    pub fn reset_default(&self) -> Option<Self> {
+        use rawdawg_project::ControllerKind::{Cc, ChannelPressure, PitchBend};
+        let kind = match self.kind {
+            PitchBend { .. } => PitchBend { value: 0.0 },
+            ChannelPressure { .. } => ChannelPressure { value: 0.0 },
+            Cc { cc: 1, .. } => Cc { cc: 1, value: 0.0 },
+            Cc { cc: 11, .. } => Cc { cc: 11, value: 1.0 },
+            Cc { cc: cc @ 64..=67, .. } => Cc { cc, value: 0.0 },
+            _ => return None,
+        };
+        Some(Self { kind, ..*self })
+    }
+
     /// A state a seek or loop restores: a value ([`Self::overwrites`]), a switch (64–69), or a
     /// reset of all controllers (121), restored in recorded order with the values so it still
     /// cancels the ones set before it. Not a sequence message or an action on voices: a
@@ -238,7 +259,7 @@ impl Schedule {
                 let rest = match passes.end - passes.start {
                     1 => 0,
                     2 => pass_events(l, passes.start + 1, plen, offset, length),
-                    n => pass_events(l, passes.end - 1, plen, offset, length).saturating_add(((n - 2) as u128).saturating_mul((l.notes.len() + l.controllers.len()) as u128)),
+                    n => pass_events(l, passes.end - 1, plen, offset, length).saturating_add(((n - 2) as u128).saturating_mul(playable_events(l, plen))),
                 };
                 total = total.saturating_add(first).saturating_add(rest);
                 total = total.saturating_add(entry_state(l, plen, offset, *looped, 0, 0).len() as u128);
@@ -270,7 +291,7 @@ impl Schedule {
             for lane in &pat.lanes {
                 let Some(ci) = project.channels.iter().position(|c| c.id == lane.channel_id) else { continue };
                 // nothing to place: no walk through the clip's repetitions
-                if lane.notes.is_empty() && lane.controllers.is_empty() {
+                if lane.notes.is_empty() && !lane.controllers.iter().any(|c| (0..plen).contains(&c.tick.0)) {
                     continue;
                 }
                 // a clip entering the pattern past its start (a source offset) starts with the
@@ -351,6 +372,13 @@ impl Schedule {
     }
 }
 
+/// The events of a lane a pass can place: every note, and the controllers inside the pattern
+/// (`[0, plen)`: one at its end, which the project allows, belongs to no pass). What a full pass
+/// places, and what the placement walks the passes for.
+fn playable_events(lane: &rawdawg_project::Lane, plen: i64) -> u128 {
+    (lane.notes.len() + lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0)).count()) as u128
+}
+
 /// What pass `rep` of a lane places in a clip entering its pattern (of `plen` ticks) at `offset`
 /// for `length` ticks: the notes and controllers the placement keeps from it.
 fn pass_events(lane: &rawdawg_project::Lane, rep: i64, plen: i64, offset: i64, length: i64) -> u128 {
@@ -374,25 +402,40 @@ fn entry_state(lane: &rawdawg_project::Lane, plen: i64, offset: i64, looped: boo
     }
     let into = if looped { offset.rem_euclid(plen) } else { offset };
     let earlier_pass = looped && offset >= plen;
-    // per key: where its latest value was recorded (this pass, tick, index in the lane) and the value
-    type Latest = ((bool, i64, usize), ScheduledController);
-    let mut entry: std::collections::BTreeMap<(u16, u8, u8), Latest> = std::collections::BTreeMap::new();
-    for (i, c) in lane.controllers.iter().enumerate().filter(|(_, c)| (0..plen).contains(&c.tick.0)) {
-        let this_pass = c.tick.0 < into;
-        if !this_pass && !earlier_pass {
-            continue;
-        }
-        let at = ScheduledController { frame: clip_frame, channel_index, midi_channel: c.channel, kind: c.kind };
-        // a state, not a command: an all-sound-off recorded before the entry is not replayed
-        if !at.restorable() {
-            continue;
-        }
-        let rank = (this_pass, c.tick.0, i);
-        if entry.get(&at.key()).is_none_or(|(r, _)| *r < rank) {
-            entry.insert(at.key(), (rank, at));
+    // the restorable controllers before the entry, in recorded order (this pass's after the
+    // earlier pass's; within one, by tick, then as recorded)
+    // where an event was recorded (this pass, tick, index in the lane), and the event
+    type Placed = ((bool, i64, usize), ScheduledController);
+    let mut before: Vec<Placed> = lane
+        .controllers
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| (0..plen).contains(&c.tick.0))
+        .filter_map(|(i, c)| {
+            let this_pass = c.tick.0 < into;
+            let at = ScheduledController { frame: clip_frame, channel_index, midi_channel: c.channel, kind: c.kind };
+            // a state, not a command: an all-sound-off recorded before the entry is not replayed
+            ((this_pass || earlier_pass) && at.restorable()).then_some(((this_pass, c.tick.0, i), at))
+        })
+        .collect();
+    before.sort_by_key(|(rank, _)| *rank);
+    // the state they leave, applied in order: a value replaces its controller's; a reset of all
+    // controllers sets the ones it touches to their defaults (and is not itself sent: replayed,
+    // its pedal-up would release notes a later pedal-down holds in the whole clip)
+    let mut state: std::collections::BTreeMap<(u16, u8, u8), Placed> = std::collections::BTreeMap::new();
+    for (rank, c) in before {
+        if c.is_controller_reset() {
+            for (r, v) in state.values_mut().filter(|(_, v)| v.channel_index == c.channel_index && v.midi_channel == c.midi_channel) {
+                if let Some(default) = v.reset_default() {
+                    *r = rank;
+                    *v = default;
+                }
+            }
+        } else {
+            state.insert(c.key(), (rank, c));
         }
     }
-    let mut state: Vec<_> = entry.into_values().collect();
+    let mut state: Vec<_> = state.into_values().collect();
     state.sort_by_key(|(rank, _)| *rank);
     state.into_iter().map(|(_, c)| c).collect()
 }

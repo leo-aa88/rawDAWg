@@ -3201,9 +3201,11 @@ fn dense_recorded_controllers_leave_room_for_notes_and_bounded_work_per_block() 
     let staged = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { .. })).count();
     assert!(staged <= rawdawg_audio_engine::engine::MAX_CONTROLLERS_PER_BLOCK, "{staged} controllers staged in one block");
     assert!(dropped >= (2048 - staged) as u64, "the rest counted: {dropped}");
-    // the next block restores the latest values it can (the first 256 controllers)
+    // the next block restores the latest values it can (the first 256 restorable controllers;
+    // the resets of all controllers among them, CC 121 on MIDI channels 0 and 1, are not sent:
+    // their effect is in the values restored)
     let next: usize = events.iter().filter(|(f, k)| (2_560..2_816).contains(f) && matches!(k, EventKind::Control { .. })).count();
-    assert_eq!(next, rawdawg_audio_engine::schedule::MAX_CHASED_CONTROLLERS, "restored in the next block");
+    assert_eq!(next, rawdawg_audio_engine::schedule::MAX_CHASED_CONTROLLERS - 2, "restored in the next block");
 }
 
 #[test]
@@ -3509,11 +3511,12 @@ fn a_clip_split_where_a_controller_reset_preceded_it_sounds_as_the_whole_clip() 
 }
 
 #[test]
-fn a_seek_restores_values_and_controller_resets_in_their_recorded_order() {
+fn a_seek_restores_the_state_a_controller_reset_left() {
     use rawdawg_project::{ControllerEvent, ControllerKind};
     use rawdawg_types::events::EventKind;
-    // review 6157135988: a bend at 100 then a reset of all controllers at 240; a seek to 480
-    // restores both, the bend first, so the reset still cancels it
+    // review 6157135988: a bend at 100 then a reset of all controllers at 240: a seek to 480
+    // restores the state they leave, the bend centred (review 6157979554: the reset itself is
+    // not sent, its pedal-up would release notes a later pedal-down holds)
     let limits = EngineLimits::DEFAULT;
     let mut p = project_with_notes(&[]);
     p.patterns[0].length_ticks = Tick(3840);
@@ -3527,7 +3530,7 @@ fn a_seek_restores_values_and_controller_resets_in_their_recorded_order() {
     handle.send(EngineCommand::Play).unwrap();
     render_peak(&mut engine, 256, 1);
     let at: Vec<EventKind> = seen.lock().unwrap().iter().filter(|(f, _)| *f == 12_000).map(|(_, k)| *k).collect();
-    assert_eq!(at, [EventKind::PitchBend { value: 0.5 }, EventKind::Control { cc: 121, value: 0.0 }]);
+    assert_eq!(at, [EventKind::PitchBend { value: 0.0 }]);
 }
 
 #[test]
@@ -3569,4 +3572,68 @@ fn the_songs_size_counts_what_partial_passes_keep_and_one_entry_value_per_contro
     part.patterns[0].lanes[0].controllers.truncate(4);
     part.clips.push(clip(0, 5, 2, pid));
     assert_eq!(Schedule::song_events(&part), 5 + 1);
+}
+
+#[test]
+fn a_note_the_pedal_holds_across_a_split_rings_on_as_in_the_whole_clip() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6157979554: a reset of all controllers at 100, the pedal down at 200, a note from
+    // 240 to 360 held by it; split at 480. The right half replayed the reset (pedal up: the held
+    // note released) and then the pedal down: the note stopped at the split, though both its
+    // ends belong to the left half. The entry now carries the state they leave (pedal down)
+    let mut p = project_with_notes(&[(240, 120, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::Cc { cc: 121, value: 0.0 }), ctl(200, ControllerKind::Cc { cc: 64, value: 1.0 })];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(start),
+        length_ticks: Tick(len),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: false },
+    };
+    let pid = p.patterns[0].id;
+    let mut whole = p.clone();
+    whole.clips.push(clip(0, 3840, 0, pid));
+    let mut split = p.clone();
+    split.clips.push(clip(0, 480, 0, pid));
+    split.clips.push(clip(480, 3360, 480, pid));
+    let opts = OfflineOptions { mode: TransportMode::Song, end_tick: Some(Tick(960)), tail_seconds: 0.0, ..Default::default() };
+    let (a, _, _) = render_project(&whole, &opts).unwrap();
+    let (b, _, _) = render_project(&split, &opts).unwrap();
+    assert!(peak(&a[600 * 25..]) > 0.05, "the note still rings after the split point (held by the pedal)");
+    let err = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(err < 1e-6, "the split sounds as the whole clip (difference {err})");
+}
+
+#[test]
+fn a_controller_at_the_patterns_end_counts_and_walks_no_pass() {
+    use rawdawg_audio_engine::schedule::Schedule;
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6157979554: a controller exactly at the pattern's end (allowed by the project)
+    // belongs to no pass, yet the middle passes counted it: a lane holding only that, looped
+    // 2^30 times, was charged 2^30 events (and walked every pass)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(4);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(4), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 0.5 } }];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(4 << 30),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: true },
+    });
+    assert_eq!(Schedule::song_events(&p), 0);
+    let started = std::time::Instant::now();
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "no walk through the passes");
+    assert!(plan.song_schedule.controllers.is_empty(), "nothing placed");
 }

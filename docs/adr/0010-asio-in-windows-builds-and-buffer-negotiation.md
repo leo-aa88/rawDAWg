@@ -360,17 +360,22 @@ decision 2026-12-01):
   one binary search, counted, and the next block restores each controller's latest value.
   Only states are restored (`restorable`: values, switches and the reset of all controllers,
   CC 121), never an action on voices such as all notes off or all sound off, at a seek and at
-  a late clip's entry alike (review 6156885115); restored in their recorded order, so a reset
-  still cancels the values set before it (review 6157135988). For the reconstruction to match
-  playback the native instruments keep MIDI's split: all sound off (CC 120) silences the voices
-  and leaves the controllers, reset all controllers (CC 121) centres the bend and releases mod
-  wheel, pressure, brightness and the pedal; only the engine's own Reset does both. Controls of one
+  a late clip's entry alike (review 6156885115). A restore sends the state the recorded events
+  leave, not the events: each controller's latest value, or, when a reset of all controllers
+  on its channel came after it, the default that reset leaves (`reset_default`, MIDI's RP-015:
+  bend centre, pressure and mod wheel off, expression full, pedals up); the reset itself is not
+  sent, so its pedal-up cannot release notes a later pedal-down holds (reviews 6157135988,
+  6157979554). For the reconstruction to match playback the native instruments keep MIDI's
+  split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
+  the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
+  pressure and the pedal; only the engine's own Reset does it all. Controls of one
   frame reach the processor in their recorded order (the block's final sort no longer breaks
   their ties by CC number), so an (N)RPN select precedes its data entry. The Song schedule
   counts the notes and controllers its clips would place before placing any, over the clips,
   lanes and passes it places (`clip_plays`: not on a muted track; `clip_passes`: the
   repetitions meeting the clip's source window, so a split's halves together cost what the
-  clip did; the first and last pass count exactly what the clip keeps of them; a late entry
+  clip did; the first and last pass count exactly what the clip keeps of them, the others the
+  lane's playable events (a controller at the pattern's end belongs to no pass); a late entry
   counts the values `entry_state` carries in, the function the placement uses), and is
   refused past `MAX_SCHEDULED_EVENTS` (2^21), a recoverable compile error; a lane with nothing
   to place walks no repetitions, and a trimmed clip's entry state is found in the pattern, not

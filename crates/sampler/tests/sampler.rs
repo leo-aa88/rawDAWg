@@ -233,3 +233,27 @@ fn sf2_unsupported_generators_and_malformed_files_are_surfaced() {
     assert!(sf.warnings()[0].contains("vibLfoToPitch"));
     assert!(sf2::parse(b"RIFF\x04\0\0\0junk").is_err());
 }
+
+#[test]
+fn all_sound_off_silences_only_the_channel_it_addresses_in_the_sampler_and_the_sf2_player() {
+    // review 6157979554: All Sound Off (CC 120) on MIDI channel 0 stopped every voice, a note
+    // on channel 1 too. A4 on channel 0 and A5 on channel 1, then CC 120 on channel 0: A5 plays on
+    let src = EventSource::TypingKeyboard;
+    let events = [
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (0, TimedEvent::note_on(0, src, 1, 2, 81, 1.0)),
+        (4_800, TimedEvent::new(0, src, 0, EventKind::Control { cc: 120, value: 0.0 })),
+    ];
+    // the half-second sample an octave up lasts about 12 000 frames: heard from 6 000 to 11 000
+    let mut s = sampler(SamplerPatch { root_pitch: 69, ..SamplerPatch::default() }, sine_asset());
+    let buf = run(&mut s, 19_200, 256, &events);
+    let after = &buf[6_000..11_000];
+    assert!(rms(after) > 0.05, "sampler: channel 1 still sounds");
+    assert!((dominant_frequency(after, SR) - 880.0).abs() < 5.0, "sampler: only its note: {}", dominant_frequency(after, SR));
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    let buf = run(&mut p, 19_200, 256, &events);
+    let after = &buf[6_000..19_200];
+    assert!(rms(after) > 0.05, "sf2: channel 1 still sounds");
+    assert!((fundamental_frequency(after, SR, 0.2) - 880.0).abs() < 5.0, "sf2: only its note: {}", fundamental_frequency(after, SR, 0.2));
+}
