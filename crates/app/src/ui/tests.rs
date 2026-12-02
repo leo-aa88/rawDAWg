@@ -8779,6 +8779,39 @@ fn a_split_on_one_track_keeps_its_place_against_a_clip_ending_at_the_same_point(
 }
 
 #[test]
+fn deleting_a_channel_and_undoing_it_brings_back_its_recorded_expression() {
+    use rawdawg_project::{ControllerEvent, ControllerKind, Note};
+    use rawdawg_types::units::{SampleRate, Tick};
+    // review 6161024506: Delete channel (undoable) restored the channel's notes but not its
+    // lanes' recorded controllers: undone, the note came back without its bend and pedal
+    let mut h = Harness::new(None);
+    let channel = h.app.selected_channel.expect("a channel");
+    let pid = h.app.project.patterns[0].id;
+    let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).expect("its lane");
+    lane.notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.9, channel: 0 }];
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    lane.controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(200, ControllerKind::Cc { cc: 64, value: 1.0 })];
+    let before = lane.clone();
+    let scheduled = |h: &Harness| {
+        rawdawg_audio_engine::schedule::Schedule::for_pattern(&h.app.project, pid, &h.app.project.tempo_map().unwrap(), SampleRate(48_000))
+            .controllers
+            .iter()
+            .map(|c| (c.frame, c.kind))
+            .collect::<Vec<_>>()
+    };
+    let played = scheduled(&h);
+    assert_eq!(played.len(), 2);
+    // the rack's own Delete channel (undoable), then Undo
+    let (cmd, _) = rawdawg_project::routing::remove_channel(&h.app.project, channel);
+    h.app.apply(cmd);
+    assert!(h.app.project.channel(channel).is_none(), "deleted");
+    h.app.undo();
+    let lane = h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).expect("its lane back");
+    assert_eq!((lane.notes.clone(), lane.controllers.clone()), (before.notes, before.controllers), "notes and recorded expression back");
+    assert_eq!(scheduled(&h), played, "and played as before");
+}
+
+#[test]
 fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
     use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
     use rawdawg_project::ClipContent;

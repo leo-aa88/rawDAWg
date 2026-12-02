@@ -257,3 +257,28 @@ fn all_sound_off_silences_only_the_channel_it_addresses_in_the_sampler_and_the_s
     assert!(rms(after) > 0.05, "sf2: channel 1 still sounds");
     assert!((fundamental_frequency(after, SR, 0.2) - 880.0).abs() < 5.0, "sf2: only its note: {}", fundamental_frequency(after, SR, 0.2));
 }
+
+#[test]
+fn all_notes_off_releases_only_the_channel_it_addresses_in_the_sampler_and_the_sf2_player() {
+    // review 6161024506: All Notes Off (CC 123) released every note of its source, whatever MIDI
+    // channel it addressed. A4 on channel 0 and A5 on channel 1 (one source), CC 123 on channel 0
+    let src = EventSource::Transport;
+    let events = [
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (0, TimedEvent::note_on(0, src, 1, 2, 81, 1.0)),
+        (1_000, TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 })),
+    ];
+    // the sampler's release is 80 ms: from 6 000 on only A5 plays (the half-second sample an
+    // octave up lasts about 12 000 frames)
+    let mut s = sampler(SamplerPatch { root_pitch: 69, ..SamplerPatch::default() }, sine_asset());
+    let buf = run(&mut s, 19_200, 256, &events);
+    let after = &buf[6_000..11_000];
+    assert!(rms(after) > 0.05, "sampler: channel 1 still sounds");
+    assert!((dominant_frequency(after, SR) - 880.0).abs() < 5.0, "sampler: only its note: {}", dominant_frequency(after, SR));
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    let buf = run(&mut p, 48_000, 256, &events);
+    let after = &buf[30_000..48_000];
+    assert!(rms(after) > 0.05, "sf2: channel 1 still sounds");
+    assert!((fundamental_frequency(after, SR, 0.2) - 880.0).abs() < 5.0, "sf2: only its note: {}", fundamental_frequency(after, SR, 0.2));
+}

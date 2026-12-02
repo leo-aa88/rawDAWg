@@ -551,3 +551,27 @@ fn all_sound_off_silences_only_the_channel_it_addresses() {
     assert!(rms(&after) > 0.05, "channel 1 still sounds");
     assert!((dominant_frequency(&after, SR) - 880.0).abs() < 5.0, "only its note: {}", dominant_frequency(&after, SR));
 }
+
+#[test]
+fn all_notes_off_releases_only_the_channel_it_addresses() {
+    // review 6161024506: All Notes Off (CC 123) released every note of its source, whatever
+    // MIDI channel it addressed; sequenced notes all have one source, so a recorded CC 123 on
+    // channel 0 also ended channel 1's note. A on 0 (220 Hz), A on 1 (880 Hz), CC 123 on 0
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let src = EventSource::Transport;
+    h.block(256, &[TimedEvent::note_on(0, src, 0, 1, 57, 0.9), TimedEvent::note_on(0, src, 1, 2, 81, 0.9)]);
+    for _ in 0..20 {
+        h.block(256, &[]);
+    }
+    h.block(256, &[TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 })]);
+    // past the 220 Hz note's release
+    for _ in 0..200 {
+        h.block(256, &[]);
+    }
+    let mut after = Vec::new();
+    for _ in 0..40 {
+        after.extend(h.block(256, &[]).0);
+    }
+    assert!(rms(&after) > 0.05, "channel 1 still sounds");
+    assert!((dominant_frequency(&after, SR) - 880.0).abs() < 5.0, "only its note: {}", dominant_frequency(&after, SR));
+}

@@ -392,6 +392,21 @@ impl Synth {
         }
     }
 
+    /// All Notes Off (CC 123) on MIDI `channel`: releases the notes `source` plays on that
+    /// channel, the other channels' play on (the engine's own cancellation of a source is
+    /// `EventKind::AllNotesOff`, every channel).
+    fn all_notes_off_channel(&mut self, source: u8, channel: u8) {
+        for v in self.voices.iter_mut() {
+            if v.key.is_some_and(|k| k.source == source && k.channel == channel) {
+                v.note_off();
+            }
+        }
+        self.held.remove_source_channel(source, channel);
+        if self.mono_active.is_some_and(|k| k.source == source && k.channel == channel) {
+            self.mono_active = None;
+        }
+    }
+
     /// All sound off (CC 120) on MIDI `channel`: its voices stop at once, the other channels'
     /// play on; the controllers (bend, mod wheel, pressure, pedal) keep their values, as MIDI
     /// has it (Reset All Controllers is CC 121). The instrument-wide reset is `EventKind::Reset`.
@@ -460,7 +475,8 @@ impl Synth {
                         }
                     }
                 }
-                CC_ALL_NOTES_OFF => self.all_notes_off(Some(source)),
+                // a MIDI channel message: the notes of this source on this channel
+                CC_ALL_NOTES_OFF => self.all_notes_off_channel(source, ev.channel),
                 // MIDI separates silencing the voices from resetting the controllers
                 CC_ALL_SOUND_OFF => self.all_sound_off(ev.channel),
                 CC_RESET_ALL_CONTROLLERS => {

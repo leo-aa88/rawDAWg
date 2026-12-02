@@ -565,6 +565,9 @@ pub struct Engine {
     /// For each pending reset of all controllers whose defaults did not all fit: the default it
     /// goes on from (0 for any other controller).
     chase_from: [u8; crate::schedule::MAX_CHASED_CONTROLLERS],
+    /// Where the next restore's walk starts: the controller the last one stopped at when the
+    /// block's writes ran out (fair progress round the controllers).
+    chase_start: usize,
     /// This block has restored the recorded controllers once (a restore asked for again in the
     /// same block, at another loop wrap, waits for the next): its own bound, apart from the
     /// controllers played, so a restore never takes their room.
@@ -748,6 +751,7 @@ impl Engine {
             ctrl_chased: false,
             chase_pending: [0; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
             chase_from: [0; crate::schedule::MAX_CHASED_CONTROLLERS],
+            chase_start: 0,
             chase_params: false,
             playing: false,
             mode: TransportMode::Pattern,
@@ -1414,7 +1418,10 @@ impl Engine {
                 // others go on: one busy rack never holds back another's restore. Only the block's
                 // write cap ends the walk
                 let mut writes = 0usize;
-                'keys: for k in 0..n_keys {
+                'keys: for step in 0..n_keys {
+                    // from where the last restore stopped at the block's cap, round: a controller
+                    // pending again and again early in the order never holds back the later ones
+                    let k = (self.chase_start + step) % n_keys;
                     if self.chase_pending[k / 64] & (1 << (k % 64)) == 0 {
                         continue;
                     }
@@ -1442,6 +1449,7 @@ impl Engine {
                                         }
                                         Restored::BlockFull => {
                                             self.chase_from[k] = n as u8;
+                                            self.chase_start = k;
                                             break 'keys;
                                         }
                                     }
@@ -1455,7 +1463,10 @@ impl Engine {
                             match self.stage_restored(c, block_offset, &mut writes) {
                                 Restored::Written => {}
                                 Restored::NoRoom => continue 'keys,
-                                Restored::BlockFull => break 'keys,
+                                Restored::BlockFull => {
+                                    self.chase_start = k;
+                                    break 'keys;
+                                }
                             }
                         }
                     }

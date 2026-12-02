@@ -102,6 +102,21 @@ impl HeldNotes {
         }
         removed
     }
+    /// Remove every note of a source on one MIDI channel (All Notes Off on that channel).
+    pub fn remove_source_channel(&mut self, source: u8, channel: u8) {
+        let mut i = 0;
+        while i < self.len {
+            if let Some((k, _)) = self.keys[i]
+                && k.source == source
+                && k.channel == channel
+            {
+                self.keys.copy_within(i + 1..self.len, i);
+                self.len -= 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
     /// Remove every note of a MIDI channel (All Sound Off on that channel).
     pub fn remove_channel(&mut self, channel: u8) {
         let mut i = 0;

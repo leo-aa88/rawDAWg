@@ -4095,3 +4095,44 @@ fn undoing_or_rolling_back_a_track_removal_keeps_the_clip_order_and_the_winning_
     assert!(failing.apply(&mut p).is_err());
     assert_eq!((order(&p), heard(&p)), before, "rolled back: the same order, the same winner");
 }
+
+#[test]
+fn a_rack_that_fills_the_restore_cap_every_block_does_not_hold_back_a_later_rack() {
+    use rawdawg_project::{ControllerEvent, ControllerKind, Lane};
+    use rawdawg_types::events::EventKind;
+    // review 6161024506: a restore that ran out of the block's writes (256) stopped, and the next
+    // one started again from the first controller: rack A, filling the cap by itself (16 resets
+    // of all controllers, 128 defaults, and 128 controllers of its own) and marked to restore
+    // again every block (its playback over the block's budget), kept rack B's bend from ever
+    // arriving. Each restore now starts where the last one stopped
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let mut rack_b = p.channels[0].clone();
+    rack_b.id = rawdawg_types::ChannelId::new();
+    rack_b.instrument.id = rawdawg_types::InstanceId::new();
+    let b_id = rack_b.id;
+    p.channels.push(rack_b);
+    let ctl = |tick: i64, channel: u8, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel, kind };
+    let mut a: Vec<ControllerEvent> = (0..16u8).map(|ch| ctl(10, ch, ControllerKind::Cc { cc: 121, value: 0.0 })).collect();
+    let own = |tick: i64, value: f32| (0..16u8).flat_map(move |ch| (20..28u8).map(move |cc| (ch, cc))).map(move |(ch, cc)| ctl(tick, ch, ControllerKind::Cc { cc, value }));
+    a.extend(own(20, 0.5));
+    // after the seek, three frames of all 128 a block: over the block's 256 played controllers
+    for m in 0..30 {
+        for f in 0..3 {
+            a.extend(own(300 + 10 * m + f, (m % 2) as f32));
+        }
+    }
+    p.patterns[0].lanes[0].controllers = a;
+    p.patterns[0].lanes.push(Lane { channel_id: b_id, notes: vec![], controllers: vec![ctl(10, 0, ControllerKind::PitchBend { value: 0.5 })] });
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    assert_eq!(engine.plan().pattern_schedule.controller_chase.len(), 16 + 128 + 1, "B's bend indexed, after A's");
+    let seen_b = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[1].processor = Box::new(EventSpy(seen_b.clone()));
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 24);
+    let bend = seen_b.lock().unwrap().iter().find_map(|(_, k)| if let EventKind::PitchBend { value } = k { Some(*value) } else { None });
+    assert_eq!(bend, Some(0.5), "rack B's bend restored despite rack A filling the cap every block");
+}

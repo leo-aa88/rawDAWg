@@ -347,6 +347,17 @@ impl Sf2Player {
         }
     }
 
+    /// All Notes Off (CC 123) on MIDI `channel`: releases the notes `source` plays on that
+    /// channel; the other channels' play on.
+    fn notes_off_channel(&mut self, source: u8, channel: u8) {
+        for v in &mut self.voices {
+            if v.key.is_some_and(|k| k.source == source && k.channel == channel) {
+                v.released = true;
+                v.env.note_off();
+            }
+        }
+    }
+
     /// All sound off (CC 120) on MIDI `channel`: its voices stop at once, the other channels'
     /// play on; bend and pedal keep their state.
     fn sound_off(&mut self, channel: u8) {
@@ -380,7 +391,8 @@ impl Sf2Player {
                     }
                 }
             }
-            EventKind::Control { cc: 123, .. } => self.all_notes_off(Some(source)),
+            // a MIDI channel message: the notes of this source on this channel
+            EventKind::Control { cc: 123, .. } => self.notes_off_channel(source, ev.channel),
             // all sound off (CC 120) silences the voices; the controllers stay (MIDI)
             EventKind::Control { cc: 120, .. } => self.sound_off(ev.channel),
             // reset all controllers (CC 121): bend centre, pedal up

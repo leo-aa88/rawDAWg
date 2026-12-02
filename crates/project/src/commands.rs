@@ -381,6 +381,10 @@ impl Command {
                         if !lane.notes.is_empty() {
                             restores.push(Command::AddNotes { pattern_id: pat.id, channel_id: id, notes: lane.notes });
                         }
+                        // the lane's recorded expression comes back with its notes
+                        if !lane.controllers.is_empty() {
+                            restores.push(Command::AddControllerEvents { pattern_id: pat.id, channel_id: id, events: lane.controllers });
+                        }
                     }
                 }
                 let mut cmds = vec![Command::AddChannel { channel, index: Some(idx) }];

@@ -396,8 +396,11 @@ decision 2026-12-01):
   precedence; reviews 6159616101, 6160233863). A controller whose value due in a block found
   no room is marked and restored at the next block, also when a restore is already under way
   (`chase_pending`, one bit per indexed controller); a controller whose rack has no room left
-  stays pending while the other racks' go on, so one busy rack never holds back another's
-  restore (review 6160701540). For the reconstruction to match playback the native instruments keep MIDI's
+  stays pending while the other racks' go on, and each restore starts where the last one ran
+  out of writes, round the controllers, so one busy rack never holds back another's restore
+  (reviews 6160701540, 6161024506). Undoing a channel's deletion brings back its lanes'
+  recorded controllers with its notes. All Notes Off (CC 123) and All Sound Off (CC 120) act
+  on the MIDI channel they address, in the native instruments as in MIDI (review 6161024506). For the reconstruction to match playback the native instruments keep MIDI's
   split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
   the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
   pressure and the pedal; only the engine's own Reset does it all. Controls of one
