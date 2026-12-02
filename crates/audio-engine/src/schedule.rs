@@ -59,14 +59,37 @@ pub const MAX_CHASED_CONTROLLERS: usize = 256;
 /// recoverable compile error), before anything is placed.
 pub const MAX_SCHEDULED_EVENTS: u128 = 1 << 21;
 
+impl ScheduledController {
+    /// A value that only replaces the one before it: pitch bend, channel pressure and the
+    /// continuous CCs. Not: the switches 64–69 (a sustain lift releases the notes it held, even
+    /// when the pedal goes down again at the same sample), data entry and increment and the
+    /// (N)RPN selects 6, 38, 96–101 (each one counts, in order) and the channel-mode messages
+    /// 120–127 (actions, such as all notes off).
+    pub fn overwrites(&self) -> bool {
+        match self.kind {
+            rawdawg_project::ControllerKind::Cc { cc, .. } => !matches!(cc, 6 | 38 | 64..=69 | 96..=101 | 120..=127),
+            _ => true,
+        }
+    }
+
+    /// A state a seek or loop restores: a value ([`Self::overwrites`]) or a switch (64–69). Not
+    /// a sequence message or an action: a restored all-notes-off would cut the notes at every
+    /// loop wrap.
+    pub fn restorable(&self) -> bool {
+        self.overwrites() || matches!(self.kind, rawdawg_project::ControllerKind::Cc { cc: 64..=69, .. })
+    }
+}
+
 /// Controllers in playing order: by frame, recorded order kept within a frame (stable). Of
-/// several values of one controller at one frame only the last is kept: the others would be
-/// replaced at the same sample, so a flood of them costs the audio thread nothing.
+/// several values of one controller at one frame only the last is kept when each only replaces
+/// the one before ([`ScheduledController::overwrites`]): the others would be replaced at the
+/// same sample, so a flood of them costs the audio thread nothing. Pedal transitions and other
+/// events whose every occurrence acts are all kept, in order.
 fn sort_controllers(controllers: &mut Vec<ScheduledController>) {
     controllers.sort_by_key(|c| c.frame);
     let mut keep = vec![true; controllers.len()];
     let mut last_at: std::collections::HashMap<((u16, u8, u8), i64), usize> = std::collections::HashMap::new();
-    for (i, c) in controllers.iter().enumerate() {
+    for (i, c) in controllers.iter().enumerate().filter(|(_, c)| c.overwrites()) {
         if let Some(earlier) = last_at.insert((c.key(), c.frame), i) {
             keep[earlier] = false;
         }
@@ -80,7 +103,7 @@ fn sort_controllers(controllers: &mut Vec<ScheduledController>) {
 /// keys past [`MAX_CHASED_CONTROLLERS`] are left out. Built with the plan, off the audio thread.
 fn index_controllers(controllers: &[ScheduledController]) -> (Vec<Vec<u32>>, usize) {
     let mut by_key: std::collections::BTreeMap<(u16, u8, u8), Vec<u32>> = std::collections::BTreeMap::new();
-    for (i, c) in controllers.iter().enumerate() {
+    for (i, c) in controllers.iter().enumerate().filter(|(_, c)| c.restorable()) {
         by_key.entry(c.key()).or_default().push(i as u32);
     }
     let left_out = by_key.len().saturating_sub(MAX_CHASED_CONTROLLERS);
@@ -196,14 +219,16 @@ impl Schedule {
 
     /// How many notes and controllers the Song schedule would place (an upper bound, counted
     /// without placing any): each pattern clip's repetitions times its lanes' events.
+    /// The same clips and lanes the placement below walks ([`clip_plays`], a lane of an
+    /// existing channel).
     pub fn song_events(project: &Project) -> u128 {
         let mut total: u128 = 0;
-        for clip in project.clips.iter().filter(|c| !c.muted) {
+        for clip in project.clips.iter().filter(|c| clip_plays(project, c)) {
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
             let Some(pat) = project.pattern(*pattern_id) else { continue };
             let plen = pat.length_ticks.0.max(1);
             let reps: u128 = if *looped { (((clip.length_ticks.0.max(0) + source_offset_ticks.0.max(0) + plen - 1) / plen).max(1)) as u128 } else { 1 };
-            let events: u128 = pat.lanes.iter().map(|l| (l.notes.len() + l.controllers.len()) as u128).sum();
+            let events: u128 = pat.lanes.iter().filter(|l| project.channels.iter().any(|c| c.id == l.channel_id)).map(|l| (l.notes.len() + l.controllers.len()) as u128).sum();
             total = total.saturating_add(reps.saturating_mul(events));
         }
         total
@@ -219,14 +244,7 @@ impl Schedule {
         let mut notes = Vec::new();
         let mut controllers = Vec::new();
         let mut end_tick = Tick::ZERO;
-        for clip in &project.clips {
-            if clip.muted {
-                continue;
-            }
-            let track_muted = project.tracks.iter().find(|t| t.id == clip.track_id).is_some_and(|t| t.mute);
-            if track_muted {
-                continue;
-            }
+        for clip in project.clips.iter().filter(|c| clip_plays(project, c)) {
             let clip_end = clip.start_tick + clip.length_ticks;
             if clip_end > end_tick {
                 end_tick = clip_end;
@@ -304,7 +322,7 @@ impl Schedule {
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
         for clip in &project.clips {
-            if clip.muted || project.tracks.iter().find(|t| t.id == clip.track_id).is_some_and(|t| t.mute) {
+            if !clip_plays(project, clip) {
                 continue;
             }
             let ClipContent::Automation { curve_id, source_offset_ticks, looped } = &clip.content else { continue };
@@ -320,7 +338,7 @@ impl Schedule {
         }
         // pattern automation plays inside every clip of its pattern, like the pattern's notes
         for clip in &project.clips {
-            if clip.muted || project.tracks.iter().find(|t| t.id == clip.track_id).is_some_and(|t| t.mute) {
+            if !clip_plays(project, clip) {
                 continue;
             }
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
@@ -339,6 +357,12 @@ impl Schedule {
         };
         Ok(Self { notes, controllers, controller_chase, unchased_controllers, params, loop_start_frame: ls, loop_end_frame: le.max(ls + 1), loop_enabled: en })
     }
+}
+
+/// Whether a clip plays in Song mode: not muted, nor on a muted track. What the Song schedule
+/// places and what [`Schedule::song_events`] counts.
+pub fn clip_plays(project: &Project, clip: &rawdawg_project::Clip) -> bool {
+    !clip.muted && !project.tracks.iter().find(|t| t.id == clip.track_id).is_some_and(|t| t.mute)
 }
 
 /// Whether a curve plays at all (Off curves, orphans and empty curves do not).

@@ -349,14 +349,21 @@ decision 2026-12-01):
   events (`Schedule::controller_chase`), and the catch-up does one binary search per
   controller, at most `MAX_CHASED_CONTROLLERS` (256) of them (`Engine::last_chase_reads`;
   review 6155753843); an event the block's stage cannot hold is counted (`dropped_events`).
-  Dense recordings stay bounded (review 6156087506): of several values of one controller at
-  one frame only the last is scheduled; a block stages at most `MAX_CONTROLLERS_PER_BLOCK`
-  (256) controllers, played and restored together, so the stage keeps its room for notes; past
-  it the rest of the span is skipped in one binary search, counted, and the next block
-  restores each controller's latest value. The Song schedule counts the notes and controllers
-  its clips would place before placing any and is refused past `MAX_SCHEDULED_EVENTS` (2^21),
-  a recoverable compile error; a lane with nothing to place walks no repetitions, and a
-  trimmed clip's entry state is found in the pattern, not by walking the passes before it. The sound does not depend on the block size: a synth voice takes
+  Dense recordings stay bounded (reviews 6156087506, 6156607936): of several values of one
+  controller at one frame only the last is scheduled when each only replaces the one before
+  (`ScheduledController::overwrites`: pitch bend, pressure, continuous CCs; never the
+  switches 64–69, whose lift releases held notes even when pressed again at that sample, nor
+  data entry and (N)RPN selects or channel-mode messages); a block plays at most
+  `MAX_CONTROLLERS_PER_BLOCK` (256) controllers and restores at most once, its own bound of
+  `MAX_CHASED_CONTROLLERS`, so a restore never takes the room of the block's own controllers
+  and the stage keeps its room for notes; past the budget the rest of the span is skipped in
+  one binary search, counted, and the next block restores each controller's latest value.
+  Only states are restored (`restorable`: values and switches), never an action such as all
+  notes off. The Song schedule counts the notes and controllers its clips would place before
+  placing any, over the clips and lanes it places (`clip_plays`: not on a muted track), and is
+  refused past `MAX_SCHEDULED_EVENTS` (2^21), a recoverable compile error; a lane with nothing
+  to place walks no repetitions, and a trimmed clip's entry state is found in the pattern, not
+  by walking the passes before it. The sound does not depend on the block size: a synth voice takes
   up a controller at its own 16-sample control boundary, counted from its start, however the
   block is split (`Voice::render_add`).
 - *Real-time rules*: none of this allocates, locks or blocks on the audio thread; what does
@@ -380,6 +387,11 @@ decision 2026-12-01):
 - *Past 256 controllers in one schedule* (channel × MIDI channel × CC, bend or pressure), the
   rest play but are not restored at a seek or loop (counted in `Schedule::unchased_controllers`
   and logged when the plan is built).
+- *Controllers skipped past a block's budget* (more than 256 in one block) are restored as
+  state in the next block, a block late; a pedal lift among them releases nothing, and a
+  restore asked for twice in one block (a short loop wrapping again) waits for the next block.
+  Data entry, (N)RPN selects and channel-mode messages play where recorded and are not restored
+  at a seek or loop.
 - *A controller with no value before the playhead keeps the value it has* when playback starts
   or loops back there (at a pattern's loop start, a bend left up at its end stays up until the
   next recorded bend); nothing is reset to a default.

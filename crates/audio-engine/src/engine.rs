@@ -525,8 +525,12 @@ pub struct Engine {
     /// Restore each recorded controller's latest value before the playhead (at a start, seek or
     /// loop, or after controllers were skipped past the block's budget).
     ctrl_chase: bool,
-    /// Recorded controllers this block may still stage ([`MAX_CONTROLLERS_PER_BLOCK`]).
+    /// Recorded controllers this block may still play ([`MAX_CONTROLLERS_PER_BLOCK`]).
     ctrl_budget: usize,
+    /// This block has restored the recorded controllers once (a restore asked for again in the
+    /// same block, at another loop wrap, waits for the next): its own bound, apart from the
+    /// controllers played, so a restore never takes their room.
+    ctrl_chased: bool,
     /// Emit the automation values in force at the playhead on the next block (after seek/start/swap).
     chase_params: bool,
     playing: bool,
@@ -643,10 +647,11 @@ fn partition_point_counted(slice: &[u32], pred: impl Fn(u32) -> bool, reads: &mu
     lo
 }
 
-/// Recorded controllers one block stages at most (played and restored together): the event
-/// stage keeps the rest of its room (4 096 per channel by default) for notes, and the callback
-/// reads no more of them. It holds a full catch-up ([`crate::schedule::MAX_CHASED_CONTROLLERS`]).
-pub const MAX_CONTROLLERS_PER_BLOCK: usize = crate::schedule::MAX_CHASED_CONTROLLERS;
+/// Recorded controllers one block plays at most. A restore (at most
+/// [`crate::schedule::MAX_CHASED_CONTROLLERS`], once a block) has its own bound, so a block
+/// stages at most both: the event stage keeps the rest of its room (4 096 per channel by
+/// default) for notes, and the callback reads no more of them.
+pub const MAX_CONTROLLERS_PER_BLOCK: usize = 256;
 
 /// See `Engine::block_map`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -693,6 +698,7 @@ impl Engine {
             chase_reads: 0,
             ctrl_chase: false,
             ctrl_budget: MAX_CONTROLLERS_PER_BLOCK,
+            ctrl_chased: false,
             chase_params: false,
             playing: false,
             mode: TransportMode::Pattern,
@@ -1235,6 +1241,7 @@ impl Engine {
     fn schedule_block(&mut self, frames: usize) {
         self.span_count = 0;
         self.ctrl_budget = MAX_CONTROLLERS_PER_BLOCK;
+        self.ctrl_chased = false;
         // a block the transport does not play (stopped, counting in) plays no span: its start is
         // the playhead, but nothing of the song sounds in it (the metronome clicks none of its
         // beats, also when a count-in ends inside it and playback starts with the next block)
@@ -1290,8 +1297,9 @@ impl Engine {
             // MAX_CHASED_CONTROLLERS of them), however long the recording before it; within the
             // block's controller budget, the rest in the next block. One with none before it
             // keeps its value
-            if self.ctrl_chase && self.ctrl_budget >= self.schedule().controller_chase.len() {
+            if self.ctrl_chase && !self.ctrl_chased {
                 self.ctrl_chase = false;
+                self.ctrl_chased = true;
                 self.chase_reads = 0;
                 for k in 0..self.schedule().controller_chase.len() {
                     let mut reads = 0usize;
@@ -1302,11 +1310,10 @@ impl Engine {
                         (n > 0).then(|| s.controllers[list[n - 1] as usize])
                     };
                     self.chase_reads += reads;
-                    if let Some(c) = latest {
-                        self.ctrl_budget -= 1;
-                        if !self.stage.push(c.channel_index as usize, c.event(block_offset as u32)) {
-                            self.status.dropped_events.incr();
-                        }
+                    if let Some(c) = latest
+                        && !self.stage.push(c.channel_index as usize, c.event(block_offset as u32))
+                    {
+                        self.status.dropped_events.incr();
                     }
                 }
             }

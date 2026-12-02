@@ -3236,3 +3236,105 @@ fn a_song_whose_clips_repeat_a_tiny_pattern_too_often_is_refused_before_anything
     assert!(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_ok());
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }
+
+#[test]
+fn a_full_controller_restore_leaves_the_block_room_to_play_its_own_controllers() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6156607936: the restore after a seek and the controllers a block plays shared one
+    // budget: 256 controllers to restore used it all, the block's own bend was skipped and
+    // another restore asked for, and so on every block: each bend a block late, the note on its
+    // frame hearing the one before. 255 CCs (MIDI channels 0–14, CC 0–16 but 6) and the bend
+    // set at tick 10; after a seek to 1 000 (frame 25 000, a block's start) a bend and a note in
+    // that block and in each of the five after it (25 frames a tick, 256 a block)
+    let limits = EngineLimits::DEFAULT;
+    let ctl = |tick: i64, channel: u8, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel, kind };
+    let ticks: Vec<i64> = (0..6).map(|k| (25_000 + 256 * k + 50 + 24) / 25).collect();
+    for (k, t) in ticks.iter().enumerate() {
+        assert!((25_000 + 256 * k as i64..25_256 + 256 * k as i64).contains(&(t * 25)), "one in each block");
+    }
+    let mut p = project_with_notes(&ticks.iter().enumerate().map(|(i, t)| (*t, 5, 60 + i as u8)).collect::<Vec<_>>());
+    p.patterns[0].length_ticks = Tick(3840);
+    let mut controllers: Vec<ControllerEvent> =
+        (0..15u8).flat_map(|ch| (0..18u8).filter(|cc| *cc != 6).map(move |cc| (ch, cc))).take(255).map(|(ch, cc)| ctl(10, ch, ControllerKind::Cc { cc, value: 0.5 })).collect();
+    controllers.push(ctl(10, 0, ControllerKind::PitchBend { value: -0.25 }));
+    controllers.extend(ticks.iter().enumerate().map(|(i, t)| ctl(*t, 0, ControllerKind::PitchBend { value: i as f32 / 10.0 })));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    assert_eq!(engine.plan().pattern_schedule.controller_chase.len(), 256, "exactly 256 to restore");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SeekTick(1000)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 30);
+    let events = seen.lock().unwrap().clone();
+    assert!(events.iter().filter(|(f, _)| *f == 25_000).count() >= 256, "restored at the seek");
+    for (i, t) in ticks.iter().enumerate() {
+        let frame = t * 25;
+        let here: Vec<EventKind> = events.iter().filter(|(f, _)| *f == frame).map(|(_, k)| *k).collect();
+        let bend = here.iter().position(|k| *k == EventKind::PitchBend { value: i as f32 / 10.0 });
+        let note = here.iter().position(|k| matches!(k, EventKind::NoteOn { .. }));
+        assert!(bend.is_some() && note.is_some() && bend < note, "tick {t}: the bend on its frame, before the note: {here:?}");
+    }
+}
+
+#[test]
+fn a_pedal_lifted_and_pressed_again_at_one_frame_releases_the_notes_it_held() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6156607936: of a pedal lift and press at one frame only the press was kept (as if
+    // a later value replaced an earlier one), so the note the pedal held went on sounding. A
+    // note at 0–240 held by the pedal (down at 100); at 480 the pedal goes up and down again; a
+    // note at 600–700 is then held by it. At tick 1 440 the first has faded, the second sounds
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(0, 240, 60), (600, 100, 67)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let pedal = |tick: i64, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc: 64, value } };
+    p.patterns[0].lanes[0].controllers = vec![pedal(100, 1.0), pedal(480, 0.0), pedal(480, 1.0)];
+    let sched = rawdawg_audio_engine::schedule::Schedule::for_pattern(&p, p.patterns[0].id, &p.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!(sched.controllers.iter().filter(|c| c.frame == 12_000).count(), 2, "both transitions kept, in order");
+    // an action (all notes off, CC 123) plays where recorded but is never restored: at every
+    // loop wrap it would cut the notes
+    let mut q = p.clone();
+    q.patterns[0].lanes[0].controllers.push(ControllerEvent {
+        id: rawdawg_types::ControllerEventId::new(),
+        tick: Tick(2000),
+        channel: 0,
+        kind: ControllerKind::Cc { cc: 123, value: 0.0 },
+    });
+    let sched = rawdawg_audio_engine::schedule::Schedule::for_pattern(&q, q.patterns[0].id, &q.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!((sched.controllers.len(), sched.controller_chase.len()), (4, 1), "played, not restored (only the pedal is)");
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 36_000 / 256);
+    assert_eq!(handle.status.active_voices.load(Relaxed), 1, "the first note released by the lift, the second held by the press");
+}
+
+#[test]
+fn a_muted_track_does_not_count_toward_the_songs_size() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6156607936: the size check counted clips on muted tracks, which are never placed,
+    // so an oversized clip there refused the whole plan (Pattern playback too)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(1);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 0.5 } }];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(1 << 40),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: true },
+    });
+    assert!(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_err(), "refused while the track plays");
+    p.tracks[0].mute = true;
+    let started = std::time::Instant::now();
+    assert!(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_ok(), "the track muted: nothing of it is placed");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
