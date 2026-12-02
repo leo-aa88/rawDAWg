@@ -7224,13 +7224,16 @@ fn window_texts_now(h: &mut Harness, id: egui::ViewportId) -> Vec<String> {
     nodes.iter().flat_map(|n| n.label().into_iter().chain(n.value()).map(str::to_owned).collect::<Vec<_>>()).collect()
 }
 
-/// Every file and folder under `root` with its size and modification time.
+/// Every file and folder under `root` with its size and modification time. Each entry's own
+/// metadata, not the listing's: on Windows (NTFS) the times a folder listing reports are copies
+/// in the parent folder's index, brought up to date lazily, so a read of a folder written to
+/// earlier can change them in a later listing although nothing was written.
 fn tree_snapshot(root: &std::path::Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
     let mut out = Vec::new();
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
         for e in std::fs::read_dir(&dir).unwrap().flatten() {
-            let meta = e.metadata().unwrap();
+            let meta = std::fs::symlink_metadata(e.path()).unwrap();
             out.push((e.path(), if meta.is_dir() { 0 } else { meta.len() }, meta.modified().ok()));
             if meta.is_dir() {
                 todo.push(e.path());
