@@ -210,31 +210,8 @@ contains the selected channels, and a device without them is refused with what i
   events before it publishes the block's end, so read while it still renders, the last frame
   could come before an echoed event, or an event could follow the drain (review 6142010769).
   Dropping a CPAL stream waits for a callback in progress (ALSA and WASAPI join their thread,
-  ASIO's driver takes the callback lock), which gives one cutoff on every backend. A take ends
-  on the engine's transport clock, not the playhead's frame: the playhead jumps back at a loop
-  wrap, so a note held across the wrap and ended by a reopen (or by its own note-off, also on
-  `main`) was saved one tick long (review 6142445604; see ADR 0011, Compatibility). A recorded
-  event is placed on the project frame the playhead was on at its offset, read from the
-  transport spans the block played: in a block that wraps the loop, an event after the wrap
-  lands after the loop start, not past the loop end where a Song take would never replay it
-  (review 6143176671; also on `main`), through every wrap of the block, also those past the
-  spans kept for audio clips (`MAX_SPANS`): the block's first span, then passes of the loop
-  (review 6143530339). A Song take keeps absolute ticks until it is committed and its clip
-  starts at the bar where recording started or the earlier bar of its earliest event, so an
-  event played after a wrap back before that bar is no longer clamped onto it (review
-  6143530339; also on `main`). A take ends where the engine stopped recording, not where the
-  UI last looked: Rec off, Stop and Pause put `Recorded::End { clock }` on the record queue
-  after every event recorded before them (held for room when the queue is full, and never
-  overtaken), and the UI finishes the take only there. It used to finish at the clock it had
-  read before draining the queue, so a note echoed by the block in flight was saved one tick
-  long, or lost when read before its echo (review 6143723061; also on `main`). The transition
-  holds under pressure and across a stream's end (review 6143872357): a Rec switch the full
-  command queue refuses stays pending and is sent again at every poll
-  (`RecordState::switch_pending`); an end still waiting for room is published
-  (`EngineStatus::pending_record_end`) and appended to what is read once the engine stopped
-  (`EngineHandle::poll_record_after_stop`); and a block records by the state its commands
-  leave, for live input staged before them too (every staged event is kept for the recorder;
-  `send_echo` decides once per block). The new engine gets the transport mode the
+  ASIO's driver takes the callback lock), which gives one cutoff on every backend (see
+  *Recording*, below). The new engine gets the transport mode the
   toolbar shows, the Loop toggle when the user set it, the metronome (kept by the app,
   `App::metronome`, not read back from an engine that may be gone), the record arm and input
   monitoring (`App::engine_controls`). Playback does not resume on its own (review
@@ -250,6 +227,58 @@ contains the selected channels, and a device without them is refused with what i
 - *Behaviour of real ASIO drivers* (sizes, latency reports, resets) is unverified until HW-02;
   the figures here come from CPAL's code and the timing model.
 - *The ASIO SDK licence* is an owner decision (Owner review, below).
+
+### Recording
+
+Live MIDI recording (IO-03) crosses the engine, the record queue and the UI; reviews 6141387610
+to 6143872357 of this PR each found an edge of where a take starts and ends. Its scope (owner
+decision 2026-12-01):
+
+**Must hold** (a counter-example is a defect):
+
+- *A take holds what the engine played while it recorded, and only that*: the live events of
+  every block the engine recorded, in the engine's order, none of a block it did not. Whether
+  a block is recorded is decided once, by the state its commands leave (Rec, Play, Stop,
+  Pause), for live input staged before those commands too (`Engine::send_echo`; review
+  6143872357).
+- *A take ends where the engine stopped recording*: Rec off, Stop and Pause put
+  `Recorded::End { clock }` on the record queue after every event recorded before them, and the
+  UI finishes a take only there (`App::record_poll`; review 6143723061). A stream that ends
+  hands over what its engine left, read after the stream stopped, that end included
+  (`audio::stop_and_read`, `EngineHandle::poll_record_after_stop`; reviews 6141387610,
+  6142010769, 6143872357); a take still open then ends at the engine's last clock.
+- *The boundary survives full queues*: a Rec switch refused by the command queue stays pending
+  and is sent again at every poll (`RecordState::switch_pending`); an end refused by the record
+  queue waits, is retried every block, is never overtaken by a later event, and is published
+  for the reader after the stop (`EngineStatus::pending_record_end`; reviews 6143723061,
+  6143872357).
+- *Each event is placed where it sounded*: on the project frame the playhead was on at its
+  offset in the block, through every loop wrap of the block (`BlockMap`; reviews 6143176671,
+  6143530339). *Durations are measured on the transport clock*, which never jumps back
+  (`EngineStatus::transport_clock`, `RecordedEvent::clock`; review 6142445604).
+- *A Song take moves no event*: it keeps absolute ticks while it records, and its clip starts
+  at the bar where recording started or the earlier bar of its earliest event
+  (`Take::song_origin`; review 6143530339). *A Pattern take* wraps into the pattern, and a note
+  held past the pattern's end is cut there (as on `main`).
+- *Real-time rules*: none of this allocates, locks or blocks on the audio thread; what does
+  not fit is counted, never silently lost.
+
+**Accepted** (known limits; a finding that needs one of these is recorded, not fixed here):
+
+- *Block granularity.* Rec, Stop and Pause take effect at the start of the first block after
+  the engine takes the command (one block plus queueing, more while the command queue is full):
+  what plays until then is recorded. The take is not trimmed to the moment of the click.
+- *Overload.* When the record queue (4 096 slots) or a block's echo list is full, events are
+  dropped and counted (`record_overflows`); a take does not reconstruct them (a lost note-off
+  leaves its note held to the end of the take). A late event is recorded where it played.
+  The take does not yet tell the user how many it lost or played late (issue #51).
+- *An engine that stops taking commands without its stream failing* (a hung driver) leaves a
+  pending Rec switch, and the take, open until the stream is retired.
+- *Tempo and mode are those of the take's start*: a Pattern take maps frames with the tempo at
+  tick 0, a Song take with the tempo map when it started; tempo edits and a Pattern/Song switch
+  during a take are not followed (issue #52).
+- *Only live input is recorded*: mouse and preview auditions, transport notes and what hosted
+  plugins generate are not.
 
 ## Alternatives considered
 

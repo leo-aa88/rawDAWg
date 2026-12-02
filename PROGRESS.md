@@ -658,6 +658,10 @@ Mutation checks (5, each alone, restored after): the echo gated at staging, the 
 
 Commands (2026-12-01): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (723 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0.
 
+### Recording scope (2026-12-01, IO-03, ADR 0010, owner decision)
+
+After six reviews in a row on where a take starts and ends (6141387610 to 6143872357), the owner approved a recording Scope ("Yes, scope it"): ADR 0010 › Scope › *Recording* lists what must hold (a take holds what the engine played while it recorded; it ends where the engine stopped recording; the boundary survives full queues; events placed where they sounded, durations on the transport clock; a Song take moves no event; real-time rules) and what is accepted (block granularity of Rec/Stop/Pause, overload drops, a hung engine, tempo and mode of the take's start, only live input recorded). The recording details moved out of the "reopened stream keeps the session" bullet into it. Follow-ups filed: #51 (`bug`: `record_overflows` is shown nowhere and `Take::late_events` is never set, so a take that lost or played events late says nothing), #52 (`enhancement`: follow tempo edits and Pattern/Song switches during a take). Docs only; no code changed.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
