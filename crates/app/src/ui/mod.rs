@@ -578,9 +578,7 @@ impl App {
         project.sample_rate_hz = sys.sample_rate;
         self.plan_revision += 1;
         // a take is read with the tempo its recording started under (its plan's revision)
-        if let Ok(tempo) = project.tempo_map() {
-            self.record.plan_tempos.remember(self.plan_revision, tempo);
-        }
+        let tempo = project.tempo_map().ok();
         // retired plans are dropped here (off RT): hosted plugins hand their audio halves back
         sys.handle.collect_retired();
         for m in self.other_mirrors.values_mut() {
@@ -609,7 +607,7 @@ impl App {
         match compiled {
             Ok(out) => {
                 sys.handle.collect_retired();
-                match sys.handle.publish_plan(out.plan) {
+                match self.record.publish_plan(&mut sys.handle, out.plan, tempo) {
                     Ok(_) => {
                         self.plan_error = None;
                         // the old worker stops when replaced; the retired plan's streams go with it
@@ -656,12 +654,19 @@ impl App {
             EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } if event.source == EventSource::Mouse => self.held_notes.track(event),
             _ => {}
         }
+        let transport = matches!(cmd, EngineCommand::Play | EngineCommand::PlayWithCountIn { .. } | EngineCommand::Stop | EngineCommand::Pause);
+        // a transport command while a recording is armed, starting or open starts or ends one:
+        // the session holds until the engine applied it (RecordState::fence)
+        let fences = transport && (self.record.armed || self.record.start_sent || self.record.take.is_some());
         if matches!(cmd, EngineCommand::Stop | EngineCommand::Pause) {
             // a recording asked to start (Play with Rec on) is not starting any more
             self.record.start_sent = false;
         }
-        if let Some(engine) = engine_handle!(self) {
-            let _ = engine.send(cmd);
+        if let Some(engine) = engine_handle!(self)
+            && engine.send(cmd).is_ok()
+            && fences
+        {
+            self.record.fence = Some(engine.commands_sent());
         }
     }
 

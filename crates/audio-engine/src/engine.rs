@@ -50,6 +50,11 @@ pub struct EngineStatus {
     /// queue, [`NO_RECORD_END`] when none does: read after the engine stopped, so a reader that
     /// drains the queue then still gets the end ([`EngineHandle::poll_record_after_stop`]).
     pub pending_record_end: AtomicI64,
+    /// Commands the engine has taken from its command queue, published (Release) at the end of
+    /// the block that took them, after what that block recorded is in the record queue: a
+    /// reader that loads it (Acquire) and then drains the queue has read everything the engine
+    /// recorded before and while it applied them ([`EngineHandle::applied`]).
+    pub commands_applied: AtomicU64,
     /// Latency from sources to the master output, frames.
     pub output_latency: std::sync::atomic::AtomicU32,
     /// Per processor slot meter (effects: gain reduction / correlation), −1000 = none.
@@ -91,6 +96,7 @@ impl Default for EngineStatus {
             position_tick: AtomicI64::new(0),
             transport_clock: AtomicI64::new(0),
             plan_revision: AtomicU64::new(0),
+            commands_applied: AtomicU64::new(0),
             blocks: Counter::new(),
             frames: AtomicU64::new(0),
             master_peak_l: AtomicF32::new(0.0),
@@ -190,6 +196,9 @@ pub struct EngineHandle {
     /// their sources sent; until one is queued its sources' live events are dropped, so nothing
     /// of theirs can come before it. Off the audio thread.
     owed_panics: Vec<EngineCommand>,
+    /// Commands queued so far (the count [`EngineStatus::commands_applied`] reaches once the
+    /// engine applied them all).
+    sent: u64,
     pub status: Arc<EngineStatus>,
 }
 
@@ -302,7 +311,13 @@ impl EngineHandle {
             self.status.command_overflows.incr();
             return Err(cmd);
         }
-        let Err(lost) = self.commands.push(cmd) else { return Ok(()) };
+        let lost = match self.commands.push(cmd) {
+            Ok(()) => {
+                self.sent += 1;
+                return Ok(());
+            }
+            Err(lost) => lost,
+        };
         self.status.command_overflows.incr();
         match lost {
             EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => {
@@ -338,8 +353,25 @@ impl EngineHandle {
             if self.commands.push(panic.clone()).is_err() {
                 return;
             }
+            self.sent += 1;
             self.owed_panics.remove(0);
         }
+    }
+    /// The number of commands queued so far: once [`Self::applied`] reaches it, the engine has
+    /// applied every command sent before, and what it recorded until then is in the record queue.
+    pub fn commands_sent(&self) -> u64 {
+        self.sent
+    }
+    /// The number of queued commands the engine has applied, published after the record queue
+    /// holds what it recorded meanwhile (drain the queue after reading this).
+    pub fn applied(&self) -> u64 {
+        self.status.commands_applied.load(Ordering::Acquire)
+    }
+    /// The revision of the plan the engine plays, published after the record queue holds what
+    /// it recorded with earlier plans: once the queue is drained after reading this, no
+    /// recording start still to come refers to an older revision.
+    pub fn plan_in_use(&self) -> u64 {
+        self.status.plan_revision.load(Ordering::Acquire)
     }
     /// Publish a new plan; returns it back (boxed) if the handoff is full (retry later).
     pub fn publish_plan(&mut self, plan: Plan) -> Result<u64, Box<Plan>> {
@@ -519,6 +551,8 @@ pub struct Engine {
     /// A recording's `Start` is on the record queue and its `End` is not: what ends recording
     /// then ends it on the queue.
     recording_open: bool,
+    /// Commands taken from the command queue so far ([`EngineStatus::commands_applied`]).
+    commands_applied: u64,
     /// Count-in: frames left and the beat length; playback starts when it reaches zero.
     count_in_left: i64,
     count_in_total: i64,
@@ -651,6 +685,7 @@ impl Engine {
             record: rec_p,
             record_end: None,
             recording_open: false,
+            commands_applied: 0,
             count_in_left: 0,
             count_in_total: 0,
             count_in_beat_frames: 1,
@@ -667,7 +702,7 @@ impl Engine {
             monitor_fill: 0,
         };
         let live_input = Some(LiveInputSender { queue: live_p, status: status.clone() });
-        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, live_input, owed_panics: Vec::new(), status })
+        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, live_input, owed_panics: Vec::new(), sent: 0, status })
     }
 
     pub fn status(&self) -> &Arc<EngineStatus> {
@@ -690,7 +725,8 @@ impl Engine {
     }
 
     fn on_plan_changed(&mut self) {
-        self.status.plan_revision.store(self.plan.revision, Ordering::Relaxed);
+        // Release: a recording start of an earlier plan was queued before this (see plan_in_use)
+        self.status.plan_revision.store(self.plan.revision, Ordering::Release);
         self.status.output_latency.store(self.plan.output_latency, Ordering::Relaxed);
         self.status.tempo_bpm.store(self.plan.tempo.tempo_at(rawdawg_types::units::Tick(self.current_tick())).bpm().0);
         // Keep playing and keep the list of sounding scheduled notes: carried-over
@@ -1263,6 +1299,7 @@ impl Engine {
     pub fn streams_ready(&mut self, frames: usize) -> bool {
         // apply queued transport commands first so the position/mode are current
         while let Some(cmd) = self.commands.pop() {
+            self.commands_applied += 1;
             self.handle_command(cmd);
         }
         if !self.playing || self.mode != TransportMode::Song {
@@ -1530,7 +1567,6 @@ impl Engine {
                 self.reseek_cursor();
             }
         }
-        self.status.count_in_frames.store(self.count_in_left.max(0), Ordering::Relaxed);
     }
 
     fn metronome_block(&mut self, l: &mut [f32], r: &mut [f32]) {
@@ -1661,6 +1697,7 @@ impl Engine {
             while command_budget > 0 && self.takes_command() {
                 let Some(cmd) = self.commands.pop() else { break };
                 command_budget -= 1;
+                self.commands_applied += 1;
                 self.handle_command(cmd);
                 if self.epoch_seen != epoch {
                     break;
@@ -1926,10 +1963,16 @@ impl Engine {
         self.status.master_peak_r.fetch_max(rawdawg_dsp::math::peak(&out_r[..frames]));
         self.status.active_voices.store(voices, Ordering::Relaxed);
         self.status.playing.store(self.playing, Ordering::Relaxed);
+        // after `playing` (Release): a reader that loads this first (Acquire) and sees a count-in
+        // ended also sees the playing it ended in, never neither
+        self.status.count_in_frames.store(self.count_in_left.max(0), Ordering::Release);
         self.status.mode.store(self.mode as u8, Ordering::Relaxed);
         self.status.position_frame.store(self.position, Ordering::Relaxed);
         self.status.position_tick.store(self.current_tick(), Ordering::Relaxed);
         self.status.transport_clock.store(self.transport_clock, Ordering::Relaxed);
+        // last of the block's transport state: a reader that sees these commands applied also
+        // sees what the block recorded and the transport it left (EngineHandle::applied)
+        self.status.commands_applied.store(self.commands_applied, Ordering::Release);
         self.status.blocks.incr();
         self.status.frames.fetch_add(frames as u64, Ordering::Relaxed);
         self.rendered += frames as u64;

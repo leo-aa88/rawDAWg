@@ -2433,3 +2433,33 @@ fn a_block_records_by_the_state_its_commands_leave_also_for_live_input_staged_be
     assert_eq!(rec, [Recorded::End { clock: 512 }]);
     assert_eq!(handle.status.record_overflows.get(), 0);
 }
+
+#[test]
+fn applied_commands_are_published_after_what_their_block_recorded() {
+    use rawdawg_audio_engine::Recorded;
+    use rawdawg_types::events::EventKind;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the app holds a recording session until the engine reports it applied the Rec switches
+    // and transport commands sent (review 6145160539): that count goes out with the block's
+    // transport state, after the block's recording is on the record queue, so a reader that
+    // sees it and then drains the queue has the start of a recording the block began
+    let src = EventSource::MidiDevice(0);
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: 1, value: 0.5 }), 10));
+    assert_eq!((handle.commands_sent(), handle.applied()), (2, 0), "nothing applied before a block");
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(handle.applied(), handle.commands_sent(), "the block applied both");
+    assert!(handle.status.playing.load(Relaxed), "with the transport it left");
+    let rec: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert!(matches!(rec.as_slice(), [Recorded::Start { .. }, Recorded::Event(_)]), "{rec:?}");
+    // a command the next block takes is counted with that block
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    assert_eq!(handle.applied() + 1, handle.commands_sent());
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(handle.applied(), 3);
+    assert!(matches!(std::iter::from_fn(|| handle.poll_record()).collect::<Vec<_>>().as_slice(), [Recorded::End { clock: 256 }]));
+    // and the plan revision in use goes out after the starts recorded with earlier plans
+    assert_eq!(handle.plan_in_use(), 1);
+}

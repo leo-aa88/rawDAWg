@@ -8225,3 +8225,119 @@ fn a_take_is_read_with_the_tempo_its_recording_started_under() {
     let notes: Vec<_> = take.lanes[0].notes.iter().map(|n| (clip.start_tick.0 + n.tick.0, n.duration_ticks.0)).collect();
     assert_eq!(notes, [(960, 480)], "at 120 BPM, as it was recorded");
 }
+
+#[test]
+fn a_save_waits_until_the_engine_applied_a_rec_off_sent_before_its_recording_reached_the_app() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    // the review's case (6145160539): Play with Rec on, a note, then Rec off before the engine
+    // published anything. The app saw no take, an empty record queue, no pending switch and no
+    // playing status, and admitted Save As, while an engine whose callback had already taken
+    // Play went on recording that block; the start it queued was read during the save and its
+    // note lost. Until the engine reports it applied the Rec off (published after the block's
+    // recording is queued, engine test `applied_commands_are_published_after_what_their_block_recorded`),
+    // and what it recorded by then is read, the session holds
+    let dir = save_as_fixture("rec-off-in-flight");
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.note(1, 60, true, 10);
+    h.app.set_record_armed(false);
+    let engine = h.app.test_engine.as_ref().unwrap();
+    assert!(!engine.status.playing.load(std::sync::atomic::Ordering::Relaxed) && engine.applied() == 0, "nothing published yet");
+    assert!(h.app.record.take.is_none() && !h.app.record.start_sent && h.app.record.switches == Default::default());
+    h.app.start_save(dir.join("Copy.rawdawg"), None);
+    assert!(h.app.status_line.starts_with("Recording…"), "Save As before the engine applied Rec off: {}", h.app.status_line);
+    assert!(h.app.files.save_job.is_none() && !h.app.history.is_held(), "the save holds nothing");
+    // the engine applies Play and Rec off in one block (nothing recorded): then Save As goes on
+    rig.render(1);
+    assert!(!h.app.recording_session(), "the engine applied everything sent");
+    h.app.start_save(dir.join("Copy.rawdawg"), None);
+    assert!(h.app.files.save_job.is_some(), "Save As goes on: {}", h.app.status_line);
+    h.settle_trash();
+    assert!(dir.join("Copy.rawdawg").exists());
+    // Play with Rec on, then Stop, neither applied yet: the same (Stop is no Rec switch)
+    h.app.send(EngineCommand::Stop);
+    h.app.set_record_armed(true);
+    rig.render(1);
+    assert!(!h.app.recording_session(), "armed, stopped and applied: no session");
+    h.app.play_pressed();
+    h.app.send(EngineCommand::Stop);
+    assert!(!h.app.record.start_sent);
+    h.app.start_save(dir.join("Copy3.rawdawg"), None);
+    assert!(h.app.status_line.starts_with("Recording…"), "Save As before the engine applied Stop: {}", h.app.status_line);
+    rig.render(1);
+    h.app.set_record_armed(false);
+    rig.render(1);
+    assert!(!h.app.recording_session());
+    // the same with the engine's block done before Rec off: the take is committed first
+    h.app.status_line.clear();
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.render(1);
+    rig.note(2, 62, true, rig.engine.status().block_start_frame.load(std::sync::atomic::Ordering::Relaxed) + 300);
+    rig.render(1);
+    h.app.set_record_armed(false);
+    h.app.start_save(dir.join("Copy2.rawdawg"), None);
+    assert!(h.app.status_line.starts_with("Recording…"), "the take is open: {}", h.app.status_line);
+    rig.render(1);
+    assert!(!h.app.recording_session());
+    assert_eq!(rig.notes(&h).iter().map(|n| n.0).collect::<Vec<_>>(), [62], "the note recorded before Rec off is committed");
+}
+
+#[test]
+fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    use rawdawg_project::ClipContent;
+    // the review's case (6145160539): the handoff's slots hold plans at 120 BPM while the
+    // callback is late; 32 more at 60 BPM are refused. Every compile was remembered and the
+    // 32 refused ones pushed the 120 BPM tempos out: the engine then took a 120 BPM plan,
+    // recorded a note at frame 24 000 with it, and the take read it at 60 BPM (tick 480, not 960)
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let compile = |project: &rawdawg_project::Project, revision: u64| {
+        rawdawg_audio_engine::plan::compile(project, revision, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan
+    };
+    let mut revision = 1;
+    let mut accepted = Vec::new();
+    loop {
+        revision += 1;
+        let plan = compile(&h.app.project, revision);
+        let tempo = h.app.project.tempo_map().ok();
+        match h.app.record.publish_plan(h.app.test_engine.as_mut().unwrap(), plan, tempo) {
+            Ok(_) => accepted.push(revision),
+            Err(_) => break,
+        }
+    }
+    assert!(!accepted.is_empty());
+    // the edit: the project at 60 BPM, compiled 40 times while the handoff is full
+    h.app.project.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter(1_000_000);
+    for _ in 0..40 {
+        revision += 1;
+        let tempo = h.app.project.tempo_map().ok();
+        let refused = h.app.record.publish_plan(h.app.test_engine.as_mut().unwrap(), compile(&h.app.project, revision), tempo);
+        assert!(refused.is_err(), "the handoff is full");
+        h.app.poll_record();
+    }
+    // the callback goes on: Song, Rec on, Play, a note at frame 24 000
+    h.app.transport_mode = TransportMode::Song;
+    h.app.send(EngineCommand::SetMode(TransportMode::Song));
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.note(1, 60, true, 24_000);
+    rig.note(1, 60, false, 36_000);
+    rig.render(150);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    let take = h.app.project.patterns.last().expect("the take");
+    let clip = h.app.project.clips.iter().find(|c| matches!(c.content, ClipContent::Pattern { pattern_id, .. } if pattern_id == take.id)).expect("its clip");
+    let notes: Vec<_> = take.lanes[0].notes.iter().map(|n| (clip.start_tick.0 + n.tick.0, n.duration_ticks.0)).collect();
+    assert_eq!(notes, [(960, 480)], "at 120 BPM, the tempo of the plan it was recorded with");
+    // what is kept is the plan the engine plays: the earlier ones and the refused ones are gone
+    assert_eq!(h.app.record.plan_tempos.len(), 1, "only the plan playing is kept");
+}

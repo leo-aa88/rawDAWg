@@ -247,13 +247,24 @@ decision 2026-12-01):
   at an end (`App::record_poll`), whatever its own Rec button says by the time it reads them:
   a recording read only after Rec went off is kept (reviews 6143723061, 6144078607). The start
   carries the transport mode the engine recorded in and its plan's revision: the take is of
-  that mode, and is read with the tempo map of that revision (`RecordState::plan_tempos`, the
-  maps of the last 32 revisions compiled), not with the toolbar's mode and the project's tempo
-  when it is read (reviews 6144251366, 6144336559).
+  that mode, and is read with the tempo map of that revision, not with the toolbar's mode and
+  the project's tempo when it is read (reviews 6144251366, 6144336559). The app keeps the map
+  of a plan the engine *accepted* (a plan the handoff refused never plays) until the engine
+  plays a later plan and every start queued before it has been read: the engine publishes the
+  revision it plays after what it recorded with earlier ones (`RecordState::publish_plan`,
+  `EngineHandle::plan_in_use`, `PlanTempos::forget_before`; review 6145160539). That is the
+  handoff's few plans and the one playing, with no count to outgrow.
 - *Project persistence and recording sessions are mutually exclusive* (owner decision
   2026-12-02). A recording session lasts from Play with Rec on (its count-in included), or Rec
   on while playing, until the engine ended the recording and the take is committed
-  (`App::recording_session`, which first takes up what the engine already recorded). Enforced
+  (`App::recording_session`, which first takes up what the engine already recorded). A command
+  that can start or end a recording (a Rec switch; Play, Stop or Pause while Rec is on or a
+  recording is starting or open) is not settled when it is queued: the session also lasts until
+  the engine reports it applied it (`EngineHandle::applied`, published at the end of the block,
+  after what the block recorded is queued) and what it recorded by then is read
+  (`RecordState::fence`; review 6145160539: an engine whose callback already took Play records
+  its block whatever Rec off is queued meanwhile). Once nothing sent waits and the transport
+  neither plays nor counts in, nothing is starting. Enforced
   by the handlers, whatever calls them (`recording_blocks`, `saving_now`), not by disabled
   widgets:
 
@@ -296,7 +307,8 @@ decision 2026-12-01):
   leaves its note held to the end of the take). A late event is recorded where it played.
   The take does not yet tell the user how many it lost or played late (issue #51).
 - *An engine that stops taking commands without its stream failing* (a hung driver) leaves a
-  pending Rec switch, and the take, open until the stream is retired.
+  pending Rec switch, and the take, open until the stream is retired; while it hangs, a Rec
+  switch or transport command it has not applied keeps project persistence refused.
 - *Tempo and mode are those of the take's start*: a Pattern take maps frames with the tempo at
   tick 0, a Song take with the tempo map when it started; tempo edits and a Pattern/Song switch
   during a take are not followed (issue #52).
