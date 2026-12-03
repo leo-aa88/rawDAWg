@@ -147,18 +147,34 @@ fn voice_stealing_is_bounded_and_click_free() {
 }
 
 #[test]
-fn sustain_pedal_defers_release_per_source() {
+fn sustain_pedal_is_one_per_midi_channel_whoever_presses_it() {
+    // ADR 0012 (owner decision on review 6164523843): one pedal per MIDI channel, as a MIDI
+    // instrument has; the last input to press or lift it decides. Held by the typing keyboard's
+    // pedal, a note is released by a MIDI device's pedal-up on its channel, not by one on
+    // another channel
     let mut h = Harness::new(sine_patch(), SR, 256);
-    let pedal_down = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::Control { cc: 64, value: 1.0 });
-    let pedal_up = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::Control { cc: 64, value: 0.0 });
-    let other_pedal_up = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 64, value: 0.0 });
-    let evs = vec![(0, pedal_down), (0, on(1, 60, 1.0)), (4800, off(1, 60)), (9600, other_pedal_up), (24_000, pedal_up)];
+    let pedal = |src, ch, value| TimedEvent::new(0, src, ch, EventKind::Control { cc: 64, value });
+    let evs = vec![
+        (0, pedal(EventSource::TypingKeyboard, 0, 1.0)),
+        (0, on(1, 60, 1.0)),
+        (4800, off(1, 60)),
+        (9600, pedal(EventSource::MidiDevice(0), 1, 0.0)),
+        (24_000, pedal(EventSource::MidiDevice(0), 0, 0.0)),
+    ];
     let buf = h.render(48_000, 256, &evs);
-    // held by pedal between 0.1 s and 0.5 s (other source's pedal-up must not release it)
+    // held by the pedal between 0.1 s and 0.5 s (another channel's pedal-up must not release it)
     assert!(rms(&buf[12_000..24_000]) > 0.02);
-    assert!(rms(&buf[14_400..16_800]) > 0.02);
-    // released after pedal up (180 ms release)
+    // released after any input's pedal-up on its channel (180 ms release)
     assert_eq!(peak(&buf[40_000..]), 0.0);
+    // and the pedal is up: the typing keyboard's next note ends at its key
+    let buf = h.render(48_000, 256, &[(0, on(2, 64, 1.0)), (2_400, off(2, 64))]);
+    assert_eq!(peak(&buf[24_000..]), 0.0, "the pedal stayed down for the input that pressed it");
+    // and a pedal pressed by one input holds another input's notes on that channel
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let midi_on = TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 7, 72, 1.0);
+    let midi_off = TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, 7, 72);
+    let buf = h.render(48_000, 256, &[(0, pedal(EventSource::TypingKeyboard, 0, 1.0)), (0, midi_on), (4800, midi_off)]);
+    assert!(rms(&buf[24_000..]) > 0.02, "the typing keyboard's pedal holds the device's note");
 }
 
 #[test]
@@ -712,6 +728,13 @@ fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal_and_a_patch_chan
     );
     assert!(rms(&buf[2_500..3_500]) > 0.02, "the note sounds");
     assert_eq!(peak(&buf[40_000..]), 0.0, "and ends at its key, no pedal holding it");
+    // a note of another input held by the cancelled device's pedal ends with the lift (one
+    // pedal per channel, ADR 0012)
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let buf =
+        h.render(48_000, 256, &[(0, pedal_down), (0, on(3, 67, 1.0)), (1_000, off(3, 67)), (12_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }))]);
+    assert!(rms(&buf[8_000..11_000]) > 0.02, "held by the device's pedal");
+    assert_eq!(peak(&buf[30_000..]), 0.0, "released when the cancellation lifts it");
     // a panic of everything lifts the live inputs' pedals, not the one a playing pattern
     // recorded (independent review: the rest of the passage played dry)
     let transport = EventSource::Transport;

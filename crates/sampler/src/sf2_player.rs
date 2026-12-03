@@ -323,7 +323,7 @@ impl Sf2Player {
     }
 
     fn note_off(&mut self, key: NoteKey) {
-        let pedal = self.sustain.is_down(key.source, key.channel);
+        let pedal = self.sustain.is_down(key.channel);
         for v in &mut self.voices {
             if v.key == Some(key) && !v.released {
                 if pedal {
@@ -345,16 +345,35 @@ impl Sf2Player {
                 v.env.note_off();
             }
         }
-        // the cancellation of a source also lifts its pedals (a pedal left down would hold its
-        // next notes; review 6163823108)
-        self.sustain.cancel(source);
+        // the cancellation of a source also lifts the pedals it pressed (a pedal left down would
+        // hold the next notes; reviews 6163823108, 6164028285)
+        let lifted = self.sustain.cancel(source);
+        for ch in 0..16u8 {
+            if lifted & (1 << ch) != 0 {
+                self.release_sustained(ch);
+            }
+        }
+    }
+
+    /// The pedal of `channel` lifted: the notes it held end, whoever played them (ADR 0012).
+    fn release_sustained(&mut self, channel: u8) {
+        for v in &mut self.voices {
+            if let Some(k) = v.key
+                && v.sustained
+                && k.channel == channel
+            {
+                v.sustained = false;
+                v.released = true;
+                v.env.note_off();
+            }
+        }
     }
 
     /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
     /// that channel; the other channels' play on. As with a note off, the sustain pedal holds
     /// them until it lifts (MIDI 1.0, appendix A-5).
     fn notes_off_channel(&mut self, source: u8, channel: u8) {
-        let pedal = self.sustain.is_down(source, channel);
+        let pedal = self.sustain.is_down(channel);
         for v in &mut self.voices {
             if v.key.is_some_and(|k| k.source == source && k.channel == channel) && !v.released {
                 if pedal {
@@ -387,17 +406,7 @@ impl Sf2Player {
                 let down = value >= 0.5;
                 self.sustain.set(source, ev.channel, down);
                 if !down {
-                    for v in &mut self.voices {
-                        if let Some(k) = v.key
-                            && v.sustained
-                            && k.source == source
-                            && k.channel == ev.channel
-                        {
-                            v.sustained = false;
-                            v.released = true;
-                            v.env.note_off();
-                        }
-                    }
+                    self.release_sustained(ev.channel);
                 }
             }
             // a MIDI channel message: the notes of this source on this channel

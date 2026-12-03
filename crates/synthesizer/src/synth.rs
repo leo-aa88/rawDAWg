@@ -325,7 +325,7 @@ impl Synth {
     }
 
     fn handle_note_off(&mut self, key: NoteKey) {
-        let pedal = self.sustain.is_down(key.source, key.channel);
+        let pedal = self.sustain.is_down(key.channel);
         match self.patch.voice_mode {
             VoiceMode::Poly => {
                 for v in self.voices.iter_mut() {
@@ -359,17 +359,17 @@ impl Synth {
         }
     }
 
-    fn release_sustained(&mut self, source: u8, channel: u8) {
+    /// The pedal of `channel` lifted: the notes it held end, whoever played them (ADR 0012).
+    fn release_sustained(&mut self, channel: u8) {
         for v in self.voices.iter_mut() {
             if let Some(k) = v.key
                 && v.sustained
-                && k.source == source
                 && k.channel == channel
             {
                 v.note_off();
             }
         }
-        if self.mono_active.is_some_and(|k| k.source == source && k.channel == channel) && self.voices[0].sustained {
+        if self.mono_active.is_some_and(|k| k.channel == channel) && self.voices[0].sustained {
             self.voices[0].note_off();
             self.mono_active = None;
         }
@@ -398,7 +398,7 @@ impl Synth {
     /// engine's own cancellation of a source is `EventKind::AllNotesOff`, every channel, pedal
     /// or not.
     fn all_notes_off_channel(&mut self, source: u8, channel: u8) {
-        let pedal = self.sustain.is_down(source, channel);
+        let pedal = self.sustain.is_down(channel);
         let addressed = |k: NoteKey| k.source == source && k.channel == channel;
         match self.patch.voice_mode {
             VoiceMode::Poly => {
@@ -509,7 +509,7 @@ impl Synth {
                     let down = value >= 0.5;
                     self.sustain.set(source, ev.channel, down);
                     if !down {
-                        self.release_sustained(source, ev.channel);
+                        self.release_sustained(ev.channel);
                     }
                 }
                 CC_TIMBRE if self.patch.cc74_brightness => {
@@ -562,9 +562,14 @@ impl Synth {
             EventKind::AllNotesOff { source: src } => {
                 self.all_notes_off(src.map(source_slot));
                 // the engine's cancellation of a source (a device gone or flooded, a panic) also
-                // lifts its pedals: a pedal-up it sent before may not have come, and a pedal left
-                // down would hold its next notes (review 6163823108)
-                self.sustain.cancel(src.map(source_slot));
+                // lifts the pedals it pressed: a pedal-up it sent before may not have come, and a
+                // pedal left down would hold the next notes (reviews 6163823108, 6164028285)
+                let lifted = self.sustain.cancel(src.map(source_slot));
+                for ch in 0..16u8 {
+                    if lifted & (1 << ch) != 0 {
+                        self.release_sustained(ch);
+                    }
+                }
             }
             EventKind::Reset => self.hard_reset(),
             EventKind::Param { id, value } => {

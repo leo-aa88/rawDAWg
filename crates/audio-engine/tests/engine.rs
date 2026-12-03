@@ -4200,3 +4200,116 @@ fn a_rack_that_fills_the_restore_cap_every_block_does_not_hold_back_a_later_rack
     let bend = seen_b.lock().unwrap().iter().find_map(|(_, k)| if let EventKind::PitchBend { value } = k { Some(*value) } else { None });
     assert_eq!(bend, Some(0.5), "rack B's bend restored despite rack A filling the cap every block");
 }
+
+#[test]
+fn stopping_lifts_the_pedal_a_pattern_pressed_and_play_presses_it_again() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    // ADR 0012: one sustain pedal per MIDI channel, whoever presses it. A pattern that holds the
+    // pedal down is stopped: its pedal must not hold the notes played live after, and Play
+    // presses it again (the controllers are restored at the playhead)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 1.0 } }];
+    let ch = p.channels[0].id;
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().unwrap();
+    let a = EventSource::MidiDevice(0);
+    let key = |engine: &mut Engine, live: &mut rawdawg_audio_engine::LiveInputSender, id| {
+        assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, id, 60, 0.9), 0));
+        render_peak(engine, 256, 4);
+        assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, id, 60), 0));
+        render_peak(engine, 256, 400);
+        render_peak(engine, 256, 4)
+    };
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 8);
+    assert!(key(&mut engine, &mut live, 1) > 0.01, "playing: the pattern's pedal holds the live note too (one pedal)");
+    handle.send(EngineCommand::Stop).unwrap();
+    render_peak(&mut engine, 256, 400);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "stopping ends what the pedal held");
+    assert!(key(&mut engine, &mut live, 2) < 1e-4, "stopped: the pattern's pedal no longer holds a live note");
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 8);
+    assert!(key(&mut engine, &mut live, 3) > 0.01, "Play presses it again");
+}
+
+#[test]
+fn an_edit_while_playing_does_not_lift_the_pedal_a_live_player_holds() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // independent review of ADR 0012: a plan swap (any edit while playing) restores the
+    // pattern's controllers at the playhead; with one pedal per MIDI channel its pedal-up cut
+    // the sustain a live player held. The pattern's pedal is up from tick 0; the player holds
+    // the pedal and a note; an edit swaps the plan: the note is still held. Play and seeks
+    // still restore the pedal
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 0.0 } }];
+    let ch = p.channels[0].id;
+    let first = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+    // an edit that keeps the instrument: its voices and pedal carry over
+    let second = compile(&p, 2, 256, &limits, &first.fingerprints, &rawdawg_audio_engine::NoAssets).unwrap();
+    assert!(second.plan.channels[0].carry_over);
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(first.plan);
+    let mut live = handle.take_live_input().unwrap();
+    let a = EventSource::MidiDevice(0);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 8);
+    assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 0));
+    assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 0));
+    render_peak(&mut engine, 256, 4);
+    assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 1, 60), 0));
+    render_peak(&mut engine, 256, 4);
+    assert!(handle.publish_plan(second.plan).is_ok());
+    // well past the 180 ms release, inside the pattern's first pass (96 000 frames: its own
+    // pedal-up at tick 0 plays again at the wrap, as recorded)
+    render_peak(&mut engine, 256, 60);
+    assert!(render_peak(&mut engine, 256, 4) > 0.01, "the edit lifted the player's pedal");
+    // a seek restores the pattern's pedal (up), also in the block of another edit: the held
+    // note ends
+    let third = compile(&p, 3, 256, &limits, &second.fingerprints, &rawdawg_audio_engine::NoAssets).unwrap();
+    assert!(handle.publish_plan(third.plan).is_ok());
+    handle.send(EngineCommand::SeekTick(10)).unwrap();
+    render_peak(&mut engine, 256, 60);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "a seek restores the pattern's pedal");
+}
+
+#[test]
+fn after_an_edits_restore_a_refused_pattern_pedal_is_still_restored() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // the plan swap's restore leaves the pedal alone only while it runs: after it, a pattern
+    // pedal that finds its block full is restored at the next block as any controller is. The
+    // pattern presses the pedal at tick 200 (frame 5 000) and plays a note from tick 100 to 300;
+    // an edit swaps the plan before, and another device fills the block of the press
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[(100, 200, 60)]);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(200), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 1.0 } }];
+    let ch = p.channels[0].id;
+    let first = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+    let second = compile(&p, 2, 256, &limits, &first.fingerprints, &rawdawg_audio_engine::NoAssets).unwrap();
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(first.plan);
+    let mut live = handle.take_live_input().unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 2);
+    assert!(handle.publish_plan(second.plan).is_ok());
+    render_peak(&mut engine, 256, 2);
+    // the press is due in block 19 (frames 4 864..5 120): fill that block's stage
+    render_peak(&mut engine, 256, 15);
+    let b = EventSource::MidiDevice(1);
+    for _ in 0..16 {
+        assert!(live.send_event(ch, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 0));
+    }
+    // the note ends at tick 300 (frame 7 500) and, unheld, is silent 180 ms later (frame 16 140,
+    // block 63); the restored pedal holds it. Checked in blocks 66..70, inside the pattern's
+    // first pass (its loop wrap would restore the pedal anyway)
+    render_peak(&mut engine, 256, 47);
+    assert!(render_peak(&mut engine, 256, 4) > 0.01, "the pattern's pedal was lost after the edit's restore");
+}

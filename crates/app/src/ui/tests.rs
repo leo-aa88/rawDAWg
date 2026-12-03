@@ -8665,84 +8665,6 @@ fn all_notes_off_from_one_device_ends_only_its_notes_in_the_take_and_its_playbac
 }
 
 #[test]
-fn one_devices_sustain_pedal_holds_only_its_notes_in_the_take_and_its_playback() {
-    use rawdawg_audio_engine::commands::EngineCommand;
-    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
-    // review 6163823108: two devices on one rack channel and MIDI channel, only A presses the
-    // sustain pedal. Live, the pedal holds A's notes only: B's note ends at its key. The take
-    // kept the pedal without its device, and playback (one source) held B's note to A's lift.
-    // Recorded, committed, played back: A's note lasts to the lift, B's to its key, and a
-    // take of one device keeps its pedal as played
-    let record = |events: &[(EventSource, TimedEvent, u64)]| {
-        let mut h = Harness::new(None);
-        let mut rig = RecordRig::new(&mut h);
-        h.app.prefs.count_in_bars = 0;
-        h.app.set_record_armed(true);
-        h.app.play_pressed();
-        for (_, ev, at) in events {
-            assert!(rig.live.send_event(rig.channel, *ev, *at));
-        }
-        rig.render(110);
-        h.app.poll_record();
-        h.app.set_record_armed(false);
-        rig.render(1);
-        h.app.poll_record();
-        (h, rig)
-    };
-    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
-    let pedal = |value| TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value });
-    let (h, rig) = record(&[
-        (a, pedal(1.0), 2_500),
-        (a, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 2_500),
-        (b, TimedEvent::note_on(0, b, 0, 1, 64, 0.9), 2_500),
-        (a, TimedEvent::note_off(0, a, 0, 1, 60), 7_500),
-        (b, TimedEvent::note_off(0, b, 0, 1, 64), 12_500),
-        (a, pedal(0.0), 25_000),
-    ]);
-    assert_eq!(rig.notes(&h), vec![(60, 100, 900), (64, 100, 400)], "A's note held to the lift, B's to its key");
-    let lane = h.app.project.pattern(rig.pattern).unwrap().lanes.iter().find(|l| !l.notes.is_empty()).expect("the take");
-    assert!(lane.controllers.is_empty(), "the shared channel's pedal is in the notes: {:?}", lane.controllers);
-    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
-    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
-    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
-    engine.install_plan(plan);
-    let ci = h.app.project.channels.iter().position(|c| c.id == rig.channel).unwrap();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
-    engine.plan_mut().channels[ci].processor = Box::new(EventSpy(seen.clone()));
-    handle.send(EngineCommand::Play).unwrap();
-    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
-    for _ in 0..110 {
-        engine.render_block(&mut l, &mut r);
-    }
-    let events: Vec<(i64, String)> = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(f, k)| {
-            (
-                *f,
-                match k {
-                    EventKind::NoteOn { pitch, .. } => format!("on {pitch}"),
-                    EventKind::NoteOff { pitch, .. } => format!("off {pitch}"),
-                    other => format!("{other:?}"),
-                },
-            )
-        })
-        .collect();
-    let want: Vec<(i64, String)> = [(2_500, "on 60"), (2_500, "on 64"), (12_500, "off 64"), (25_000, "off 60")].iter().map(|(f, s)| (*f, s.to_string())).collect();
-    assert_eq!(events, want, "replayed as played live");
-    // one device: the take keeps its pedal as played
-    let (h, rig) =
-        record(&[(a, pedal(1.0), 2_500), (a, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 2_500), (a, TimedEvent::note_off(0, a, 0, 1, 60), 7_500), (a, pedal(0.0), 25_000)]);
-    assert_eq!(rig.notes(&h), vec![(60, 100, 200)]);
-    let lane = h.app.project.pattern(rig.pattern).unwrap().lanes.iter().find(|l| !l.notes.is_empty()).expect("the take");
-    assert_eq!(
-        lane.controllers.iter().map(|c| (c.tick.0, c.kind)).collect::<Vec<_>>(),
-        vec![(100, rawdawg_project::ControllerKind::Cc { cc: 64, value: 1.0 }), (1000, rawdawg_project::ControllerKind::Cc { cc: 64, value: 0.0 })]
-    );
-}
-
-#[test]
 fn a_take_keeps_the_pedal_lift_of_a_cancelled_device_and_replays_its_next_note_unheld() {
     use rawdawg_audio_engine::commands::EngineCommand;
     use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
@@ -8790,64 +8712,109 @@ fn a_take_keeps_the_pedal_lift_of_a_cancelled_device_and_replays_its_next_note_u
     assert!(peaks[120..].iter().all(|p| *p < 1e-4), "the second note was held past its key: {:?}", &peaks[120..125]);
 }
 
-#[test]
-fn cancelling_one_pedal_device_does_not_lift_another_devices_pedal_in_the_take() {
+/// Record live events (each at its stream frame; a `None` event cancels the device then) into
+/// the app's pattern with the native synth, commit the take, and return the block peaks heard
+/// live while recording and those of the committed pattern played back from its start.
+fn record_and_replay(h: &mut Harness, events: &[(Option<rawdawg_types::events::TimedEvent>, rawdawg_types::events::EventSource, u64)], blocks: usize) -> (Vec<f32>, Vec<f32>) {
     use rawdawg_audio_engine::commands::EngineCommand;
-    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
-    // review 6164383209: B and A press the sustain pedal on one MIDI channel, A plays and
-    // releases a note, then B is cancelled (unplugged) with A's pedal still down. Live, A's
-    // pedal holds A's note until A lifts it; the take wrote B's cancellation as a pedal-up for
-    // the whole channel and replay released A's note there. Recorded, committed, replayed
-    let mut h = Harness::new(None);
-    let mut rig = RecordRig::new(&mut h);
+    let mut rig = RecordRig::new(h);
     h.app.prefs.count_in_bars = 0;
     h.app.set_record_armed(true);
     h.app.play_pressed();
-    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
-    let pedal = |src, value| TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value });
-    assert!(rig.live.send_event(rig.channel, pedal(b, 1.0), 2_500));
-    assert!(rig.live.send_event(rig.channel, pedal(a, 1.0), 5_000));
-    rig.note(1, 60, true, 7_500);
-    rig.note(1, 60, false, 10_000);
-    rig.render(50);
-    assert!(rig.live.send_cancel(b));
-    rig.render(10);
-    assert!(rig.live.send_event(rig.channel, pedal(a, 0.0), 25_000));
-    rig.render(120);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut live = Vec::new();
+    let mut sent = 0;
+    for block in 0..blocks {
+        let end = (block as u64 + 1) * 256;
+        while sent < events.len() && events[sent].2 < end + 256 {
+            match events[sent].0 {
+                Some(ev) => assert!(rig.live.send_event(rig.channel, ev, events[sent].2)),
+                None => assert!(rig.live.send_cancel(events[sent].1)),
+            }
+            sent += 1;
+        }
+        rig.engine.render_block(&mut l, &mut r);
+        live.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    }
     h.app.poll_record();
     h.app.set_record_armed(false);
     rig.render(1);
     h.app.poll_record();
-    assert_eq!(rig.notes(&h), vec![(60, 300, 700)], "A's note held to A's own lift");
     let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
     let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
     let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
     engine.install_plan(plan);
-    let ci = h.app.project.channels.iter().position(|c| c.id == rig.channel).unwrap();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
-    engine.plan_mut().channels[ci].processor = Box::new(EventSpy(seen.clone()));
     handle.send(EngineCommand::Play).unwrap();
-    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
-    for _ in 0..120 {
+    let mut replay = Vec::new();
+    for _ in 0..blocks {
         engine.render_block(&mut l, &mut r);
+        replay.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
     }
-    let events: Vec<(i64, String)> = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(f, k)| {
-            (
-                *f,
-                match k {
-                    EventKind::NoteOn { pitch, .. } => format!("on {pitch}"),
-                    EventKind::NoteOff { pitch, .. } => format!("off {pitch}"),
-                    other => format!("{other:?}"),
-                },
-            )
-        })
-        .collect();
-    let want: Vec<(i64, String)> = [(7_500, "on 60"), (25_000, "off 60")].iter().map(|(f, s)| (*f, s.to_string())).collect();
-    assert_eq!(events, want, "replayed as A's pedal held it, no channel-wide lift at B's cancellation");
+    (live, replay)
+}
+
+/// The blocks where something sounds (a peak above -60 dB).
+fn sounding(peaks: &[f32]) -> Vec<bool> {
+    peaks.iter().map(|p| *p > 1e-3).collect()
+}
+
+#[test]
+fn a_take_replays_the_sustain_pedal_as_it_was_heard_live() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // ADR 0012 (owner decision on reviews 6164028285..6164523843): one sustain pedal per MIDI
+    // channel, whoever presses it, live and in replay, so a take replays as it was heard. At
+    // 120 BPM a tick is 25 frames
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let pedal = |src, value| Some(TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value }));
+    let on = |src, id, pitch| Some(TimedEvent::note_on(0, src, 0, id, pitch, 0.9));
+    let off = |src, id, pitch| Some(TimedEvent::note_off(0, src, 0, id, pitch));
+    let ctl = |tick: i64, value| rawdawg_project::ControllerEvent {
+        id: rawdawg_types::ControllerEventId::new(),
+        tick: rawdawg_types::units::Tick(tick),
+        channel: 0,
+        kind: rawdawg_project::ControllerKind::Cc { cc: 64, value },
+    };
+    let compare = |what: &str, live: &[f32], replay: &[f32]| {
+        assert!(live.iter().any(|p| *p > 0.01), "{what}: something was played");
+        let (l, r) = (sounding(live), sounding(replay));
+        let differ: Vec<usize> = (0..l.len()).filter(|i| l[*i] != r[*i]).collect();
+        assert!(differ.is_empty(), "{what}: replay differs from what was heard in blocks {differ:?}");
+    };
+
+    // two devices on one channel, only A pedals; B's key comes up before A lifts the pedal:
+    // the one pedal holds B's note too, live and in replay
+    let mut h = Harness::new(None);
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(pedal(a, 1.0), a, 2_500), (on(a, 1, 60), a, 2_500), (on(b, 1, 64), b, 2_500), (off(a, 1, 60), a, 7_500), (off(b, 1, 64), b, 12_500), (pedal(a, 0.0), a, 25_000)],
+        160,
+    );
+    compare("one pedal, two devices", &live, &replay);
+    assert!(sounding(&live)[90], "the pedal holds both notes to its lift (block 90, frame 23 040)");
+
+    // review 6164523843: an overdub onto a pattern whose pedal is down from tick 100 to 900. B
+    // presses and lifts (ticks 120, 150), A presses (190), plays a note (240 to 300) and lifts
+    // (500). Replay matches what was heard
+    let mut h = Harness::new(None);
+    let channel = h.app.selected_channel.expect("a channel");
+    h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).expect("its lane").controllers = vec![ctl(100, 1.0), ctl(900, 0.0)];
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(pedal(b, 1.0), b, 3_000), (pedal(b, 0.0), b, 3_750), (pedal(a, 1.0), a, 4_750), (on(a, 1, 60), a, 6_000), (off(a, 1, 60), a, 7_500), (pedal(a, 0.0), a, 12_500)],
+        160,
+    );
+    compare("overdub onto a pattern's pedal", &live, &replay);
+
+    // two devices press the pedal, A plays, B is cancelled (unplugged) while A's pedal is down
+    // (review 6164383209): A pressed it last, it holds A's note to A's lift, live and in replay
+    let mut h = Harness::new(None);
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(pedal(b, 1.0), b, 2_500), (pedal(a, 1.0), a, 5_000), (on(a, 1, 60), a, 7_500), (off(a, 1, 60), a, 10_000), (None, b, 12_800), (pedal(a, 0.0), a, 25_000)],
+        160,
+    );
+    compare("another device cancelled", &live, &replay);
+    assert!(sounding(&replay)[90], "held to A's lift");
 }
 
 #[test]

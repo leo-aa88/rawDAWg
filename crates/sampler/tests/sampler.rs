@@ -363,6 +363,22 @@ fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal() {
         assert!(rms(&buf[2_500..3_500]) > 0.05, "{name}: the note sounds");
         assert!(rms(&buf[60_000..96_000]) < 0.002, "{name}: and ends at its key, no pedal holding it");
     }
+    // another input's note held by the cancelled device's pedal ends with the lift (one pedal
+    // per channel, ADR 0012)
+    let other = [
+        (0, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 69, 1.0)),
+        (1_000, TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 1, 69)),
+        (20_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) })),
+    ];
+    let mut s = sampler(looped.clone(), sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+        let buf = run(proc_, 96_000, 256, &other);
+        assert!(rms(&buf[10_000..19_000]) > 0.05, "{name}: held by the device's pedal");
+        assert!(rms(&buf[60_000..96_000]) < 0.002, "{name}: released when the cancellation lifts it");
+    }
     // a panic of everything lifts the live inputs' pedals, not the one a playing pattern
     // recorded (independent review)
     for src in [EventSource::Transport, EventSource::MidiDevice(0)] {

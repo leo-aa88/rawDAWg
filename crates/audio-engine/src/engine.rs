@@ -589,6 +589,12 @@ pub struct Engine {
     position: i64,
     loop_enabled_override: Option<bool>,
     pending_stop_release: bool,
+    /// Controllers whose pending restore comes from a plan swap (an edit while playing), one
+    /// bit each as `chase_pending`: such a restore leaves the sustain pedal as it is. A pedal is
+    /// one per MIDI channel (ADR 0012), and an edit is no musical event: restoring the
+    /// pattern's pedal would cut the sustain a live player holds. Play, seeks and loop wraps
+    /// restore it, and so does the restore of a refused pedal event.
+    chase_keep_pedal: [u64; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
     /// Frames rendered so far (the stream clock timed live events are placed on).
     rendered: u64,
     /// Frames the transport has played (see [`EngineStatus::transport_clock`]).
@@ -769,6 +775,7 @@ impl Engine {
             position: 0,
             loop_enabled_override: None,
             pending_stop_release: false,
+            chase_keep_pedal: [0; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
             rendered: 0,
             transport_clock: 0,
             block_frames: 0,
@@ -834,7 +841,13 @@ impl Engine {
         // Keep playing and keep the list of sounding scheduled notes: carried-over
         // processors still hold those voices and need their note-offs. Channels that
         // were rebuilt start silent and simply ignore the eventual note-off.
+        // a restore a Play, seek or loop wrap left pending goes on writing the pedal; otherwise
+        // this swap's restore leaves it
+        let musical_pending = self.ctrl_chase && self.chase_keep_pedal.iter().all(|w| *w == 0);
         self.reseek_cursor();
+        if !musical_pending {
+            self.chase_keep_pedal = self.chase_pending;
+        }
     }
 
     /// The tempo at the playhead, in the current mode, for the UI.
@@ -874,6 +887,7 @@ impl Engine {
         }
         self.chase_from = [0; crate::schedule::MAX_CHASED_CONTROLLERS];
         self.ctrl_chase = true;
+        self.chase_keep_pedal = [0; crate::schedule::MAX_CHASED_CONTROLLERS / 64];
     }
 
     /// Restore one recorded controller at the next block (its value due in a block found no
@@ -881,6 +895,8 @@ impl Engine {
     fn restore_controller(&mut self, key: (u16, u8, u8)) {
         if let Ok(k) = self.schedule().controller_chase_keys.binary_search(&key) {
             self.chase_pending[k / 64] |= 1 << (k % 64);
+            // a refused pedal event is restored, whatever restore was under way
+            self.chase_keep_pedal[k / 64] &= !(1 << (k % 64));
             self.chase_from[k] = 0;
             self.ctrl_chase = true;
         }
@@ -1481,9 +1497,13 @@ impl Engine {
                     if self.chase_pending[k / 64] & (1 << (k % 64)) == 0 {
                         continue;
                     }
+                    let sustain = |c: &crate::schedule::ScheduledController| matches!(c.kind, rawdawg_project::ControllerKind::Cc { cc: 64, .. });
+                    let keep_pedal = self.chase_keep_pedal[k / 64] & (1 << (k % 64)) != 0;
                     if latest[k] != u32::MAX {
                         let c = self.schedule().controllers[latest[k] as usize];
-                        if c.is_controller_reset() {
+                        if keep_pedal && sustain(&c) {
+                            // a plan swap's restore leaves the pedal as it is
+                        } else if c.is_controller_reset() {
                             let skip = usize::from(self.chase_from[k]);
                             for (n, d) in c.reset_writes().into_iter().enumerate().skip(skip) {
                                 // a controller set after the reset keeps its value; one set before it
@@ -1495,7 +1515,7 @@ impl Engine {
                                     .binary_search(&d.key())
                                     .ok()
                                     .is_some_and(|j| latest[j] != u32::MAX && (latest[j] > latest[k] || self.chase_pending[j / 64] & (1 << (j % 64)) != 0));
-                                if !own {
+                                if !own && !(keep_pedal && sustain(&d)) {
                                     match self.stage_restored(d, block_offset, &mut writes) {
                                         Restored::Written => {}
                                         Restored::NoRoom => {
@@ -1527,6 +1547,7 @@ impl Engine {
                         }
                     }
                     self.chase_pending[k / 64] &= !(1 << (k % 64));
+                    self.chase_keep_pedal[k / 64] &= !(1 << (k % 64));
                     self.chase_from[k] = 0;
                 }
                 self.ctrl_chase = self.chase_pending.iter().any(|w| *w != 0);
@@ -2059,6 +2080,12 @@ impl Engine {
         if self.pending_stop_release {
             self.pending_stop_release = false;
             self.release_all_scheduled();
+            // stopped: the pedal the pattern pressed is lifted too, or it would hold the notes
+            // played live after (one pedal per MIDI channel, ADR 0012); Play restores it with
+            // the other controllers
+            if !self.playing {
+                self.release(Some(EventSource::Transport));
+            }
         }
         // 3. transport schedule
         self.schedule_block(frames);

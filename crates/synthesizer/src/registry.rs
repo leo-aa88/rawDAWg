@@ -26,10 +26,13 @@ pub struct NoteKey {
     pub pitch: u8,
 }
 
-/// Per-(source, channel) sustain pedal state.
+/// The sustain pedal of each MIDI channel (ADR 0012): one per channel, as a MIDI instrument
+/// has, whichever input presses it; the last to press or lift it decides. It remembers who
+/// pressed it, so the cancellation of that source lifts it.
 #[derive(Clone, Debug)]
 pub struct SustainTable {
-    down: [[bool; 16]; SOURCE_SLOTS],
+    /// The source slot that pressed each channel's pedal, `None` while it is up.
+    down: [Option<u8>; 16],
 }
 
 impl Default for SustainTable {
@@ -40,36 +43,37 @@ impl Default for SustainTable {
 
 impl SustainTable {
     pub fn new() -> Self {
-        Self { down: [[false; 16]; SOURCE_SLOTS] }
+        Self { down: [None; 16] }
     }
+    /// `source` pressed (`down`) or lifted the pedal of `channel`.
     pub fn set(&mut self, source: u8, channel: u8, down: bool) {
-        self.down[usize::from(source) % SOURCE_SLOTS][usize::from(channel) % 16] = down;
+        self.down[usize::from(channel) % 16] = down.then_some(source % SOURCE_SLOTS as u8);
     }
-    pub fn is_down(&self, source: u8, channel: u8) -> bool {
-        self.down[usize::from(source) % SOURCE_SLOTS][usize::from(channel) % 16]
+    pub fn is_down(&self, channel: u8) -> bool {
+        self.down[usize::from(channel) % 16].is_some()
     }
     pub fn clear(&mut self) {
-        self.down = [[false; 16]; SOURCE_SLOTS];
+        self.down = [None; 16];
     }
-    /// Lift every pedal of one source (its cancellation).
-    pub fn clear_source(&mut self, source: u8) {
-        self.down[usize::from(source) % SOURCE_SLOTS] = [false; 16];
-    }
-    /// Lift the pedals a cancellation of `source` (every live source when `None`) ends: a
-    /// panic of everything lifts the live inputs' pedals, not the one a playing pattern
-    /// recorded (the transport plays on, and nothing would put it back down).
-    pub fn cancel(&mut self, source: Option<u8>) {
-        match source {
-            Some(s) => self.clear_source(s),
-            None => {
-                let transport = source_slot(EventSource::Transport);
-                for s in 0..SOURCE_SLOTS as u8 {
-                    if s != transport {
-                        self.clear_source(s);
-                    }
-                }
+    /// Lift the pedals a cancellation of `source` ends: those it pressed (every live source's
+    /// when `None`: a panic of everything leaves the pedal a playing pattern pressed, the
+    /// transport plays on and nothing would put it back down). Returns the channels lifted,
+    /// one bit each.
+    pub fn cancel(&mut self, source: Option<u8>) -> u16 {
+        let transport = source_slot(EventSource::Transport);
+        let mut lifted = 0u16;
+        for (ch, down) in self.down.iter_mut().enumerate() {
+            let ends = match (*down, source) {
+                (Some(by), Some(s)) => by == s % SOURCE_SLOTS as u8,
+                (Some(by), None) => by != transport,
+                (None, _) => false,
+            };
+            if ends {
+                *down = None;
+                lifted |= 1 << ch;
             }
         }
+        lifted
     }
 }
 
@@ -206,14 +210,22 @@ mod tests {
     }
 
     #[test]
-    fn sustain_isolated_per_source_and_channel() {
+    fn one_pedal_per_channel_and_a_cancellation_lifts_the_pedal_its_source_pressed() {
+        let (a, b, t) = (source_slot(EventSource::MidiDevice(0)), source_slot(EventSource::MidiDevice(1)), source_slot(EventSource::Transport));
         let mut s = SustainTable::new();
-        s.set(source_slot(EventSource::MidiDevice(0)), 3, true);
-        assert!(s.is_down(source_slot(EventSource::MidiDevice(0)), 3));
-        assert!(!s.is_down(source_slot(EventSource::MidiDevice(1)), 3));
-        assert!(!s.is_down(source_slot(EventSource::MidiDevice(0)), 4));
+        s.set(a, 3, true);
+        assert!(s.is_down(3) && !s.is_down(4), "per channel");
+        s.set(b, 3, false);
+        assert!(!s.is_down(3), "any input's pedal-up lifts it: one pedal");
+        s.set(a, 3, true);
+        s.set(t, 4, true);
+        assert_eq!(s.cancel(Some(b)), 0, "b pressed none");
+        assert_eq!(s.cancel(None), 1 << 3, "a panic lifts the live inputs' pedals, not the transport's");
+        assert!(s.is_down(4));
+        assert_eq!(s.cancel(Some(t)), 1 << 4);
+        s.set(a, 3, true);
         s.clear();
-        assert!(!s.is_down(5, 3));
+        assert!(!s.is_down(3));
     }
 
     #[test]
