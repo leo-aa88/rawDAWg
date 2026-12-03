@@ -399,8 +399,13 @@ decision 2026-12-01):
   stays pending while the other racks' go on, and each restore starts where the last one ran
   out of writes, round the controllers, so one busy rack never holds back another's restore
   (reviews 6160701540, 6161024506). Undoing a channel's deletion brings back its lanes'
-  recorded controllers with its notes. All Notes Off (CC 123) and All Sound Off (CC 120) act
-  on the MIDI channel they address, in the native instruments as in MIDI (review 6161024506). For the reconstruction to match playback the native instruments keep MIDI's
+  recorded controllers with its notes, as stored: controllers a shortened pattern kept past its
+  end are restored (and duplicated) under the saved project's rules, not refused as a new
+  recording would be, and a refused undo or redo keeps its entry (`RestoreControllerEvents`;
+  reviews 6161024506, 6163174319). All Notes Off (CC 123) and All Sound Off (CC 120) act
+  on the MIDI channel they address, in the native instruments as in MIDI; All Notes Off is a
+  note off for each of those notes, so that channel's sustain pedal holds them until it lifts
+  (MIDI 1.0, appendix A-5; reviews 6161024506, 6163174319). For the reconstruction to match playback the native instruments keep MIDI's
   split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
   the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
   pressure and the pedal; only the engine's own Reset does it all. Controls of one

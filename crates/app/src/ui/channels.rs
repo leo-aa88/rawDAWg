@@ -38,7 +38,8 @@ pub(crate) fn duplicate_channel(project: &Project, id: ChannelId, with_notes: bo
             }
             if !lane.controllers.is_empty() {
                 let events = lane.controllers.iter().map(|e| rawdawg_project::ControllerEvent { id: ControllerEventId::new(), ..*e }).collect();
-                commands.push(Command::AddControllerEvents { pattern_id: pattern.id, channel_id: new_id, events });
+                // a copy of stored events, past a shortened pattern's end too (not a new recording)
+                commands.push(Command::RestoreControllerEvents { pattern_id: pattern.id, channel_id: new_id, events });
             }
         }
     }

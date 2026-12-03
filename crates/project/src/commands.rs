@@ -137,6 +137,16 @@ pub enum Command {
         channel_id: ChannelId,
         ids: Vec<ControllerEventId>,
     },
+    /// Put back controller events a removal took (the undo of Clear controllers and of Delete
+    /// channel), or copy a lane's stored events (Duplicate channel with its notes). They are
+    /// checked as a saved project is, not as a new recording: a pattern shortened after its
+    /// recording keeps the controllers past its new end, and they come back with the rest
+    /// (lengthening the pattern again uncovers them).
+    RestoreControllerEvents {
+        pattern_id: PatternId,
+        channel_id: ChannelId,
+        events: Vec<ControllerEvent>,
+    },
     /// Replace notes by id (move/resize/velocity edits).
     UpdateNotes {
         pattern_id: PatternId,
@@ -383,7 +393,7 @@ impl Command {
                         }
                         // the lane's recorded expression comes back with its notes
                         if !lane.controllers.is_empty() {
-                            restores.push(Command::AddControllerEvents { pattern_id: pat.id, channel_id: id, events: lane.controllers });
+                            restores.push(Command::RestoreControllerEvents { pattern_id: pat.id, channel_id: id, events: lane.controllers });
                         }
                     }
                 }
@@ -570,7 +580,38 @@ impl Command {
                         true
                     }
                 });
-                Ok(Command::AddControllerEvents { pattern_id, channel_id, events: removed })
+                Ok(Command::RestoreControllerEvents { pattern_id, channel_id, events: removed })
+            }
+            Command::RestoreControllerEvents { pattern_id, channel_id, events } => {
+                if p.pattern(pattern_id).is_none() {
+                    return Err(unknown("pattern", pattern_id));
+                }
+                if p.channel(channel_id).is_none() {
+                    return Err(unknown("channel", channel_id));
+                }
+                // the rules `validate` holds a loaded project to: no limit at the pattern's end
+                for e in &events {
+                    if !crate::validate::controller_event_ok(e) {
+                        return Err(CommandError::Invalid(format!("controller event {}", e.id)));
+                    }
+                }
+                let pat = p.pattern_mut(pattern_id).expect("checked");
+                let lane = match pat.lanes.iter().position(|l| l.channel_id == channel_id) {
+                    Some(i) => &mut pat.lanes[i],
+                    None => {
+                        pat.lanes.push(Lane { channel_id, notes: vec![], controllers: vec![] });
+                        pat.lanes.last_mut().expect("just pushed")
+                    }
+                };
+                // a recorded lane can hold many events: one pass over a set, not every pair
+                let mut seen: std::collections::HashSet<ControllerEventId> = lane.controllers.iter().map(|x| x.id).collect();
+                if !events.iter().all(|e| seen.insert(e.id)) {
+                    return Err(CommandError::Invalid("controller event id already exists".into()));
+                }
+                let ids: Vec<ControllerEventId> = events.iter().map(|e| e.id).collect();
+                lane.controllers.extend(events);
+                lane.controllers.sort_by_key(|e| e.tick.0);
+                Ok(Command::RemoveControllerEvents { pattern_id, channel_id, ids })
             }
             Command::AddNotes { pattern_id, channel_id, notes } => {
                 let length = p.pattern(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?.length_ticks;
@@ -953,6 +994,7 @@ impl Command {
             Command::SetTempoMap { .. } => "Edit tempo map",
             Command::AddControllerEvents { .. } => "Record controllers",
             Command::RemoveControllerEvents { .. } => "Remove controllers",
+            Command::RestoreControllerEvents { .. } => "Restore controllers",
             Command::SetMeterMap { .. } => "Edit time signatures",
             Command::AddChannel { .. } => "Add channel",
             Command::RemoveChannel { .. } => "Delete channel",
@@ -1227,7 +1269,14 @@ impl History {
             return Err(CommandError::GestureActive);
         }
         let (inverse, label) = self.undo.pop().ok_or(CommandError::NothingToUndo)?;
-        let redo = inverse.apply(p)?;
+        // a refused undo changes nothing (a batch rolls back) and stays to be tried again
+        let redo = match inverse.clone().apply(p) {
+            Ok(redo) => redo,
+            Err(e) => {
+                self.undo.push((inverse, label));
+                return Err(e);
+            }
+        };
         self.redo.push((redo, label));
         self.revision += 1;
         Ok(label)
@@ -1241,7 +1290,13 @@ impl History {
             return Err(CommandError::GestureActive);
         }
         let (cmd, label) = self.redo.pop().ok_or(CommandError::NothingToRedo)?;
-        let inverse = cmd.apply(p)?;
+        let inverse = match cmd.clone().apply(p) {
+            Ok(inverse) => inverse,
+            Err(e) => {
+                self.redo.push((cmd, label));
+                return Err(e);
+            }
+        };
         self.undo.push((inverse, label));
         self.revision += 1;
         Ok(label)
@@ -1398,6 +1453,74 @@ mod tests {
         assert!(p.patterns[0].lanes.is_empty());
         h.undo(&mut p).unwrap();
         assert_eq!(p, before);
+    }
+
+    #[test]
+    fn undoing_a_channel_delete_restores_controllers_a_shortened_pattern_kept() {
+        // review 6163174319: a bend recorded in bar 2, the pattern shortened to bar 1 (its notes
+        // all in bar 1), the channel deleted: Undo re-added the bend as a new recording, which
+        // refuses a controller past the pattern's end; the batch rolled back and the undo
+        // entry was gone, so the channel and its expression stayed deleted
+        let mut p = proj();
+        let mut h = History::new();
+        let pid = p.patterns[0].id;
+        let cid = p.channels[0].id;
+        h.apply(&mut p, Command::SetPatternLength { id: pid, length_ticks: Tick(7680), steps: 32, step_ticks: Tick(240) }).unwrap();
+        h.apply(&mut p, Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note(0, 60)] }).unwrap();
+        let bend = ControllerEvent { id: ControllerEventId::new(), tick: Tick(5760), channel: 0, kind: ControllerKind::PitchBend { value: -0.5 } };
+        h.apply(&mut p, Command::AddControllerEvents { pattern_id: pid, channel_id: cid, events: vec![bend] }).unwrap();
+        h.apply(&mut p, Command::SetPatternLength { id: pid, length_ticks: Tick(3840), steps: 16, step_ticks: Tick(240) }).unwrap();
+        crate::validate::validate(&p).unwrap();
+        let before = p.clone();
+        h.apply(&mut p, Command::RemoveChannel { id: cid }).unwrap();
+        assert!(p.channels.is_empty());
+        assert_eq!(h.undo(&mut p), Ok("Delete channel"));
+        assert_eq!(p, before, "the channel, its note and its bend are back");
+        // redo and undo again round-trip
+        h.redo(&mut p).unwrap();
+        assert!(p.channels.is_empty());
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, before);
+        // lengthening the pattern uncovers the bend
+        h.apply(&mut p, Command::SetPatternLength { id: pid, length_ticks: Tick(7680), steps: 32, step_ticks: Tick(240) }).unwrap();
+        assert_eq!(p.patterns[0].lanes[0].controllers, vec![bend]);
+        crate::validate::validate(&p).unwrap();
+
+        // Clear controllers on the shortened pattern comes back the same way
+        h.apply(&mut p, Command::SetPatternLength { id: pid, length_ticks: Tick(3840), steps: 16, step_ticks: Tick(240) }).unwrap();
+        let shortened = p.clone();
+        h.apply(&mut p, Command::RemoveControllerEvents { pattern_id: pid, channel_id: cid, ids: vec![bend.id] }).unwrap();
+        assert!(p.patterns[0].lanes[0].controllers.is_empty());
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, shortened);
+        // a restore still holds the saved-project rules
+        let wild = ControllerEvent { id: ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::PitchBend { value: 2.0 } };
+        assert!(Command::RestoreControllerEvents { pattern_id: pid, channel_id: cid, events: vec![wild] }.apply(&mut p).is_err());
+        assert!(Command::RestoreControllerEvents { pattern_id: pid, channel_id: cid, events: vec![bend] }.apply(&mut p).is_err(), "an id already in the lane");
+        assert_eq!(p, shortened);
+    }
+
+    #[test]
+    fn a_refused_undo_or_redo_keeps_its_entry() {
+        // an undo that cannot apply changes nothing and stays on the stack to be tried again
+        let mut p = proj();
+        let mut h = History::new();
+        let pid = p.patterns[0].id;
+        let cid = p.channels[0].id;
+        h.apply(&mut p, Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note(0, 60)] }).unwrap();
+        let lane = p.patterns[0].lanes.remove(0);
+        assert!(h.undo(&mut p).is_err());
+        assert_eq!((h.undo_len(), h.undo_label()), (1, Some("Add notes")));
+        p.patterns[0].lanes.push(lane);
+        h.undo(&mut p).unwrap();
+        assert!(p.patterns[0].lanes[0].notes.is_empty());
+        // the same for redo
+        let channels = std::mem::take(&mut p.channels);
+        assert!(h.redo(&mut p).is_err());
+        assert_eq!(h.redo_label(), Some("Add notes"));
+        p.channels = channels;
+        h.redo(&mut p).unwrap();
+        assert_eq!(p.patterns[0].lanes[0].notes.len(), 1);
     }
 
     #[test]

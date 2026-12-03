@@ -347,13 +347,19 @@ impl Sf2Player {
         }
     }
 
-    /// All Notes Off (CC 123) on MIDI `channel`: releases the notes `source` plays on that
-    /// channel; the other channels' play on.
+    /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
+    /// that channel; the other channels' play on. As with a note off, the sustain pedal holds
+    /// them until it lifts (MIDI 1.0, appendix A-5).
     fn notes_off_channel(&mut self, source: u8, channel: u8) {
+        let pedal = self.sustain.is_down(source, channel);
         for v in &mut self.voices {
-            if v.key.is_some_and(|k| k.source == source && k.channel == channel) {
-                v.released = true;
-                v.env.note_off();
+            if v.key.is_some_and(|k| k.source == source && k.channel == channel) && !v.released {
+                if pedal {
+                    v.sustained = true;
+                } else {
+                    v.released = true;
+                    v.env.note_off();
+                }
             }
         }
     }

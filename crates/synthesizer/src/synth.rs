@@ -392,17 +392,25 @@ impl Synth {
         }
     }
 
-    /// All Notes Off (CC 123) on MIDI `channel`: releases the notes `source` plays on that
-    /// channel, the other channels' play on (the engine's own cancellation of a source is
-    /// `EventKind::AllNotesOff`, every channel).
+    /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
+    /// that channel, the other channels' play on. The sustain pedal holds them as it holds a
+    /// note off (MIDI 1.0, appendix A-5): with the pedal down they sound until it lifts. The
+    /// engine's own cancellation of a source is `EventKind::AllNotesOff`, every channel, pedal
+    /// or not.
     fn all_notes_off_channel(&mut self, source: u8, channel: u8) {
+        let pedal = self.sustain.is_down(source, channel);
         for v in self.voices.iter_mut() {
-            if v.key.is_some_and(|k| k.source == source && k.channel == channel) {
-                v.note_off();
+            if v.key.is_some_and(|k| k.source == source && k.channel == channel) && !v.released {
+                if pedal {
+                    v.sustained = true;
+                } else {
+                    v.note_off();
+                }
             }
         }
         self.held.remove_source_channel(source, channel);
-        if self.mono_active.is_some_and(|k| k.source == source && k.channel == channel) {
+        // a held mono note stays active for the pedal's release to find it
+        if self.mono_active.is_some_and(|k| k.source == source && k.channel == channel) && !pedal {
             self.mono_active = None;
         }
     }

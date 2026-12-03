@@ -8812,6 +8812,36 @@ fn deleting_a_channel_and_undoing_it_brings_back_its_recorded_expression() {
 }
 
 #[test]
+fn a_channel_whose_shortened_pattern_kept_a_bend_is_deleted_undone_and_duplicated() {
+    use rawdawg_project::{Command, ControllerEvent, ControllerKind};
+    use rawdawg_types::units::Tick;
+    // review 6163174319: a bend recorded in bar 2 of a pattern then shortened to bar 1 stays in
+    // the lane; undoing Delete channel re-added it as a new recording, refused past the
+    // pattern's end, and lost the undo. Duplicate channel (with notes) copied it the same way
+    // and was refused as a whole
+    let mut h = Harness::new(None);
+    let channel = h.app.selected_channel.expect("a channel");
+    let pid = h.app.project.patterns[0].id;
+    let length = h.app.project.patterns[0].length_ticks;
+    let (steps, step_ticks) = (h.app.project.patterns[0].steps, h.app.project.patterns[0].step_ticks);
+    h.app.apply(Command::SetPatternLength { id: pid, length_ticks: Tick(length.0 * 2), steps: steps * 2, step_ticks });
+    let bend = ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(length.0 + 480), channel: 0, kind: ControllerKind::PitchBend { value: 0.5 } };
+    h.app.apply(Command::AddControllerEvents { pattern_id: pid, channel_id: channel, events: vec![bend] });
+    h.app.apply(Command::SetPatternLength { id: pid, length_ticks: length, steps, step_ticks });
+    let lane_of = |h: &Harness, c| h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == c).map(|l| l.controllers.clone());
+    assert_eq!(lane_of(&h, channel), Some(vec![bend]), "kept past the end");
+    let (cmd, _) = rawdawg_project::routing::remove_channel(&h.app.project, channel);
+    h.app.apply(cmd);
+    assert!(h.app.project.channel(channel).is_none(), "deleted");
+    h.app.undo();
+    assert_eq!(lane_of(&h, channel), Some(vec![bend]), "undone: the channel and its bend are back");
+    let (cmd, copy) = crate::ui::channels::duplicate_channel(&h.app.project, channel, true).expect("a copy");
+    h.app.apply(cmd);
+    let copied = lane_of(&h, copy).expect("the copy has a lane");
+    assert_eq!(copied.iter().map(|c| (c.tick, c.kind)).collect::<Vec<_>>(), vec![(bend.tick, bend.kind)], "the copy has the bend");
+}
+
+#[test]
 fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
     use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
     use rawdawg_project::ClipContent;

@@ -282,3 +282,54 @@ fn all_notes_off_releases_only_the_channel_it_addresses_in_the_sampler_and_the_s
     assert!(rms(after) > 0.05, "sf2: channel 1 still sounds");
     assert!((fundamental_frequency(after, SR, 0.2) - 880.0).abs() < 5.0, "sf2: only its note: {}", fundamental_frequency(after, SR, 0.2));
 }
+
+/// Amplitude of the `freq` component of `buf` (one Goertzel bin).
+fn tone(buf: &[f32], freq: f64) -> f64 {
+    let w = std::f64::consts::TAU * freq / SR;
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &x in buf {
+        let s = f64::from(x) + 2.0 * w.cos() * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    let power = s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2;
+    2.0 * power.max(0.0).sqrt() / buf.len() as f64
+}
+
+#[test]
+fn all_notes_off_waits_for_the_sustain_pedal_in_the_sampler_and_the_sf2_player() {
+    // review 6163174319: All Notes Off (CC 123) released the addressed channel's notes with its
+    // sustain pedal down; MIDI 1.0 (appendix A-5) has the pedal hold them. Pedal down on channel
+    // 0, A4 on 0 and A5 on 1 (looping), CC 123 on 0: both play on until the pedal lifts, then
+    // only A5
+    let src = EventSource::Transport;
+    let events = [
+        (0, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (0, TimedEvent::note_on(0, src, 1, 2, 81, 1.0)),
+        (1_000, TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 })),
+        (40_000, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 0.0 })),
+    ];
+    let looped = SamplerPatch {
+        root_pitch: 69,
+        loop_mode: rawdawg_sampler::sampler::LoopMode::Forward,
+        loop_start: 0.1,
+        loop_end: 0.9,
+        loop_crossfade_ms: 4.0,
+        env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.02 },
+        ..SamplerPatch::default()
+    };
+    let mut s = sampler(looped, sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    // the font's samples are 441 Hz and 882 Hz tones (periods of 100 and 50 at 44.1 kHz)
+    for (name, proc_, a4, a5) in [("sampler", &mut s as &mut dyn Processor, 440.0, 880.0), ("sf2", &mut p, 441.0, 882.0)] {
+        let buf = run(proc_, 96_000, 256, &events);
+        let held = &buf[20_000..38_000];
+        assert!(tone(held, a4) > 0.05, "{name}: the pedal holds channel 0's note: {}", tone(held, a4));
+        assert!(tone(held, a5) > 0.05, "{name}: channel 1 sounds: {}", tone(held, a5));
+        let after = &buf[70_000..96_000];
+        assert!(tone(after, a4) < 0.002, "{name}: pedal up releases it: {}", tone(after, a4));
+        assert!(tone(after, a5) > 0.05, "{name}: channel 1 still sounds: {}", tone(after, a5));
+    }
+}

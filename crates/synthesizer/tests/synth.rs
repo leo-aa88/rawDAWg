@@ -575,3 +575,66 @@ fn all_notes_off_releases_only_the_channel_it_addresses() {
     assert!(rms(&after) > 0.05, "channel 1 still sounds");
     assert!((dominant_frequency(&after, SR) - 880.0).abs() < 5.0, "only its note: {}", dominant_frequency(&after, SR));
 }
+
+/// Amplitude of the `freq` component of `buf` (one Goertzel bin).
+fn tone(buf: &[f32], freq: f64) -> f64 {
+    let w = std::f64::consts::TAU * freq / SR;
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &x in buf {
+        let s = f64::from(x) + 2.0 * w.cos() * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    let power = s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2;
+    2.0 * power.max(0.0).sqrt() / buf.len() as f64
+}
+
+#[test]
+fn all_notes_off_waits_for_the_sustain_pedal_of_its_channel() {
+    // review 6163174319: All Notes Off (CC 123) released the addressed channel's notes with its
+    // sustain pedal down; MIDI 1.0 (appendix A-5) has the pedal hold them, as it holds a note
+    // off. Pedal down on channel 0, A on 0 (220 Hz) and A on 1 (880 Hz), CC 123 on 0: both
+    // play on; the pedal lifts: the 220 Hz note ends, channel 1's plays on
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let src = EventSource::Transport;
+    let pedal = |value| TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value });
+    h.block(256, &[pedal(1.0), TimedEvent::note_on(0, src, 0, 1, 57, 0.9), TimedEvent::note_on(0, src, 1, 2, 81, 0.9)]);
+    for _ in 0..20 {
+        h.block(256, &[]);
+    }
+    h.block(256, &[TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 })]);
+    // well past the release a released note would have
+    for _ in 0..200 {
+        h.block(256, &[]);
+    }
+    let mut held = Vec::new();
+    for _ in 0..40 {
+        held.extend(h.block(256, &[]).0);
+    }
+    assert!(tone(&held, 220.0) > 0.05, "the pedal holds channel 0's note: {}", tone(&held, 220.0));
+    assert!(tone(&held, 880.0) > 0.05, "channel 1 sounds: {}", tone(&held, 880.0));
+    h.block(256, &[pedal(0.0)]);
+    for _ in 0..200 {
+        h.block(256, &[]);
+    }
+    let mut after = Vec::new();
+    for _ in 0..40 {
+        after.extend(h.block(256, &[]).0);
+    }
+    assert!(tone(&after, 220.0) < 0.001, "pedal up releases it: {}", tone(&after, 220.0));
+    assert!(tone(&after, 880.0) > 0.05, "channel 1 still sounds: {}", tone(&after, 880.0));
+
+    // a mono patch: the held note waits for the pedal too, and ends when it lifts
+    let mut h = Harness::new(Patch { voice_mode: VoiceMode::MonoLegato, ..sine_patch() }, SR, 256);
+    h.block(256, &[pedal(1.0), TimedEvent::note_on(0, src, 0, 1, 57, 0.9)]);
+    h.block(256, &[TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 })]);
+    for _ in 0..200 {
+        h.block(256, &[]);
+    }
+    assert!(rms(&h.block(256, &[]).0) > 0.05, "mono: the pedal holds the note");
+    h.block(256, &[pedal(0.0)]);
+    for _ in 0..200 {
+        h.block(256, &[]);
+    }
+    assert_eq!(peak(&h.block(256, &[]).0), 0.0, "mono: pedal up releases it");
+}
