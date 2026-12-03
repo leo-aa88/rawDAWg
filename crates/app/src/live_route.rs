@@ -27,6 +27,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Notes the route remembers the channel of at once.
 const MAX_SOUNDING: usize = 1024;
 
+/// Rack channels the route remembers a held sustain pedal on at once.
+const MAX_PEDALS: usize = 256;
+
 /// A note the route sent to an engine channel and has not seen released.
 #[derive(Clone, Copy)]
 struct Sounding {
@@ -101,6 +104,12 @@ struct RouteState {
     /// note-off goes where its note-on went, also after another channel was selected.
     /// Bounded ([`MAX_SOUNDING`]); a note beyond it is released on the selected channel.
     sounding: Vec<Sounding>,
+    /// (source, MIDI channel, rack channel) of every sustain pedal (CC 64) the route sent down
+    /// and has not sent up there: a pedal-up (for a pedal-up or a Reset All Controllers, CC 121,
+    /// which lifts it) goes to each of them, also after another channel was selected, or notes
+    /// the pedal holds there would sound on. Bounded ([`MAX_PEDALS`]); a pedal beyond it lifts on the
+    /// selected channel only.
+    pedals: Vec<(EventSource, u8, ChannelId)>,
     /// Sources that lost an event to a full queue and were cancelled for it: until one of
     /// their events fits again, the rest are dropped without another cancellation (one per
     /// overflow, so a noisy device cannot use up the reserve).
@@ -164,6 +173,7 @@ impl LiveRoute {
         st.overflowed.clear();
         st.owed.clear();
         st.sounding.clear();
+        st.pedals.clear();
     }
 
     /// End a device that was disabled or unplugged (call it once its thread has stopped),
@@ -276,7 +286,7 @@ impl LiveRoute {
             return false;
         }
         let Some(selected) = st.channel else { return false };
-        let RouteState { target, overflowed, owed, generation, sounding, .. } = &mut *st;
+        let RouteState { target, overflowed, owed, generation, sounding, pedals, .. } = &mut *st;
         let Some((sender, sample_rate)) = target.as_mut() else { return false };
         let source = event.source;
         // a cancellation owed to this source comes first; until it is queued its events wait
@@ -330,6 +340,35 @@ impl LiveRoute {
                     }
                 }
             }
+        }
+        // a sustain pedal goes down on the selected channel and comes up on every channel it went
+        // down on (review 6163609630: held on A, B selected, the pedal-up reached only B and A's
+        // notes sounded on)
+        match event.kind {
+            EventKind::Control { cc: 64, value } if value >= 0.5 => {
+                if pedals.len() < MAX_PEDALS && !pedals.contains(&(source, event.channel, selected)) {
+                    pedals.push((source, event.channel, selected));
+                }
+            }
+            EventKind::Control { cc: 64 | 121, .. } => {
+                let mut i = 0;
+                while i < pedals.len() {
+                    let (s, midi_channel, rack) = pedals[i];
+                    if s != source || midi_channel != event.channel {
+                        i += 1;
+                        continue;
+                    }
+                    pedals.swap_remove(i);
+                    // there the pedal only: a CC 121 would also reset the bend, mod wheel and
+                    // pressure of everything that channel plays on that MIDI channel
+                    let up = TimedEvent { kind: EventKind::Control { cc: 64, value: 0.0 }, ..*event };
+                    if rack != selected && !sender.send_event(rack, up, timing.after_last(placed)) {
+                        Self::overflow(sender, overflowed, owed, sounding, source);
+                        return true;
+                    }
+                }
+            }
+            _ => {}
         }
         let stream_frame = timing.after_last(placed);
         if sender.send_event(channel, *event, stream_frame) {
@@ -740,6 +779,70 @@ mod tests {
         route.set_destination(Some(a), &none);
         assert!(tap(&TimedEvent::note_off(0, src, 0, 4, 60), now()));
         assert_eq!(known(&route), vec![(2, b)], "the note-off went where its note went");
+    }
+
+    #[test]
+    fn a_pedal_lifted_after_another_channel_is_selected_lifts_where_it_went_down() {
+        // review 6163609630: a note held by the sustain pedal on A, B selected, then All Notes
+        // Off: A's note waits for the pedal (MIDI 1.0), but the pedal-up went to B only and A's
+        // note sounded on. The pedal-up now reaches A too; so does a Reset All Controllers
+        // (CC 121), which lifts the pedal. Each MIDI channel's pedal on its own: the pedal of
+        // MIDI channel 1 still holds its note there until it lifts
+        let src = EventSource::MidiDevice(0);
+        let pedal = |ch, value| TimedEvent::new(0, src, ch, EventKind::Control { cc: 64, value });
+        for lift in [pedal(0, 0.0), TimedEvent::new(0, src, 0, EventKind::Control { cc: 121, value: 0.0 })] {
+            let (mut engine, handle, route, a, b) = rig2();
+            render(&mut engine, 1);
+            let none = UiControls::default();
+            route.set_destination(Some(a), &none);
+            let mut tap = route.tap("microKEY2");
+            assert!(tap(&pedal(0, 1.0), now()));
+            assert!(tap(&pedal(1, 1.0), now()));
+            assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
+            assert!(tap(&TimedEvent::note_on(0, src, 1, 2, 67, 0.9), now()));
+            render(&mut engine, 40);
+            route.set_destination(Some(b), &none);
+            assert!(tap(&TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 }), now()));
+            assert!(tap(&TimedEvent::note_off(0, src, 1, 2, 67), now()));
+            render(&mut engine, 4000);
+            assert!(render(&mut engine, 20) > 0.01, "the pedals hold A's notes");
+            assert!(tap(&lift, now()));
+            render(&mut engine, 4000);
+            assert!(render(&mut engine, 20) > 0.01, "MIDI channel 1's pedal still holds its note on A");
+            assert!(tap(&pedal(1, 0.0), now()));
+            render(&mut engine, 4000);
+            assert!(render(&mut engine, 20) < 1e-3, "{:?} and channel 1's pedal-up, B selected, lift A's pedals", lift.kind);
+            assert!(route.lock().pedals.is_empty());
+            assert_eq!(handle.status.dropped_events.get(), 0);
+        }
+    }
+
+    #[test]
+    fn a_reset_all_controllers_lifts_only_the_pedal_on_a_channel_selected_before() {
+        use rawdawg_audio_engine::EngineCommand;
+        // independent review of 6163609630: forwarded as it came, a CC 121 also reset the bend,
+        // mod wheel and pressure of what the earlier channel plays on that MIDI channel. The
+        // selected channel takes the CC 121; the earlier one a pedal-up only
+        let (mut engine, mut handle, route, a, b) = rig2();
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render(&mut engine, 1);
+        let none = UiControls::default();
+        route.set_destination(Some(a), &none);
+        let mut tap = route.tap("microKEY2");
+        let src = EventSource::MidiDevice(0);
+        assert!(tap(&TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 }), now()));
+        route.set_destination(Some(b), &none);
+        assert!(tap(&TimedEvent::new(0, src, 0, EventKind::Control { cc: 121, value: 0.0 }), now()));
+        render(&mut engine, 40);
+        let mut sent: Vec<(u8, u8)> = std::iter::from_fn(|| handle.poll_recorded())
+            .filter_map(|r| match r.event.kind {
+                EventKind::Control { cc, value } => Some((cc, (value * 127.0).round() as u8)),
+                _ => None,
+            })
+            .collect();
+        sent.sort();
+        assert_eq!(sent, vec![(64, 0), (64, 127), (121, 0)], "pedal down on A, pedal up on A, CC 121 on B");
     }
 
     #[test]

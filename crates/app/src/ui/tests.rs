@@ -8606,6 +8606,65 @@ impl rawdawg_dsp::processor::Processor for EventSpy {
 }
 
 #[test]
+fn all_notes_off_from_one_device_ends_only_its_notes_in_the_take_and_its_playback() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review 6163609630: two devices hold notes on one rack channel and MIDI channel; device A
+    // sends All Notes Off (CC 123). Live it ends A's note only. The take ended A's note there
+    // but also kept the CC 123, which replays with the one playback source and ended B's note
+    // too. Recorded, committed, played back: B's note lasts to its own note-off
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 2_500));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::note_on(0, b, 0, 1, 64, 0.9), 2_500));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 }), 12_500));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::note_off(0, a, 0, 1, 60), 25_000));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::note_off(0, b, 0, 1, 64), 25_000));
+    rig.render(110);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert_eq!(rig.notes(&h), vec![(60, 100, 400), (64, 100, 900)], "A's note ends at the CC 123, B's at its key");
+    let lane = h.app.project.pattern(rig.pattern).unwrap().lanes.iter().find(|l| !l.notes.is_empty()).expect("the take");
+    assert!(lane.controllers.is_empty(), "no unscoped CC 123 kept: {:?}", lane.controllers);
+    // played back
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let ci = h.app.project.channels.iter().position(|c| c.id == rig.channel).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
+    engine.plan_mut().channels[ci].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..110 {
+        engine.render_block(&mut l, &mut r);
+    }
+    let events: Vec<(i64, String)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(f, k)| {
+            (
+                *f,
+                match k {
+                    EventKind::NoteOn { pitch, .. } => format!("on {pitch}"),
+                    EventKind::NoteOff { pitch, .. } => format!("off {pitch}"),
+                    other => format!("{other:?}"),
+                },
+            )
+        })
+        .collect();
+    let want: Vec<(i64, String)> = [(2_500, "on 60"), (2_500, "on 64"), (12_500, "off 60"), (25_000, "off 64")].iter().map(|(f, s)| (*f, s.to_string())).collect();
+    assert_eq!(events, want, "B's note plays to its key");
+}
+
+#[test]
 fn a_recorded_pitch_bend_is_committed_and_played_back_with_its_note() {
     use rawdawg_audio_engine::commands::EngineCommand;
     use rawdawg_types::events::{EventKind, EventSource, TimedEvent};

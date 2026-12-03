@@ -97,15 +97,17 @@ impl Take {
             }
             // All Notes Off (CC 123) is a note off for each note this source holds on that MIDI
             // channel (MIDI 1.0): they end here, as the instrument ended them (a recorded pedal
-            // holds them in playback as it held them live), and the message is kept as played
-            EventKind::Control { cc: 123, value } => {
+            // holds them in playback as it held them live). The message itself is not kept: a
+            // take replays with one source, so it would also end the notes another device played
+            // on that channel, which it never addressed (review 6163609630)
+            EventKind::Control { cc: 123, .. } => {
                 let keys: Vec<_> = self.open.iter().filter(|(k, n)| k.0 == e.source && n.4 == e.channel).map(|(k, _)| *k).collect();
-                for k in keys {
-                    if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(&k) {
+                for k in &keys {
+                    if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(k) {
                         self.close(on_frame, ev.clock - on_clock, pitch, velocity, channel);
                     }
                 }
-                self.controller(frame, e.channel, ControllerKind::Cc { cc: 123, value })
+                !keys.is_empty()
             }
             EventKind::Control { cc, value } => self.controller(frame, e.channel, ControllerKind::Cc { cc, value }),
             EventKind::PitchBend { value } => self.controller(frame, e.channel, ControllerKind::PitchBend { value }),
@@ -116,6 +118,21 @@ impl Take {
 
     fn controller(&mut self, frame: i64, channel: u8, kind: ControllerKind) -> bool {
         let tick = self.tick_of(frame);
+        // a sustain pedal the live route also lifted on a channel selected before reaches the
+        // take twice (every channel's live events are recorded): the pedal is a level, so the
+        // value it already has at this tick changes nothing and is kept once (only the latest
+        // pedal value counts: down, up, down within one tick keeps all three)
+        if matches!(kind, ControllerKind::Cc { cc: 64, .. })
+            && self
+                .controllers
+                .iter()
+                .rev()
+                .take_while(|c| c.tick.0 == tick)
+                .find(|c| c.channel == channel.min(15) && matches!(c.kind, ControllerKind::Cc { cc: 64, .. }))
+                .is_some_and(|c| c.kind == kind)
+        {
+            return false;
+        }
         self.controllers.push(ControllerEvent { id: ControllerEventId::new(), tick: Tick(tick), channel: channel.min(15), kind });
         true
     }
@@ -286,7 +303,8 @@ mod tests {
         // MIDI 1.0: All Notes Off (CC 123) is a note off for every note on its channel. The take
         // kept them open until the keys came up, longer than they sounded. A device holds notes on
         // channels 0 and 1, another device one on channel 0; CC 123 from the first on channel 0
-        // ends only its note there, and is kept as played
+        // ends only its note there. The message is not kept (a take replays with one source: it
+        // would end the other device's note too, review 6163609630)
         let mut t = take(false, 0.0);
         let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
         let ev = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
@@ -298,9 +316,36 @@ mod tests {
         let mut open: Vec<_> = t.open_notes().into_iter().map(|(_, p)| p).collect();
         open.sort();
         assert_eq!(open, vec![64, 67]);
-        assert!(matches!(t.controllers[..], [ControllerEvent { kind: ControllerKind::Cc { cc: 123, .. }, channel: 0, .. }]));
+        assert!(t.controllers.is_empty(), "not kept: {:?}", t.controllers);
         // the key coming up later changes nothing
         assert!(!t.push(ev(4_800, TimedEvent::note_off(0, a, 0, 1, 60))));
         assert_eq!(t.notes.len(), 1);
+    }
+
+    #[test]
+    fn a_sustain_pedal_level_repeated_at_one_tick_is_kept_once() {
+        // independent review of 6163609630: the live route lifts a pedal on the channel it went
+        // down on and on the selected one; the recorder sees both and kept two pedal-ups
+        let mut t = take(false, 0.0);
+        let src = EventSource::MidiDevice(0);
+        let cc = |cc, value| TimedEvent::new(0, src, 0, EventKind::Control { cc, value });
+        let ev = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
+        t.push(ev(1_000, cc(64, 1.0)));
+        t.push(ev(2_000, cc(64, 0.0)));
+        assert!(!t.push(ev(2_000, cc(64, 0.0))), "the same level at the same tick: once");
+        t.push(ev(2_000, cc(1, 0.5)));
+        t.push(ev(2_000, cc(1, 0.5)));
+        t.push(ev(3_000, cc(64, 0.0)));
+        // down, up, down within one tick: every change kept, the pedal ends down
+        t.push(ev(4_000, cc(64, 1.0)));
+        t.push(ev(4_001, cc(64, 0.0)));
+        t.push(ev(4_002, cc(64, 1.0)));
+        let kept: Vec<_> = t.controllers.iter().map(|c| (c.tick.0, c.kind)).collect();
+        let k = |cc, value| ControllerKind::Cc { cc, value };
+        assert_eq!(
+            kept,
+            vec![(40, k(64, 1.0)), (80, k(64, 0.0)), (80, k(1, 0.5)), (80, k(1, 0.5)), (120, k(64, 0.0)), (160, k(64, 1.0)), (160, k(64, 0.0)), (160, k(64, 1.0))],
+            "other controllers and later pedals as played"
+        );
     }
 }

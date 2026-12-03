@@ -409,19 +409,30 @@ decision 2026-12-01):
   All Notes Off is a note off for each of those notes everywhere rawDAWg reads it (MIDI 1.0,
   appendix A-5): the sustain pedal holds them until it lifts; a mono patch gives the voice back
   to a key still held on another channel, as a note off does, and ends the voices a poly patch
-  left it; a take and an SMF import end the notes there (the message is kept; an imported note
-  starting on the CC 123's tick is not ended, as playback sends a tick's controllers before its
-  note-ons); a device's CC 123 also sends note-offs to the rack channels its notes on that MIDI
-  channel went to before another was selected, and its notes on the selected channel stay
-  known there for their own note-offs; a live CC 123
+  left it; a take ends the sending device's notes there and does not keep the message (a take
+  replays with one source, so a kept CC 123 would also end the notes another device played on
+  that channel; review 6163609630); an SMF import ends the channel's notes there and keeps the
+  message (a file has one sender per channel; an imported note starting on the CC 123's tick
+  is not ended, as playback sends a tick's controllers before its note-ons); a device's CC 123
+  also sends note-offs to the rack channels its notes on that MIDI channel went to before
+  another was selected, and its notes on the selected channel stay known there for their own
+  note-offs; the live route remembers the rack channels a device's sustain pedal went down on
+  per MIDI channel and sends a pedal-up to each when the pedal lifts or a CC 121 comes (a
+  pedal-up only: a forwarded CC 121 would also reset what that channel plays on the MIDI
+  channel), so notes a pedal holds on a channel selected before do not sound on; the take keeps
+  a pedal level repeated at one tick once (review 6163609630 and its independent review; the
+  rest of issue #49, the UI inputs and other controllers, stays open); a live CC 123
   that finds the block full owes the source's release, as a dropped note-off does (reviews
-  6161024506, 6163174319, 6163316731). Accepted until issue #54: hosted VST3 plugins, hosted
+  6161024506, 6163174319, 6163316731, 6163609630). Accepted until issue #54: hosted VST3 plugins, hosted
   CLAP plugins without MIDI input and the exported VST3 receive no MIDI channel controllers,
   CC 123 included (recorded and imported notes still end on their note-offs); a scheduled
   CC 123 the block's controller budget skips is lost, the notes ending on their own note-offs
   (which takes and imports place at the CC 123); a pedal pressed within the same tick as a
   CC 123 (under a millisecond) does not hold the notes the take or import ends there, since a
-  tick's note ends are sent before its controllers. For the reconstruction to match playback the native instruments keep MIDI's
+  tick's note ends are sent before its controllers; a hosted plugin with MIDI input ends every
+  note of the channel at a live CC 123, other devices' too, while their take replays them to
+  their own note-offs (two devices on one MIDI channel into such a plugin); a pedal-up the
+  route owes a deleted rack channel is counted as a dropped event, as a note-off owed there is. For the reconstruction to match playback the native instruments keep MIDI's
   split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
   the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
   pressure and the pedal; only the engine's own Reset does it all. Controls of one
