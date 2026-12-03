@@ -448,6 +448,60 @@ fn sort_echo(echo: &mut [(usize, TimedEvent)], scratch: &mut Vec<(usize, TimedEv
     }
 }
 
+/// Follow the sustain pedals of rack `rack` through the events its processor gets this block, in
+/// the order it applies them: as the instruments keep them (ADR 0012), whoever sends them
+/// (live input, the pattern, the controller restore). Bounded, no allocation; a rack beyond
+/// [`crate::commands::LIVE_PEDAL_RACKS`] with a pedal down is not followed.
+fn follow_pedals(pedals: &mut crate::commands::LivePedals, rack: rawdawg_types::ChannelId, events: &[TimedEvent]) {
+    let slot = |pedals: &crate::commands::LivePedals| pedals.iter().position(|p| p.is_some_and(|(id, _)| id == rack));
+    for ev in events {
+        let ch = usize::from(ev.channel & 15);
+        match ev.kind {
+            EventKind::Control { cc: 64, value } if value >= 0.5 => {
+                let i = slot(pedals).or_else(|| pedals.iter().position(|p| p.is_none()));
+                if let Some(i) = i {
+                    let (_, down) = pedals[i].get_or_insert((rack, [None; 16]));
+                    down[ch] = Some(ev.source);
+                }
+            }
+            EventKind::Control { cc: 64 | 121, .. } => {
+                if let Some(i) = slot(pedals)
+                    && let Some((_, down)) = pedals[i].as_mut()
+                {
+                    down[ch] = None;
+                }
+            }
+            // a cancellation lifts the pedals its source pressed (all live input's for every
+            // source: the pattern's stays); a reset lifts every one
+            EventKind::AllNotesOff { source } => {
+                if let Some(i) = slot(pedals)
+                    && let Some((_, down)) = pedals[i].as_mut()
+                {
+                    for by in down.iter_mut() {
+                        if by.is_some_and(|by| match source {
+                            Some(s) => by == s,
+                            None => by != EventSource::Transport,
+                        }) {
+                            *by = None;
+                        }
+                    }
+                }
+            }
+            EventKind::Reset => {
+                if let Some(i) = slot(pedals) {
+                    pedals[i] = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(i) = slot(pedals)
+        && pedals[i].is_some_and(|(_, down)| down.iter().all(|by| by.is_none()))
+    {
+        pedals[i] = None;
+    }
+}
+
 fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
     source.is_some_and(|s| ev.source != s) || matches!(ev.kind, EventKind::NoteOff { .. }) || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
 }
@@ -598,10 +652,11 @@ pub struct Engine {
     /// Scratch for sorting the echo into the order the processors apply it (frame, then kind)
     /// without allocating. Preallocated ([`ECHO_CAPACITY`]).
     echo_scratch: Vec<(usize, TimedEvent)>,
-    /// The sustain pedals live input left down, per rack channel and MIDI channel (ADR 0012:
-    /// one per channel, the last to press or lift it decides; a source's cancellation lifts the
-    /// pedal it pressed): who pressed each. Kept whether or not a take records, for the start
-    /// of the next one.
+    /// The sustain pedal of each rack and MIDI channel as its processor received it (ADR 0012:
+    /// one per channel, the last to press or lift it decides, live input, the pattern and the
+    /// controller restore alike; a source's cancellation lifts the pedal it pressed): who
+    /// pressed each. Kept whether or not a take records: a take starts with those live input
+    /// pressed (review 6178142049: one the pattern lifted since is not down).
     live_pedals: crate::commands::LivePedals,
     /// Per source, the last offset a live event got in this block: a source's events take
     /// strictly increasing offsets, so a release never sorts before its note (events of one
@@ -906,9 +961,10 @@ impl Engine {
         // Keep playing and keep the list of sounding scheduled notes: carried-over
         // processors still hold those voices and need their note-offs. Channels that
         // were rebuilt start silent and simply ignore the eventual note-off.
-        // a rack no longer in the plan keeps no live pedal (its pedal-ups go nowhere)
+        // a rack no longer in the plan keeps no live pedal (its pedal-ups go nowhere), nor one
+        // whose instrument was rebuilt (a new instrument's pedal is up)
         for p in self.live_pedals.iter_mut() {
-            if p.is_some_and(|(rack, _)| self.plan.channel_index(rack).is_none()) {
+            if p.is_some_and(|(rack, _)| self.plan.channel_index(rack).is_none_or(|i| !self.plan.channels[i].carry_over)) {
                 *p = None;
             }
         }
@@ -1164,7 +1220,9 @@ impl Engine {
                 let frame = self.block_map.frame_at(0);
                 for (rack, pedals) in self.live_pedals.iter().flatten() {
                     for (ch, by) in pedals.iter().enumerate() {
+                        // live input's (the pattern's own pedal is in the pattern)
                         if let Some(source) = *by
+                            && source != EventSource::Transport
                             && self.record.push(Recorded::StartPedal { frame, rack: *rack, channel: ch as u8, source }).is_err()
                         {
                             self.status.record_overflows.incr();
@@ -1185,51 +1243,6 @@ impl Engine {
             } else {
                 // no room for the start (or an end still waits): the block is not recorded
                 self.status.record_overflows.add((self.echo.len() + self.echo_lost) as u64);
-            }
-        }
-        // the live pedals after this block, per rack channel, for the start of a take (review
-        // 6177186418)
-        for i in 0..self.echo.len() {
-            let (ci, ev) = self.echo[i];
-            let rack = self.plan.channels.get(ci).map(|c| c.id);
-            let ch = usize::from(ev.channel & 15);
-            match ev.kind {
-                EventKind::Control { cc: 64, value } if value >= 0.5 => {
-                    let Some(rack) = rack else { continue };
-                    let slot = match self.live_pedals.iter().position(|p| p.is_some_and(|(id, _)| id == rack)) {
-                        Some(i) => Some(i),
-                        None => self.live_pedals.iter().position(|p| p.is_none()),
-                    };
-                    // more racks with a pedal down at once than are followed: this one is not
-                    if let Some(i) = slot {
-                        let (_, pedals) = self.live_pedals[i].get_or_insert((rack, [None; 16]));
-                        pedals[ch] = Some(ev.source);
-                    }
-                }
-                EventKind::Control { cc: 64 | 121, .. } => {
-                    for p in self.live_pedals.iter_mut() {
-                        if let Some((id, pedals)) = p
-                            && Some(*id) == rack
-                        {
-                            pedals[ch] = None;
-                        }
-                    }
-                }
-                EventKind::AllNotesOff { source } => {
-                    for (_, pedals) in self.live_pedals.iter_mut().flatten() {
-                        for by in pedals.iter_mut() {
-                            if by.is_some_and(|by| source.is_none_or(|s| s == by)) {
-                                *by = None;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for p in self.live_pedals.iter_mut() {
-            if p.is_some_and(|(_, pedals)| pedals.iter().all(|by| by.is_none())) {
-                *p = None;
             }
         }
         self.echo.clear();
@@ -2258,6 +2271,7 @@ impl Engine {
             let stage = &mut self.stage;
             let events = stage.events.get_mut(ci).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
             sort_events_with(events, &mut stage.scratch);
+            follow_pedals(&mut self.live_pedals, ch.id, events);
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             {
                 let mut outs: [&mut [f32]; 2] = [sl, sr];

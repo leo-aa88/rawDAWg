@@ -49,9 +49,15 @@ take keeps the pedal as played.
   then kind), not the order they were queued, so it sees the same last presser; and a take
   starts with the pedals live input holds down on its rack channel when recording starts
   (pressed during the count-in, for example), recorded as a pedal-down at its start tick
-  (review 6177186418; the engine follows live pedals per rack and MIDI channel, up to
-  `LIVE_PEDAL_RACKS` = 8 racks with a pedal down at once, forgets a rack that leaves the plan,
-  and sends each held pedal as a `Recorded::StartPedal` right after the take's start).
+  (review 6177186418). The engine follows each rack's pedal through everything its processor
+  gets, live input, the pattern and the controller restore alike (up to `LIVE_PEDAL_RACKS` = 8
+  racks with a pedal down at once; a rack that leaves the plan, or whose instrument an edit
+  rebuilt, is forgotten), and sends each
+  pedal live input holds down as a `Recorded::StartPedal` right after the take's start: one
+  the pattern lifted since is not down (review 6178142049). The take puts it on its own
+  timeline, moved by the latency offset as every event after it, so none comes before it; it
+  does not choose a Song clip's start and is never before it (review 6178142049). A take with
+  nothing played but those pedals is no take.
 - The take no longer rewrites note lengths or drops pedal events (the per-device "baking" of
   reviews 6164028285 and 6164383209 is removed).
 - Notes stay per source: a note-off, All Notes Off (CC 123) and a cancellation still address
@@ -70,6 +76,9 @@ take keeps the pedal as played.
 - The last input to press or lift a channel's pedal decides, so a pattern's pedal events (and
   the restore at Play, a seek or a loop wrap) can lift or press the pedal a live player holds
   on that instrument's channel, as on a hardware instrument fed by a sequencer and a keyboard.
+- A take starts with the pedal live input held before its first block; the controller restore
+  at Play or at the end of the count-in, in that first block, may lift it live (as above) while
+  the take keeps it down from its start.
 - An edit while playing that changes the pattern's pedal under the playhead, or rebuilds the
   instrument (its voices and pedal are not carried over), leaves the pedal as it is until the
   pattern's next pedal event or the next Play, seek or loop wrap.

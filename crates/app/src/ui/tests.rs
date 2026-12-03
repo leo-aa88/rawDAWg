@@ -8883,6 +8883,20 @@ fn a_take_replays_the_sustain_pedal_as_it_was_heard_live() {
     );
     compare("a pedal held from the count-in", &live, &replay);
     assert!(sounding(&live)[90], "held to the lift");
+    // review 6178142049: with a 25 ms recording offset, the pedal held from the count-in is
+    // lifted 10 ms after the take starts; a note 100 ms later is not held, live or replayed
+    // (the replay is 25 ms earlier: compared where nothing sounds)
+    let mut h = Harness::new(None);
+    h.app.prefs.record_offset_ms = 25.0;
+    let (live, replay) = record_and_replay_after(
+        &mut h,
+        &[(pedal(a, 1.0), a, 5_000), (pedal(a, 0.0), a, 96_000 + 480), (on(a, 1, 60), a, 96_000 + 4_800), (off(a, 1, 60), a, 96_000 + 9_600)],
+        160,
+        375,
+    );
+    assert!(sounding(&live)[20] && sounding(&replay)[20], "the note sounds");
+    assert!(!sounding(&live)[110], "live: it ends at its key");
+    assert!(!sounding(&replay)[110], "replayed: it ends at its key, the lift before it");
     // a pedal lifted, or its device cancelled, during the count-in is not down at the start
     for (what, lift) in [("lifted", pedal(a, 0.0)), ("its device cancelled", None)] {
         let mut h = Harness::new(None);
@@ -8891,6 +8905,58 @@ fn a_take_replays_the_sustain_pedal_as_it_was_heard_live() {
         compare(&format!("a pedal {what} during the count-in"), &live, &replay);
         assert!(!sounding(&live)[90], "{what}: the note ends at its key");
     }
+}
+
+#[test]
+fn a_pedal_lifted_just_after_an_overdub_starts_stays_lifted_in_replay_with_a_recording_offset() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review 6178142049: the pattern plays, the live pedal is down, Rec is armed at block 40
+    // (frame 10 240) with a 25 ms recording offset; the pedal lifts 10 ms after the take starts
+    // and a note comes 100 ms later. Live the note ends at its key. The take's start pedal sat
+    // at the start while the lift moved 25 ms earlier: the lift sorted first and replay held
+    // the note. Recorded, committed, replayed on the native synth
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.prefs.record_offset_ms = 25.0;
+    let a = EventSource::MidiDevice(0);
+    h.app.play_pressed();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut live = Vec::new();
+    let mut block = |rig: &mut RecordRig, live: &mut Vec<f32>| {
+        rig.engine.render_block(&mut l, &mut r);
+        live.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    };
+    assert!(rig.live.send_event(rig.channel, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 2_500));
+    for _ in 0..40 {
+        block(&mut rig, &mut live);
+    }
+    h.app.set_record_armed(true);
+    let start = 41 * 256;
+    assert!(rig.live.send_event(rig.channel, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 0.0 }), start + 480));
+    rig.note(1, 60, true, start + 4_800);
+    rig.note(1, 60, false, start + 9_600);
+    for _ in 0..200 {
+        block(&mut rig, &mut live);
+    }
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert!(sounding(&live)[70] && !sounding(&live)[150], "live: the note sounds and ends at its key");
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    handle.send(EngineCommand::Play).unwrap();
+    let mut replay = Vec::new();
+    for _ in 0..240 {
+        engine.render_block(&mut l, &mut r);
+        replay.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    }
+    assert!(sounding(&replay)[70], "replayed: the note sounds");
+    assert!(!sounding(&replay)[150], "replayed: it ends at its key, the lift before it");
 }
 
 #[test]

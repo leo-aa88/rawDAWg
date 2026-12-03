@@ -4384,3 +4384,74 @@ fn a_rack_that_left_the_plan_keeps_no_live_pedal_for_the_next_take() {
     assert!(matches!(recorded.first(), Some(rawdawg_audio_engine::Recorded::Start { .. })));
     assert!(!recorded.iter().any(|r| matches!(r, rawdawg_audio_engine::Recorded::StartPedal { .. })), "{recorded:?}");
 }
+
+#[test]
+fn a_take_does_not_start_with_a_live_pedal_the_pattern_lifted_since() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6178142049: one pedal per channel (ADR 0012), so the pattern's own pedal-up lifts
+    // a pedal live input pressed. The live pedal pressed at tick 100, the pattern's pedal-up at
+    // tick 200, recording armed at tick 300: the take must not start with the pedal down (the
+    // engine followed live input only and revived it)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(200), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 0.0 } }];
+    let ch = p.channels[0].id;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let mut live = handle.take_live_input().unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 9);
+    assert!(live.send_event(ch, TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 64, value: 1.0 }), 2_500));
+    // past tick 200 (frame 5 000) and on to tick 300 (frame 7 500)
+    render_peak(&mut engine, 256, 21);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    render_peak(&mut engine, 256, 2);
+    let recorded: Vec<rawdawg_audio_engine::Recorded> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert!(matches!(recorded.first(), Some(rawdawg_audio_engine::Recorded::Start { .. })), "{recorded:?}");
+    assert!(!recorded.iter().any(|r| matches!(r, rawdawg_audio_engine::Recorded::StartPedal { .. })), "the pattern lifted it: {recorded:?}");
+    // the pattern's own pedal, down when recording is armed, is in the pattern: not in the take
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 1.0 } }];
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 30);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    render_peak(&mut engine, 256, 2);
+    let recorded: Vec<rawdawg_audio_engine::Recorded> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert!(matches!(recorded.first(), Some(rawdawg_audio_engine::Recorded::Start { .. })), "{recorded:?}");
+    assert!(!recorded.iter().any(|r| matches!(r, rawdawg_audio_engine::Recorded::StartPedal { .. })), "the pattern's pedal: {recorded:?}");
+}
+
+#[test]
+fn a_rack_whose_instrument_was_rebuilt_keeps_no_live_pedal_for_the_next_take() {
+    use rawdawg_types::events::EventKind;
+    // independent review of 6178142049: an edit that rebuilds a rack's instrument (another
+    // sound) starts it with the pedal up: the pedal live input pressed before is not down for a
+    // take on that rack
+    let limits = EngineLimits::DEFAULT;
+    let p = project_with_notes(&[]);
+    let ch = p.channels[0].id;
+    let first = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+    let mut p2 = p.clone();
+    p2.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { name: "other".into(), ..rawdawg_synthesizer::Patch::default() }).unwrap();
+    let second = compile(&p2, 2, 256, &limits, &first.fingerprints, &rawdawg_audio_engine::NoAssets).unwrap();
+    assert!(!second.plan.channels[0].carry_over, "rebuilt");
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(first.plan);
+    let mut live = handle.take_live_input().unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 64, value: 1.0 }), 256 + 10));
+    render_peak(&mut engine, 256, 2);
+    assert!(handle.publish_plan(second.plan).is_ok());
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 2);
+    let recorded: Vec<rawdawg_audio_engine::Recorded> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert!(matches!(recorded.first(), Some(rawdawg_audio_engine::Recorded::Start { .. })), "{recorded:?}");
+    assert!(!recorded.iter().any(|r| matches!(r, rawdawg_audio_engine::Recorded::StartPedal { .. })), "{recorded:?}");
+}

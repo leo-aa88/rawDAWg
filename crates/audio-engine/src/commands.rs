@@ -116,7 +116,7 @@ pub struct RecordedEvent {
 
 /// Rack channels whose live sustain pedals the engine follows at once (one with a pedal down
 /// takes a place; more at once are not followed).
-pub const LIVE_PEDAL_RACKS: usize = 8;
+pub const LIVE_PEDAL_RACKS: usize = 32;
 
 /// The sustain pedals live input holds down, per rack channel: per MIDI channel, the source
 /// that pressed it (`None` while up).
