@@ -8725,15 +8725,27 @@ fn a_take_keeps_the_pedal_lift_of_a_cancelled_device_and_replays_its_next_note_u
 /// the app's pattern with the native synth, commit the take, and return the block peaks heard
 /// live while recording and those of the committed pattern played back from its start.
 fn record_and_replay(h: &mut Harness, events: &[(Option<rawdawg_types::events::TimedEvent>, rawdawg_types::events::EventSource, u64)], blocks: usize) -> (Vec<f32>, Vec<f32>) {
+    record_and_replay_after(h, events, blocks, 0)
+}
+
+/// [`record_and_replay`] after a count-in of `count_in_blocks` blocks (one bar at 120 BPM is
+/// 375): the events' frames count from the count-in's start, the live peaks returned from the
+/// recording's start, where the replay starts.
+fn record_and_replay_after(
+    h: &mut Harness,
+    events: &[(Option<rawdawg_types::events::TimedEvent>, rawdawg_types::events::EventSource, u64)],
+    blocks: usize,
+    count_in_blocks: usize,
+) -> (Vec<f32>, Vec<f32>) {
     use rawdawg_audio_engine::commands::EngineCommand;
     let mut rig = RecordRig::new(h);
-    h.app.prefs.count_in_bars = 0;
+    h.app.prefs.count_in_bars = (count_in_blocks / 375) as u32;
     h.app.set_record_armed(true);
     h.app.play_pressed();
     let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     let mut live = Vec::new();
     let mut sent = 0;
-    for block in 0..blocks {
+    for block in 0..count_in_blocks + blocks {
         let end = (block as u64 + 1) * 256;
         while sent < events.len() && events[sent].2 < end + 256 {
             match events[sent].0 {
@@ -8743,7 +8755,9 @@ fn record_and_replay(h: &mut Harness, events: &[(Option<rawdawg_types::events::T
             sent += 1;
         }
         rig.engine.render_block(&mut l, &mut r);
-        live.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+        if block >= count_in_blocks {
+            live.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+        }
     }
     h.app.poll_record();
     h.app.set_record_armed(false);
@@ -8844,6 +8858,39 @@ fn a_take_replays_the_sustain_pedal_as_it_was_heard_live() {
     );
     compare("the cancelled device's notes under another device's pedal", &live, &replay);
     assert!(sounding(&live)[90], "held to B's lift");
+
+    // review 6177186418: in one block A's pedal-down is queued for offset 192, then B's for
+    // offset 32. B presses first, A last: A's cancellation in the next block lifts the pedal,
+    // and B's note after it ends at its key. The take took the events as queued (B last) and
+    // kept the pedal down in replay
+    let mut h = Harness::new(None);
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(pedal(a, 1.0), a, 10 * 256 + 192), (pedal(b, 1.0), b, 10 * 256 + 32), (None, a, 12 * 256), (on(b, 1, 64), b, 14_000), (off(b, 1, 64), b, 16_000)],
+        160,
+    );
+    compare("pedals pressed in one block out of arrival order", &live, &replay);
+    assert!(!sounding(&live)[110], "B's note ends at its key once A's cancellation lifted the pedal");
+
+    // review 6177186418: the pedal pressed during the count-in and held as recording starts,
+    // then a note and its key-up, then the lift: the take starts with the pedal down
+    let mut h = Harness::new(None);
+    let (live, replay) = record_and_replay_after(
+        &mut h,
+        &[(pedal(a, 1.0), a, 5_000), (on(a, 1, 60), a, 96_000 + 5_000), (off(a, 1, 60), a, 96_000 + 7_500), (pedal(a, 0.0), a, 96_000 + 25_000)],
+        160,
+        375,
+    );
+    compare("a pedal held from the count-in", &live, &replay);
+    assert!(sounding(&live)[90], "held to the lift");
+    // a pedal lifted, or its device cancelled, during the count-in is not down at the start
+    for (what, lift) in [("lifted", pedal(a, 0.0)), ("its device cancelled", None)] {
+        let mut h = Harness::new(None);
+        let (live, replay) =
+            record_and_replay_after(&mut h, &[(pedal(a, 1.0), a, 5_000), (lift, a, 40_000), (on(a, 1, 60), a, 96_000 + 5_000), (off(a, 1, 60), a, 96_000 + 7_500)], 160, 375);
+        compare(&format!("a pedal {what} during the count-in"), &live, &replay);
+        assert!(!sounding(&live)[90], "{what}: the note ends at its key");
+    }
 }
 
 #[test]

@@ -69,6 +69,23 @@ impl Take {
         if self.wrap { t.rem_euclid(self.length_ticks) } else { t.max(0) }
     }
 
+    /// A sustain pedal live input held down on `rack`'s MIDI `channel` when the take started at
+    /// project `frame` (pressed before recording, during the count-in for example), pressed by
+    /// `source` ([`crate::Recorded::StartPedal`]): on the take's own rack (each rack's
+    /// instrument has its pedal) it is recorded as a pedal-down at the start, with who pressed
+    /// it, so the notes it holds are held in replay too (review 6177186418). At the start
+    /// itself, not moved by the latency offset: nothing was played there, the pedal was down.
+    pub fn start_pedal(&mut self, frame: i64, rack: ChannelId, channel: u8, source: EventSource) {
+        if rack != self.channel {
+            return;
+        }
+        let ch = channel.min(15);
+        let t = self.tempo.tick_at_frame(frame.max(0), self.rate).0;
+        let tick = if self.wrap { t.rem_euclid(self.length_ticks) } else { t };
+        self.pedals[usize::from(ch)] = Some(source);
+        self.controllers.push(ControllerEvent { id: ControllerEventId::new(), tick: Tick(tick), channel: ch, kind: ControllerKind::Cc { cc: 64, value: 1.0 } });
+    }
+
     /// Feed one applied event. Returns true when it changed the take.
     pub fn push(&mut self, ev: RecordedEvent) -> bool {
         let frame = ev.frame;
@@ -425,5 +442,27 @@ mod tests {
             t.controllers.iter().map(|c| (c.tick.0, c.channel, c.kind)).collect::<Vec<_>>(),
             vec![(0, 0, k(64, 1.0)), (40, 0, k(64, 1.0)), (200, 1, k(64, 1.0)), (240, 0, k(64, 0.0)), (280, 1, k(121, 0.0))],
         );
+    }
+
+    #[test]
+    fn a_take_starts_with_the_pedals_held_on_its_rack_at_its_start_tick() {
+        // review 6177186418 and its independent review: a pedal live input holds down when
+        // recording starts is recorded at the take's start, only from the take's own rack
+        // channel (each rack's instrument has its pedal), at the start tick itself (not moved
+        // by the latency offset: in Song mode that started the clip a bar early)
+        let a = EventSource::MidiDevice(0);
+        let mut t = take(false, 10.0);
+        let other = ChannelId::new();
+        t.start_pedal(96_000, other, 2, a);
+        assert!(t.controllers.is_empty(), "another rack's pedal");
+        t.start_pedal(96_000, t.channel, 2, a);
+        assert_eq!(
+            t.controllers.iter().map(|c| (c.tick.0, c.channel, c.kind)).collect::<Vec<_>>(),
+            vec![(3840, 2, ControllerKind::Cc { cc: 64, value: 1.0 })],
+            "at the start tick, offset or not"
+        );
+        // the take knows who pressed it: that device's cancellation lifts it
+        t.push(RecordedEvent { frame: 100_000, clock: 100_000, event: TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) }) });
+        assert!(matches!(t.controllers.last().map(|c| (c.channel, c.kind)), Some((2, ControllerKind::Cc { cc: 64, value })) if value == 0.0));
     }
 }

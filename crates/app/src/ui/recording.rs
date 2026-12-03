@@ -307,6 +307,12 @@ impl App {
                     self.finish_take(clock);
                     self.start_take(frame, rate, mode, revision);
                 }
+                // a pedal live input held down when recording started is part of the take
+                Recorded::StartPedal { frame, rack, channel, source } => {
+                    if let Some(take) = self.record.take.as_mut() {
+                        take.start_pedal(frame, rack, channel, source);
+                    }
+                }
                 Recorded::Event(ev) => {
                     if let Some(take) = self.record.take.as_mut() {
                         take.push(ev);

@@ -45,6 +45,13 @@ take keeps the pedal as played.
   pedal would cut the sustain a live player holds. Play, seeks and loop wraps restore it, as
   the pattern's own pedal events play; a restore one of them left pending is not replaced, and
   a recorded pedal event that found no room is restored as before.
+- The recorder takes a block's live events in the order the instruments apply them (frame,
+  then kind), not the order they were queued, so it sees the same last presser; and a take
+  starts with the pedals live input holds down on its rack channel when recording starts
+  (pressed during the count-in, for example), recorded as a pedal-down at its start tick
+  (review 6177186418; the engine follows live pedals per rack and MIDI channel, up to
+  `LIVE_PEDAL_RACKS` = 8 racks with a pedal down at once, forgets a rack that leaves the plan,
+  and sends each held pedal as a `Recorded::StartPedal` right after the take's start).
 - The take no longer rewrites note lengths or drops pedal events (the per-device "baking" of
   reviews 6164028285 and 6164383209 is removed).
 - Notes stay per source: a note-off, All Notes Off (CC 123) and a cancellation still address

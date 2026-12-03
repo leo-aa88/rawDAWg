@@ -279,7 +279,7 @@ impl EngineHandle {
         loop {
             match self.record.pop()? {
                 Recorded::Event(ev) => return Some(ev),
-                Recorded::Start { .. } | Recorded::End { .. } => {}
+                Recorded::Start { .. } | Recorded::StartPedal { .. } | Recorded::End { .. } => {}
             }
         }
     }
@@ -393,6 +393,61 @@ impl EngineHandle {
 /// pedal-up queued before its cancellation are what ends its notes there and lifts its pedal
 /// (review 6163823108: a dropped pedal-up left the pedal down); a release held for a later
 /// block may end a note that already started.
+/// Sort the echo (channel, event) stably into the order the processors apply events (frame,
+/// then kind, then arrival), without allocating: runs of 16 by insertion, then merged through
+/// `scratch` (preallocated at the echo's capacity; by insertion alone if it is smaller).
+fn sort_echo(echo: &mut [(usize, TimedEvent)], scratch: &mut Vec<(usize, TimedEvent)>) {
+    let before = |a: &(usize, TimedEvent), b: &(usize, TimedEvent)| a.1.schedule_cmp(&b.1) == std::cmp::Ordering::Greater;
+    let insertion = |run: &mut [(usize, TimedEvent)]| {
+        for i in 1..run.len() {
+            let mut j = i;
+            while j > 0 && before(&run[j - 1], &run[j]) {
+                run.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    };
+    const RUN: usize = 16;
+    let n = echo.len();
+    for run in echo.chunks_mut(RUN) {
+        insertion(run);
+    }
+    if n <= RUN {
+        return;
+    }
+    if scratch.capacity() < n {
+        insertion(echo);
+        return;
+    }
+    let mut width = RUN;
+    while width < n {
+        let mut start = 0;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + 2 * width).min(n);
+            if mid < end {
+                scratch.clear();
+                let (mut i, mut j) = (start, mid);
+                while i < mid && j < end {
+                    // the left one first unless the right one sorts strictly before it
+                    if before(&echo[i], &echo[j]) {
+                        scratch.push(echo[j]);
+                        j += 1;
+                    } else {
+                        scratch.push(echo[i]);
+                        i += 1;
+                    }
+                }
+                scratch.extend_from_slice(&echo[i..mid]);
+                scratch.extend_from_slice(&echo[j..end]);
+                echo[start..end].copy_from_slice(scratch);
+            }
+            start = end;
+        }
+        width *= 2;
+    }
+}
+
 fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
     source.is_some_and(|s| ev.source != s) || matches!(ev.kind, EventKind::NoteOff { .. }) || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
 }
@@ -540,6 +595,14 @@ pub struct Engine {
     echo: Vec<(usize, TimedEvent)>,
     /// Live events of this block the echo list had no room for.
     echo_lost: usize,
+    /// Scratch for sorting the echo into the order the processors apply it (frame, then kind)
+    /// without allocating. Preallocated ([`ECHO_CAPACITY`]).
+    echo_scratch: Vec<(usize, TimedEvent)>,
+    /// The sustain pedals live input left down, per rack channel and MIDI channel (ADR 0012:
+    /// one per channel, the last to press or lift it decides; a source's cancellation lifts the
+    /// pedal it pressed): who pressed each. Kept whether or not a take records, for the start
+    /// of the next one.
+    live_pedals: crate::commands::LivePedals,
     /// Per source, the last offset a live event got in this block: a source's events take
     /// strictly increasing offsets, so a release never sorts before its note (events of one
     /// frame are ordered by kind, releases first). Reset each block; bounded.
@@ -754,6 +817,8 @@ impl Engine {
             owed_pedal_lifts: Vec::with_capacity(OWED_PEDAL_LIFTS),
             echo: Vec::with_capacity(ECHO_CAPACITY),
             echo_lost: 0,
+            echo_scratch: Vec::with_capacity(ECHO_CAPACITY),
+            live_pedals: [None; crate::commands::LIVE_PEDAL_RACKS],
             plans: plan_c,
             status: status.clone(),
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
@@ -841,6 +906,12 @@ impl Engine {
         // Keep playing and keep the list of sounding scheduled notes: carried-over
         // processors still hold those voices and need their note-offs. Channels that
         // were rebuilt start silent and simply ignore the eventual note-off.
+        // a rack no longer in the plan keeps no live pedal (its pedal-ups go nowhere)
+        for p in self.live_pedals.iter_mut() {
+            if p.is_some_and(|(rack, _)| self.plan.channel_index(rack).is_none()) {
+                *p = None;
+            }
+        }
         // a restore a Play, seek or loop wrap left pending goes on writing the pedal; otherwise
         // this swap's restore leaves it
         let musical_pending = self.ctrl_chase && self.chase_keep_pedal.iter().all(|w| *w == 0);
@@ -1075,6 +1146,10 @@ impl Engine {
     /// its clock is the block's first clock frame plus the offset.
     fn send_echo(&mut self, frames: usize) {
         self.flush_record_end();
+        // in the order the processors apply them, not the order they were staged in (review
+        // 6177186418: a pedal pressed earlier in the block but staged later took the pedal
+        // from the one that pressed it last)
+        sort_echo(&mut self.echo, &mut self.echo_scratch);
         // one recording state for the whole block: the one its commands left
         if self.recording && self.playing {
             let block_clock = self.transport_clock - frames as i64;
@@ -1085,6 +1160,17 @@ impl Engine {
                 && self.record.push(Recorded::Start { frame: self.block_map.frame_at(0), clock: block_clock, mode: self.mode, revision: self.plan.revision }).is_ok()
             {
                 self.recording_open = true;
+                // the pedals live input holds down as the take starts (review 6177186418)
+                let frame = self.block_map.frame_at(0);
+                for (rack, pedals) in self.live_pedals.iter().flatten() {
+                    for (ch, by) in pedals.iter().enumerate() {
+                        if let Some(source) = *by
+                            && self.record.push(Recorded::StartPedal { frame, rack: *rack, channel: ch as u8, source }).is_err()
+                        {
+                            self.status.record_overflows.incr();
+                        }
+                    }
+                }
             }
             if self.recording_open {
                 self.status.record_overflows.add(self.echo_lost as u64);
@@ -1099,6 +1185,51 @@ impl Engine {
             } else {
                 // no room for the start (or an end still waits): the block is not recorded
                 self.status.record_overflows.add((self.echo.len() + self.echo_lost) as u64);
+            }
+        }
+        // the live pedals after this block, per rack channel, for the start of a take (review
+        // 6177186418)
+        for i in 0..self.echo.len() {
+            let (ci, ev) = self.echo[i];
+            let rack = self.plan.channels.get(ci).map(|c| c.id);
+            let ch = usize::from(ev.channel & 15);
+            match ev.kind {
+                EventKind::Control { cc: 64, value } if value >= 0.5 => {
+                    let Some(rack) = rack else { continue };
+                    let slot = match self.live_pedals.iter().position(|p| p.is_some_and(|(id, _)| id == rack)) {
+                        Some(i) => Some(i),
+                        None => self.live_pedals.iter().position(|p| p.is_none()),
+                    };
+                    // more racks with a pedal down at once than are followed: this one is not
+                    if let Some(i) = slot {
+                        let (_, pedals) = self.live_pedals[i].get_or_insert((rack, [None; 16]));
+                        pedals[ch] = Some(ev.source);
+                    }
+                }
+                EventKind::Control { cc: 64 | 121, .. } => {
+                    for p in self.live_pedals.iter_mut() {
+                        if let Some((id, pedals)) = p
+                            && Some(*id) == rack
+                        {
+                            pedals[ch] = None;
+                        }
+                    }
+                }
+                EventKind::AllNotesOff { source } => {
+                    for (_, pedals) in self.live_pedals.iter_mut().flatten() {
+                        for by in pedals.iter_mut() {
+                            if by.is_some_and(|by| source.is_none_or(|s| s == by)) {
+                                *by = None;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for p in self.live_pedals.iter_mut() {
+            if p.is_some_and(|(_, pedals)| pedals.iter().all(|by| by.is_none())) {
+                *p = None;
             }
         }
         self.echo.clear();
@@ -2405,5 +2536,38 @@ mod tests {
         // applied again it would cut the note sent after the first
         assert!(handle.commands.push(EngineCommand::GlobalPanic(PanicEpoch(1))).is_ok());
         assert!(peak(&mut engine, 40) > 0.01, "the copy of the panic erased the note sent after it");
+    }
+}
+
+#[cfg(test)]
+mod echo_order_tests {
+    use super::*;
+
+    #[test]
+    fn the_echo_is_sorted_by_frame_and_kind_keeping_the_arrival_order_of_equals() {
+        // the order the processors apply a block's events (`TimedEvent::schedule_cmp`: frame,
+        // kind, source, channel, …) and, among events equal in it, the order they came in,
+        // across the merge of several runs of 16: one device's pedal values at frames 50 and 10
+        // (equal but for the value, which the order does not look at), a note-on and a release
+        let dev = EventSource::MidiDevice(0);
+        let mut echo: Vec<(usize, TimedEvent)> = Vec::new();
+        for n in 0..40u16 {
+            let frame = if n % 2 == 0 { 50 } else { 10 };
+            echo.push((usize::from(n), TimedEvent::new(frame, dev, 0, EventKind::Control { cc: 64, value: f32::from(n) / 100.0 })));
+        }
+        echo.push((40, TimedEvent::note_on(10, dev, 0, 1, 60, 0.9)));
+        echo.push((41, TimedEvent::new(10, dev, 0, EventKind::AllNotesOff { source: Some(dev) })));
+        let mut scratch = Vec::with_capacity(echo.len());
+        let mut sorted = echo.clone();
+        sort_echo(&mut sorted, &mut scratch);
+        let mut want = vec![41];
+        want.extend((0..40).filter(|n| n % 2 == 1));
+        want.push(40);
+        want.extend((0..40).filter(|n| n % 2 == 0));
+        assert_eq!(sorted.iter().map(|(c, _)| *c).collect::<Vec<_>>(), want, "merged");
+        // the same without scratch room (by insertion only)
+        let mut sorted = echo.clone();
+        sort_echo(&mut sorted, &mut Vec::new());
+        assert_eq!(sorted.iter().map(|(c, _)| *c).collect::<Vec<_>>(), want, "by insertion");
     }
 }

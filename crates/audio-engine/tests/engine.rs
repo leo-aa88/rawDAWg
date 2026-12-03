@@ -2990,6 +2990,7 @@ fn a_take_saves_a_note_played_on_a_rounded_tick_at_that_tick() {
                 }
                 take.push(ev);
             }
+            Recorded::StartPedal { frame, rack, channel, source } => take.start_pedal(frame, rack, channel, source),
             Recorded::End { .. } => {}
         }
     }
@@ -4328,4 +4329,58 @@ fn after_an_edits_restore_a_refused_pattern_pedal_is_still_restored() {
     // first pass (its loop wrap would restore the pedal anyway)
     render_peak(&mut engine, 256, 47);
     assert!(render_peak(&mut engine, 256, 4) > 0.01, "the pattern's pedal was lost after the edit's restore");
+}
+
+#[test]
+fn a_recording_starts_with_the_pedals_live_input_holds_on_each_rack() {
+    use rawdawg_types::events::EventKind;
+    // review 6177186418: the pedal held down when recording starts is part of the take; the
+    // engine follows the live pedals per rack channel and MIDI channel, in the order the
+    // processors apply them, and hands them over with the recording's start
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle, mut live, ch) = live_rig_with(256, &limits);
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let pedal = |src, midi, value| TimedEvent::new(0, src, midi, EventKind::Control { cc: 64, value });
+    render_peak(&mut engine, 256, 1);
+    // B lifts its pedal on MIDI channel 1 after pressing it; on channel 0, A's press is queued
+    // first for a later frame, B's second for an earlier one: A pressed last
+    assert!(live.send_event(ch, pedal(b, 1, 1.0), 256 + 10));
+    assert!(live.send_event(ch, pedal(b, 1, 0.0), 256 + 20));
+    assert!(live.send_event(ch, pedal(a, 0, 1.0), 256 + 192));
+    assert!(live.send_event(ch, pedal(b, 0, 1.0), 256 + 32));
+    render_peak(&mut engine, 256, 2);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 2);
+    let recorded: Vec<rawdawg_audio_engine::Recorded> = std::iter::from_fn(|| handle.poll_record()).collect();
+    let pedals: Vec<(rawdawg_types::ChannelId, u8, EventSource)> = recorded
+        .iter()
+        .filter_map(|r| match r {
+            rawdawg_audio_engine::Recorded::StartPedal { rack, channel, source, .. } => Some((*rack, *channel, *source)),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(recorded.first(), Some(rawdawg_audio_engine::Recorded::Start { .. })));
+    assert!(matches!(recorded.get(1), Some(rawdawg_audio_engine::Recorded::StartPedal { .. })), "right after the start");
+    assert_eq!(pedals, vec![(ch, 0, a)], "A's pedal on channel 0 of the rack, channel 1's lifted");
+}
+
+#[test]
+fn a_rack_that_left_the_plan_keeps_no_live_pedal_for_the_next_take() {
+    use rawdawg_types::events::EventKind;
+    // independent review of 6177186418: a rack deleted while its pedal is down gets no more
+    // pedal-ups (they find no channel); its pedal must not reach the start of a later take
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle, mut live, ch) = live_rig_with(256, &limits);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 64, value: 1.0 }), 256 + 10));
+    render_peak(&mut engine, 256, 2);
+    // a plan without that rack (another project: other channel ids)
+    engine.install_plan(compile(&project_with_notes(&[]), 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 2);
+    let recorded: Vec<rawdawg_audio_engine::Recorded> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert!(matches!(recorded.first(), Some(rawdawg_audio_engine::Recorded::Start { .. })));
+    assert!(!recorded.iter().any(|r| matches!(r, rawdawg_audio_engine::Recorded::StartPedal { .. })), "{recorded:?}");
 }

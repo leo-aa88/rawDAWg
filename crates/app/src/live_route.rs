@@ -709,8 +709,12 @@ mod tests {
         let kinds: Vec<(u8, EventKind)> = ended.iter().map(|e| (e.channel, e.kind)).collect();
         assert_eq!(
             kinds,
-            vec![(0, EventKind::NoteOff { note_id: 1, pitch: 57 }), (1, EventKind::NoteOff { note_id: 2, pitch: 60 }), (0, EventKind::AllNotesOff { source: Some(src) })],
-            "the device's note-offs on their channels, then its cancellation; another device's release is not its to send"
+            // all at the next block's start, recorded in the order the processors apply them:
+            // the cancellation (rank 1) before the note-offs at the same frame (review
+            // 6177186418); a hosted plugin, which learns of no per-device cancellation, gets the
+            // note-offs on the channels the notes were played on
+            vec![(0, EventKind::AllNotesOff { source: Some(src) }), (0, EventKind::NoteOff { note_id: 1, pitch: 57 }), (1, EventKind::NoteOff { note_id: 2, pitch: 60 })],
+            "the device's note-offs on their channels with its cancellation; another device's release is not its to send"
         );
         assert_eq!(handle.status.late_events.get(), 0, "placed at the next block, not late");
     }
