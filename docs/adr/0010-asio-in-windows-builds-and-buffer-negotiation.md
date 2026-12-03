@@ -433,12 +433,17 @@ decision 2026-12-01):
   so a pedal-up lost with it cannot hold the next notes (review 6164028285); a take keeps that
   lift as a pedal-up where its pedal went down, so replay does not hold the notes played after
   it (review 6164276117). A take where
-  several devices played notes on one MIDI channel and the pedal was used there keeps each
-  note as long as its own device's pedal held it and drops that channel's pedal events (a take
-  replays with one source; a channel whose notes one device played keeps its pedal as played,
-  also from a separate pedal device; review 6164028285). Accepted: on such a shared channel a
-  hosted plugin with MIDI input, whose pedal holds every note of its channel, heard live
-  other devices' notes held that the take ends at their keys; a mono patch there that gave
+  several devices played notes on one MIDI channel, or several used its pedal (CC 64, or the
+  CC 121 that lifts it), and the pedal was used there keeps each note as long as its own
+  device's pedal held it and drops that channel's pedal events (a take replays one pedal stream
+  per channel; so another device's pedal-up, reset or cancellation lifts nothing of the
+  player's; a channel whose notes and pedal one device played, or one keyboard's notes and a
+  separate pedal device's pedal, keeps its pedal as played; reviews 6164028285, 6164383209). Accepted: on such a shared channel a
+  hosted plugin with MIDI input, whose pedal is one for its whole channel, heard live what
+  the take does not replay: other devices' notes held by a device's pedal, a separate pedal
+  device's pedal holding a keyboard that has its own, another device's reset or pedal-up
+  ending notes another pedal held (the take follows rawDAWg's instruments, whose pedal is per
+  device; it cannot know which instrument the channel will play); a mono patch there that gave
   the voice back to a held key at a release under the pedal replays the released note held;
   the lane shows no pedal events for that channel; a live CC 123
   that finds the block full owes the source's release, as a dropped note-off does (reviews

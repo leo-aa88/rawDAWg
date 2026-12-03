@@ -8791,6 +8791,66 @@ fn a_take_keeps_the_pedal_lift_of_a_cancelled_device_and_replays_its_next_note_u
 }
 
 #[test]
+fn cancelling_one_pedal_device_does_not_lift_another_devices_pedal_in_the_take() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review 6164383209: B and A press the sustain pedal on one MIDI channel, A plays and
+    // releases a note, then B is cancelled (unplugged) with A's pedal still down. Live, A's
+    // pedal holds A's note until A lifts it; the take wrote B's cancellation as a pedal-up for
+    // the whole channel and replay released A's note there. Recorded, committed, replayed
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let pedal = |src, value| TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value });
+    assert!(rig.live.send_event(rig.channel, pedal(b, 1.0), 2_500));
+    assert!(rig.live.send_event(rig.channel, pedal(a, 1.0), 5_000));
+    rig.note(1, 60, true, 7_500);
+    rig.note(1, 60, false, 10_000);
+    rig.render(50);
+    assert!(rig.live.send_cancel(b));
+    rig.render(10);
+    assert!(rig.live.send_event(rig.channel, pedal(a, 0.0), 25_000));
+    rig.render(120);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert_eq!(rig.notes(&h), vec![(60, 300, 700)], "A's note held to A's own lift");
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let ci = h.app.project.channels.iter().position(|c| c.id == rig.channel).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
+    engine.plan_mut().channels[ci].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..120 {
+        engine.render_block(&mut l, &mut r);
+    }
+    let events: Vec<(i64, String)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(f, k)| {
+            (
+                *f,
+                match k {
+                    EventKind::NoteOn { pitch, .. } => format!("on {pitch}"),
+                    EventKind::NoteOff { pitch, .. } => format!("off {pitch}"),
+                    other => format!("{other:?}"),
+                },
+            )
+        })
+        .collect();
+    let want: Vec<(i64, String)> = [(7_500, "on 60"), (25_000, "off 60")].iter().map(|(f, s)| (*f, s.to_string())).collect();
+    assert_eq!(events, want, "replayed as A's pedal held it, no channel-wide lift at B's cancellation");
+}
+
+#[test]
 fn a_recorded_pitch_bend_is_committed_and_played_back_with_its_note() {
     use rawdawg_audio_engine::commands::EngineCommand;
     use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
