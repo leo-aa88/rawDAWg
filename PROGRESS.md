@@ -1089,6 +1089,12 @@ Regression check (independent reviewer, three passes): the first found that Stop
 
 Commands (2026-12-03): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (810 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0 (PL-03/04/05 BLOCKED as before); `cargo deny --locked check` exit 0.
 
+### Windows CI failure on `cc0e95c` (2026-12-03)
+
+CI run 47160621712 on `cc0e95c` (review 6165370230): Ubuntu 24.04 and the dependency audit passed; **Windows 2022 failed** in `ui::tests::a_loopback_take_of_the_metronome_measures_the_recording_latency` ("the whole take was captured": 12 800 frames lost of 192 000). Not this round's change: the test fed its 192 000-frame take 20 times faster than real time into the capture queue (131 072 frames), so a writer thread slowed by the runner overflowed it (the same test failed once locally under load on 2026-12-03). The test now waits for the writer to drain to within 64 blocks before pushing more (10 s bound), as a real-time input stream would. Not reproduced here: under a full 16-core load the old version passed 5 of 5 (the Windows runner's disk is slower), so the evidence is the next Windows CI run. The new version passed 5 of 5 under that load and 3 of 3 alone.
+
+Commands (2026-12-03): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (810 passed, 0 failed, 5 ignored); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0 (PL-03/04/05 BLOCKED as before); `cargo deny --locked check` exit 0.
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

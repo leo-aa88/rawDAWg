@@ -1954,11 +1954,20 @@ fn a_loopback_take_of_the_metronome_measures_the_recording_latency() {
     }
     let (mut producer, queues) = CaptureProducer::new(2, InputChannels::Stereo(0, 1)).unwrap();
     let writer = CaptureWriter::start(&dir, queues.writer, 48_000, 96_000).unwrap();
-    // fed in blocks, as an input stream would (the queue is bounded)
+    // fed in blocks, as an input stream would (the queue is bounded), never faster than the
+    // writer drains it: an input stream delivers in real time, and the take is longer than the
+    // queue (192 000 frames, 131 072 queued at most), so a writer thread slowed by a loaded
+    // machine (Windows CI, run 47160621712) must not make the test lose frames
+    let mut pushed = 0u64;
     for chunk in mono.chunks(4800) {
         let data: Vec<f32> = chunk.iter().flat_map(|v| [*v, *v]).collect();
         producer.push_interleaved(&data);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        pushed += chunk.len() as u64;
+        let waited = std::time::Instant::now();
+        while writer.frames_written() + 64 * (rawdawg_audio_io::capture::BLOCK_FRAMES as u64) < pushed {
+            assert!(waited.elapsed() < std::time::Duration::from_secs(10), "the writer stopped draining");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     producer.flush_partial();
     std::thread::sleep(std::time::Duration::from_millis(50));
