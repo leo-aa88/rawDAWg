@@ -495,6 +495,11 @@ const LIVE_ORDER_SOURCES: usize = 32;
 /// source; the rest of the input waits in its queue for the next block.
 pub const OWED_RELEASES: usize = 64;
 
+/// Pedal lifts (a sustain pedal-up, a Reset All Controllers) an engine keeps owed at once,
+/// each to the channel whose full stage refused it: staged first in the next block, with the
+/// source's later events waiting behind it. Beyond it the source's release is owed instead.
+pub const OWED_PEDAL_LIFTS: usize = 64;
+
 /// Room in the owed releases kept for the UI's commands: live input stops this much short of a
 /// full list, so the command queue (Stop, Play, a panic) is never starved by MIDI traffic, and
 /// takes at least this many commands that could owe a release per block (any number that
@@ -502,7 +507,7 @@ pub const OWED_RELEASES: usize = 64;
 pub const COMMAND_OWED_RESERVE: usize = 16;
 
 /// Live events (and releases) one block can place: the bound of its recorder echo.
-const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_RELEASES;
+const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_RELEASES + OWED_PEDAL_LIFTS;
 
 /// The channel of an echoed release staged on every channel.
 const ECHO_ALL_CHANNELS: usize = usize::MAX;
@@ -525,6 +530,10 @@ pub struct Engine {
     /// Sources whose release did not fit in its block (`None`: every source): staged first in
     /// the next block, and their events wait in the hold until it is. Preallocated, bounded.
     owed_releases: Vec<Option<EventSource>>,
+    /// Pedal lifts a full stage refused, with the channel they were for (by id: a plan swap
+    /// may move it): staged first in the next block, and their source's events wait in the
+    /// hold until they are. Preallocated, bounded ([`OWED_PEDAL_LIFTS`]).
+    owed_pedal_lifts: Vec<(rawdawg_types::ChannelId, TimedEvent)>,
     /// Live events and releases staged in this block for the recorder, with their channel
     /// index: purged with the stage, sent once the block's input is settled. Preallocated.
     echo: Vec<(usize, TimedEvent)>,
@@ -735,6 +744,7 @@ impl Engine {
             live_in: live_c,
             epoch_seen: 0,
             owed_releases: Vec::with_capacity(OWED_RELEASES),
+            owed_pedal_lifts: Vec::with_capacity(OWED_PEDAL_LIFTS),
             echo: Vec::with_capacity(ECHO_CAPACITY),
             echo_lost: 0,
             plans: plan_c,
@@ -909,6 +919,9 @@ impl Engine {
     fn cancel(&mut self, source: Option<EventSource>) {
         self.purge_pending(source);
         self.stage.purge(source);
+        // a pedal lift owed from an earlier block goes as the staged ones do: input sent before
+        // a cancellation does not come after it
+        self.owed_pedal_lifts.retain(|(_, e)| survives_cancel(e, source));
         self.echo.retain(|(_, e)| survives_cancel(e, source));
         if source.is_none() {
             self.active.clear();
@@ -970,7 +983,38 @@ impl Engine {
     }
 
     fn owes_release(&self, source: EventSource) -> bool {
-        self.owed_releases.iter().any(|o| o.is_none_or(|s| s == source))
+        self.owed_releases.iter().any(|o| o.is_none_or(|s| s == source)) || self.owed_pedal_lifts.iter().any(|(_, e)| e.source == source)
+    }
+
+    /// Owe a pedal lift (a sustain pedal-up or a Reset All Controllers) a full stage refused to
+    /// `channel`: a held pedal must not keep its notes sounding. Beyond [`OWED_PEDAL_LIFTS`] the
+    /// source's release is owed instead (it ends the notes the pedal holds).
+    fn owe_pedal_lift(&mut self, channel: rawdawg_types::ChannelId, ev: TimedEvent) {
+        if self.owed_pedal_lifts.len() < OWED_PEDAL_LIFTS {
+            self.owed_pedal_lifts.push((channel, ev));
+        } else {
+            self.owe_release(Some(ev.source));
+        }
+    }
+
+    /// Stage the pedal lifts owed from the last block, at its start, in the order they were
+    /// owed; one whose channel's stage is still full stays owed, one whose channel is gone is
+    /// dropped (counted). Call after [`Self::deliver_owed_releases`].
+    fn deliver_owed_pedal_lifts(&mut self) {
+        let mut keep = 0;
+        for i in 0..self.owed_pedal_lifts.len() {
+            let (channel, mut ev) = self.owed_pedal_lifts[i];
+            ev.frame = 0;
+            match self.plan.channel_index(channel) {
+                Some(ci) if self.stage.push(ci, ev) => self.echo_event(ci, ev),
+                Some(_) => {
+                    self.owed_pedal_lifts[keep] = (channel, ev);
+                    keep += 1;
+                }
+                None => self.status.dropped_events.incr(),
+            }
+        }
+        self.owed_pedal_lifts.truncate(keep);
     }
 
     /// Stage the releases owed from the last block. Call first in a block: its stage is empty.
@@ -1152,6 +1196,10 @@ impl Engine {
         // (CC 123) is a release too, a note off for each note of its channel (MIDI 1.0)
         match ev.kind {
             EventKind::NoteOff { .. } | EventKind::Control { cc: 123, .. } => self.owe_release(Some(ev.source)),
+            // a pedal lift that does not fit must not leave the pedal holding its notes: owed to
+            // its channel, first in the next block (review 6163823108)
+            EventKind::Control { cc: 64, value } if value < 0.5 => self.owe_pedal_lift(channel, ev),
+            EventKind::Control { cc: 121, .. } => self.owe_pedal_lift(channel, ev),
             EventKind::AllNotesOff { source } => self.owe_release(source),
             _ => {}
         }
@@ -1951,6 +1999,7 @@ impl Engine {
         // what the live sources sent after theirs
         self.retry_scheduled_releases();
         self.deliver_owed_releases();
+        self.deliver_owed_pedal_lifts();
         for i in 0..self.due_live.len() {
             let (channel, event, at, seq) = self.due_live[i];
             if !self.takes_live_input() {

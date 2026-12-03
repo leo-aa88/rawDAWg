@@ -120,15 +120,16 @@ impl Take {
         let tick = self.tick_of(frame);
         // a sustain pedal the live route also lifted on a channel selected before reaches the
         // take twice (every channel's live events are recorded): the pedal is a level, so the
-        // value it already has at this tick changes nothing and is kept once (only the latest
-        // pedal value counts: down, up, down within one tick keeps all three)
+        // value it already has at this tick changes nothing and is kept once. Only the latest
+        // event that set the pedal counts: down, up, down within one tick keeps all three, and
+        // a Reset All Controllers (CC 121) lifts it, so a press after one is kept
         if matches!(kind, ControllerKind::Cc { cc: 64, .. })
             && self
                 .controllers
                 .iter()
                 .rev()
                 .take_while(|c| c.tick.0 == tick)
-                .find(|c| c.channel == channel.min(15) && matches!(c.kind, ControllerKind::Cc { cc: 64, .. }))
+                .find(|c| c.channel == channel.min(15) && matches!(c.kind, ControllerKind::Cc { cc: 64 | 121, .. }))
                 .is_some_and(|c| c.kind == kind)
         {
             return false;
@@ -340,11 +341,28 @@ mod tests {
         t.push(ev(4_000, cc(64, 1.0)));
         t.push(ev(4_001, cc(64, 0.0)));
         t.push(ev(4_002, cc(64, 1.0)));
+        // down, Reset All Controllers (which lifts it), down within one tick (review
+        // 6163823108): the press after the reset is kept, the pedal ends down
+        t.push(ev(5_000, cc(64, 1.0)));
+        t.push(ev(5_001, cc(121, 0.0)));
+        t.push(ev(5_002, cc(64, 1.0)));
         let kept: Vec<_> = t.controllers.iter().map(|c| (c.tick.0, c.kind)).collect();
         let k = |cc, value| ControllerKind::Cc { cc, value };
         assert_eq!(
             kept,
-            vec![(40, k(64, 1.0)), (80, k(64, 0.0)), (80, k(1, 0.5)), (80, k(1, 0.5)), (120, k(64, 0.0)), (160, k(64, 1.0)), (160, k(64, 0.0)), (160, k(64, 1.0))],
+            vec![
+                (40, k(64, 1.0)),
+                (80, k(64, 0.0)),
+                (80, k(1, 0.5)),
+                (80, k(1, 0.5)),
+                (120, k(64, 0.0)),
+                (160, k(64, 1.0)),
+                (160, k(64, 0.0)),
+                (160, k(64, 1.0)),
+                (200, k(64, 1.0)),
+                (200, k(121, 0.0)),
+                (200, k(64, 1.0))
+            ],
             "other controllers and later pedals as played"
         );
     }

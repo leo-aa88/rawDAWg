@@ -420,8 +420,13 @@ decision 2026-12-01):
   per MIDI channel and sends a pedal-up to each when the pedal lifts or a CC 121 comes (a
   pedal-up only: a forwarded CC 121 would also reset what that channel plays on the MIDI
   channel), so notes a pedal holds on a channel selected before do not sound on; the take keeps
-  a pedal level repeated at one tick once (review 6163609630 and its independent review; the
-  rest of issue #49, the UI inputs and other controllers, stays open); a live CC 123
+  a pedal level repeated at one tick once, against the latest CC 64 or CC 121 of that tick (a
+  press after a reset is kept; review 6163823108) (review 6163609630 and its independent
+  review; the rest of issue #49, the UI inputs and other controllers, stays open); a live
+  pedal lift (CC 64 up, CC 121) that finds its channel's block full is owed to that channel and
+  staged first in the next block, the source's later events waiting behind it (bounded,
+  `OWED_PEDAL_LIFTS`; beyond it the source's release is owed; a cancellation of the source
+  drops it as it drops the source's staged events; review 6163823108); a live CC 123
   that finds the block full owes the source's release, as a dropped note-off does (reviews
   6161024506, 6163174319, 6163316731, 6163609630). Accepted until issue #54: hosted VST3 plugins, hosted
   CLAP plugins without MIDI input and the exported VST3 receive no MIDI channel controllers,

@@ -2064,6 +2064,43 @@ fn a_cancel_releases_its_notes_even_when_its_block_is_full() {
     assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 }), 0));
     assert!(sounding_after(&mut engine) < 1e-4, "an All Notes Off dropped in a full block left its note sounding");
     assert_eq!(handle.status.dropped_events.get(), 1, "the All Notes Off that did not fit is counted");
+    // review 6163823108: a sustain pedal-up (or a Reset All Controllers) that finds the block
+    // full was dropped and the pedal held its note for good. It is owed to its channel and
+    // lifts the pedal at the start of the next block; the source's later events wait behind it
+    let pedal = |value| TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value });
+    for lift in [pedal(0.0), TimedEvent::new(0, a, 0, EventKind::Control { cc: 121, value: 0.0 })] {
+        let (mut engine, handle, mut live, ch) = live_rig_with(256, &limits);
+        render_peak(&mut engine, 256, 1);
+        assert!(live.send_event(ch, pedal(1.0), 256));
+        assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 256));
+        assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 1, 60), 512));
+        assert!(sounding_after(&mut engine) > 0.01, "the pedal holds the note");
+        for _ in 0..16 {
+            assert!(live.send_event(ch, bend, 0));
+        }
+        assert!(live.send_event(ch, lift, 0));
+        // the next key of the device, sent after the lift, sounds after it: not held by the pedal
+        assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 2, 64, 0.9), 0));
+        assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 2, 64), 0));
+        assert!(sounding_after(&mut engine) < 1e-4, "{:?} dropped in a full block left the pedal holding its note", lift.kind);
+        assert_eq!(handle.status.dropped_events.get(), 1, "the lift that did not fit is counted");
+    }
+    // a lift owed when the device is cancelled in the same block goes with the cancellation (as
+    // its staged events do): nothing it sent before comes after it (independent review)
+    let (mut engine, mut handle, mut live, ch) = live_rig_with(256, &limits);
+    handle.send(rawdawg_audio_engine::EngineCommand::SetRecording(true)).unwrap();
+    handle.send(rawdawg_audio_engine::EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, pedal(1.0), 256));
+    render_peak(&mut engine, 256, 2);
+    for _ in 0..16 {
+        assert!(live.send_event(ch, bend, 0));
+    }
+    assert!(live.send_event(ch, pedal(0.0), 0));
+    assert!(live.send_cancel(a));
+    render_peak(&mut engine, 256, 4);
+    let lifts = std::iter::from_fn(|| handle.poll_recorded()).filter(|r| r.event.source == a && r.event.kind == EventKind::Control { cc: 64, value: 0.0 }).count();
+    assert_eq!(lifts, 0, "the owed lift was staged after the cancellation");
 }
 
 #[test]
