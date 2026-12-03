@@ -104,10 +104,14 @@ impl Take {
                         self.close(k.0, on_frame, on_clock, ev.clock, pitch, velocity, channel);
                     }
                 }
-                // the engine's cancellation lifts the source's pedals in the instruments too
-                let lifted: Vec<_> = self.pedals_down.iter().filter(|(s, _)| source.is_none_or(|src| src == *s)).copied().collect();
+                // the engine's cancellation lifts the source's pedals in the instruments too: the
+                // take keeps that lift as a pedal-up, or its pedal-down would hold the notes
+                // played after it in replay (review 6164276117)
+                let mut lifted: Vec<_> = self.pedals_down.iter().filter(|(s, _)| source.is_none_or(|src| src == *s)).copied().collect();
+                lifted.sort_by_key(|(_, ch)| *ch);
                 for (s, ch) in lifted {
                     self.lift_pedal(s, ch, ev.clock);
+                    self.controller(frame, ch, ControllerKind::Cc { cc: 64, value: 0.0 });
                 }
                 !self.open.is_empty()
             }
@@ -488,5 +492,15 @@ mod tests {
         t.finish(10_000);
         assert_eq!(t.notes.iter().map(|n| n.duration_ticks.0).collect::<Vec<_>>(), vec![100]);
         assert_eq!(t.controllers.iter().filter(|c| matches!(c.kind, ControllerKind::Cc { cc: 64, .. })).count(), 2, "the pedal kept");
+        // a cancellation records a pedal-up only for a pedal the take saw go down, on its channel
+        let mut t = take(false, 0.0);
+        t.push(ev(0, cc(a, 3, 64, 1.0)));
+        t.push(ev(1_000, TimedEvent::new(0, b, 0, EventKind::AllNotesOff { source: Some(b) })));
+        t.push(ev(2_000, TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) })));
+        t.push(ev(3_000, TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) })));
+        assert_eq!(
+            t.controllers.iter().map(|c| (c.tick.0, c.channel, c.kind)).collect::<Vec<_>>(),
+            vec![(0, 3, ControllerKind::Cc { cc: 64, value: 1.0 }), (80, 3, ControllerKind::Cc { cc: 64, value: 0.0 })]
+        );
     }
 }

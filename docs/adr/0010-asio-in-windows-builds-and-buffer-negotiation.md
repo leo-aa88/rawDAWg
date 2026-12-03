@@ -430,7 +430,9 @@ decision 2026-12-01):
   learns of no per-device cancellation; an owed CC 121 of the cancelled device goes as its
   pedal-up), and in rawDAWg's instruments the engine's cancellation of a source also lifts its
   pedals (a panic of everything: every live input's, not the pedal a playing pattern recorded),
-  so a pedal-up lost with it cannot hold the next notes (review 6164028285). A take where
+  so a pedal-up lost with it cannot hold the next notes (review 6164028285); a take keeps that
+  lift as a pedal-up where its pedal went down, so replay does not hold the notes played after
+  it (review 6164276117). A take where
   several devices played notes on one MIDI channel and the pedal was used there keeps each
   note as long as its own device's pedal held it and drops that channel's pedal events (a take
   replays with one source; a channel whose notes one device played keeps its pedal as played,

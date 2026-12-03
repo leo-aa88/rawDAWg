@@ -8743,6 +8743,54 @@ fn one_devices_sustain_pedal_holds_only_its_notes_in_the_take_and_its_playback()
 }
 
 #[test]
+fn a_take_keeps_the_pedal_lift_of_a_cancelled_device_and_replays_its_next_note_unheld() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review 6164276117: a device pressed the sustain pedal, then was cancelled (unplugged and
+    // plugged back, a flood) without a pedal-up. The engine's cancellation lifts its pedal in
+    // the instrument, so its next note ends at its key; the take kept the pedal-down alone and
+    // replay held that note. Recorded, committed, replayed on the native synth
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let src = EventSource::MidiDevice(0);
+    assert!(rig.live.send_event(rig.channel, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 }), 2_500));
+    rig.note(1, 60, true, 2_500);
+    rig.note(1, 60, false, 5_000);
+    rig.render(30);
+    assert!(rig.live.send_cancel(src));
+    rig.render(10);
+    rig.note(2, 64, true, 12_500);
+    rig.note(2, 64, false, 15_000);
+    rig.render(170);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    let lane = h.app.project.pattern(rig.pattern).unwrap().lanes.iter().find(|l| !l.notes.is_empty()).expect("the take");
+    let pedal: Vec<f32> = lane.controllers.iter().filter_map(|c| if let rawdawg_project::ControllerKind::Cc { cc: 64, value } = c.kind { Some(value) } else { None }).collect();
+    assert_eq!(pedal, vec![1.0, 0.0], "the cancellation's lift is kept");
+    // replayed on the native synth: the second note ends at its key (plus the release), not held
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    handle.send(EngineCommand::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut peaks = Vec::new();
+    for _ in 0..170 {
+        engine.render_block(&mut l, &mut r);
+        peaks.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    }
+    // blocks 52..58 hold frames 13 312..15 104: the second note sounds; from block 120 (frame
+    // 30 720, more than 15 000 plus the release) it is silent
+    assert!(peaks[52..58].iter().any(|p| *p > 0.01), "the second note sounds");
+    assert!(peaks[120..].iter().all(|p| *p < 1e-4), "the second note was held past its key: {:?}", &peaks[120..125]);
+}
+
+#[test]
 fn a_recorded_pitch_bend_is_committed_and_played_back_with_its_note() {
     use rawdawg_audio_engine::commands::EngineCommand;
     use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
