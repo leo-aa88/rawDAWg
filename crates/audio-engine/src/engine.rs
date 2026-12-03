@@ -279,7 +279,7 @@ impl EngineHandle {
         loop {
             match self.record.pop()? {
                 Recorded::Event(ev) => return Some(ev),
-                Recorded::Start { .. } | Recorded::StartPedal { .. } | Recorded::End { .. } => {}
+                Recorded::Start { .. } | Recorded::StartPedal { .. } | Recorded::WrapPedal { .. } | Recorded::End { .. } => {}
             }
         }
     }
@@ -738,6 +738,10 @@ pub struct Engine {
     /// A recording's `Start` is on the record queue and its `End` is not: what ends recording
     /// then ends it on the queue.
     recording_open: bool,
+    /// The open recording's start frame and whether its first loop wrap has been reported
+    /// ([`Recorded::WrapPedal`]).
+    record_start_frame: i64,
+    wrap_reported: bool,
     /// Commands taken from the command queue so far ([`EngineStatus::commands_applied`]).
     commands_applied: u64,
     /// Count-in: frames left and the beat length; playback starts when it reaches zero.
@@ -914,6 +918,8 @@ impl Engine {
             record: rec_p,
             record_end: None,
             recording_open: false,
+            record_start_frame: 0,
+            wrap_reported: false,
             commands_applied: 0,
             count_in_left: 0,
             count_in_total: 0,
@@ -1218,11 +1224,13 @@ impl Engine {
                 self.recording_open = true;
                 // the pedals live input holds down as the take starts (review 6177186418)
                 let frame = self.block_map.frame_at(0);
+                self.record_start_frame = frame;
+                self.wrap_reported = false;
                 for (rack, pedals) in self.live_pedals.iter().flatten() {
                     for (ch, by) in pedals.iter().enumerate() {
-                        // live input's (the pattern's own pedal is in the pattern)
+                        // live input's, and the pattern's (in the pattern: the take only learns
+                        // the pedal was not up)
                         if let Some(source) = *by
-                            && source != EventSource::Transport
                             && self.record.push(Recorded::StartPedal { frame, rack: *rack, channel: ch as u8, source }).is_err()
                         {
                             self.status.record_overflows.incr();
@@ -2266,12 +2274,37 @@ impl Engine {
             meter_denominator: 4,
             sample_rate: plan.sample_rate.as_f64(),
         };
+        // the block offset of the recording's first loop wrap, when this block has it (the
+        // events after it are on the record queue already; its pedals follow them)
+        let wrap_at = (self.recording_open && !self.wrap_reported && self.block_map.loop_len > 0).then_some(self.block_map.first_len);
+        self.wrap_reported |= wrap_at.is_some();
         let mut voices = 0u64;
         for (ci, ch) in plan.channels.iter_mut().enumerate() {
             let stage = &mut self.stage;
             let events = stage.events.get_mut(ci).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
             sort_events_with(events, &mut stage.scratch);
-            follow_pedals(&mut self.live_pedals, ch.id, events);
+            if let Some(w) = wrap_at {
+                // the recording's first loop wrap: the pedals live input holds there (after the
+                // events up to it: the pass ending, and what the wrap's first frame applies)
+                let split = events.partition_point(|e| e.frame as usize <= w);
+                follow_pedals(&mut self.live_pedals, ch.id, &events[..split]);
+                if let Some((_, down)) = self.live_pedals.iter().flatten().find(|(rack, _)| *rack == ch.id) {
+                    for (mc, by) in down.iter().enumerate() {
+                        if let Some(source) = *by
+                            && source != EventSource::Transport
+                            && self
+                                .record
+                                .push(Recorded::WrapPedal { frame: self.block_map.loop_start, start: self.record_start_frame, rack: ch.id, channel: mc as u8, source })
+                                .is_err()
+                        {
+                            self.status.record_overflows.incr();
+                        }
+                    }
+                }
+                follow_pedals(&mut self.live_pedals, ch.id, &events[split..]);
+            } else {
+                follow_pedals(&mut self.live_pedals, ch.id, events);
+            }
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             {
                 let mut outs: [&mut [f32]; 2] = [sl, sr];

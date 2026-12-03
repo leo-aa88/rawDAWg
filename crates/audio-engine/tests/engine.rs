@@ -2991,6 +2991,7 @@ fn a_take_saves_a_note_played_on_a_rounded_tick_at_that_tick() {
                 take.push(ev);
             }
             Recorded::StartPedal { frame, rack, channel, source } => take.start_pedal(frame, rack, channel, source),
+            Recorded::WrapPedal { frame, start, rack, channel, .. } => take.wrap_pedal(frame, start, rack, channel),
             Recorded::End { .. } => {}
         }
     }
@@ -4366,6 +4367,77 @@ fn a_recording_starts_with_the_pedals_live_input_holds_on_each_rack() {
 }
 
 #[test]
+fn a_recording_reports_the_pedals_live_input_holds_at_its_first_loop_wrap() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6178768739: a pattern take armed near the pattern's end, the live pedal held
+    // across the loop wrap. The pass after the wrap hears it down from its start, but the
+    // committed pattern replayed from tick 0 has no pedal from before: the engine hands over the
+    // pedals live input holds at the recording's first wrap (as the instrument keeps them, the
+    // pattern's own lift counted), once. The pattern loops at frame 96 000 (3 840 ticks)
+    let limits = EngineLimits::DEFAULT;
+    let a = EventSource::MidiDevice(0);
+    let wraps = |pattern_pedal: Option<(i64, f32)>, live_lift_at: Option<u64>| {
+        let mut p = project_with_notes(&[]);
+        if let Some((tick, value)) = pattern_pedal {
+            p.patterns[0].lanes[0].controllers =
+                vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc: 64, value } }];
+        }
+        let ch = p.channels[0].id;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let mut live = handle.take_live_input().unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, 9);
+        assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 2_500));
+        render_peak(&mut engine, 256, 351);
+        // armed at frame 92 160 (tick 3 686): recording starts with the next block, there
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        if let Some(frame) = live_lift_at {
+            assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 0.0 }), frame));
+        }
+        // across the wrap and on through a second one
+        render_peak(&mut engine, 256, 760);
+        let recorded: Vec<rawdawg_audio_engine::Recorded> = std::iter::from_fn(|| handle.poll_record()).collect();
+        assert!(matches!(recorded.first(), Some(rawdawg_audio_engine::Recorded::Start { frame: 92_160, .. })), "{:?}", recorded.first());
+        recorded
+            .iter()
+            .filter_map(|r| match r {
+                rawdawg_audio_engine::Recorded::WrapPedal { frame, start, rack, channel, source } => Some((*frame, *start, *rack == ch, *channel, *source)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(wraps(None, None), vec![(0, 92_160, true, 0, a)], "held across the wrap: reported once, at the loop start");
+    assert_eq!(wraps(None, Some(95_000)), vec![], "lifted before the wrap");
+    assert_eq!(wraps(Some((3_800, 0.0)), None), vec![], "the pattern lifted it before the wrap");
+    // the pattern's own pedal is in the pattern: not live input's
+    assert_eq!(wraps(Some((3_800, 1.0)), Some(94_000)), vec![], "the pattern pressed it last");
+    // the wrap inside a block (blocks start 128 frames off the loop's): the pedal as it is at
+    // the wrap, not at the block's start or end
+    let mid_block = |events: &[(f32, u64)]| {
+        let p = project_with_notes(&[]);
+        let ch = p.channels[0].id;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let mut live = handle.take_live_input().unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 128, 1);
+        assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 2_500));
+        render_peak(&mut engine, 256, 360);
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        for (value, frame) in events {
+            assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: *value }), *frame));
+        }
+        render_peak(&mut engine, 256, 30);
+        std::iter::from_fn(|| handle.poll_record()).filter(|r| matches!(r, rawdawg_audio_engine::Recorded::WrapPedal { .. })).count()
+    };
+    // the block from 95 872 wraps at its offset 128
+    assert_eq!(mid_block(&[(0.0, 96_050)]), 1, "lifted just after the wrap, in its block");
+    assert_eq!(mid_block(&[(0.0, 95_900)]), 0, "lifted just before the wrap, in its block");
+}
+
+#[test]
 fn a_rack_that_left_the_plan_keeps_no_live_pedal_for_the_next_take() {
     use rawdawg_types::events::EventKind;
     // independent review of 6177186418: a rack deleted while its pedal is down gets no more
@@ -4423,7 +4495,20 @@ fn a_take_does_not_start_with_a_live_pedal_the_pattern_lifted_since() {
     render_peak(&mut engine, 256, 2);
     let recorded: Vec<rawdawg_audio_engine::Recorded> = std::iter::from_fn(|| handle.poll_record()).collect();
     assert!(matches!(recorded.first(), Some(rawdawg_audio_engine::Recorded::Start { .. })), "{recorded:?}");
-    assert!(!recorded.iter().any(|r| matches!(r, rawdawg_audio_engine::Recorded::StartPedal { .. })), "the pattern's pedal: {recorded:?}");
+    // sent as the pattern's: the take records nothing for it (it only learns the pedal was not
+    // up: independent review of 6178768739)
+    let starts: Vec<_> = recorded.iter().filter(|r| matches!(r, rawdawg_audio_engine::Recorded::StartPedal { .. })).collect();
+    assert!(
+        starts.len() == 1 && starts.iter().all(|r| matches!(r, rawdawg_audio_engine::Recorded::StartPedal { source: EventSource::Transport, .. })),
+        "the pattern's pedal: {recorded:?}"
+    );
+    let mut take = rawdawg_audio_engine::Take::new(rawdawg_types::PatternId::new(), p.channels[0].id, 3_840, 0, true, p.tempo_map().unwrap(), SampleRate(48_000), 0.0);
+    for r in recorded {
+        if let rawdawg_audio_engine::Recorded::StartPedal { frame, rack, channel, source } = r {
+            take.start_pedal(frame, rack, channel, source);
+        }
+    }
+    assert!(take.controllers.is_empty(), "the pattern's pedal is in the pattern, not in the take");
 }
 
 #[test]

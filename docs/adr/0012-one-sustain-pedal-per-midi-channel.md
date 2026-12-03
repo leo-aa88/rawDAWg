@@ -50,7 +50,7 @@ take keeps the pedal as played.
   starts with the pedals live input holds down on its rack channel when recording starts
   (pressed during the count-in, for example), recorded as a pedal-down at its start tick
   (review 6177186418). The engine follows each rack's pedal through everything its processor
-  gets, live input, the pattern and the controller restore alike (up to `LIVE_PEDAL_RACKS` = 8
+  gets, live input, the pattern and the controller restore alike (up to `LIVE_PEDAL_RACKS` = 32
   racks with a pedal down at once; a rack that leaves the plan, or whose instrument an edit
   rebuilt, is forgotten), and sends each
   pedal live input holds down as a `Recorded::StartPedal` right after the take's start: one
@@ -58,6 +58,17 @@ take keeps the pedal as played.
   timeline, moved by the latency offset as every event after it, so none comes before it; it
   does not choose a Song clip's start and is never before it (review 6178142049). A take with
   nothing played but those pedals is no take.
+- A take that loops is saved where each pass played, so the pass after a loop wrap starts at
+  the loop start with no pedal from the pass before it when the pattern (or Song clip) is
+  played from its start. At the recording's first loop wrap the engine sends each pedal live
+  input holds down there (followed as above, through the events up to the wrap) as a
+  `Recorded::WrapPedal`; the take records it as a pedal-down at the loop start, before its
+  other events in that tick, where its first pass did not play (the loop start before the
+  take's start); where both passes played, the first pass is kept (review 6178768739). Where
+  the first pass started with that pedal up, a pedal-up at the take's start, before its events
+  there, keeps that pass unheld: the engine also sends a pedal the pattern held when the take
+  started (`StartPedal` from `EventSource::Transport`), which the take does not record (it is
+  in the pattern) but which tells it the pedal was not up (independent review of 6178768739).
 - The take no longer rewrites note lengths or drops pedal events (the per-device "baking" of
   reviews 6164028285 and 6164383209 is removed).
 - Notes stay per source: a note-off, All Notes Off (CC 123) and a cancellation still address
@@ -79,6 +90,15 @@ take keeps the pedal as played.
 - A take starts with the pedal live input held before its first block; the controller restore
   at Play or at the end of the count-in, in that first block, may lift it live (as above) while
   the take keeps it down from its start.
+- Only the recording's first loop wrap is resolved: a take over more than one pass of the
+  loop is saved as one pattern holding every pass, so where passes overlap the pedal of the
+  first pass and the events of every pass play.
+- A pedal still down when a take that looped ends stays down in replay until a later pedal
+  event, through the rest of the loop (as a pedal held at the end of any take stays down after
+  it) up to the take's start; notes it holds there ring on into the first pass's start.
+- A seek back while recording (the take goes on) is not resolved as a loop wrap is: the notes
+  played after the seek replay without the pedal held across it. Nor is a loop wrap after an
+  edit moved the loop start before the take's start, once the first wrap was taken.
 - An edit while playing that changes the pattern's pedal under the playhead, or rebuilds the
   instrument (its voices and pedal are not carried over), leaves the pedal as it is until the
   pattern's next pedal event or the next Play, seek or loop wrap.
@@ -120,4 +140,10 @@ cancellation tests (a device cancelled under another input's pedal; a panic of e
 app `a_take_replays_the_sustain_pedal_as_it_was_heard_live` (the native synth's output while
 recording compared block by block with the committed take's playback: two devices, an overdub
 onto a pattern's pedal, another device cancelled) and
-`a_take_keeps_the_pedal_lift_of_a_cancelled_device_and_replays_its_next_note_unheld`.
+`a_take_keeps_the_pedal_lift_of_a_cancelled_device_and_replays_its_next_note_unheld`. A pedal
+held across a recording's loop wrap (review 6178768739): engine
+`a_recording_reports_the_pedals_live_input_holds_at_its_first_loop_wrap` (once; a lift before
+or a pattern's lift; a wrap inside a block), record
+`a_pedal_held_at_the_first_wrap_is_down_from_the_loop_start_for_the_pass_after_it` and app
+`a_pedal_held_across_a_recordings_loop_wrap_holds_the_pass_after_it_in_a_replay_from_the_start`
+(the review's case, committed and replayed from tick 0 on the native synth).

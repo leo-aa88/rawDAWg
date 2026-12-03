@@ -133,12 +133,20 @@ pub enum Recorded {
     /// mode and tempo, whatever the toolbar and the project say by the time the reader takes it.
     ///
     Start { frame: i64, clock: i64, mode: TransportMode, revision: u64 },
-    /// Right after a `Start`, one per sustain pedal live input held down before that block, on
-    /// `rack` and MIDI `channel`, pressed by `source` (ADR 0012: one per channel; the engine
-    /// follows up to [`LIVE_PEDAL_RACKS`] racks): a pedal held down on the take's rack when
+    /// Right after a `Start`, one per sustain pedal held down before that block, on `rack` and
+    /// MIDI `channel`, pressed by `source` (ADR 0012: one per channel; the engine follows up to
+    /// [`LIVE_PEDAL_RACKS`] racks): a pedal live input holds down on the take's rack when
     /// recording starts (pressed during the count-in) is part of the take, at `frame`, the
-    /// start.
+    /// start; one the pattern holds (`EventSource::Transport`) is in the pattern, and tells the
+    /// take only that the pedal was not up.
     StartPedal { frame: i64, rack: rawdawg_types::ChannelId, channel: u8, source: rawdawg_types::events::EventSource },
+    /// At the recording's first loop wrap, after the events before it, one per sustain pedal
+    /// live input holds down there (as the instrument keeps it: a pattern's lift counts), on
+    /// `rack` and MIDI `channel`, pressed by `source`: the loop start, project `frame`, where the
+    /// next pass of the take begins, and `start`, the frame the recording started at (its
+    /// `Start`). A pattern replayed from its start has no pedal from the pass before (review
+    /// 6178768739).
+    WrapPedal { frame: i64, start: i64, rack: rawdawg_types::ChannelId, channel: u8, source: rawdawg_types::events::EventSource },
     /// A live event the engine applied while recording.
     Event(RecordedEvent),
     /// Recording stopped (Rec switched off, Stop or Pause) at this transport clock: no event

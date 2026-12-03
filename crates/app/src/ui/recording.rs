@@ -313,6 +313,12 @@ impl App {
                         take.start_pedal(frame, rack, channel, source);
                     }
                 }
+                // and one held at its first loop wrap, for the pass after it
+                Recorded::WrapPedal { frame, start, rack, channel, .. } => {
+                    if let Some(take) = self.record.take.as_mut() {
+                        take.wrap_pedal(frame, start, rack, channel);
+                    }
+                }
                 Recorded::Event(ev) => {
                     if let Some(take) = self.record.take.as_mut() {
                         take.push(ev);

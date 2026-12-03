@@ -8960,6 +8960,111 @@ fn a_pedal_lifted_just_after_an_overdub_starts_stays_lifted_in_replay_with_a_rec
 }
 
 #[test]
+fn a_pedal_held_across_a_recordings_loop_wrap_holds_the_pass_after_it_in_a_replay_from_the_start() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review 6178768739: a 3 840-tick pattern (96 000 frames, 375 blocks) without controller
+    // events, the live pedal held before Rec is armed at block 361 (tick 3 700). After the loop
+    // wraps a note plays at tick 100, its key comes up at 200 and the pedal lifts at 700. Live
+    // the note is held until 700; the take kept its pedal-down at 3 700, so the committed
+    // pattern played from tick 0 released it at 200. Recorded, committed and replayed from
+    // tick 0 on the native synth: the pass after the wrap as heard
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    let a = EventSource::MidiDevice(0);
+    let pedal = |value| TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value });
+    h.app.play_pressed();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut live = Vec::new();
+    let mut block = |rig: &mut RecordRig, live: &mut Vec<f32>| {
+        rig.engine.render_block(&mut l, &mut r);
+        live.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    };
+    assert!(rig.live.send_event(rig.channel, pedal(1.0), 2_500));
+    for _ in 0..361 {
+        block(&mut rig, &mut live);
+    }
+    h.app.set_record_armed(true);
+    let wrap = 96_000;
+    rig.note(1, 60, true, wrap + 2_500);
+    rig.note(1, 60, false, wrap + 5_000);
+    assert!(rig.live.send_event(rig.channel, pedal(0.0), wrap + 17_500));
+    for _ in 0..134 {
+        block(&mut rig, &mut live);
+    }
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    let after_wrap = &live[375..];
+    assert!(sounding(after_wrap)[60] && !sounding(after_wrap)[110], "live: the pedal holds the note until it lifts");
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    handle.send(EngineCommand::Play).unwrap();
+    let mut replay = Vec::new();
+    for _ in 0..after_wrap.len() {
+        engine.render_block(&mut l, &mut r);
+        replay.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    }
+    let (heard, replayed) = (sounding(after_wrap), sounding(&replay));
+    let differ: Vec<usize> = (0..heard.len()).filter(|i| heard[*i] != replayed[*i]).collect();
+    assert!(differ.is_empty(), "replayed from tick 0, the pass after the wrap differs from what was heard in blocks {differ:?}");
+}
+
+#[test]
+fn a_pedal_pressed_before_a_recordings_loop_wrap_does_not_hold_the_first_pass_in_a_replay_from_the_start() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // independent review of 6178768739: Rec starts at block 196 (tick 2 007) with the pedal
+    // up, a short note at tick 2 100..2 200, the pedal pressed at 3 000 and still held across
+    // the wrap when recording stops at tick 500. The pedal-down the take records at tick 0 for
+    // the pass after the wrap must not hold the first pass's note: replayed from tick 0, it
+    // sounds as heard
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    let a = EventSource::MidiDevice(0);
+    h.app.play_pressed();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut live = Vec::new();
+    let mut block = |rig: &mut RecordRig, live: &mut Vec<f32>| {
+        rig.engine.render_block(&mut l, &mut r);
+        live.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    };
+    for _ in 0..196 {
+        block(&mut rig, &mut live);
+    }
+    h.app.set_record_armed(true);
+    rig.note(1, 60, true, 52_500);
+    rig.note(1, 60, false, 55_000);
+    assert!(rig.live.send_event(rig.channel, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 75_000));
+    for _ in 196..424 {
+        block(&mut rig, &mut live);
+    }
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert!(sounding(&live)[215] && !sounding(&live)[260], "live: the first pass's note ends at its key");
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    handle.send(EngineCommand::Play).unwrap();
+    let mut replay = Vec::new();
+    for _ in 0..375 {
+        engine.render_block(&mut l, &mut r);
+        replay.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    }
+    let (heard, replayed) = (sounding(&live), sounding(&replay));
+    let first: Vec<usize> = (196..375).filter(|i| heard[*i] != replayed[*i]).collect();
+    assert!(first.is_empty(), "the first pass replayed differs from what was heard in blocks {first:?}");
+}
+
+#[test]
 fn a_recorded_pitch_bend_is_committed_and_played_back_with_its_note() {
     use rawdawg_audio_engine::commands::EngineCommand;
     use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
