@@ -559,7 +559,13 @@ impl Synth {
                     }
                 }
             }
-            EventKind::AllNotesOff { source: src } => self.all_notes_off(src.map(source_slot)),
+            EventKind::AllNotesOff { source: src } => {
+                self.all_notes_off(src.map(source_slot));
+                // the engine's cancellation of a source (a device gone or flooded, a panic) also
+                // lifts its pedals: a pedal-up it sent before may not have come, and a pedal left
+                // down would hold its next notes (review 6163823108)
+                self.sustain.cancel(src.map(source_slot));
+            }
             EventKind::Reset => self.hard_reset(),
             EventKind::Param { id, value } => {
                 self.apply_param(id, value);

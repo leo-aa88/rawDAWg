@@ -345,6 +345,9 @@ impl Sf2Player {
                 v.env.note_off();
             }
         }
+        // the cancellation of a source also lifts its pedals (a pedal left down would hold its
+        // next notes; review 6163823108)
+        self.sustain.cancel(source);
     }
 
     /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on

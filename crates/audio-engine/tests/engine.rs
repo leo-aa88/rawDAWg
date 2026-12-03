@@ -2085,22 +2085,38 @@ fn a_cancel_releases_its_notes_even_when_its_block_is_full() {
         assert!(sounding_after(&mut engine) < 1e-4, "{:?} dropped in a full block left the pedal holding its note", lift.kind);
         assert_eq!(handle.status.dropped_events.get(), 1, "the lift that did not fit is counted");
     }
-    // a lift owed when the device is cancelled in the same block goes with the cancellation (as
-    // its staged events do): nothing it sent before comes after it (independent review)
-    let (mut engine, mut handle, mut live, ch) = live_rig_with(256, &limits);
-    handle.send(rawdawg_audio_engine::EngineCommand::SetRecording(true)).unwrap();
-    handle.send(rawdawg_audio_engine::EngineCommand::Play).unwrap();
+    // review 6163823108: a lift owed when the device is cancelled in the same block was
+    // dropped with the cancellation, and the pedal stayed down: the device's next note, played
+    // with the pedal up, was held. A pedal-up survives a cancellation as a note-off does (a
+    // hosted plugin learns of no per-device cancellation), a Reset All Controllers as the
+    // pedal-up it owes; and the next note ends
+    for lift in [pedal(0.0), TimedEvent::new(0, a, 0, EventKind::Control { cc: 121, value: 0.0 })] {
+        let (mut engine, _handle, mut live, ch) = live_rig_with(256, &limits);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
+        engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        render_peak(&mut engine, 256, 1);
+        assert!(live.send_event(ch, pedal(1.0), 256));
+        render_peak(&mut engine, 256, 2);
+        for _ in 0..16 {
+            assert!(live.send_event(ch, bend, 0));
+        }
+        assert!(live.send_event(ch, lift, 0));
+        assert!(live.send_cancel(a));
+        render_peak(&mut engine, 256, 4);
+        let controls: Vec<EventKind> = seen.lock().unwrap().iter().map(|(_, k)| *k).filter(|k| matches!(k, EventKind::Control { cc: 64 | 121, .. })).collect();
+        assert_eq!(controls, vec![EventKind::Control { cc: 64, value: 1.0 }, EventKind::Control { cc: 64, value: 0.0 }], "{:?}: the pedal lifts after the cancellation", lift.kind);
+    }
+    // in the instrument: the cancellation itself lifts the device's pedal, so its next note,
+    // played with the pedal up, ends
+    let (mut engine, _handle, mut live, ch) = live_rig_with(256, &limits);
     render_peak(&mut engine, 256, 1);
     assert!(live.send_event(ch, pedal(1.0), 256));
     render_peak(&mut engine, 256, 2);
-    for _ in 0..16 {
-        assert!(live.send_event(ch, bend, 0));
-    }
-    assert!(live.send_event(ch, pedal(0.0), 0));
     assert!(live.send_cancel(a));
-    render_peak(&mut engine, 256, 4);
-    let lifts = std::iter::from_fn(|| handle.poll_recorded()).filter(|r| r.event.source == a && r.event.kind == EventKind::Control { cc: 64, value: 0.0 }).count();
-    assert_eq!(lifts, 0, "the owed lift was staged after the cancellation");
+    render_peak(&mut engine, 256, 2);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 3, 67, 0.9), 0));
+    assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 3, 67), 0));
+    assert!(sounding_after(&mut engine) < 1e-4, "the next note was held by a pedal the cancellation left down");
 }
 
 #[test]

@@ -387,13 +387,14 @@ impl EngineHandle {
 }
 
 /// Whether `ev` stays when everything from `source` (all when `None`) is cancelled: events of
-/// other sources, and note-offs. A cancellation stops notes from starting and ends them; it
-/// never takes a note-off away. A hosted plugin cannot be told which source a note came from
-/// (the adapters pass on no per-source all-notes-off), so a device's note-offs queued before
-/// its cancellation are what ends its notes there, and a note-off held for a later block may
-/// end a note that already started.
+/// other sources, note-offs and sustain pedal-ups. A cancellation stops notes from starting and
+/// ends them; it never takes a release away. A hosted plugin cannot be told which source a note
+/// came from (the adapters pass on no per-source all-notes-off), so a device's note-offs and
+/// pedal-up queued before its cancellation are what ends its notes there and lifts its pedal
+/// (review 6163823108: a dropped pedal-up left the pedal down); a release held for a later
+/// block may end a note that already started.
 fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
-    source.is_some_and(|s| ev.source != s) || matches!(ev.kind, EventKind::NoteOff { .. })
+    source.is_some_and(|s| ev.source != s) || matches!(ev.kind, EventKind::NoteOff { .. }) || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
 }
 
 /// Bounded per-channel event staging.
@@ -919,8 +920,14 @@ impl Engine {
     fn cancel(&mut self, source: Option<EventSource>) {
         self.purge_pending(source);
         self.stage.purge(source);
-        // a pedal lift owed from an earlier block goes as the staged ones do: input sent before
-        // a cancellation does not come after it
+        // a pedal lift owed from an earlier block stays, as a release does (a Reset All
+        // Controllers of the cancelled source as the pedal-up it owes, not a reset of the other
+        // controllers after the cancellation)
+        for (_, e) in self.owed_pedal_lifts.iter_mut() {
+            if source.is_none_or(|s| s == e.source) && matches!(e.kind, EventKind::Control { cc: 121, .. }) {
+                e.kind = EventKind::Control { cc: 64, value: 0.0 };
+            }
+        }
         self.owed_pedal_lifts.retain(|(_, e)| survives_cancel(e, source));
         self.echo.retain(|(_, e)| survives_cancel(e, source));
         if source.is_none() {

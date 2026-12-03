@@ -10,7 +10,7 @@ use rawdawg_transport::TempoMap;
 use rawdawg_types::events::{EventKind, EventSource};
 use rawdawg_types::units::{SampleRate, Tick};
 use rawdawg_types::{ChannelId, ControllerEventId, NoteId, PatternId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A note held in a take: its frame, its transport clock, pitch, velocity and MIDI channel.
 type HeldNote = (i64, i64, u8, f32, u8);
@@ -36,6 +36,13 @@ pub struct Take {
     pub notes: Vec<Note>,
     pub controllers: Vec<ControllerEvent>,
     pub late_events: u32,
+    /// The sources that played notes on each MIDI channel.
+    players: HashSet<(u8, EventSource)>,
+    /// Sustain pedals down, by (source, MIDI channel), as the instruments keep them.
+    pedals_down: HashSet<(EventSource, u8)>,
+    /// Notes that ended while their source's pedal held them: (note index, source, MIDI
+    /// channel, on frame, on clock, the clock the pedal lifted at once it did).
+    held_by_pedal: Vec<(usize, EventSource, u8, i64, i64, Option<i64>)>,
 }
 
 impl Take {
@@ -55,6 +62,9 @@ impl Take {
             notes: Vec::new(),
             controllers: Vec::new(),
             late_events: 0,
+            players: HashSet::new(),
+            pedals_down: HashSet::new(),
+            held_by_pedal: Vec::new(),
         }
     }
 
@@ -76,6 +86,7 @@ impl Take {
         match e.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => {
                 self.open.insert((e.source, note_id), (frame, ev.clock, pitch, velocity, e.channel));
+                self.players.insert((e.channel.min(15), e.source));
                 true
             }
             EventKind::NoteOff { note_id, pitch } => {
@@ -83,15 +94,20 @@ impl Take {
                 let Some((on_frame, on_clock, on_pitch, velocity, channel)) = self.open.remove(&key) else { return false };
                 // the note-on pitch is authoritative (a note-off always targets the id)
                 let _ = pitch;
-                self.close(on_frame, ev.clock - on_clock, on_pitch, velocity, channel);
+                self.close(e.source, on_frame, on_clock, ev.clock, on_pitch, velocity, channel);
                 true
             }
             EventKind::AllNotesOff { source } => {
                 let keys: Vec<_> = self.open.keys().filter(|(s, _)| source.is_none_or(|src| src == *s)).copied().collect();
                 for k in keys {
                     if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(&k) {
-                        self.close(on_frame, ev.clock - on_clock, pitch, velocity, channel);
+                        self.close(k.0, on_frame, on_clock, ev.clock, pitch, velocity, channel);
                     }
+                }
+                // the engine's cancellation lifts the source's pedals in the instruments too
+                let lifted: Vec<_> = self.pedals_down.iter().filter(|(s, _)| source.is_none_or(|src| src == *s)).copied().collect();
+                for (s, ch) in lifted {
+                    self.lift_pedal(s, ch, ev.clock);
                 }
                 !self.open.is_empty()
             }
@@ -104,10 +120,21 @@ impl Take {
                 let keys: Vec<_> = self.open.iter().filter(|(k, n)| k.0 == e.source && n.4 == e.channel).map(|(k, _)| *k).collect();
                 for k in &keys {
                     if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(k) {
-                        self.close(on_frame, ev.clock - on_clock, pitch, velocity, channel);
+                        self.close(k.0, on_frame, on_clock, ev.clock, pitch, velocity, channel);
                     }
                 }
                 !keys.is_empty()
+            }
+            // the sustain pedal, kept per source as the instruments keep it (a Reset All
+            // Controllers lifts it): see `finish` for takes where several sources share a channel
+            EventKind::Control { cc: cc @ (64 | 121), value } => {
+                let ch = e.channel.min(15);
+                if cc == 64 && value >= 0.5 {
+                    self.pedals_down.insert((e.source, ch));
+                } else {
+                    self.lift_pedal(e.source, ch, ev.clock);
+                }
+                self.controller(frame, e.channel, ControllerKind::Cc { cc, value })
             }
             EventKind::Control { cc, value } => self.controller(frame, e.channel, ControllerKind::Cc { cc, value }),
             EventKind::PitchBend { value } => self.controller(frame, e.channel, ControllerKind::PitchBend { value }),
@@ -138,14 +165,37 @@ impl Take {
         true
     }
 
-    /// A note that began at `on_frame` and lasted `held` frames of the transport clock (the
-    /// playhead's frames jump back at a loop wrap; the clock does not).
-    fn close(&mut self, on_frame: i64, held: i64, pitch: u8, velocity: f32, channel: u8) {
+    /// A note of `source` that began at `on_frame` (transport clock `on_clock`) and ended at
+    /// clock `off_clock` (the playhead's frames jump back at a loop wrap; the clock does not).
+    #[allow(clippy::too_many_arguments, reason = "a held note's parts")]
+    fn close(&mut self, source: EventSource, on_frame: i64, on_clock: i64, off_clock: i64, pitch: u8, velocity: f32, channel: u8) {
+        let ch = channel.min(15);
+        if self.pedals_down.contains(&(source, ch)) {
+            self.held_by_pedal.push((self.notes.len(), source, ch, on_frame, on_clock, None));
+        }
+        let on_tick = self.tick_of(on_frame);
+        let dur = self.duration(on_frame, off_clock - on_clock);
+        self.notes.push(Note { id: NoteId::new(), tick: Tick(on_tick), duration_ticks: Tick(dur), pitch, velocity: velocity.clamp(0.01, 1.0), channel: ch });
+    }
+
+    /// The length in ticks of a note that began at `on_frame` and lasted `held` frames of the
+    /// transport clock.
+    fn duration(&self, on_frame: i64, held: i64) -> i64 {
         let on_tick = self.tick_of(on_frame);
         let raw_dur = (self.tick_of_unwrapped(on_frame + held.max(0)) - self.tick_of_unwrapped(on_frame)).max(1);
         // a note reaching past the pattern end is truncated there (the loop retriggers it)
-        let dur = if self.wrap { raw_dur.min(self.length_ticks - on_tick).max(1) } else { raw_dur };
-        self.notes.push(Note { id: NoteId::new(), tick: Tick(on_tick), duration_ticks: Tick(dur), pitch, velocity: velocity.clamp(0.01, 1.0), channel: channel.min(15) });
+        if self.wrap { raw_dur.min(self.length_ticks - on_tick).max(1) } else { raw_dur }
+    }
+
+    /// `source`'s pedal on MIDI channel `ch` lifted at `clock`: the notes it held end there.
+    fn lift_pedal(&mut self, source: EventSource, ch: u8, clock: i64) {
+        if self.pedals_down.remove(&(source, ch)) {
+            for h in self.held_by_pedal.iter_mut() {
+                if h.1 == source && h.2 == ch && h.5.is_none() {
+                    h.5 = Some(clock);
+                }
+            }
+        }
     }
 
     fn tick_of_unwrapped(&self, frame: i64) -> i64 {
@@ -159,13 +209,37 @@ impl Take {
 
     /// Close everything still open at transport clock `clock` (recording stopped; the
     /// clock the engine published with its last block, [`crate::EngineStatus::transport_clock`]).
+    ///
+    /// A take replays with one source, so a sustain pedal it keeps holds every note of its MIDI
+    /// channel; live, rawDAWg's instruments hold only the pedal's own source's notes. Where
+    /// several sources played notes on one MIDI channel and the pedal was used there, the take
+    /// keeps each note as long as its own source's pedal held it and drops that channel's
+    /// pedal events (review 6164028285); a channel whose notes one source played keeps its
+    /// pedal events as played, also from a separate pedal device (a hosted plugin's pedal holds
+    /// every note of its channel).
     pub fn finish(&mut self, clock: i64) {
         let keys: Vec<_> = self.open.keys().copied().collect();
         for k in keys {
             if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(&k) {
-                self.close(on_frame, clock - on_clock, pitch, velocity, channel);
+                self.close(k.0, on_frame, on_clock, clock, pitch, velocity, channel);
             }
         }
+        let shared = |players: &HashSet<(u8, EventSource)>, ch: u8| players.iter().filter(|(c, _)| *c == ch).take(2).count() > 1;
+        let mut baked = [false; 16];
+        for (ch, done) in baked.iter_mut().enumerate() {
+            let ch = ch as u8;
+            *done = shared(&self.players, ch) && self.controllers.iter().any(|c| c.channel == ch && matches!(c.kind, ControllerKind::Cc { cc: 64, .. }));
+        }
+        let held = std::mem::take(&mut self.held_by_pedal);
+        for (i, _, ch, on_frame, on_clock, lifted) in held {
+            if baked[usize::from(ch)] {
+                let dur = self.duration(on_frame, lifted.unwrap_or(clock) - on_clock);
+                let n = &mut self.notes[i];
+                n.duration_ticks.0 = n.duration_ticks.0.max(dur);
+            }
+        }
+        self.controllers.retain(|c| !(baked[usize::from(c.channel.min(15))] && matches!(c.kind, ControllerKind::Cc { cc: 64, .. })));
+        self.pedals_down.clear();
     }
 
     /// Song mode, once finished: make the take's ticks relative to the start of the clip that
@@ -365,5 +439,54 @@ mod tests {
             ],
             "other controllers and later pedals as played"
         );
+    }
+
+    #[test]
+    fn where_devices_share_a_channel_each_note_lasts_as_its_own_pedal_held_it() {
+        // review 6163823108: a take replays with one source, so a kept pedal holds every note
+        // of its MIDI channel. Where two devices played on one channel, the take keeps each
+        // note as long as its own device's pedal held it, lifted by a pedal-up, a Reset All
+        // Controllers, the engine's cancellation, or the end of the take, and drops the pedal
+        let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        let ev = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
+        let cc = |src, ch, cc, value| TimedEvent::new(0, src, ch, EventKind::Control { cc, value });
+        let mut t = take(false, 0.0);
+        // channel 0: A's pedal lifted by a CC 121; B's note unheld
+        t.push(ev(0, cc(a, 0, 64, 1.0)));
+        t.push(ev(0, TimedEvent::note_on(0, a, 0, 1, 60, 0.9)));
+        t.push(ev(0, TimedEvent::note_on(0, b, 0, 1, 64, 0.9)));
+        t.push(ev(2_500, TimedEvent::note_off(0, a, 0, 1, 60)));
+        t.push(ev(2_500, TimedEvent::note_off(0, b, 0, 1, 64)));
+        t.push(ev(5_000, cc(a, 0, 121, 0.0)));
+        // channel 1: A's pedal lifted by the engine's cancellation of A
+        t.push(ev(0, cc(a, 1, 64, 1.0)));
+        t.push(ev(0, TimedEvent::note_on(0, a, 1, 2, 62, 0.9)));
+        t.push(ev(0, TimedEvent::note_on(0, b, 1, 2, 65, 0.9)));
+        t.push(ev(2_500, TimedEvent::note_off(0, a, 1, 2, 62)));
+        t.push(ev(2_500, TimedEvent::note_off(0, b, 1, 2, 65)));
+        t.push(ev(7_500, TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) })));
+        // channel 2: B's pedal still down when the take ends
+        t.push(ev(0, cc(b, 2, 64, 1.0)));
+        t.push(ev(0, TimedEvent::note_on(0, a, 2, 3, 67, 0.9)));
+        t.push(ev(0, TimedEvent::note_on(0, b, 2, 3, 69, 0.9)));
+        t.push(ev(2_500, TimedEvent::note_off(0, a, 2, 3, 67)));
+        t.push(ev(2_500, TimedEvent::note_off(0, b, 2, 3, 69)));
+        t.finish(10_000);
+        let mut notes: Vec<_> = t.notes.iter().map(|n| (n.pitch, n.duration_ticks.0)).collect();
+        notes.sort();
+        assert_eq!(notes, vec![(60, 200), (62, 300), (64, 100), (65, 100), (67, 100), (69, 400)]);
+        assert!(!t.controllers.iter().any(|c| matches!(c.kind, ControllerKind::Cc { cc: 64, .. })), "{:?}", t.controllers);
+        assert!(t.controllers.iter().any(|c| matches!(c.kind, ControllerKind::Cc { cc: 121, .. })), "the reset is kept");
+        // a keyboard and a separate pedal device on one channel: one device played its notes,
+        // the pedal is kept as played (a hosted plugin's pedal holds every note of its channel;
+        // independent review)
+        let mut t = take(false, 0.0);
+        t.push(ev(0, cc(b, 0, 64, 1.0)));
+        t.push(ev(0, TimedEvent::note_on(0, a, 0, 1, 60, 0.9)));
+        t.push(ev(2_500, TimedEvent::note_off(0, a, 0, 1, 60)));
+        t.push(ev(5_000, cc(b, 0, 64, 0.0)));
+        t.finish(10_000);
+        assert_eq!(t.notes.iter().map(|n| n.duration_ticks.0).collect::<Vec<_>>(), vec![100]);
+        assert_eq!(t.controllers.iter().filter(|c| matches!(c.kind, ControllerKind::Cc { cc: 64, .. })).count(), 2, "the pedal kept");
     }
 }

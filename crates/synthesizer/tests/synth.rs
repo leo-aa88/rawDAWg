@@ -692,3 +692,43 @@ fn all_notes_off_ends_the_voices_a_poly_patch_left_to_a_mono_one() {
     }
     assert_eq!(h.synth.stats().active_voices, 0, "ended by CC 123");
 }
+
+#[test]
+fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal_and_a_patch_change_does_not() {
+    // review 6163823108: the engine's cancellation of a device released its notes but left its
+    // pedal down, so its next note, played with the pedal up, was held
+    let src = EventSource::MidiDevice(0);
+    let pedal_down = TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 });
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let buf = h.render(
+        48_000,
+        256,
+        &[
+            (0, pedal_down),
+            (1_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) })),
+            (2_000, TimedEvent::note_on(0, src, 0, 1, 60, 1.0)),
+            (4_000, TimedEvent::note_off(0, src, 0, 1, 60)),
+        ],
+    );
+    assert!(rms(&buf[2_500..3_500]) > 0.02, "the note sounds");
+    assert_eq!(peak(&buf[40_000..]), 0.0, "and ends at its key, no pedal holding it");
+    // a panic of everything lifts the live inputs' pedals, not the one a playing pattern
+    // recorded (independent review: the rest of the passage played dry)
+    let transport = EventSource::Transport;
+    let panic = TimedEvent::new(0, transport, 0, EventKind::AllNotesOff { source: None });
+    let held_after_panic = |src: EventSource| {
+        let mut h = Harness::new(sine_patch(), SR, 256);
+        let down = TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 });
+        let buf = h.render(48_000, 256, &[(0, down), (1_000, panic), (2_000, TimedEvent::note_on(0, src, 0, 1, 60, 1.0)), (4_000, TimedEvent::note_off(0, src, 0, 1, 60))]);
+        rms(&buf[40_000..]) > 0.02
+    };
+    assert!(held_after_panic(transport), "the recorded pedal still holds the pattern's notes");
+    assert!(!held_after_panic(src), "the device's pedal is lifted");
+    // a change of voice mode releases the notes but keeps the pedal down: a later note is held
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    h.render(2_048, 256, &[(0, pedal_down)]);
+    assert!(h.synth.set_param(ParamId(params::VOICE_MODE), 0.5), "Poly to Mono");
+    assert_eq!(h.synth.patch().voice_mode, VoiceMode::MonoRetrigger);
+    let buf = h.render(48_000, 256, &[(0, TimedEvent::note_on(0, src, 0, 2, 60, 1.0)), (2_000, TimedEvent::note_off(0, src, 0, 2, 60))]);
+    assert!(rms(&buf[40_000..]) > 0.02, "the pedal still holds the note");
+}

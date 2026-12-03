@@ -425,8 +425,20 @@ decision 2026-12-01):
   review; the rest of issue #49, the UI inputs and other controllers, stays open); a live
   pedal lift (CC 64 up, CC 121) that finds its channel's block full is owed to that channel and
   staged first in the next block, the source's later events waiting behind it (bounded,
-  `OWED_PEDAL_LIFTS`; beyond it the source's release is owed; a cancellation of the source
-  drops it as it drops the source's staged events; review 6163823108); a live CC 123
+  `OWED_PEDAL_LIFTS`; beyond it the source's release is owed; review 6163823108). A
+  cancellation never takes a pedal-up away, as it never takes a note-off away (a hosted plugin
+  learns of no per-device cancellation; an owed CC 121 of the cancelled device goes as its
+  pedal-up), and in rawDAWg's instruments the engine's cancellation of a source also lifts its
+  pedals (a panic of everything: every live input's, not the pedal a playing pattern recorded),
+  so a pedal-up lost with it cannot hold the next notes (review 6164028285). A take where
+  several devices played notes on one MIDI channel and the pedal was used there keeps each
+  note as long as its own device's pedal held it and drops that channel's pedal events (a take
+  replays with one source; a channel whose notes one device played keeps its pedal as played,
+  also from a separate pedal device; review 6164028285). Accepted: on such a shared channel a
+  hosted plugin with MIDI input, whose pedal holds every note of its channel, heard live
+  other devices' notes held that the take ends at their keys; a mono patch there that gave
+  the voice back to a held key at a release under the pedal replays the released note held;
+  the lane shows no pedal events for that channel; a live CC 123
   that finds the block full owes the source's release, as a dropped note-off does (reviews
   6161024506, 6163174319, 6163316731, 6163609630). Accepted until issue #54: hosted VST3 plugins, hosted
   CLAP plugins without MIDI input and the exported VST3 receive no MIDI channel controllers,

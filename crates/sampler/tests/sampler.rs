@@ -333,3 +333,51 @@ fn all_notes_off_waits_for_the_sustain_pedal_in_the_sampler_and_the_sf2_player()
         assert!(tone(after, a5) > 0.05, "{name}: channel 1 still sounds: {}", tone(after, a5));
     }
 }
+
+#[test]
+fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal() {
+    // review 6163823108: the engine's cancellation of a device released its notes but left its
+    // pedal down, so its next note, played with the pedal up, was held. Pedal down, cancel,
+    // then a note on and off from the same device: it ends
+    let src = EventSource::MidiDevice(0);
+    let events = [
+        (0, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (1_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) })),
+        (2_000, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (4_000, TimedEvent::note_off(0, src, 0, 1, 69)),
+    ];
+    let looped = SamplerPatch {
+        root_pitch: 69,
+        loop_mode: rawdawg_sampler::sampler::LoopMode::Forward,
+        loop_start: 0.1,
+        loop_end: 0.9,
+        loop_crossfade_ms: 4.0,
+        env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.02 },
+        ..SamplerPatch::default()
+    };
+    let mut s = sampler(looped.clone(), sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+        let buf = run(proc_, 96_000, 256, &events);
+        assert!(rms(&buf[2_500..3_500]) > 0.05, "{name}: the note sounds");
+        assert!(rms(&buf[60_000..96_000]) < 0.002, "{name}: and ends at its key, no pedal holding it");
+    }
+    // a panic of everything lifts the live inputs' pedals, not the one a playing pattern
+    // recorded (independent review)
+    for src in [EventSource::Transport, EventSource::MidiDevice(0)] {
+        let events = [
+            (0, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 })),
+            (1_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: None })),
+            (2_000, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+            (4_000, TimedEvent::note_off(0, src, 0, 1, 69)),
+        ];
+        let mut s = sampler(looped.clone(), sine_asset());
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+            let held = rms(&run(proc_, 96_000, 256, &events)[60_000..96_000]) > 0.05;
+            assert_eq!(held, src == EventSource::Transport, "{name}: {src:?}'s pedal after a panic");
+        }
+    }
+}

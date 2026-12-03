@@ -51,6 +51,26 @@ impl SustainTable {
     pub fn clear(&mut self) {
         self.down = [[false; 16]; SOURCE_SLOTS];
     }
+    /// Lift every pedal of one source (its cancellation).
+    pub fn clear_source(&mut self, source: u8) {
+        self.down[usize::from(source) % SOURCE_SLOTS] = [false; 16];
+    }
+    /// Lift the pedals a cancellation of `source` (every live source when `None`) ends: a
+    /// panic of everything lifts the live inputs' pedals, not the one a playing pattern
+    /// recorded (the transport plays on, and nothing would put it back down).
+    pub fn cancel(&mut self, source: Option<u8>) {
+        match source {
+            Some(s) => self.clear_source(s),
+            None => {
+                let transport = source_slot(EventSource::Transport);
+                for s in 0..SOURCE_SLOTS as u8 {
+                    if s != transport {
+                        self.clear_source(s);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Bounded last-note-priority stack for mono modes.
