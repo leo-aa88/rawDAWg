@@ -399,19 +399,56 @@ impl Synth {
     /// or not.
     fn all_notes_off_channel(&mut self, source: u8, channel: u8) {
         let pedal = self.sustain.is_down(source, channel);
-        for v in self.voices.iter_mut() {
-            if v.key.is_some_and(|k| k.source == source && k.channel == channel) && !v.released {
-                if pedal {
-                    v.sustained = true;
-                } else {
-                    v.note_off();
+        let addressed = |k: NoteKey| k.source == source && k.channel == channel;
+        match self.patch.voice_mode {
+            VoiceMode::Poly => {
+                for v in self.voices.iter_mut() {
+                    if v.key.is_some_and(addressed) && !v.released {
+                        if pedal {
+                            v.sustained = true;
+                        } else {
+                            v.note_off();
+                        }
+                    }
+                }
+                self.held.remove_source_channel(source, channel);
+            }
+            _ => {
+                // the addressed keys leave the stack together; if the sounding one was among
+                // them, the note off of the last of them decides what follows, as
+                // `handle_note_off` does: a key still held elsewhere takes the voice back, else
+                // the pedal holds it, else it ends
+                self.held.remove_source_channel(source, channel);
+                if self.mono_active.is_some_and(addressed) {
+                    match self.held.top() {
+                        Some((prev, vel)) => {
+                            let age = self.age;
+                            let target = self.target_pitch(prev.pitch);
+                            let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
+                            let layers = &self.layers;
+                            self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
+                            self.mono_active = Some(prev);
+                        }
+                        None if pedal => self.voices[0].sustained = true,
+                        None => {
+                            self.voices[0].note_off();
+                            self.mono_active = None;
+                        }
+                    }
+                }
+                // voices a poly patch left sounding (a preset change carries them over) end as
+                // they would in poly (the mono voice is settled above: released, held by the
+                // pedal, or playing a key this message does not address)
+                for v in self.voices.iter_mut() {
+                    if v.key.is_some_and(addressed) && !v.released {
+                        if pedal {
+                            v.sustained = true;
+                        } else {
+                            v.note_off();
+                        }
+                    }
                 }
             }
-        }
-        self.held.remove_source_channel(source, channel);
-        // a held mono note stays active for the pedal's release to find it
-        if self.mono_active.is_some_and(|k| k.source == source && k.channel == channel) && !pedal {
-            self.mono_active = None;
         }
     }
 

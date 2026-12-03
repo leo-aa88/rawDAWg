@@ -95,6 +95,18 @@ impl Take {
                 }
                 !self.open.is_empty()
             }
+            // All Notes Off (CC 123) is a note off for each note this source holds on that MIDI
+            // channel (MIDI 1.0): they end here, as the instrument ended them (a recorded pedal
+            // holds them in playback as it held them live), and the message is kept as played
+            EventKind::Control { cc: 123, value } => {
+                let keys: Vec<_> = self.open.iter().filter(|(k, n)| k.0 == e.source && n.4 == e.channel).map(|(k, _)| *k).collect();
+                for k in keys {
+                    if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(&k) {
+                        self.close(on_frame, ev.clock - on_clock, pitch, velocity, channel);
+                    }
+                }
+                self.controller(frame, e.channel, ControllerKind::Cc { cc: 123, value })
+            }
             EventKind::Control { cc, value } => self.controller(frame, e.channel, ControllerKind::Cc { cc, value }),
             EventKind::PitchBend { value } => self.controller(frame, e.channel, ControllerKind::PitchBend { value }),
             EventKind::ChannelPressure { value } => self.controller(frame, e.channel, ControllerKind::ChannelPressure { value }),
@@ -267,5 +279,28 @@ mod tests {
         assert_eq!(t.controllers.len(), 2);
         assert_eq!(t.controllers[0].tick.0, 40);
         assert!(matches!(t.controllers[1].kind, ControllerKind::PitchBend { value } if (value + 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn all_notes_off_ends_the_notes_its_source_holds_on_its_channel() {
+        // MIDI 1.0: All Notes Off (CC 123) is a note off for every note on its channel. The take
+        // kept them open until the keys came up, longer than they sounded. A device holds notes on
+        // channels 0 and 1, another device one on channel 0; CC 123 from the first on channel 0
+        // ends only its note there, and is kept as played
+        let mut t = take(false, 0.0);
+        let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        let ev = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
+        t.push(ev(0, TimedEvent::note_on(0, a, 0, 1, 60, 0.9)));
+        t.push(ev(0, TimedEvent::note_on(0, a, 1, 2, 64, 0.9)));
+        t.push(ev(0, TimedEvent::note_on(0, b, 0, 3, 67, 0.9)));
+        t.push(ev(2_400, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 })));
+        assert_eq!(t.notes.iter().map(|n| (n.pitch, n.duration_ticks.0)).collect::<Vec<_>>(), vec![(60, 96)]);
+        let mut open: Vec<_> = t.open_notes().into_iter().map(|(_, p)| p).collect();
+        open.sort();
+        assert_eq!(open, vec![64, 67]);
+        assert!(matches!(t.controllers[..], [ControllerEvent { kind: ControllerKind::Cc { cc: 123, .. }, channel: 0, .. }]));
+        // the key coming up later changes nothing
+        assert!(!t.push(ev(4_800, TimedEvent::note_off(0, a, 0, 1, 60))));
+        assert_eq!(t.notes.len(), 1);
     }
 }

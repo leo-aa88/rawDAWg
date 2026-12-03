@@ -299,28 +299,37 @@ impl LiveRoute {
             None => 0,
         };
         // a note-off goes where its note-on went; an all-notes-off of the device also ends its
-        // notes on the channels it played before another was selected, with their note-offs
+        // notes on the channels it played before another was selected, with their note-offs, and
+        // so does its All Notes Off (CC 123) for the notes of the MIDI channel it addresses (a
+        // note off for each, MIDI 1.0). The selected channel's instrument takes the CC 123
+        // itself; its notes stay known there, so their keys' note-offs still find them after
+        // another channel is selected (a plugin that takes no CC 123 still needs them, #54)
         let mut channel = selected;
-        match event.kind {
-            EventKind::NoteOff { note_id, .. } => channel = take_sounding(sounding, source, note_id).unwrap_or(selected),
-            EventKind::AllNotesOff { .. } => {
-                let mut i = 0;
-                while i < sounding.len() {
-                    if sounding[i].source != source {
-                        i += 1;
-                        continue;
-                    }
-                    let s = sounding.swap_remove(i);
-                    if s.channel != selected {
-                        let off = TimedEvent::new(0, source, s.midi_channel, EventKind::NoteOff { note_id: s.note_id, pitch: s.pitch });
-                        if !sender.send_event(s.channel, off, timing.after_last(placed)) {
-                            Self::overflow(sender, overflowed, owed, sounding, source);
-                            return true;
-                        }
+        let ends: Option<Option<u8>> = match event.kind {
+            EventKind::NoteOff { note_id, .. } => {
+                channel = take_sounding(sounding, source, note_id).unwrap_or(selected);
+                None
+            }
+            EventKind::AllNotesOff { .. } => Some(None),
+            EventKind::Control { cc: 123, .. } => Some(Some(event.channel)),
+            _ => None,
+        };
+        if let Some(midi_channel) = ends {
+            let mut i = 0;
+            while i < sounding.len() {
+                if sounding[i].source != source || midi_channel.is_some_and(|c| sounding[i].midi_channel != c || sounding[i].channel == selected) {
+                    i += 1;
+                    continue;
+                }
+                let s = sounding.swap_remove(i);
+                if s.channel != selected {
+                    let off = TimedEvent::new(0, source, s.midi_channel, EventKind::NoteOff { note_id: s.note_id, pitch: s.pitch });
+                    if !sender.send_event(s.channel, off, timing.after_last(placed)) {
+                        Self::overflow(sender, overflowed, owed, sounding, source);
+                        return true;
                     }
                 }
             }
-            _ => {}
         }
         let stream_frame = timing.after_last(placed);
         if sender.send_event(channel, *event, stream_frame) {
@@ -690,6 +699,47 @@ mod tests {
         render(&mut engine, 4000);
         assert!(render(&mut engine, 20) < 1e-3, "B's note was not released");
         assert_eq!(handle.status.dropped_events.get(), 0);
+    }
+
+    #[test]
+    fn all_notes_off_ends_the_devices_notes_of_its_midi_channel_where_they_went() {
+        // MIDI 1.0: All Notes Off (CC 123) ends every note of its channel. Notes held on A, B
+        // selected, CC 123: it reached B only, and A's note on that MIDI channel sounded on. A's
+        // note on another MIDI channel is not addressed and plays on
+        let (mut engine, handle, route, a, b) = rig2();
+        render(&mut engine, 1);
+        let none = UiControls::default();
+        route.set_destination(Some(a), &none);
+        let mut tap = route.tap("microKEY2");
+        let src = EventSource::MidiDevice(0);
+        assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
+        route.set_destination(Some(b), &none);
+        assert!(tap(&TimedEvent::note_on(0, src, 0, 2, 64, 0.9), now()));
+        render(&mut engine, 40);
+        assert!(tap(&TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 }), now()));
+        render(&mut engine, 4000);
+        assert!(render(&mut engine, 20) < 1e-3, "A's and B's notes on MIDI channel 0 end");
+        // another MIDI channel's note on A plays on through a CC 123 on channel 0
+        route.set_destination(Some(a), &none);
+        assert!(tap(&TimedEvent::note_on(0, src, 1, 3, 67, 0.9), now()));
+        route.set_destination(Some(b), &none);
+        assert!(tap(&TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 }), now()));
+        render(&mut engine, 4000);
+        assert!(render(&mut engine, 20) > 0.01, "A's note on MIDI channel 1 sounds");
+        assert!(tap(&TimedEvent::note_off(0, src, 1, 3, 67), now()));
+        render(&mut engine, 4000);
+        assert!(render(&mut engine, 20) < 1e-3, "and its own note off still finds it on A");
+        assert_eq!(handle.status.dropped_events.get(), 0);
+        // the selected channel's notes stay known through its CC 123 (an instrument there that
+        // takes no CC 123, a VST3 plugin, still needs their note-offs): selected B, CC 123 on
+        // MIDI channel 0, then A selected before the key comes up: its note-off goes to B
+        assert!(tap(&TimedEvent::note_on(0, src, 0, 4, 60, 0.9), now()));
+        assert!(tap(&TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 }), now()));
+        let known = |route: &LiveRoute| route.lock().sounding.iter().map(|s| (s.note_id, s.channel)).collect::<Vec<_>>();
+        assert_eq!(known(&route), vec![(2, b), (4, b)], "B's notes (its key 64 is still down too) stay known on B");
+        route.set_destination(Some(a), &none);
+        assert!(tap(&TimedEvent::note_off(0, src, 0, 4, 60), now()));
+        assert_eq!(known(&route), vec![(2, b)], "the note-off went where its note went");
     }
 
     #[test]

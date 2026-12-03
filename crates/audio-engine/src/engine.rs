@@ -1148,9 +1148,10 @@ impl Engine {
         }
         self.status.dropped_events.incr();
         // a release that does not fit must not leave its note sounding: the source's release
-        // is owed to the next block instead (all of its notes end there)
+        // is owed to the next block instead (all of its notes end there). All Notes Off
+        // (CC 123) is a release too, a note off for each note of its channel (MIDI 1.0)
         match ev.kind {
-            EventKind::NoteOff { .. } => self.owe_release(Some(ev.source)),
+            EventKind::NoteOff { .. } | EventKind::Control { cc: 123, .. } => self.owe_release(Some(ev.source)),
             EventKind::AllNotesOff { source } => self.owe_release(source),
             _ => {}
         }

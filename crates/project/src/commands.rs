@@ -137,15 +137,15 @@ pub enum Command {
         channel_id: ChannelId,
         ids: Vec<ControllerEventId>,
     },
-    /// Put back controller events a removal took (the undo of Clear controllers and of Delete
-    /// channel), or copy a lane's stored events (Duplicate channel with its notes). They are
-    /// checked as a saved project is, not as a new recording: a pattern shortened after its
-    /// recording keeps the controllers past its new end, and they come back with the rest
-    /// (lengthening the pattern again uncovers them).
-    RestoreControllerEvents {
+    /// Set a lane's whole controller list, exactly as given: the undo of Clear controllers and
+    /// of Delete channel, and Duplicate channel's copy. It holds the events to the rules a saved
+    /// project is loaded under, not a new recording's: a pattern shortened after its recording
+    /// keeps the controllers past its new end (lengthening it again uncovers them), and a lane
+    /// stored with two events of one id comes back as it was (only new recordings refuse that).
+    SetLaneControllers {
         pattern_id: PatternId,
         channel_id: ChannelId,
-        events: Vec<ControllerEvent>,
+        controllers: Vec<ControllerEvent>,
     },
     /// Replace notes by id (move/resize/velocity edits).
     UpdateNotes {
@@ -393,7 +393,7 @@ impl Command {
                         }
                         // the lane's recorded expression comes back with its notes
                         if !lane.controllers.is_empty() {
-                            restores.push(Command::RestoreControllerEvents { pattern_id: pat.id, channel_id: id, events: lane.controllers });
+                            restores.push(Command::SetLaneControllers { pattern_id: pat.id, channel_id: id, controllers: lane.controllers });
                         }
                     }
                 }
@@ -552,6 +552,15 @@ impl Command {
                         return Err(CommandError::Invalid(format!("controller event {}", e.id)));
                     }
                 }
+                // a new recording's ids are new: none in the lane, none twice (one pass over a
+                // set, a lane can hold many events); checked before anything changes. Stored
+                // lanes that have an id twice load and restore as they are (`SetLaneControllers`)
+                let pat = p.pattern(pattern_id).expect("checked");
+                let mut seen: std::collections::HashSet<ControllerEventId> =
+                    pat.lanes.iter().filter(|l| l.channel_id == channel_id).flat_map(|l| l.controllers.iter().map(|x| x.id)).collect();
+                if !events.iter().all(|e| seen.insert(e.id)) {
+                    return Err(CommandError::Invalid("controller event id already exists".into()));
+                }
                 let pat = p.pattern_mut(pattern_id).expect("checked");
                 let lane = match pat.lanes.iter().position(|l| l.channel_id == channel_id) {
                     Some(i) => &mut pat.lanes[i],
@@ -561,9 +570,6 @@ impl Command {
                     }
                 };
                 let ids: Vec<ControllerEventId> = events.iter().map(|e| e.id).collect();
-                if events.iter().any(|e| lane.controllers.iter().any(|x| x.id == e.id)) {
-                    return Err(CommandError::Invalid("controller event id already exists".into()));
-                }
                 lane.controllers.extend(events);
                 lane.controllers.sort_by_key(|e| e.tick.0);
                 Ok(Command::RemoveControllerEvents { pattern_id, channel_id, ids })
@@ -571,26 +577,21 @@ impl Command {
             Command::RemoveControllerEvents { pattern_id, channel_id, ids } => {
                 let pat = p.pattern_mut(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?;
                 let lane = pat.lanes.iter_mut().find(|l| l.channel_id == channel_id).ok_or_else(|| unknown("lane", channel_id))?;
-                let mut removed = Vec::with_capacity(ids.len());
-                lane.controllers.retain(|e| {
-                    if ids.contains(&e.id) {
-                        removed.push(*e);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                Ok(Command::RestoreControllerEvents { pattern_id, channel_id, events: removed })
+                // the undo puts the lane's list back exactly as it was
+                let before = lane.controllers.clone();
+                lane.controllers.retain(|e| !ids.contains(&e.id));
+                Ok(Command::SetLaneControllers { pattern_id, channel_id, controllers: before })
             }
-            Command::RestoreControllerEvents { pattern_id, channel_id, events } => {
+            Command::SetLaneControllers { pattern_id, channel_id, controllers } => {
                 if p.pattern(pattern_id).is_none() {
                     return Err(unknown("pattern", pattern_id));
                 }
                 if p.channel(channel_id).is_none() {
                     return Err(unknown("channel", channel_id));
                 }
-                // the rules `validate` holds a loaded project to: no limit at the pattern's end
-                for e in &events {
+                // the rules `validate` holds a loaded project to: no limit at the pattern's end,
+                // no check of the ids
+                for e in &controllers {
                     if !crate::validate::controller_event_ok(e) {
                         return Err(CommandError::Invalid(format!("controller event {}", e.id)));
                     }
@@ -598,20 +599,14 @@ impl Command {
                 let pat = p.pattern_mut(pattern_id).expect("checked");
                 let lane = match pat.lanes.iter().position(|l| l.channel_id == channel_id) {
                     Some(i) => &mut pat.lanes[i],
+                    None if controllers.is_empty() => return Ok(Command::Batch { commands: vec![] }),
                     None => {
                         pat.lanes.push(Lane { channel_id, notes: vec![], controllers: vec![] });
                         pat.lanes.last_mut().expect("just pushed")
                     }
                 };
-                // a recorded lane can hold many events: one pass over a set, not every pair
-                let mut seen: std::collections::HashSet<ControllerEventId> = lane.controllers.iter().map(|x| x.id).collect();
-                if !events.iter().all(|e| seen.insert(e.id)) {
-                    return Err(CommandError::Invalid("controller event id already exists".into()));
-                }
-                let ids: Vec<ControllerEventId> = events.iter().map(|e| e.id).collect();
-                lane.controllers.extend(events);
-                lane.controllers.sort_by_key(|e| e.tick.0);
-                Ok(Command::RemoveControllerEvents { pattern_id, channel_id, ids })
+                let before = std::mem::replace(&mut lane.controllers, controllers);
+                Ok(Command::SetLaneControllers { pattern_id, channel_id, controllers: before })
             }
             Command::AddNotes { pattern_id, channel_id, notes } => {
                 let length = p.pattern(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?.length_ticks;
@@ -994,7 +989,7 @@ impl Command {
             Command::SetTempoMap { .. } => "Edit tempo map",
             Command::AddControllerEvents { .. } => "Record controllers",
             Command::RemoveControllerEvents { .. } => "Remove controllers",
-            Command::RestoreControllerEvents { .. } => "Restore controllers",
+            Command::SetLaneControllers { .. } => "Restore controllers",
             Command::SetMeterMap { .. } => "Edit time signatures",
             Command::AddChannel { .. } => "Add channel",
             Command::RemoveChannel { .. } => "Delete channel",
@@ -1495,9 +1490,46 @@ mod tests {
         assert_eq!(p, shortened);
         // a restore still holds the saved-project rules
         let wild = ControllerEvent { id: ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::PitchBend { value: 2.0 } };
-        assert!(Command::RestoreControllerEvents { pattern_id: pid, channel_id: cid, events: vec![wild] }.apply(&mut p).is_err());
-        assert!(Command::RestoreControllerEvents { pattern_id: pid, channel_id: cid, events: vec![bend] }.apply(&mut p).is_err(), "an id already in the lane");
+        assert!(Command::SetLaneControllers { pattern_id: pid, channel_id: cid, controllers: vec![wild] }.apply(&mut p).is_err());
         assert_eq!(p, shortened);
+    }
+
+    #[test]
+    fn a_stored_lane_with_an_id_twice_comes_back_whole_from_clear_and_from_a_channel_delete() {
+        // review 6163316731: the loader accepts a lane whose controllers share an id; Clear
+        // controllers and Delete channel took it, and Undo refused to put it back (an id twice),
+        // every retry too. The undo now restores the lane's list exactly
+        let mut p = proj();
+        let mut h = History::new();
+        let pid = p.patterns[0].id;
+        let cid = p.channels[0].id;
+        let id = ControllerEventId::new();
+        let ctl = |tick, value| ControllerEvent { id, tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc: 1, value } };
+        p.patterns[0].lanes[0].controllers = vec![ctl(0, 0.2), ctl(480, 0.8)];
+        crate::validate::validate(&p).expect("the loader accepts it");
+        let before = p.clone();
+        h.apply(&mut p, Command::RemoveControllerEvents { pattern_id: pid, channel_id: cid, ids: vec![id] }).unwrap();
+        assert!(p.patterns[0].lanes[0].controllers.is_empty());
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, before, "Clear controllers undone");
+        h.apply(&mut p, Command::RemoveChannel { id: cid }).unwrap();
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, before, "Delete channel undone");
+        h.redo(&mut p).unwrap();
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, before, "and again");
+
+        // a new recording still may not bring an id twice, nor one the lane has; refused, it
+        // changes nothing, also on a pattern without a lane for the channel
+        let fresh = ControllerEventId::new();
+        let twice = vec![ControllerEvent { id: fresh, ..ctl(0, 0.5) }, ControllerEvent { id: fresh, ..ctl(10, 0.5) }];
+        assert!(Command::AddControllerEvents { pattern_id: pid, channel_id: cid, events: twice.clone() }.apply(&mut p).is_err());
+        assert!(Command::AddControllerEvents { pattern_id: pid, channel_id: cid, events: vec![ctl(0, 0.5)] }.apply(&mut p).is_err());
+        assert_eq!(p, before);
+        p.patterns[0].lanes.clear();
+        let sparse = p.clone();
+        assert!(Command::AddControllerEvents { pattern_id: pid, channel_id: cid, events: twice }.apply(&mut p).is_err());
+        assert_eq!(p, sparse, "no lane added by a refused recording");
     }
 
     #[test]

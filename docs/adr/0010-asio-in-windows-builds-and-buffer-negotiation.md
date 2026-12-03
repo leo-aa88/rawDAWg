@@ -401,11 +401,27 @@ decision 2026-12-01):
   (reviews 6160701540, 6161024506). Undoing a channel's deletion brings back its lanes'
   recorded controllers with its notes, as stored: controllers a shortened pattern kept past its
   end are restored (and duplicated) under the saved project's rules, not refused as a new
-  recording would be, and a refused undo or redo keeps its entry (`RestoreControllerEvents`;
-  reviews 6161024506, 6163174319). All Notes Off (CC 123) and All Sound Off (CC 120) act
-  on the MIDI channel they address, in the native instruments as in MIDI; All Notes Off is a
-  note off for each of those notes, so that channel's sustain pedal holds them until it lifts
-  (MIDI 1.0, appendix A-5; reviews 6161024506, 6163174319). For the reconstruction to match playback the native instruments keep MIDI's
+  recording would be: the undo sets the lane's controller list back exactly as it was
+  (`SetLaneControllers`), a lane stored with an id twice included (the loader accepts it; only
+  a new recording refuses repeated ids, before it changes anything), and a refused undo or redo
+  keeps its entry (reviews 6161024506, 6163174319, 6163316731). All Notes Off (CC 123) and All
+  Sound Off (CC 120) act on the MIDI channel they address, in the native instruments as in MIDI.
+  All Notes Off is a note off for each of those notes everywhere rawDAWg reads it (MIDI 1.0,
+  appendix A-5): the sustain pedal holds them until it lifts; a mono patch gives the voice back
+  to a key still held on another channel, as a note off does, and ends the voices a poly patch
+  left it; a take and an SMF import end the notes there (the message is kept; an imported note
+  starting on the CC 123's tick is not ended, as playback sends a tick's controllers before its
+  note-ons); a device's CC 123 also sends note-offs to the rack channels its notes on that MIDI
+  channel went to before another was selected, and its notes on the selected channel stay
+  known there for their own note-offs; a live CC 123
+  that finds the block full owes the source's release, as a dropped note-off does (reviews
+  6161024506, 6163174319, 6163316731). Accepted until issue #54: hosted VST3 plugins, hosted
+  CLAP plugins without MIDI input and the exported VST3 receive no MIDI channel controllers,
+  CC 123 included (recorded and imported notes still end on their note-offs); a scheduled
+  CC 123 the block's controller budget skips is lost, the notes ending on their own note-offs
+  (which takes and imports place at the CC 123); a pedal pressed within the same tick as a
+  CC 123 (under a millisecond) does not hold the notes the take or import ends there, since a
+  tick's note ends are sent before its controllers. For the reconstruction to match playback the native instruments keep MIDI's
   split: all sound off (CC 120) silences the voices of the MIDI channel it addresses and leaves
   the controllers; reset all controllers (CC 121) centres the bend and releases mod wheel,
   pressure and the pedal; only the engine's own Reset does it all. Controls of one

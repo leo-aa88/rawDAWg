@@ -2053,6 +2053,17 @@ fn a_cancel_releases_its_notes_even_when_its_block_is_full() {
     assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 1, 60), 0));
     assert!(sounding_after(&mut engine) < 1e-4, "a note-off dropped in a full block left its note sounding");
     assert_eq!(handle.status.dropped_events.get(), 1, "the note-off that did not fit is counted");
+    // the same for All Notes Off (CC 123), a note off for each note of its channel (MIDI 1.0)
+    let (mut engine, handle, mut live, ch) = live_rig_with(256, &limits);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 256));
+    assert!(render_peak(&mut engine, 256, 10) > 0.01);
+    for _ in 0..16 {
+        assert!(live.send_event(ch, bend, 0));
+    }
+    assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 }), 0));
+    assert!(sounding_after(&mut engine) < 1e-4, "an All Notes Off dropped in a full block left its note sounding");
+    assert_eq!(handle.status.dropped_events.get(), 1, "the All Notes Off that did not fit is counted");
 }
 
 #[test]

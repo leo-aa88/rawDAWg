@@ -185,6 +185,20 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                     }
                 }
                 MidiMessage::Controller { controller, value } => {
+                    // All Notes Off (CC 123) is a note off for each note sounding on its channel
+                    // (MIDI 1.0): they end here (a pedal in the file still holds them in playback).
+                    // A note starting on its tick is not one of them: playback sends a tick's
+                    // controllers before its note-ons, whatever order the file lists them in
+                    if controller.as_int() == 123 {
+                        for (key, q) in open[*ch as usize * 128..][..128].iter_mut().enumerate() {
+                            while q.front().is_some_and(|(on, _)| on < tick) {
+                                let (on, vel) = q.pop_front().expect("just checked");
+                                let dur = *tick - on;
+                                notes.push(Note { id: NoteId::new(), tick: Tick(on), duration_ticks: Tick(dur), pitch: key as u8, velocity: vel.max(1.0 / 127.0), channel: *ch });
+                                end_tick = end_tick.max(on + dur);
+                            }
+                        }
+                    }
                     controllers.push(ControllerEvent {
                         id: ControllerEventId::new(),
                         tick: Tick(*tick),

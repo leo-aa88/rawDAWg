@@ -638,3 +638,57 @@ fn all_notes_off_waits_for_the_sustain_pedal_of_its_channel() {
     }
     assert_eq!(peak(&h.block(256, &[]).0), 0.0, "mono: pedal up releases it");
 }
+
+#[test]
+fn in_a_mono_patch_all_notes_off_gives_the_voice_back_to_a_note_held_on_another_channel() {
+    // review 6163316731: a mono patch, channel 1's note held (880 Hz), then channel 0's note
+    // takes the one voice (220 Hz); a note off for it gives the voice back to channel 1's note,
+    // but All Notes Off (CC 123) on channel 0 ended the voice: silence with channel 1's key
+    // still down. CC 123 now does what the note off does, in both mono modes, pedal up
+    let src = EventSource::Transport;
+    for mode in [VoiceMode::MonoRetrigger, VoiceMode::MonoLegato] {
+        let render = |end: TimedEvent| {
+            let mut h = Harness::new(Patch { voice_mode: mode, ..sine_patch() }, SR, 256);
+            h.block(256, &[TimedEvent::note_on(0, src, 1, 2, 81, 0.9)]);
+            for _ in 0..10 {
+                h.block(256, &[]);
+            }
+            h.block(256, &[TimedEvent::note_on(0, src, 0, 1, 57, 0.9)]);
+            for _ in 0..10 {
+                h.block(256, &[]);
+            }
+            let mut out = h.block(256, &[end]).0;
+            for _ in 0..80 {
+                out.extend(h.block(256, &[]).0);
+            }
+            out
+        };
+        let note_off = render(TimedEvent::note_off(0, src, 0, 1, 57));
+        let all_off = render(TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 }));
+        let tail = &all_off[all_off.len() - 40 * 256..];
+        assert!(rms(tail) > 0.05, "{mode:?}: channel 1's note sounds again");
+        assert!((dominant_frequency(tail, SR) - 880.0).abs() < 5.0, "{mode:?}: {}", dominant_frequency(tail, SR));
+        assert_eq!(all_off, note_off, "{mode:?}: the same as the note off");
+    }
+}
+
+#[test]
+fn all_notes_off_ends_the_voices_a_poly_patch_left_to_a_mono_one() {
+    // a preset change from a poly patch to a mono one carries the sounding voices over (same
+    // voice count); All Notes Off (CC 123) on their channel ended them before it learned the
+    // mono note stack (independent review of 6163316731) and must still end them
+    let src = EventSource::Transport;
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    h.block(256, &[TimedEvent::note_on(0, src, 0, 1, 57, 0.9), TimedEvent::note_on(0, src, 0, 2, 64, 0.9)]);
+    assert_eq!(h.synth.stats().active_voices, 2);
+    let mut mono = Synth::new(Patch { voice_mode: VoiceMode::MonoRetrigger, ..sine_patch() });
+    mono.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    mono.migrate_from(&mut h.synth);
+    let mut h = Harness { synth: mono, l: vec![0.0; 256], r: vec![0.0; 256], transport: TransportView::stopped(SR) };
+    assert_eq!(h.synth.stats().active_voices, 2, "carried over");
+    h.block(256, &[TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 })]);
+    for _ in 0..200 {
+        h.block(256, &[]);
+    }
+    assert_eq!(h.synth.stats().active_voices, 0, "ended by CC 123");
+}
