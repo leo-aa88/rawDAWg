@@ -54,7 +54,9 @@ take keeps the pedal as played.
   keeps them, as it keeps that input's own, and a take, which ends them there, replays the
   same (review 6165370230). A panic of everything still silences every voice at once, and the
   transport's cancellation (Stop, Pause) its notes, one-shots and pedal-held notes too. A
-  device's one-shot sample plays out (as after a note off) unless it loops.
+  device's one-shot sample plays out (as after a note off) unless it loops; a looping one-shot
+  is released by any note end (a note-off, All Notes Off, a cancellation), so a take, whose
+  notes end as note-offs, replays it as it was heard (review 6175852664).
 
 ## Accepted limitations
 

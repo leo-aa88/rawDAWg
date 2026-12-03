@@ -311,10 +311,15 @@ impl Sampler {
         v.env.note_on();
     }
 
+    /// A one-shot ignores note-offs and plays its sample out, unless it loops (then nothing
+    /// else would end it): the same rule for every release (a note-off, All Notes Off, a
+    /// device's cancellation), so a take, whose notes end as note-offs, replays a looping
+    /// one-shot as it was heard (review 6175852664).
     fn note_off(&mut self, key: NoteKey) {
         let pedal = self.sustain.is_down(key.channel);
+        let looped = self.patch.loop_mode == LoopMode::Forward;
         for v in &mut self.voices {
-            if v.key == Some(key) && !v.released && !v.one_shot {
+            if v.key == Some(key) && !v.released && (!v.one_shot || looped) {
                 if pedal {
                     v.sustained = true;
                 } else {
@@ -359,8 +364,7 @@ impl Sampler {
             // another input holds keeps them, so a take replays it as it was heard (ADR 0012,
             // review 6165370230)
             Some(s) => {
-                // a one-shot plays out, as after a note off, unless it loops: nothing else would
-                // end it
+                // a one-shot plays out, as after a note off, unless it loops (`plays_out`)
                 let looped = self.patch.loop_mode == LoopMode::Forward;
                 for v in &mut self.voices {
                     if let Some(k) = v.key
@@ -368,7 +372,7 @@ impl Sampler {
                         && !v.released
                         && (!v.one_shot || looped)
                     {
-                        if self.sustain.is_down(k.channel) && !v.one_shot {
+                        if self.sustain.is_down(k.channel) {
                             v.sustained = true;
                         } else {
                             v.released = true;
@@ -396,11 +400,12 @@ impl Sampler {
 
     /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
     /// that channel; the other channels' play on. As with a note off, the sustain pedal holds
-    /// them until it lifts (MIDI 1.0, appendix A-5) and a one-shot plays out.
+    /// them until it lifts (MIDI 1.0, appendix A-5) and a one-shot plays out unless it loops.
     fn notes_off_channel(&mut self, source: u8, channel: u8) {
         let pedal = self.sustain.is_down(channel);
+        let looped = self.patch.loop_mode == LoopMode::Forward;
         for v in &mut self.voices {
-            if v.key.is_some_and(|k| k.source == source && k.channel == channel) && !v.released && !v.one_shot {
+            if v.key.is_some_and(|k| k.source == source && k.channel == channel) && !v.released && (!v.one_shot || looped) {
                 if pedal {
                     v.sustained = true;
                 } else {

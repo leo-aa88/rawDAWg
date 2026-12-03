@@ -451,3 +451,45 @@ fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal() {
         }
     }
 }
+
+#[test]
+fn a_looping_one_shot_ends_at_its_note_end_live_and_in_replay() {
+    // review 6175852664: a one-shot ignores note-offs and plays its sample out; with a loop
+    // nothing ended it but a device's cancellation, which a take saves as a plain note end:
+    // replay looped on. A one-shot that loops is now released by any note end (a note-off, All
+    // Notes Off, a cancellation), so the live performance and the take's replay (the
+    // transport's note-off at the saved end) sound the same and stop there
+    let device = EventSource::MidiDevice(0);
+    let t = EventSource::Transport;
+    let looped = SamplerPatch {
+        one_shot: true,
+        root_pitch: 69,
+        loop_mode: rawdawg_sampler::sampler::LoopMode::Forward,
+        loop_start: 0.1,
+        loop_end: 0.9,
+        loop_crossfade_ms: 4.0,
+        env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.02 },
+        ..SamplerPatch::default()
+    };
+    let replay = [(0, TimedEvent::note_on(0, t, 0, 1, 69, 1.0)), (4_800, TimedEvent::note_off(0, t, 0, 1, 69))];
+    let ends = [
+        ("key-up", TimedEvent::note_off(0, device, 0, 1, 69)),
+        ("All Notes Off", TimedEvent::new(0, device, 0, EventKind::Control { cc: 123, value: 0.0 })),
+        ("cancellation", TimedEvent::new(0, device, 0, EventKind::AllNotesOff { source: Some(device) })),
+    ];
+    for (what, end) in ends {
+        let live = run(&mut sampler(looped.clone(), sine_asset()), 96_000, 256, &[(0, TimedEvent::note_on(0, device, 0, 1, 69, 1.0)), (4_800, end)]);
+        let played = run(&mut sampler(looped.clone(), sine_asset()), 96_000, 256, &replay);
+        assert!(rms(&live[1_000..4_000]) > 0.05, "{what}: it sounds");
+        assert!(rms(&live[20_000..]) < 0.002, "{what}: live, it ends at its note end");
+        assert!(rms(&played[20_000..]) < 0.002, "{what}: replayed, it ends at the saved note end");
+        assert_eq!(live, played, "{what}: replay sounds as it was heard");
+    }
+    // a one-shot that does not loop plays out, live and in replay alike
+    let plain = SamplerPatch { one_shot: true, root_pitch: 69, ..SamplerPatch::default() };
+    let live =
+        run(&mut sampler(plain.clone(), sine_asset()), 24_000, 256, &[(0, TimedEvent::note_on(0, device, 0, 1, 69, 1.0)), (1_000, TimedEvent::note_off(0, device, 0, 1, 69))]);
+    let played = run(&mut sampler(plain, sine_asset()), 24_000, 256, &[(0, TimedEvent::note_on(0, t, 0, 1, 69, 1.0)), (1_000, TimedEvent::note_off(0, t, 0, 1, 69))]);
+    assert!(rms(&live[8_000..20_000]) > 0.05, "a one-shot plays out");
+    assert_eq!(live, played);
+}
