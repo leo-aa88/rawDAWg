@@ -49,6 +49,12 @@ take keeps the pedal as played.
   reviews 6164028285 and 6164383209 is removed).
 - Notes stay per source: a note-off, All Notes Off (CC 123) and a cancellation still address
   only their own source's notes.
+- The engine's cancellation of one source (a device unplugged or flooded, its panic) is a note
+  off for each of its notes, after lifting the pedals it pressed: a pedal another input holds
+  keeps them, as it keeps that input's own, and a take, which ends them there, replays the
+  same (review 6165370230). A panic of everything still silences every voice at once, and the
+  transport's cancellation (Stop, Pause) its notes, one-shots and pedal-held notes too. A
+  device's one-shot sample plays out (as after a note off) unless it loops.
 
 ## Accepted limitations
 
@@ -90,7 +96,8 @@ sampler `the_engines_cancellation_of_a_source_lifts_its_sustain_pedal`, registry
 `one_pedal_per_channel_and_a_cancellation_lifts_the_pedal_its_source_pressed`, engine
 `stopping_lifts_the_pedal_a_pattern_pressed_and_play_presses_it_again`,
 `an_edit_while_playing_does_not_lift_the_pedal_a_live_player_holds`,
-`after_an_edits_restore_a_refused_pattern_pedal_is_still_restored`, record
+`after_an_edits_restore_a_refused_pattern_pedal_is_still_restored`, the synth and sampler
+cancellation tests (a device cancelled under another input's pedal; a panic of everything), record
 `the_take_keeps_the_pedal_as_played_and_a_cancellation_lifts_the_pedal_its_device_pressed`,
 app `a_take_replays_the_sustain_pedal_as_it_was_heard_live` (the native synth's output while
 recording compared block by block with the committed take's playback: two devices, an overdub

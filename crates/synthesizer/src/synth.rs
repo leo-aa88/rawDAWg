@@ -14,7 +14,7 @@ use rawdawg_dsp::rng::DeterministicRng;
 use rawdawg_dsp::smooth::Smoother;
 use rawdawg_dsp::wavetable::MipTable;
 use rawdawg_types::ParamId;
-use rawdawg_types::events::{EventKind, PITCH_NOTE_ID, TimedEvent};
+use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent};
 
 /// Extra voice slots reserved so stolen voices can fade out instead of clicking.
 pub const SPARE_VOICES: usize = 8;
@@ -392,6 +392,62 @@ impl Synth {
         }
     }
 
+    /// A note off for every note of `source`, on every channel, the channel pedal holding them
+    /// (the engine's cancellation of a device). One pass; in a mono patch all its keys leave
+    /// the stack before a key of another source takes the voice back.
+    fn notes_off_source(&mut self, source: u8) {
+        match self.patch.voice_mode {
+            VoiceMode::Poly => {
+                for v in self.voices.iter_mut() {
+                    if let Some(k) = v.key
+                        && k.source == source
+                        && !v.released
+                    {
+                        if self.sustain.is_down(k.channel) {
+                            v.sustained = true;
+                        } else {
+                            v.note_off();
+                        }
+                    }
+                }
+                self.held.remove_source(source);
+            }
+            _ => {
+                self.held.remove_source(source);
+                if let Some(active) = self.mono_active.filter(|k| k.source == source) {
+                    match self.held.top() {
+                        Some((prev, vel)) => {
+                            let age = self.age;
+                            let target = self.target_pitch(prev.pitch);
+                            let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
+                            let layers = &self.layers;
+                            self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
+                            self.mono_active = Some(prev);
+                        }
+                        None if self.sustain.is_down(active.channel) => self.voices[0].sustained = true,
+                        None => {
+                            self.voices[0].note_off();
+                            self.mono_active = None;
+                        }
+                    }
+                }
+                // voices a poly patch left (a preset change carries them over) end as in poly
+                for v in self.voices.iter_mut() {
+                    if let Some(k) = v.key
+                        && k.source == source
+                        && !v.released
+                    {
+                        if self.sustain.is_down(k.channel) {
+                            v.sustained = true;
+                        } else {
+                            v.note_off();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
     /// that channel, the other channels' play on. The sustain pedal holds them as it holds a
     /// note off (MIDI 1.0, appendix A-5): with the pedal down they sound until it lifts. The
@@ -560,15 +616,26 @@ impl Synth {
                 }
             }
             EventKind::AllNotesOff { source: src } => {
-                self.all_notes_off(src.map(source_slot));
-                // the engine's cancellation of a source (a device gone or flooded, a panic) also
-                // lifts the pedals it pressed: a pedal-up it sent before may not have come, and a
-                // pedal left down would hold the next notes (reviews 6163823108, 6164028285)
+                // the engine's cancellation of a source (a device gone or flooded, its panic)
+                // lifts the pedals it pressed: a pedal-up it sent before may not have come, and
+                // a pedal left down would hold the next notes (reviews 6163823108, 6164028285)
                 let lifted = self.sustain.cancel(src.map(source_slot));
                 for ch in 0..16u8 {
                     if lifted & (1 << ch) != 0 {
                         self.release_sustained(ch);
                     }
+                }
+                let transport = source_slot(EventSource::Transport);
+                match src.map(source_slot) {
+                    // a panic of everything silences every voice, and the transport's
+                    // cancellation (Stop, Pause) its notes, whatever pedal is down
+                    None => self.all_notes_off(None),
+                    Some(s) if s == transport => self.all_notes_off(Some(s)),
+                    // a device's cancellation is a note off for each of its notes, as its All
+                    // Notes Off is: a pedal another input holds keeps them, as it keeps that
+                    // input's own, so a take replays it as it was heard (ADR 0012, review
+                    // 6165370230)
+                    Some(s) => self.notes_off_source(s),
                 }
             }
             EventKind::Reset => self.hard_reset(),

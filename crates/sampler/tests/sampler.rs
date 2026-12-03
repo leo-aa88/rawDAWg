@@ -379,6 +379,60 @@ fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal() {
         assert!(rms(&buf[10_000..19_000]) > 0.05, "{name}: held by the device's pedal");
         assert!(rms(&buf[60_000..96_000]) < 0.002, "{name}: released when the cancellation lifts it");
     }
+    // review 6165370230: the cancellation of a device is a note off for its notes, so another
+    // input's pedal holds them until it lifts; a panic of everything silences them
+    let other = EventSource::TypingKeyboard;
+    let held = [
+        (0, TimedEvent::new(0, other, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (1_000, TimedEvent::note_off(0, src, 0, 1, 69)),
+        (12_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) })),
+        (48_000, TimedEvent::new(0, other, 0, EventKind::Control { cc: 64, value: 0.0 })),
+    ];
+    // (the pattern's pedal: a panic leaves it down, the transport plays on)
+    let panic = [
+        (0, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (12_000, TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })),
+    ];
+    let mut s = sampler(looped.clone(), sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+        let buf = run(proc_, 96_000, 256, &held);
+        assert!(rms(&buf[30_000..47_000]) > 0.05, "{name}: the other input's pedal holds the cancelled device's note");
+        assert!(rms(&buf[70_000..96_000]) < 0.002, "{name}: its lift ends it");
+        proc_.reset();
+        let buf = run(proc_, 96_000, 256, &panic);
+        assert!(rms(&buf[30_000..96_000]) < 0.002, "{name}: a panic silences what a pedal holds");
+    }
+    // the transport's cancellation (Stop, Pause) silences its notes, a one-shot's and those a
+    // live pedal holds (independent review)
+    let t = EventSource::Transport;
+    let stop = [
+        (0, TimedEvent::new(0, other, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, t, 0, 1, 69, 1.0)),
+        (1_000, TimedEvent::new(0, t, 0, EventKind::AllNotesOff { source: Some(t) })),
+    ];
+    let mut one_shot = sampler(SamplerPatch { one_shot: true, root_pitch: 69, ..SamplerPatch::default() }, sine_asset());
+    let buf = run(&mut one_shot, 24_000, 256, &stop);
+    assert!(rms(&buf[8_000..20_000]) < 0.002, "sampler: Stop let a one-shot play out");
+    // a device's cancellation lets its one-shot play out (as a note off does) unless it loops:
+    // nothing else would end a looping one (independent review)
+    let device_cancel = [(0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)), (1_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }))];
+    let mut one_shot = sampler(SamplerPatch { one_shot: true, root_pitch: 69, ..SamplerPatch::default() }, sine_asset());
+    let buf = run(&mut one_shot, 24_000, 256, &device_cancel);
+    assert!(rms(&buf[8_000..20_000]) > 0.05, "sampler: a one-shot plays out");
+    let mut looping = sampler(SamplerPatch { one_shot: true, ..looped.clone() }, sine_asset());
+    let buf = run(&mut looping, 96_000, 256, &device_cancel);
+    assert!(rms(&buf[60_000..96_000]) < 0.002, "sampler: a looping one-shot ends with its device");
+    let mut s = sampler(looped.clone(), sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+        let buf = run(proc_, 96_000, 256, &stop);
+        assert!(rms(&buf[60_000..96_000]) < 0.002, "{name}: Stop left the pattern's note to a live pedal");
+    }
     // a panic of everything lifts the live inputs' pedals, not the one a playing pattern
     // recorded (independent review)
     for src in [EventSource::Transport, EventSource::MidiDevice(0)] {

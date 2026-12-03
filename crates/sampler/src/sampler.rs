@@ -6,7 +6,7 @@ use rawdawg_dsp::envelope::{Adsr, AdsrParams};
 use rawdawg_dsp::math::{db_to_lin, sanitize};
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail, find_descriptor};
 use rawdawg_synthesizer::registry::{HeldNotes, NoteKey, SustainTable, source_slot};
-use rawdawg_types::events::{EventKind, TimedEvent};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping, ParamUnit};
 use rawdawg_types::{AssetId, ParamId};
 use serde::{Deserialize, Serialize};
@@ -325,21 +325,57 @@ impl Sampler {
         }
     }
 
+    /// The engine's cancellation of `source` (every source when `None`).
     fn all_notes_off(&mut self, source: Option<u8>) {
-        for v in &mut self.voices {
-            if let Some(k) = v.key
-                && source.is_none_or(|s| s == k.source)
-            {
-                v.released = true;
-                v.env.note_off();
-            }
-        }
-        // the cancellation of a source also lifts the pedals it pressed (a pedal left down would
-        // hold the next notes; reviews 6163823108, 6164028285)
+        // it lifts the pedals the source pressed (a pedal left down would hold the next notes;
+        // reviews 6163823108, 6164028285)
         let lifted = self.sustain.cancel(source);
         for ch in 0..16u8 {
             if lifted & (1 << ch) != 0 {
                 self.release_sustained(ch);
+            }
+        }
+        match source {
+            // a panic of everything silences every voice
+            // a panic of everything silences every voice, and the transport's cancellation
+            // (Stop, Pause) its notes, whatever pedal is down
+            None => {
+                for v in &mut self.voices {
+                    if v.key.is_some() {
+                        v.released = true;
+                        v.env.note_off();
+                    }
+                }
+            }
+            Some(s) if s == source_slot(EventSource::Transport) => {
+                for v in &mut self.voices {
+                    if v.key.is_some_and(|k| k.source == s) {
+                        v.released = true;
+                        v.env.note_off();
+                    }
+                }
+            }
+            // a device's cancellation is a note off for each of its notes (one pass): a pedal
+            // another input holds keeps them, so a take replays it as it was heard (ADR 0012,
+            // review 6165370230)
+            Some(s) => {
+                // a one-shot plays out, as after a note off, unless it loops: nothing else would
+                // end it
+                let looped = self.patch.loop_mode == LoopMode::Forward;
+                for v in &mut self.voices {
+                    if let Some(k) = v.key
+                        && k.source == s
+                        && !v.released
+                        && (!v.one_shot || looped)
+                    {
+                        if self.sustain.is_down(k.channel) && !v.one_shot {
+                            v.sustained = true;
+                        } else {
+                            v.released = true;
+                            v.env.note_off();
+                        }
+                    }
+                }
             }
         }
     }

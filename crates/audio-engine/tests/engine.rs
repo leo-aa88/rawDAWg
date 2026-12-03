@@ -4204,6 +4204,7 @@ fn a_rack_that_fills_the_restore_cap_every_block_does_not_hold_back_a_later_rack
 #[test]
 fn stopping_lifts_the_pedal_a_pattern_pressed_and_play_presses_it_again() {
     use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
     // ADR 0012: one sustain pedal per MIDI channel, whoever presses it. A pattern that holds the
     // pedal down is stopped: its pedal must not hold the notes played live after, and Play
     // presses it again (the controllers are restored at the playhead)
@@ -4234,6 +4235,21 @@ fn stopping_lifts_the_pedal_a_pattern_pressed_and_play_presses_it_again() {
     handle.send(EngineCommand::Play).unwrap();
     render_peak(&mut engine, 256, 8);
     assert!(key(&mut engine, &mut live, 3) > 0.01, "Play presses it again");
+    // Stop silences the pattern's notes also while a live pedal is held (independent review:
+    // the transport's cancellation is a forced release, a device's is a note off)
+    let mut p = project_with_notes(&[(0, 3840, 64)]);
+    p.patterns[0].lanes[0].controllers.clear();
+    let ch = p.channels[0].id;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let mut live = handle.take_live_input().unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 8);
+    assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 0));
+    render_peak(&mut engine, 256, 4);
+    handle.send(EngineCommand::Stop).unwrap();
+    render_peak(&mut engine, 256, 400);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "Stop left the pattern's note to the live pedal");
 }
 
 #[test]

@@ -735,6 +735,64 @@ fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal_and_a_patch_chan
         h.render(48_000, 256, &[(0, pedal_down), (0, on(3, 67, 1.0)), (1_000, off(3, 67)), (12_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }))]);
     assert!(rms(&buf[8_000..11_000]) > 0.02, "held by the device's pedal");
     assert_eq!(peak(&buf[30_000..]), 0.0, "released when the cancellation lifts it");
+    // review 6165370230: the cancellation of a device is a note off for its notes, so a pedal
+    // another input pressed holds them, as a take replays them; the pedal's lift ends them
+    let other = EventSource::TypingKeyboard;
+    let other_pedal = |value| TimedEvent::new(0, other, 0, EventKind::Control { cc: 64, value });
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let buf = h.render(
+        96_000,
+        256,
+        &[
+            (0, other_pedal(1.0)),
+            (0, TimedEvent::note_on(0, src, 0, 4, 60, 1.0)),
+            (0, TimedEvent::note_on(0, src, 0, 5, 64, 1.0)),
+            (1_000, TimedEvent::note_off(0, src, 0, 4, 60)),
+            (12_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) })),
+            (48_000, other_pedal(0.0)),
+        ],
+    );
+    assert!(rms(&buf[30_000..47_000]) > 0.02, "the other input's pedal holds both of the device's notes");
+    assert_eq!(peak(&buf[70_000..]), 0.0, "its lift ends them");
+    // a panic of everything silences every voice, pedal or not
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let buf = h.render(
+        48_000,
+        256,
+        &[
+            (0, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Control { cc: 64, value: 1.0 })),
+            (0, TimedEvent::note_on(0, src, 0, 6, 60, 1.0)),
+            (12_000, TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })),
+        ],
+    );
+    assert_eq!(peak(&buf[30_000..]), 0.0, "a panic silences what a pedal holds");
+    // a mono patch, the device holding X on MIDI channel 1 and its newer Y on channel 0, a
+    // pedal down on channel 1 (another input's): the cancellation ends the device's keys
+    // together, the voice does not resume X to leave it held by channel 1's pedal
+    let mut h = Harness::new(Patch { voice_mode: VoiceMode::MonoRetrigger, ..sine_patch() }, SR, 256);
+    let buf = h.render(
+        48_000,
+        256,
+        &[
+            (0, TimedEvent::new(0, other, 1, EventKind::Control { cc: 64, value: 1.0 })),
+            (0, TimedEvent::note_on(0, src, 1, 7, 60, 1.0)),
+            (1_000, TimedEvent::note_on(0, src, 0, 8, 64, 1.0)),
+            (6_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) })),
+        ],
+    );
+    assert_eq!(peak(&buf[30_000..]), 0.0, "the cancellation left a key of the device sounding");
+    // the transport's cancellation (Stop, Pause) silences its notes whatever pedal is down
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let buf = h.render(
+        48_000,
+        256,
+        &[
+            (0, other_pedal(1.0)),
+            (0, TimedEvent::note_on(0, EventSource::Transport, 0, 9, 60, 1.0)),
+            (6_000, TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: Some(EventSource::Transport) })),
+        ],
+    );
+    assert_eq!(peak(&buf[30_000..]), 0.0, "Stop left the pattern's note to another input's pedal");
     // a panic of everything lifts the live inputs' pedals, not the one a playing pattern
     // recorded (independent review: the rest of the passage played dry)
     let transport = EventSource::Transport;

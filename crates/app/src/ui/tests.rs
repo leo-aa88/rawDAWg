@@ -8815,6 +8815,26 @@ fn a_take_replays_the_sustain_pedal_as_it_was_heard_live() {
     );
     compare("another device cancelled", &live, &replay);
     assert!(sounding(&replay)[90], "held to A's lift");
+
+    // review 6165370230: B presses the pedal, A and B each play and release a note, A is
+    // cancelled while B's pedal is down, B lifts it later. The cancellation is a note off for
+    // A's notes, so B's pedal holds them as it holds B's, live and in replay
+    let mut h = Harness::new(None);
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[
+            (pedal(b, 1.0), b, 2_500),
+            (on(a, 1, 60), a, 5_000),
+            (on(b, 1, 64), b, 5_000),
+            (off(a, 1, 60), a, 7_500),
+            (off(b, 1, 64), b, 7_500),
+            (None, a, 12_800),
+            (pedal(b, 0.0), b, 25_000),
+        ],
+        160,
+    );
+    compare("the cancelled device's notes under another device's pedal", &live, &replay);
+    assert!(sounding(&live)[90], "held to B's lift");
 }
 
 #[test]
