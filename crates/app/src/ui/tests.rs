@@ -8425,6 +8425,50 @@ fn a_mapped_change_to_an_effect_whose_editor_never_opened_is_heard_and_saved() {
     }
 }
 
+/// Issue 38, review 6194723090: Undo of a step that does not touch the synth keeps the synth's
+/// live value. A rename is undone between a mapped Master move to −30 dB and its commit (the
+/// controller has not rested yet): the move, applied by the engine or refused by its full
+/// queue, is heard and then saved, so playback and export agree.
+#[test]
+fn undoing_an_unrelated_step_keeps_a_mapped_change_waiting_to_be_committed() {
+    use rawdawg_project::Command;
+    for refused in [false, true] {
+        let what = |s: &str| format!("{s} (the engine refused the move: {refused})");
+        let mut h = playing_note_in(Harness::with_engine_limits(|l| l.max_control_messages_per_queue = 16));
+        let d = map_cc20_to_master(&mut h);
+        let before = rawdawg_dsp::math::rms(&h.listen_loop());
+        let ch = h.app.project.channels[0].id;
+        let name = h.app.project.channels[0].name.clone();
+        h.app.apply(Command::RenameChannel { id: ch, name: "Lead".into() });
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        if refused {
+            h.audio_held = true;
+            let AudioState::Running(sys) = &mut h.app.audio else { unreachable!() };
+            while sys.handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+        }
+        move_cc20(&mut h, d, -30.0);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        h.app.undo();
+        assert_eq!(h.app.project.channels[0].name, name, "{}", what("the rename was undone"));
+        h.audio_held = false;
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        h.app.commit_midi_changes(true);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let (heard, exported) = heard_and_exported(&mut h);
+        assert_level(&what("a mapped move, an unrelated Undo, then the commit"), heard, exported);
+        assert!(exported < before * 0.1, "{}: {exported} against {before} before", what("the move is saved"));
+        assert!(h.app.params_in_flight.is_empty(), "{}", what("every change confirmed"));
+    }
+}
+
 #[test]
 fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_draft() {
     use rawdawg_audio_io::stream::ActualConfig;

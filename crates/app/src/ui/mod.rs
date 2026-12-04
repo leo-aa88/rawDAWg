@@ -1236,26 +1236,64 @@ impl App {
         }
     }
 
+    /// The project states of the instances that have controls (mirrors).
+    fn mirrored_states(&self) -> Vec<(rawdawg_types::InstanceId, serde_json::Value)> {
+        let ids = self.synth_mirrors.keys().chain(self.other_mirrors.keys());
+        ids.filter_map(|id| self.project.instance(*id).map(|i| (*id, i.state.clone()))).collect()
+    }
+
+    /// Rebuild the controls after Undo or Redo from the project, keeping those of every instance
+    /// whose state the step did not change (`before`): they hold its live values the project
+    /// does not have yet (a mapped controller's change waiting to be committed), which the
+    /// processor plays, and which a retry sends and the commit saves (review 6194723090).
+    fn rebuild_mirrors_after_step(&mut self, before: Vec<(rawdawg_types::InstanceId, serde_json::Value)>) {
+        let mut synths = std::mem::take(&mut self.synth_mirrors);
+        let mut others = std::mem::take(&mut self.other_mirrors);
+        // hosted instances are the live plugins: `rebuild_mirrors` keeps them itself
+        let hosted: Vec<rawdawg_types::InstanceId> = others.iter().filter(|(_, m)| rawdawg_plugin_host::is_hosted(m.as_ref())).map(|(id, _)| *id).collect();
+        for id in hosted {
+            if let Some(m) = others.remove(&id) {
+                self.other_mirrors.insert(id, m);
+            }
+        }
+        self.rebuild_mirrors();
+        for (id, state) in before {
+            if self.project.instance(id).map(|i| &i.state) != Some(&state) {
+                continue;
+            }
+            if let Some(m) = synths.remove(&id)
+                && self.synth_mirrors.contains_key(&id)
+            {
+                self.synth_mirrors.insert(id, m);
+            }
+            if let Some(m) = others.remove(&id) {
+                self.other_mirrors.entry(id).or_insert(m);
+            }
+        }
+    }
+
     pub(crate) fn undo(&mut self) {
         let before = self.pending_states();
+        let controls = self.mirrored_states();
         if let Ok(label) = self.history.undo(&mut self.project) {
             self.drop_superseded(before);
             self.status_line = format!("Undid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
-            self.rebuild_mirrors();
+            self.rebuild_mirrors_after_step(controls);
             self.recompile();
         }
     }
 
     pub(crate) fn redo(&mut self) {
         let before = self.pending_states();
+        let controls = self.mirrored_states();
         if let Ok(label) = self.history.redo(&mut self.project) {
             self.drop_superseded(before);
             self.status_line = format!("Redid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
-            self.rebuild_mirrors();
+            self.rebuild_mirrors_after_step(controls);
             self.recompile();
         }
     }

@@ -5495,3 +5495,33 @@ fn a_source_panic_keeps_an_owed_all_notes_off_of_every_source() {
     let out: Vec<f32> = (0..40).map(|_| block(&mut engine)).collect();
     assert!(out[30..].iter().all(|&x| x < 1e-4), "the owed release ended the typing note: {:?}", &out[30..]);
 }
+
+/// Issue 38, review 6194723090: a panic of every source ends what was sent before it, all-notes-
+/// off held for later included, and leaves what was sent after it alone. An all-notes-off of
+/// every source is held for a later block, then a panic of every source and a new typing note
+/// follow: the note sounds on past the time the old release was due.
+#[test]
+fn a_panic_of_every_source_drops_a_held_all_notes_off_so_a_later_note_plays_on() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    block(&mut engine);
+    let due = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 6 * 256;
+    let ends = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::AllNotesOff { source: None });
+    assert!(handle.send(EngineCommand::LiveAt { channel: key, event: ends, stream_frame: due }).is_ok());
+    block(&mut engine);
+    assert!(handle.send(EngineCommand::Panic { source: None }).is_ok());
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.9) }).is_ok());
+    let out: Vec<f32> = (0..30).map(|_| block(&mut engine)).collect();
+    assert!(out[10..].iter().all(|&x| x > 0.02), "the note played after the panic sounds on: {:?}", &out[10..]);
+}

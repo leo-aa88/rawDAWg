@@ -503,12 +503,17 @@ fn sort_echo(echo: &mut [(usize, TimedEvent)], scratch: &mut Vec<(usize, TimedEv
 /// moved in the block of a panic was dropped uncounted, and the processor kept the old value
 /// under the new one shown).
 ///
-/// An all-notes-off is a release too: it stays whoever sent it. The cancellation releases only
-/// its own source's notes, and the all-notes-off may end more (every source's on its channel:
-/// review 6187303019, a mouse panic dropped a typing note's owed release).
+/// An all-notes-off stays, whoever sent it, unless the cancellation already releases every note
+/// it ends: a cancellation of its own source releases only that source's notes, and it may end
+/// more (every source's on its channel: review 6187303019). One the cancellation covers goes,
+/// or it would end notes played after it (review 6194723090: kept through a panic of every
+/// source, a held all-notes-off cut a note started after the panic).
 fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
+    if let EventKind::AllNotesOff { source: ends } = ev.kind {
+        return source.is_some() && ends != source;
+    }
     source.is_some_and(|s| ev.source != s)
-        || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. } | EventKind::AllNotesOff { .. })
+        || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. })
         || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
 }
 
