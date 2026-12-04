@@ -1290,11 +1290,25 @@ impl Engine {
     /// source sent to its channel before its boundary (held: its frame; waiting for its plan:
     /// its frame or 0), or the next block when one was staged in this block. `None` when none is
     /// outstanding.
-    fn fence_due(&self, f: &ReleaseFence) -> Option<u64> {
+    ///
+    /// With `channel`, only the releases for that channel count: input for one channel is ended
+    /// by no other channel's release, so a fence merged over every channel holds it back only for
+    /// its own (review 6197991504: input for B waited for releases held for other channels, absent
+    /// ones too, and a full hold dropped it). Without, any channel the fence covers (is it still
+    /// waiting for anything).
+    fn fence_due(&self, f: &ReleaseFence, channel: Option<rawdawg_types::ChannelId>) -> Option<u64> {
         let next_block = self.rendered + self.block_frames as u64;
-        let mut due = f.played_at.filter(|at| *at == self.rendered).map(|_| next_block);
+        let counts = |c: rawdawg_types::ChannelId| channel.map_or(f.on(c), |ch| ch == c && f.on(c));
+        // a release staged in this block: on the channel asked about, or on any when merged
+        let staged_here = match channel {
+            Some(ch) => {
+                self.plan.channel_index(ch).and_then(|ci| self.stage.events.get(ci)).is_some_and(|e| e.iter().any(|ev| matches!(ev.kind, EventKind::AllNotesOff { source: None })))
+            }
+            None => true,
+        };
+        let mut due = f.played_at.filter(|at| *at == self.rendered && staged_here).map(|_| next_block);
         for h in &self.pending_live {
-            if f.on(h.0) && matches!(h.1.kind, EventKind::AllNotesOff { source: None }) && f.older(h.4, h.3) {
+            if counts(h.0) && matches!(h.1.kind, EventKind::AllNotesOff { source: None }) && f.older(h.4, h.3) {
                 due = due.max(Some(h.2));
             }
         }
@@ -1304,7 +1318,7 @@ impl Engine {
                 EngineCommand::LiveAt { channel, event, stream_frame } => (*channel, *event, *stream_frame),
                 _ => continue,
             };
-            if f.on(channel) && matches!(event.kind, EventKind::AllNotesOff { source: None }) && sent.seq < f.older_cmd {
+            if counts(channel) && matches!(event.kind, EventKind::AllNotesOff { source: None }) && sent.seq < f.older_cmd {
                 due = due.max(Some(frame));
             }
         }
@@ -1313,14 +1327,18 @@ impl Engine {
 
     /// The stream frame input `event` for `channel` (numbered `seq` on arrival, sent as `sent`)
     /// waits for, when it was sent after a cancellation of its source that kept an older release.
-    /// A release a fence waits for never waits at it (review 6197817574: a merged fence held one
-    /// sent between its boundaries back until a later one).
+    /// An all-notes-off never waits (reviews 6197817574, 6197991504: one held back was dropped by a
+    /// full hold, leaving its notes sounding): it is a release, and once admitted it also cancels
+    /// the waiting input of its scope sent to its channel before it (`purge_pending_before`), so
+    /// nothing it should end starts after it.
     fn release_fence_due(&self, channel: rawdawg_types::ChannelId, event: &TimedEvent, seq: u64, sent: Sent) -> Option<u64> {
-        let release = matches!(event.kind, EventKind::AllNotesOff { source: None });
+        if matches!(event.kind, EventKind::AllNotesOff { .. }) {
+            return None;
+        }
         self.release_fences
             .iter()
-            .filter(|f| f.on(channel) && f.source.is_none_or(|s| s == event.source) && !f.before(sent, seq) && !(release && f.older(sent, seq)))
-            .filter_map(|f| self.fence_due(f))
+            .filter(|f| f.on(channel) && f.source.is_none_or(|s| s == event.source) && !f.before(sent, seq))
+            .filter_map(|f| self.fence_due(f, Some(channel)))
             .max()
     }
 
@@ -2637,7 +2655,7 @@ impl Engine {
         // fences whose release has played (or gone) end
         let mut i = 0;
         while i < self.release_fences.len() {
-            if self.fence_due(&self.release_fences[i]).is_some() {
+            if self.fence_due(&self.release_fences[i], None).is_some() {
                 i += 1;
             } else {
                 self.release_fences.swap_remove(i);

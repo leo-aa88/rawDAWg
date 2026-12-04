@@ -5899,3 +5899,56 @@ fn a_merged_boundary_keeps_the_time_of_a_release_sent_between_its_boundaries() {
     assert!(out[..3].iter().all(|&x| x > 0.02), "the typing note sounds until R2: {:?}", &out[..3]);
     assert!(out[12..].iter().all(|&x| x < 0.02) && out[20] < out[12], "it ended at R2, not at R1: {:?}", &out[12..]);
 }
+
+/// Issue 38, review 6197991504: while a merged boundary covers every channel and the hold is
+/// full, a release for a real channel still plays, and releases for other channels (or channels
+/// the plan does not have) hold nothing back. A typing note sounds on B; the hold is filled with
+/// releases of every source, one for B far later and the rest for channels the plan lacks; one
+/// is staged for A and the mouse panics (which merges the boundaries into one). Then the mouse sends an all-notes-off of every source for B (the typing
+/// note ends), or (with no typing note) a new note for B (it plays).
+#[test]
+fn a_full_boundary_table_and_hold_still_let_a_real_channels_release_and_notes_through() {
+    use rawdawg_audio_engine::engine::MAX_PENDING_LIVE;
+    use rawdawg_types::events::EventKind;
+    let two = project_with_two_strips();
+    let (a, b) = (two.channels[0].id, two.channels[1].id);
+    let limits = EngineLimits::DEFAULT;
+    let ends = |from| TimedEvent::new(0, from, 0, EventKind::AllNotesOff { source: None });
+    // (`typing`: whether the typing note sounds on B first)
+    let b_after = |then: EngineCommand, typing: bool| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&two, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        engine.enable_stems();
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut block = |engine: &mut Engine| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+        };
+        if typing {
+            assert!(handle.send(EngineCommand::Live { channel: b, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 48, 0.9) }).is_ok());
+        }
+        for _ in 0..8 {
+            block(&mut engine);
+        }
+        let start = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 256;
+        for k in 0..MAX_PENDING_LIVE {
+            // with the typing note, the first is for B (far later): a release the mouse sends B
+            // after its panic must not wait behind it in the full hold
+            let channel = if typing && k == 0 { b } else { rawdawg_types::ChannelId::new() };
+            assert!(handle.send(EngineCommand::LiveAt { channel, event: ends(EventSource::TypingKeyboard), stream_frame: start + 200 * 256 }).is_ok());
+        }
+        block(&mut engine);
+        assert!(handle.send(EngineCommand::LiveAt { channel: a, event: ends(EventSource::TypingKeyboard), stream_frame: start + 256 + 100 }).is_ok());
+        assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::Mouse) }).is_ok());
+        assert!(handle.send(then).is_ok());
+        for _ in 0..40 {
+            block(&mut engine);
+        }
+        strip_level(&engine, &two, 1)
+    };
+    let released = b_after(EngineCommand::Live { channel: b, event: ends(EventSource::Mouse) }, true);
+    assert!(released < 1e-4, "the mouse's release for B ended the typing note: {released}");
+    let played = b_after(EngineCommand::Live { channel: b, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 72, 0.9) }, false);
+    assert!(played > 0.02, "the mouse's new note for B plays: {played}");
+}
