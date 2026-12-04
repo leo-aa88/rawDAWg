@@ -401,9 +401,9 @@ pub fn export_song<'a>(project: &'a Project) -> Result<Vec<u8>, SmfError> {
                             ControllerKind::Cc { cc, value } => {
                                 MidiMessage::Controller { controller: u7::new(cc.min(127)), value: u7::new((value.clamp(0.0, 1.0) * 127.0).round() as u8) }
                             }
-                            ControllerKind::PitchBend { value } => MidiMessage::PitchBend {
-                                bend: midly::PitchBend(midly::num::u14::new(((value.clamp(-1.0, 1.0) * 8192.0).round() + 8192.0).clamp(0.0, 16383.0) as u16)),
-                            },
+                            ControllerKind::PitchBend { value } => {
+                                MidiMessage::PitchBend { bend: midly::PitchBend(midly::num::u14::new(rawdawg_types::events::bend_to_midi(value))) }
+                            }
                             ControllerKind::ChannelPressure { value } => MidiMessage::ChannelAftertouch { vel: u7::new((value.clamp(0.0, 1.0) * 127.0).round() as u8) },
                         };
                         evs.push((clip.start_tick.0 + local, 1, TrackEventKind::Midi { channel, message }));

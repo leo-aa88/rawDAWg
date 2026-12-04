@@ -855,7 +855,7 @@ impl ClapProcessor {
                     self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, cc & 0x7F, (value * 127.0).round().clamp(0.0, 127.0) as u8]));
                 }
                 EventKind::PitchBend { value } if self.layout.accepts_midi => {
-                    let v = ((value.clamp(-1.0, 1.0) + 1.0) * 8191.5).round() as u16;
+                    let v = rawdawg_types::events::bend_to_midi(value);
                     self.events_in.push(&MidiEvent::new(t, 0, [0xE0 | ch as u8, (v & 0x7F) as u8, (v >> 7) as u8]));
                 }
                 EventKind::ChannelPressure { value } if self.layout.accepts_midi => {

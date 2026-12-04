@@ -35,7 +35,10 @@ if [ "$got" != "$SDK_SHA256" ]; then
   rm -f "$zip"
   exit 1
 fi
-if [ ! -f "$sdk/common/asio.h" ]; then
+# an extracted tree is reused only when it came from the zip verified above: after a new pin,
+# an older tree left in place would otherwise be handed to the build
+stamp="$sdk/.rawdawg-sdk-sha256"
+if [ ! -f "$sdk/common/asio.h" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$SDK_SHA256" ]; then
   rm -rf "$sdk"
   if command -v unzip >/dev/null 2>&1; then
     unzip -q -o "$zip" -d "$dest" >&2
@@ -43,8 +46,9 @@ if [ ! -f "$sdk/common/asio.h" ]; then
     # a Windows shell without unzip
     powershell -NoProfile -Command "Expand-Archive -Path '$(cygpath -w "$zip")' -DestinationPath '$(cygpath -w "$dest")' -Force" >&2
   fi
+  test -f "$sdk/common/asio.h" || { echo "ASIO SDK layout not as expected under $sdk" >&2; exit 1; }
+  printf '%s\n' "$SDK_SHA256" > "$stamp"
 fi
-test -f "$sdk/common/asio.h" || { echo "ASIO SDK layout not as expected under $sdk" >&2; exit 1; }
 
 # a Windows path for cargo when run from Git Bash / MSYS
 if command -v cygpath >/dev/null 2>&1; then cygpath -w "$sdk"; else echo "$sdk"; fi

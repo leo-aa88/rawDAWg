@@ -245,6 +245,13 @@ pub(crate) struct App {
     /// Tests only: when set, opening audio records the request here and opens nothing.
     #[cfg(test)]
     pub audio_opens: Option<Vec<StreamConfigRequest>>,
+    /// Tests only: with `audio_opens`, the input each of those opens asked for.
+    #[cfg(test)]
+    pub audio_input_opens: Vec<Option<rawdawg_audio_io::capture::InputConfigRequest>>,
+    /// The input the user's last own open asked for (startup, Apply, Retry audio, Start audio;
+    /// `None`: no input): what rawDAWg reopens by itself, never an input chosen in Settings
+    /// and not applied yet. Its rate and buffer follow the output at each open.
+    applied_input: Option<rawdawg_audio_io::capture::InputConfigRequest>,
     /// Tests only: an engine the test renders itself, used as a running stream's engine is
     /// (commands, the record queue, the status) while no stream runs.
     #[cfg(test)]
@@ -313,12 +320,7 @@ impl App {
         let audio = if opts.no_audio {
             AudioState::Disabled
         } else {
-            let input_req = prefs.input_enabled.then(|| rawdawg_audio_io::capture::InputConfigRequest {
-                device_id: prefs.input_device_id.clone(),
-                sample_rate_hz: None,
-                buffer_frames: req.buffer_frames,
-                channels: prefs.input_channels,
-            });
+            let input_req = input_request(&prefs).map(|i| rawdawg_audio_io::capture::InputConfigRequest { buffer_frames: req.buffer_frames, ..i });
             match AudioSystem::start(&req, input_req.as_ref(), &limits) {
                 Ok(sys) => {
                     if let Some(n) = sys.note() {
@@ -394,6 +396,9 @@ impl App {
             live_log: Vec::new(),
             #[cfg(test)]
             audio_opens: None,
+            #[cfg(test)]
+            audio_input_opens: Vec::new(),
+            applied_input: input_request(&prefs),
             #[cfg(test)]
             test_engine: None,
             buffer_fallback_tried: false,
@@ -981,7 +986,7 @@ impl App {
     }
 
     /// A timestamped MIDI event the device's thread left to the UI (a controller the UI did not
-    /// map after all, or anything while the direct route had no engine): placed on the audio
+    /// map after all): placed on the audio
     /// stream at the time it was sent plus a steady latency, so delivery jitter (USB, the MIDI
     /// thread, the UI frame) does not move it. Notes normally never come this way
     /// (`crate::live_route`): the UI frame would be part of their latency.
@@ -1292,17 +1297,23 @@ impl App {
     /// Look for audio devices again. A single-driver audio system (ASIO) cannot list its
     /// drivers while one of them is open, so its entries are kept as they were then.
     pub(crate) fn rescan_audio_devices(&mut self) {
+        let busy = self.single_driver_backends_in_use();
+        self.devices = self.devices.refreshed(&busy);
+    }
+
+    /// The single-driver audio systems (ASIO) a running stream uses, output or input: their
+    /// drivers cannot be listed meanwhile.
+    pub(crate) fn single_driver_backends_in_use(&self) -> Vec<rawdawg_audio_io::AudioBackend> {
         use rawdawg_audio_io::AudioBackend;
         let mut busy: Vec<AudioBackend> = Vec::new();
         if let AudioState::Running(sys) = &self.audio {
             busy.push(sys.stream.config.backend);
-            if sys.input.is_some() {
-                let input = self.prefs.input_device_id.as_deref().and_then(AudioBackend::of_device_id).or(self.devices.default_backend);
-                busy.extend(input);
+            if let Some(input) = &sys.input {
+                busy.push(input.stream.backend);
             }
         }
         busy.retain(|b| b.single_driver());
-        self.devices = self.devices.refreshed(&busy);
+        busy
     }
 
     fn restart_audio_with(&mut self, req: &StreamConfigRequest, persist: bool) {
@@ -1322,19 +1333,21 @@ impl App {
         if self.record.audio.is_some() {
             self.finish_audio_take();
         }
+        // the user's own open takes the input chosen in Settings; a reopen rawDAWg does by
+        // itself keeps the input the last such open asked for (the applied configuration, as
+        // for the output: never a choice not applied yet)
+        if persist {
+            self.applied_input = input_request(&self.prefs);
+        }
+        let input_req = self.applied_input.clone().map(|i| rawdawg_audio_io::capture::InputConfigRequest { buffer_frames: req.buffer_frames, ..i });
         #[cfg(test)]
         if let Some(opens) = self.audio_opens.as_mut() {
             opens.push(req.clone());
+            self.audio_input_opens.push(input_req);
             self.status_line = "Audio unavailable: not opened in this test".into();
             self.audio = AudioState::Failed("not opened in this test".into());
             return;
         }
-        let input_req = self.prefs.input_enabled.then(|| rawdawg_audio_io::capture::InputConfigRequest {
-            device_id: self.prefs.input_device_id.clone(),
-            sample_rate_hz: None,
-            buffer_frames: req.buffer_frames,
-            channels: self.prefs.input_channels,
-        });
         match AudioSystem::start(req, input_req.as_ref(), &self.limits) {
             Ok(sys) => {
                 self.status_line = match sys.note() {
@@ -1652,7 +1665,9 @@ impl App {
                 let frames = st.last_callback_frames.load(std::sync::atomic::Ordering::Relaxed);
                 // a long device name is cut (it is on hover), so it never runs under the controls
                 let c = &sys.stream.config;
-                let text = format!("{} · {} · {} Hz · {} frames", c.device_name, c.backend.label(), c.sample_rate_hz, frames);
+                // no callback yet: not a size of zero
+                let size = if frames > 0 { format!("{frames} frames") } else { "starting".to_owned() };
+                let text = format!("{} · {} · {} Hz · {size}", c.device_name, c.backend.label(), c.sample_rate_hz);
                 bounded_label(ui, egui::RichText::new(&text).color(theme::TEXT_SECONDARY), full * 0.22).on_hover_text(format!("{text}\nActual device callback size"));
             }
             AudioState::Disabled => {
@@ -2701,4 +2716,14 @@ pub(crate) fn rack_rename_id(id: ChannelId) -> egui::Id {
 
 pub(crate) fn rack_grip_id(id: ChannelId) -> egui::Id {
     egui::Id::unique(("rack-grip", id))
+}
+
+/// The input the preferences ask for (`None`: no input); its rate and buffer follow the output.
+fn input_request(prefs: &crate::prefs::Preferences) -> Option<rawdawg_audio_io::capture::InputConfigRequest> {
+    prefs.input_enabled.then(|| rawdawg_audio_io::capture::InputConfigRequest {
+        device_id: prefs.input_device_id.clone(),
+        sample_rate_hz: None,
+        buffer_frames: None,
+        channels: prefs.input_channels,
+    })
 }

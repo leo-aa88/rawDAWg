@@ -131,11 +131,24 @@ impl DeviceInfo {
         rawdawg_types::SampleRate::SUPPORTED.iter().copied().filter(|r| self.supports_output_rate(*r, 1)).collect()
     }
 
+    /// The rate "Device default" opens this output at: the rate it reports as its current one
+    /// or, when that is not a rate it offers (some ASIO drivers report 0 Hz until a stream
+    /// runs), 48 kHz if offered, else the first project rate it offers; `None` when unknown.
+    /// The same choice as the stream's own ([`crate::stream::device_default_rate`]).
+    pub fn default_output_rate(&self) -> Option<u32> {
+        let reported = self.default_output_rate_hz?;
+        if self.supports_output_rate(reported, 1) {
+            return Some(reported);
+        }
+        let offered = self.supported_project_rates();
+        if offered.contains(&48_000) { Some(48_000) } else { offered.first().copied() }
+    }
+
     /// The buffer sizes this output offers at `rate` (its default rate when `None`), for the
     /// configuration a stream would be opened with (the same choice as the stream's own
     /// negotiation: stereo before more channels before mono, float before integers).
     pub fn output_buffer_range(&self, rate: Option<u32>) -> BufferRange {
-        let Some(rate) = rate.or(self.default_output_rate_hz) else { return BufferRange::Unknown };
+        let Some(rate) = rate.or(self.default_output_rate()) else { return BufferRange::Unknown };
         self.output
             .iter()
             .filter(|r| r.channels >= 1 && r.min_rate_hz <= rate && rate <= r.max_rate_hz)
@@ -172,8 +185,21 @@ pub struct DeviceSnapshot {
 }
 
 impl DeviceSnapshot {
+    /// The output "System default" means: the default output of the system's own audio system
+    /// ([`Self::default_backend`]). Every host flags a default of its own (ASIO, which has
+    /// none, its first driver, and CPAL lists ASIO before WASAPI), so the flag alone would name
+    /// an ASIO driver as the system default on Windows. Without a default backend or an output
+    /// in it: any flagged output, else the first.
     pub fn default_output(&self) -> Option<&DeviceInfo> {
-        self.devices.iter().find(|d| d.is_default_output && d.supports_output()).or_else(|| self.devices.iter().find(|d| d.supports_output()))
+        self.default_backend
+            .and_then(|b| self.first_output_of(b))
+            .or_else(|| self.devices.iter().find(|d| d.is_default_output && d.supports_output()))
+            .or_else(|| self.devices.iter().find(|d| d.supports_output()))
+    }
+    /// The input "System default" means, as [`Self::default_output`].
+    pub fn default_input(&self) -> Option<&DeviceInfo> {
+        let flagged = |d: &&DeviceInfo| d.is_default_input && d.supports_input();
+        self.devices.iter().filter(|d| Some(d.backend) == self.default_backend).find(flagged).or_else(|| self.devices.iter().find(flagged))
     }
     pub fn find(&self, id: &str) -> Option<&DeviceInfo> {
         self.devices.iter().find(|d| d.id == id)
@@ -358,6 +384,71 @@ mod tests {
             assert!(!d.id.is_empty());
             assert!(!d.name.is_empty());
         }
+    }
+
+    fn device(backend: AudioBackend, id: &str, default: bool, rate: Option<u32>, buffer: (u32, u32)) -> DeviceInfo {
+        let range = SupportedRange {
+            channels: 2,
+            min_rate_hz: 44_100,
+            max_rate_hz: 96_000,
+            sample_format: "F32".into(),
+            buffer_min: Some(buffer.0),
+            buffer_max: Some(buffer.1),
+            format_rank: 0,
+        };
+        DeviceInfo {
+            backend,
+            id: id.into(),
+            name: id.into(),
+            is_default_output: default,
+            is_default_input: default,
+            output: vec![range.clone()],
+            input: vec![range],
+            default_output_rate_hz: rate,
+            default_output_channels: Some(2),
+            default_input_rate_hz: rate,
+            default_input_channels: Some(2),
+        }
+    }
+
+    #[test]
+    fn the_system_default_is_the_default_audio_systems_device_not_the_first_asio_driver() {
+        // what Windows enumerates with an ASIO driver installed: CPAL lists the ASIO host
+        // before WASAPI, and ASIO, which has no default device, flags its first driver. The
+        // flag alone made "System default" in Settings show that driver's rates and buffer
+        // sizes while the stream it opens is the WASAPI default
+        let snap = DeviceSnapshot {
+            hosts: vec![],
+            devices: vec![
+                device(AudioBackend::Asio, "asio:Focusrite USB ASIO", true, Some(48_000), (128, 128)),
+                device(AudioBackend::Wasapi, "wasapi:speakers", false, Some(48_000), (480, 480)),
+                device(AudioBackend::Wasapi, "wasapi:scarlett", true, Some(48_000), (480, 480)),
+            ],
+            default_backend: Some(AudioBackend::Wasapi),
+            unscanned: vec![],
+        };
+        assert_eq!(snap.default_output().map(|d| d.id.as_str()), Some("wasapi:scarlett"));
+        assert_eq!(snap.default_input().map(|d| d.id.as_str()), Some("wasapi:scarlett"));
+        // no default audio system known, or none of its devices listed: the flagged one
+        let unknown = DeviceSnapshot { default_backend: None, ..snap.clone() };
+        assert_eq!(unknown.default_output().map(|d| d.id.as_str()), Some("asio:Focusrite USB ASIO"));
+        let only_asio = DeviceSnapshot { devices: snap.devices[..1].to_vec(), ..snap };
+        assert_eq!(only_asio.default_output().map(|d| d.id.as_str()), Some("asio:Focusrite USB ASIO"));
+        assert_eq!(only_asio.default_input().map(|d| d.id.as_str()), Some("asio:Focusrite USB ASIO"));
+    }
+
+    #[test]
+    fn a_driver_that_reports_no_rate_while_idle_has_the_default_rate_a_stream_would_open_at() {
+        // some ASIO drivers report 0 Hz until a stream runs (CPAL keeps the 0): the rate is not
+        // one the device offers, so "Device default" is 48 kHz where offered, as the stream's
+        // own negotiation chooses, and the buffer sizes are the device's at that rate
+        let idle = device(AudioBackend::Asio, "asio:Realtek ASIO", true, Some(0), (64, 2048));
+        assert_eq!(idle.default_output_rate(), Some(48_000));
+        assert_eq!(idle.output_buffer_range(None), BufferRange::Range { min: 64, max: 2048 });
+        let running = device(AudioBackend::Asio, "asio:x", true, Some(44_100), (64, 2048));
+        assert_eq!(running.default_output_rate(), Some(44_100), "a rate the device offers is kept");
+        let unknown = device(AudioBackend::Asio, "asio:y", true, None, (64, 2048));
+        assert_eq!((unknown.default_output_rate(), unknown.output_buffer_range(None)), (None, BufferRange::Unknown));
     }
 
     #[test]

@@ -339,9 +339,27 @@ pub fn midi_message_to_kind(status: u8, data1: u8, data2: u8, note_id: u32) -> O
     }
 }
 
+/// A pitch bend (-1.0..=1.0, as [`EventKind::PitchBend`] carries it: `(raw - 8192) / 8192`)
+/// as MIDI's 14-bit value: 8192 is the centre, 0..=16383 the range. The inverse of the input's
+/// decoding for every value a device can send (-8192..=8191 steps).
+pub fn bend_to_midi(value: f32) -> u16 {
+    ((value.clamp(-1.0, 1.0) * 8192.0).round() + 8192.0).clamp(0.0, 16383.0) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pitch_bend_goes_back_to_the_14_bit_value_it_came_from() {
+        // every value a device can send, decoded as the input does and encoded again. The
+        // hosted CLAP adapter scaled by 8191.5 and sent every upward bend one step low
+        for raw in 0..=16383u16 {
+            let value = (f32::from(raw) - 8192.0) / 8192.0;
+            assert_eq!(bend_to_midi(value), raw);
+        }
+        assert_eq!((bend_to_midi(0.0), bend_to_midi(1.0), bend_to_midi(-1.0), bend_to_midi(7.0)), (8192, 16383, 0, 16383), "centre, and the ends clamped");
+    }
 
     #[test]
     fn a_hosted_plugin_tells_two_sources_notes_apart_and_keeps_key_only_notes() {

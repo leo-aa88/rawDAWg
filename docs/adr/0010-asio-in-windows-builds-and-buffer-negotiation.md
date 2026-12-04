@@ -195,6 +195,11 @@ contains the selected channels, and a device without them is refused with what i
 - *Only Apply changes the running stream.* What Settings shows before Apply is a draft.
   Anything rawDAWg does by itself (a stream that fails and is reopened) uses the applied
   configuration: the device, audio system and rate the stream was opened with, never the draft.
+  The input controls (open an input, its device, its channels) are remembered when changed
+  and opened by Apply like the rest: they used to reopen the stream at once, with the output's
+  unapplied draft, and save that draft as the preference (independent review of 6180048666).
+  A reopen rawDAWg does by itself keeps the input the user's last own open asked for
+  (`App::applied_input`: startup, Apply, Retry audio, Start audio), not one ticked since.
 - *A fallback keeps the user's choice* and says what happened: a refused or failed buffer size
   is retried with the device's default size, described as an attempt, with the backend's own
   error kept in the message. A chosen device (every ASIO driver, a WASAPI or ALSA device chosen
@@ -230,9 +235,23 @@ contains the selected channels, and a device without them is refused with what i
   monitoring (`App::engine_controls`). Playback does not resume on its own (review
   6140546936).
 - *Requested, negotiated and observed buffer sizes stay apart*, and an unknown value is shown
-  as unknown, never as zero or as the request.
+  as unknown, never as zero or as the request: the toolbar says "starting" before the first
+  callback, and a driver that reports 0 Hz while idle (CPAL keeps the 0) is shown at the rate
+  "Device default" opens it with (`DeviceInfo::default_output_rate`, the stream's own choice),
+  not at "0.0 ms" (independent review of 6180048666).
+- *"System default" in Settings is described by the device it opens*: the default output of
+  the system's own audio system (`DeviceSnapshot::default_output`). Every host flags a default
+  of its own, CPAL lists ASIO before WASAPI and ASIO flags its first driver, so by the flag
+  alone the rates, buffer sizes and hint shown for "System default" were the ASIO driver's
+  while the stream opened was Windows' (independent review of 6180048666; the test fixture
+  now lists devices as Windows does).
 - *ASIO's one-driver rule holds*: devices are resolved before any stream opens, drivers are
-  listed only on request, and nothing is listed while an ASIO stream runs.
+  listed only on request, and nothing is listed while an ASIO stream runs, output or input
+  (Rescan, and choosing ASIO in Settings for the first time: `App::single_driver_backends_in_use`,
+  from the audio system each running stream was opened in). An input on the output's driver is
+  opened paused and started once the output runs: CPAL's playing input callback takes the
+  driver's stream lock, which CPAL holds while it stops the driver to make the output's
+  buffers (`InputStream::open`, `InputStream::start`).
 
 **Accepted** (known limits; a finding that needs one of these is recorded, not fixed here):
 
@@ -250,7 +269,9 @@ decision 2026-12-01):
 **Must hold** (a counter-example is a defect):
 
 - *A take holds what the engine played while it recorded, and only that*: the live events of
-  every block the engine recorded, in the engine's order, none of a block it did not. Whether
+  every block the engine recorded, in the engine's order, none of a block it did not. **The
+  recorder captures events, not inferred state** (owner decision 2026-12-03, ADR 0012):
+  nothing is made up for state from before the take or carried across a loop wrap. Whether
   a block is recorded is decided once, by the state its commands leave (Rec, Play, Stop,
   Pause), for live input staged before those commands too (`Engine::send_echo`; review
   6143872357).
@@ -375,8 +396,9 @@ decision 2026-12-01):
   CC 121), never an action on voices such as all notes off or all sound off, at a seek and at
   a late clip's entry alike (review 6156885115). A restore sends the state the recorded events
   leave, not the events: a reset of all controllers writes the defaults of everything it covers
-  (`reset_writes`, MIDI's RP-015: bend centre, pressure and mod wheel off, expression full,
-  pedals up), whether those were set before it or not (review 6158602133), and a later value
+  (`reset_writes`: what MIDI's RP-015 resets among the controllers rawDAWg keeps: bend centre,
+  pressure and mod wheel off, expression full, pedals up; not RP-015's RPN/NRPN null and
+  polyphonic pressure, issue #59), whether those were set before it or not (review 6158602133), and a later value
   replaces a default; the reset itself is not sent, so its pedal-up cannot release notes a later
   pedal-down holds (reviews 6157135988, 6157979554). A restore writes each controller once,
   at most `MAX_CHASED_CONTROLLERS` writes a block, found by binary search over the sorted keys
@@ -405,9 +427,12 @@ decision 2026-12-01):
   (`SetLaneControllers`), a lane stored with an id twice included (the loader accepts it; only
   a new recording refuses repeated ids, before it changes anything), and a refused undo or redo
   keeps its entry (reviews 6161024506, 6163174319, 6163316731). All Notes Off (CC 123) and All
-  Sound Off (CC 120) act on the MIDI channel they address, in the native instruments as in MIDI.
-  All Notes Off is a note off for each of those notes everywhere rawDAWg reads it (MIDI 1.0,
-  appendix A-5): the sustain pedal holds them until it lifts; a mono patch gives the voice back
+  Sound Off (CC 120) act on the MIDI channel they address, in the native instruments as in MIDI
+  (All Notes Off on the notes of the input that sent it: notes stay per source, ADR 0012; MIDI
+  itself has one sender per cable).
+  All Notes Off is a note off for each of those notes everywhere rawDAWg reads it (MIDI 1.0
+  Detailed Specification, All Notes Off under the Hold pedal): the sustain pedal holds them
+  until it lifts; a mono patch gives the voice back
   to a key still held on another channel, as a note off does, and ends the voices a poly patch
   left it; a take ends the sending device's notes there and does not keep the message (a take
   replays with one source, so a kept CC 123 would also end the notes another device played on
@@ -443,8 +468,9 @@ decision 2026-12-01):
   CC 123 included (recorded and imported notes still end on their note-offs); a scheduled
   CC 123 the block's controller budget skips is lost, the notes ending on their own note-offs
   (which takes and imports place at the CC 123); a pedal pressed within the same tick as a
-  CC 123 (under a millisecond) does not hold the notes the take or import ends there, since a
-  tick's note ends are sent before its controllers; a hosted plugin with MIDI input ends every
+  CC 123 (a tick is 0.52 ms at 120 BPM and 3.1 ms at 20 BPM; in an imported file both on one
+  grid position is the usual case) does not hold the notes the take or import ends there, since
+  a tick's note ends are sent before its controllers (issue #55); a hosted plugin with MIDI input ends every
   note of the channel at a live CC 123, other devices' too, while their take replays them to
   their own note-offs (two devices on one MIDI channel into such a plugin); a pedal-up the
   route owes a deleted rack channel is counted as a dropped event, as a note-off owed there is. For the reconstruction to match playback the native instruments keep MIDI's
@@ -490,6 +516,9 @@ decision 2026-12-01):
   room in a channel's stage*, are restored as state in the next block, a block late; a pedal
   lift among them releases nothing, and a
   restore asked for twice in one block (a short loop wrapping again) waits for the next block.
+  When that block is the last before a loop wrap, the restore runs after the wrap and reads
+  what lies before the loop start: a controller with no value there is not restored, and the
+  skipped value is never applied (issue #63).
   Data entry, (N)RPN selects and channel-mode messages play where recorded and are not restored
   at a seek or loop.
 - *A controller with no value before the playhead keeps the value it has* when playback starts
@@ -497,6 +526,16 @@ decision 2026-12-01):
   next recorded bend); nothing is reset to a default.
 - *Only live input is recorded*: mouse and preview auditions, transport notes and what hosted
   plugins generate are not.
+- *State from before a take, and state a loop wrap carried, are not in the take* (a pedal held
+  through the count-in; a pedal held across the wrap of a looped take, in a replay from the
+  start): ADR 0012, accepted limitations.
+- *Events of one tick replay in the engine's order* (note ends, controllers, note starts), not
+  the order played or stored, in takes and imported files; SMF export writes a tick in another
+  order again (issue #55).
+- *More rack channels than the live engine's stage holds* (128): the channels past it are
+  staged nothing by the live engine (as before this change; issue #60). Stop, a panic and a
+  cancellation release the channels the stage holds and are not owed for the others
+  (independent review of 6180048666: owed for good, they cut every channel's notes each block).
 
 ## Alternatives considered
 
@@ -537,6 +576,10 @@ project licence ever changes to something GPL-incompatible, Windows builds need 
 - No ASIO driver, no Scarlett and no Windows machine were available: enumeration and selection
   of the Focusrite driver, the negotiated buffer, the reported latency and stability at 64 and
   128 frames are gate **HW-02** in `PROGRESS.md`, with the exact steps.
+- An input and an output on one ASIO driver: the order they are built and started in (input
+  paused, output, input started) follows from CPAL's source, not from a run on a driver; nor
+  was the refusal to list ASIO drivers while an ASIO input is open (no test can hold an open
+  ASIO stream here). Both are part of HW-02.
 
 ## Proposed amendments (specification files are not edited by this ADR)
 

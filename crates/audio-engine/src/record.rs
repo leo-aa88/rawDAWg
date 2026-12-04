@@ -39,14 +39,6 @@ pub struct Take {
     /// The sustain pedal of each MIDI channel as the instruments keep it (one per channel, ADR
     /// 0012): the source that pressed it, `None` while it is up.
     pedals: [Option<EventSource>; 16],
-    /// The pedal-downs [`Self::start_pedal`] put first in `controllers`, then those
-    /// [`Self::wrap_pedal`] put after them: they do not choose a Song clip's start, never sit
-    /// before it, and alone are no take.
-    start_pedals: usize,
-    wrap_pedals: usize,
-    /// The MIDI channels (one bit each) whose pedal was down when the take started, whoever
-    /// held it (the pattern's too): elsewhere it started up.
-    start_held: u16,
 }
 
 impl Take {
@@ -67,9 +59,6 @@ impl Take {
             controllers: Vec::new(),
             late_events: 0,
             pedals: [None; 16],
-            start_pedals: 0,
-            wrap_pedals: 0,
-            start_held: 0,
         }
     }
 
@@ -78,57 +67,6 @@ impl Take {
     fn tick_of(&self, frame: i64) -> i64 {
         let t = self.tick_of_unwrapped(frame);
         if self.wrap { t.rem_euclid(self.length_ticks) } else { t.max(0) }
-    }
-
-    /// A sustain pedal live input held down on `rack`'s MIDI `channel` when the take started at
-    /// project `frame` (pressed before recording, during the count-in for example), pressed by
-    /// `source` ([`crate::Recorded::StartPedal`]): on the take's own rack (each rack's
-    /// instrument has its pedal) it is recorded as a pedal-down at the start, with who pressed
-    /// it, so the notes it holds are held in replay too (review 6177186418). On the take's
-    /// timeline, moved by the latency offset as every event after it is, so none of them can
-    /// come before it (review 6178142049); before any of them in its tick. It does not choose a
-    /// Song clip's start ([`Self::song_origin`]). Only before the take's first event.
-    pub fn start_pedal(&mut self, frame: i64, rack: ChannelId, channel: u8, source: EventSource) {
-        if rack != self.channel || self.start_pedals != self.controllers.len() || !self.notes.is_empty() || !self.open.is_empty() {
-            return;
-        }
-        let ch = channel.min(15);
-        self.start_held |= 1 << ch;
-        // the pattern's own pedal is in the pattern: only known to be down
-        if source == EventSource::Transport {
-            return;
-        }
-        let tick = self.tick_of(frame);
-        self.pedals[usize::from(ch)] = Some(source);
-        self.controllers.push(ControllerEvent { id: ControllerEventId::new(), tick: Tick(tick), channel: ch, kind: ControllerKind::Cc { cc: 64, value: 1.0 } });
-        self.start_pedals += 1;
-    }
-
-    /// A sustain pedal live input held down on `rack`'s MIDI `channel` at the recording's first
-    /// loop wrap ([`crate::Recorded::WrapPedal`]): `frame` is the loop's
-    /// start, `start` the recording's start frame. The pass after the wrap heard it down from
-    /// its start, but the committed pattern (or Song clip) played from its start has no pedal
-    /// from the pass before: on the take's own rack it is recorded as a pedal-down at the loop
-    /// start, before every event of the take in that tick, so the notes the pass played there
-    /// are held in replay too (review 6178768739). Only where the take's first pass did not
-    /// play (the loop start before the take's start): where both passes played, the first one
-    /// is kept. Where the first pass started with the pedal up (nobody held it), a pedal-up at
-    /// the take's start, before its events there, keeps that pass unheld (independent review
-    /// of 6178768739: the pedal-down from the loop start held it).
-    pub fn wrap_pedal(&mut self, frame: i64, start: i64, rack: ChannelId, channel: u8) {
-        let (tick, start_tick) = (self.tick_of(frame), self.tick_of(start));
-        if rack != self.channel || tick >= start_tick {
-            return;
-        }
-        let ch = channel.min(15);
-        let pedal = |tick, value| ControllerEvent { id: ControllerEventId::new(), tick: Tick(tick), channel: ch, kind: ControllerKind::Cc { cc: 64, value } };
-        self.controllers.insert(self.start_pedals + self.wrap_pedals, pedal(tick, 1.0));
-        self.wrap_pedals += 1;
-        if self.start_held & (1 << ch) == 0 {
-            self.start_held |= 1 << ch;
-            self.controllers.insert(self.start_pedals + self.wrap_pedals, pedal(start_tick, 0.0));
-            self.wrap_pedals += 1;
-        }
     }
 
     /// Feed one applied event. Returns true when it changed the take.
@@ -264,30 +202,20 @@ impl Take {
     /// is moved. `bar` is the bar length in ticks.
     pub fn song_origin(&mut self, bar: i64) -> i64 {
         let bar = bar.max(1);
-        // what was played chooses the start; the pedals held when the take started do not (the
-        // latency offset would move the clip a bar earlier for them), and are kept at or after
-        // it: before every played event all the same
-        let held = self.start_pedals + self.wrap_pedals;
-        let played = self.notes.iter().map(|n| n.tick.0).chain(self.controllers[held..].iter().map(|c| c.tick.0));
-        let earliest = played.min().unwrap_or(self.origin_tick);
+        let earliest = self.notes.iter().map(|n| n.tick.0).chain(self.controllers.iter().map(|c| c.tick.0)).min().unwrap_or(self.origin_tick);
         let origin = self.origin_tick.min(earliest.div_euclid(bar) * bar);
         for n in &mut self.notes {
             n.tick.0 -= origin;
         }
-        for (i, c) in self.controllers.iter_mut().enumerate() {
+        for c in &mut self.controllers {
             c.tick.0 -= origin;
-            if i < held {
-                c.tick.0 = c.tick.0.max(0);
-            }
         }
         self.origin_tick = origin;
         origin
     }
 
-    /// Nothing was played: the pedals held when it started (or at its first wrap) alone are no
-    /// take (independent review of 6178142049: such a take added a pedal-down nothing lifted).
     pub fn is_empty(&self) -> bool {
-        self.notes.is_empty() && self.controllers.len() == self.start_pedals + self.wrap_pedals && self.open.is_empty()
+        self.notes.is_empty() && self.controllers.is_empty() && self.open.is_empty()
     }
 }
 
@@ -497,132 +425,5 @@ mod tests {
             t.controllers.iter().map(|c| (c.tick.0, c.channel, c.kind)).collect::<Vec<_>>(),
             vec![(0, 0, k(64, 1.0)), (40, 0, k(64, 1.0)), (200, 1, k(64, 1.0)), (240, 0, k(64, 0.0)), (280, 1, k(121, 0.0))],
         );
-    }
-
-    #[test]
-    fn a_take_starts_with_the_pedals_held_on_its_rack_at_its_start_tick() {
-        // review 6177186418 and its independent review: a pedal live input holds down when
-        // recording starts is recorded at the take's start, only from the take's own rack
-        // channel (each rack's instrument has its pedal); on the take's timeline (review
-        // 6178142049; a Song clip's start is not chosen by it, see the next test)
-        let a = EventSource::MidiDevice(0);
-        let mut t = take(false, 10.0);
-        let other = ChannelId::new();
-        t.start_pedal(96_000, other, 2, a);
-        assert!(t.controllers.is_empty(), "another rack's pedal");
-        t.start_pedal(96_000, t.channel, 2, a);
-        assert!(t.is_empty(), "the pedals held when it started alone are no take");
-        // on the take's timeline: 10 ms (480 frames, 19.2 ticks) before the start, as every
-        // event after it (review 6178142049)
-        assert_eq!(
-            t.controllers.iter().map(|c| (c.tick.0, c.channel, c.kind)).collect::<Vec<_>>(),
-            vec![(3820, 2, ControllerKind::Cc { cc: 64, value: 1.0 })],
-            "at the start, on the take's timeline"
-        );
-        // the take knows who pressed it: that device's cancellation lifts it
-        t.push(RecordedEvent { frame: 100_000, clock: 100_000, event: TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) }) });
-        assert!(matches!(t.controllers.last().map(|c| (c.channel, c.kind)), Some((2, ControllerKind::Cc { cc: 64, value })) if value == 0.0));
-    }
-
-    #[test]
-    fn a_take_start_pedal_comes_before_every_event_the_offset_moves() {
-        // review 6178142049: the start pedal sat at the start tick while the events after it
-        // are moved earlier by the latency offset, so a pedal-up 10 ms after the start, with a
-        // 25 ms offset, sorted before the pedal-down and the pedal held the later notes. On the
-        // same timeline now; in a Song take it does not choose the clip's start, and is never
-        // before it
-        let a = EventSource::MidiDevice(0);
-        let cc = |value| TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value });
-        let mut t = take(false, 25.0);
-        t.start_pedal(96_000, t.channel, 0, a);
-        t.push(RecordedEvent { frame: 96_000 + 480, clock: 96_000 + 480, event: cc(0.0) });
-        let mut by_tick: Vec<(i64, ControllerKind)> = t.controllers.iter().map(|c| (c.tick.0, c.kind)).collect();
-        by_tick.sort_by_key(|(tick, _)| *tick);
-        assert_eq!(
-            by_tick.iter().map(|(_, k)| *k).collect::<Vec<_>>(),
-            vec![ControllerKind::Cc { cc: 64, value: 1.0 }, ControllerKind::Cc { cc: 64, value: 0.0 }],
-            "down, then up: {by_tick:?}"
-        );
-        // a Song take starting on a bar line (96 000 frames, tick 3 840 at 120 BPM), its first
-        // played event after the offset: the clip starts on that bar, the pedal at its start
-        let mut t = take(false, 25.0);
-        t.start_pedal(96_000, t.channel, 0, a);
-        t.push(RecordedEvent { frame: 96_000 + 4_800, clock: 96_000 + 4_800, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.9) });
-        t.push(RecordedEvent { frame: 96_000 + 9_600, clock: 96_000 + 9_600, event: TimedEvent::note_off(0, a, 0, 1, 60) });
-        t.origin_tick = 3_840;
-        assert_eq!(t.song_origin(3_840), 3_840, "the start pedal does not move the clip a bar earlier");
-        assert_eq!(t.controllers[0].tick.0, 0, "at the clip's start");
-        assert!(t.controllers[1..].iter().all(|c| c.tick.0 >= 0) && t.notes[0].tick.0 > 0);
-    }
-
-    #[test]
-    fn a_pedal_held_at_the_first_wrap_is_down_from_the_loop_start_for_the_pass_after_it() {
-        // review 6178768739: a 3 840-tick pattern, the live pedal held when Rec starts at tick
-        // 3 700, the loop wraps, a note at tick 100..200, the pedal lifted at 700. Live the note
-        // is held until 700; the take kept down at 3 700 and up at 700, so the pattern played
-        // from tick 0 released it at 200. The pedal held at the wrap is down from tick 0, before
-        // every event of the take there
-        let a = EventSource::MidiDevice(0);
-        let k = |value| ControllerKind::Cc { cc: 64, value };
-        let mut t = take(true, 0.0);
-        let start = 92_500;
-        t.start_pedal(start, t.channel, 0, a);
-        t.wrap_pedal(0, start, ChannelId::new(), 0);
-        assert_eq!(t.controllers.len(), 1, "another rack's pedal");
-        t.wrap_pedal(0, start, t.channel, 0);
-        assert!(t.is_empty(), "the pedals held at the start and the wrap alone are no take");
-        // the pass after the wrap: its frames are the playhead's again, its clock goes on
-        t.push(RecordedEvent { frame: 2_500, clock: 6_000, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.9) });
-        t.push(RecordedEvent { frame: 5_000, clock: 8_500, event: TimedEvent::note_off(0, a, 0, 1, 60) });
-        t.push(RecordedEvent { frame: 17_500, clock: 21_000, event: TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 0.0 }) });
-        assert!(!t.is_empty());
-        // as the committed lane keeps them: sorted by tick, the take's order within one
-        let mut lane: Vec<(i64, ControllerKind)> = t.controllers.iter().map(|c| (c.tick.0, c.kind)).collect();
-        lane.sort_by_key(|(tick, _)| *tick);
-        assert_eq!(lane, vec![(0, k(1.0)), (700, k(0.0)), (3_700, k(1.0))], "down from tick 0");
-        assert_eq!(t.notes.iter().map(|n| (n.tick.0, n.duration_ticks.0)).collect::<Vec<_>>(), vec![(100, 100)]);
-        // before the pass's own events in that tick: a lift on the wrap's first frame lifts it
-        let mut t = take(true, 0.0);
-        t.push(RecordedEvent { frame: start, clock: 0, event: TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }) });
-        t.push(RecordedEvent { frame: 0, clock: 3_500, event: TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 0.0 }) });
-        t.wrap_pedal(0, start, t.channel, 0);
-        let mut lane: Vec<(i64, ControllerKind)> = t.controllers.iter().map(|c| (c.tick.0, c.kind)).collect();
-        lane.sort_by_key(|(tick, _)| *tick);
-        // (started up, pressed on its first frame: up at the start, then the press played there)
-        assert_eq!(lane, vec![(0, k(1.0)), (0, k(0.0)), (3_700, k(0.0)), (3_700, k(1.0))], "the lift played on the wrap's first frame comes after it");
-        // the first pass started with the pedal up (independent review of 6178768739): Rec at
-        // tick 2 000, a short note at 2 100, the pedal pressed at 3 000 and held across the
-        // wrap. The pedal-down from tick 0 must not hold that note: up again at the take's start
-        let mut t = take(true, 0.0);
-        let start = 50_000;
-        t.push(RecordedEvent { frame: 52_500, clock: 2_500, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.9) });
-        t.push(RecordedEvent { frame: 55_000, clock: 5_000, event: TimedEvent::note_off(0, a, 0, 1, 60) });
-        t.push(RecordedEvent { frame: 75_000, clock: 25_000, event: TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }) });
-        t.wrap_pedal(0, start, t.channel, 0);
-        let mut lane: Vec<(i64, ControllerKind)> = t.controllers.iter().map(|c| (c.tick.0, c.kind)).collect();
-        lane.sort_by_key(|(tick, _)| *tick);
-        assert_eq!(lane, vec![(0, k(1.0)), (2_000, k(0.0)), (3_000, k(1.0))], "up again where the first pass started");
-        // a pedal the pattern held when the take started: not up there, no lift (in the pattern
-        // a lift would cut it)
-        let mut t = take(true, 0.0);
-        t.start_pedal(start, t.channel, 0, EventSource::Transport);
-        assert!(t.controllers.is_empty(), "the pattern's pedal is not recorded");
-        t.wrap_pedal(0, start, t.channel, 0);
-        assert_eq!(t.controllers.iter().map(|c| (c.tick.0, c.kind)).collect::<Vec<_>>(), vec![(0, k(1.0))], "no lift at the start");
-        // where the take's first pass played the loop start too (it started there), that pass
-        // is kept: no pedal from the wrap
-        let mut t = take(true, 0.0);
-        t.wrap_pedal(0, 0, t.channel, 0);
-        assert!(t.controllers.is_empty(), "the first pass played tick 0");
-        // a Song take with a loop: the pedal held at the wrap does not choose the clip's start
-        // (a 25 ms offset puts it a bar earlier than the clip) and is never before it
-        let mut t = take(false, 25.0);
-        t.origin_tick = 3_840;
-        t.wrap_pedal(96_000, 100_000, t.channel, 0);
-        t.push(RecordedEvent { frame: 98_000, clock: 102_000, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.9) });
-        t.push(RecordedEvent { frame: 99_000, clock: 103_000, event: TimedEvent::note_off(0, a, 0, 1, 60) });
-        assert_eq!(t.song_origin(3_840), 3_840, "the clip starts on the bar of its first note");
-        // (started up: up again at the take's start, 4 000 ticks less the 48-tick offset)
-        assert_eq!(t.controllers.iter().map(|c| (c.tick.0, c.kind)).collect::<Vec<_>>(), vec![(0, k(1.0)), (112, k(0.0))], "at the clip's start");
     }
 }

@@ -184,7 +184,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     .input_device_id
                     .as_ref()
                     .and_then(|id| app.devices.find(id))
-                    .or_else(|| app.devices.devices.iter().find(|d| d.is_default_input))
+                    .or_else(|| app.devices.default_input())
                     .and_then(|d| d.default_input_channels)
                     .unwrap_or(2)
                     .max(1);
@@ -271,9 +271,10 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     ui.label(egui::RichText::new("Audio is off").color(theme::TEXT_SECONDARY));
                 }
             }
+            // remembered at once, opened by Apply: only Apply changes the running stream (an
+            // input control used to reopen it with the output's unapplied draft, and save that)
             if changed {
                 app.save_prefs();
-                apply = true;
             }
         });
         ui.separator();
@@ -351,6 +352,14 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
 /// and the status line says what to do.
 fn choose_backend(app: &mut App, backend: AudioBackend) {
     if app.devices.unscanned.contains(&backend) {
+        // a single-driver audio system cannot list its drivers while one of them is open (an
+        // input on it, opened by its saved id without a scan): listing would find none, or
+        // only the open one
+        if app.single_driver_backends_in_use().contains(&backend) {
+            app.status_line =
+                format!("{0} drivers cannot be listed while a {0} device is open. Stop audio or switch the {0} input off, Apply, then choose {0} again.", backend.label());
+            return;
+        }
         app.devices = app.devices.with_scanned(backend);
     }
     if app.devices.first_output_of(backend).is_none() && app.devices.default_backend != Some(backend) {
@@ -414,7 +423,9 @@ fn output_section(app: &mut App, ui: &mut egui::Ui, apply: &mut bool, rescan: &m
     let device = app.settings.device(&app.devices);
     let supported_rates: Vec<u32> = device.map(|d| d.supported_project_rates()).unwrap_or_else(|| SampleRate::SUPPORTED.to_vec());
     let range = device.map_or(BufferRange::Unknown, |d| d.output_buffer_range(app.settings.sample_rate));
-    let rate_for_ms = app.settings.sample_rate.or(device.and_then(|d| d.default_output_rate_hz));
+    // the rate "Device default" opens at (a driver may report none while idle): unknown is
+    // shown without milliseconds, never as 0.0 ms
+    let rate_for_ms = app.settings.sample_rate.or(device.and_then(|d| d.default_output_rate()));
     ui.horizontal(|ui| {
         ui.label("Sample rate");
         let text = app.settings.sample_rate.map(|r| SampleRate(r).to_string()).unwrap_or_else(|| "Device default".to_owned());

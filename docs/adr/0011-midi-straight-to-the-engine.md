@@ -97,7 +97,10 @@ The rest of the audit (no change needed):
     note held by the sustain pedal has none); it is connected again when it comes back.
   - A cancellation, a `Panic` and a device's all-notes-off also drop the source's events
     already staged in the current block. Before, a note drained into the block at frame 100
-    started after the release that sorts to frame 0.
+    started after the release that sorts to frame 0. A parameter write staged in that block
+    stays (`survives_cancel`): a knob moved in the block of a panic was dropped uncounted, and
+    the processor kept the old value under the new one shown (independent review of
+    6180048666).
   - **A panic of every source is ordered against both queues (review 6108327766).** Escape
     and the other global panics travel on the command queue, live input on its own queue,
     and the engine drains a bounded batch of each, so a queue marker cannot place the panic
@@ -170,8 +173,16 @@ The rest of the audit (no change needed):
   no allocation, and events equal in schedule order keep their arrival order (of two writes of
   one parameter at one frame the later wins). The first fix sorted unstably over value bits,
   which reversed such writes (review 6107470861).
-- **Failure is visible.** Dropped live events are counted (`live_input_overflows`). A missing
-  engine or channel leaves the event to the UI (where nothing would play it either).
+- **Failure is visible.** Dropped live events are counted (`live_input_overflows`). With no
+  engine on the route (audio off or restarting) or no channel selected, nothing can play a
+  device's event: the tap says it dealt with it (`LiveRoute::deliver` returns `true`), and the
+  UI shows the key and plays nothing. The first version left such an event to the UI ("where
+  nothing would play it either"), but the UI played it a frame later: a key pressed while
+  audio restarts was played once the new engine was connected, after the key's release had
+  gone to that engine directly, and the note-on behind its note-off sounded for good
+  (independent review of 6180048666). Whether the UI plays an event is decided once, on the
+  device's thread, with the route as it is then. A controller the UI keeps (a mapping, MIDI
+  learn) and the events rawDAWg makes itself are the UI's, as before.
 
 Resulting steady MIDI latency: **one audio block + 2 ms margin + the device's delivery jitter**
 (about 4–5 ms at 64 frames and 48 kHz, 12–13 ms at WASAPI's 480 frames), followed by the
@@ -216,8 +227,9 @@ finding can be judged against it.
 - *Hosted plugins under overload.* When a device's queue overflows or a block's stage is full,
   the engine ends the device's notes with an all-notes-off for that device. rawDAWg's
   instruments understand it; a CLAP or VST3 plugin cannot be told which device a note came
-  from, so the CLAP adapter passes on only an all-notes-off of every source (a panic, as CC 123
-  or a wildcard note-off on the event's channel) and the VST3 adapter passes on none (both as
+  from, so the CLAP adapter passes on only an all-notes-off of every source (a panic, as one CC 123
+  or one wildcard note-off, on MIDI channel 1: other channels' notes are not addressed, and a
+  plugin's hold pedal keeps even those; issue #57) and the VST3 adapter passes on none (both as
   before this change). A plugin note whose note-off was lost to an overflow can then keep
   sounding until the user stops it. Tracking which notes each hosted plugin received, per
   device and channel, is a change to the plugin host, not to this route.
@@ -232,6 +244,10 @@ finding can be judged against it.
 - *Floods beyond playing rates at the smallest limits* (the 16-event stage, thousands of
   events per block) are reviewed only for the real-time rules above and for no stuck note in
   rawDAWg's instruments. Delays, late events and counted drops are allowed there.
+- *After an audio dropout*, an event placed during the stall plays late by about the stall's
+  length, and its device's next events queue behind it (issue #61).
+- *More rack channels than the live engine's stage holds* (128): nothing is staged for the
+  channels past it (as before this change; issue #60).
 - *Latency on real hardware* is from the timing model until HW-02 is run.
 
 ## Real-time safety

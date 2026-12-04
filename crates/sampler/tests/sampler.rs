@@ -299,7 +299,7 @@ fn tone(buf: &[f32], freq: f64) -> f64 {
 #[test]
 fn all_notes_off_waits_for_the_sustain_pedal_in_the_sampler_and_the_sf2_player() {
     // review 6163174319: All Notes Off (CC 123) released the addressed channel's notes with its
-    // sustain pedal down; MIDI 1.0 (appendix A-5) has the pedal hold them. Pedal down on channel
+    // sustain pedal down; MIDI 1.0 (All Notes Off under the Hold pedal) has the pedal hold them. Pedal down on channel
     // 0, A4 on 0 and A5 on 1 (looping), CC 123 on 0: both play on until the pedal lifts, then
     // only A5
     let src = EventSource::Transport;

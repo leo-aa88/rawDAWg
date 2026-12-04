@@ -16,8 +16,8 @@ use std::collections::HashMap;
 pub struct MidiEvent {
     pub event: TimedEvent,
     pub time: MidiTime,
-    /// The device thread's [`LiveTap`] already delivered this event: show it, do not play it
-    /// again.
+    /// The device thread's [`LiveTap`] dealt with this event (delivered it, or found nothing
+    /// that could play it): show it, do not play it.
     pub routed: bool,
 }
 

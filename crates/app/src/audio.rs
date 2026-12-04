@@ -183,7 +183,8 @@ fn open_with_fallback<T>(req: &StreamConfigRequest, mut open: impl FnMut(&Stream
 impl AudioSystem {
     fn open_once(req: &StreamConfigRequest, input_req: Option<&InputConfigRequest>, limits: &EngineLimits) -> Result<Self, OpenError> {
         // the output device is resolved before any stream exists (an ASIO driver cannot be
-        // looked up once another one is open), then the input opens, then the output starts
+        // looked up once another one is open), then the input opens (not yet capturing), the
+        // output starts, and the input starts capturing
         let prepared = OutputStream::prepare(req).context("negotiating audio format").map_err(OpenError::Prepare)?;
         let rate_hz = prepared.sample_rate_hz();
         let attempt = Attempt { device_id: prepared.device_id(), system_default: prepared.system_default(), rate_hz, asked_frames: prepared.asked_buffer_frames() };
@@ -208,6 +209,15 @@ impl AudioSystem {
             None => (None, None),
         };
         let stream = prepared.start(EngineSource { engine }).context("opening audio stream").map_err(|e| OpenError::Open(e, attempt))?;
+        // the input starts capturing once the output runs (see `InputStream::open`); one that
+        // does not start is given up, with the reason, as one that did not open
+        let (input, input_error) = match input {
+            Some(i) => match i.stream.start() {
+                Ok(()) => (Some(i), None),
+                Err(e) => (None, Some(format!("input unavailable: {e}"))),
+            },
+            None => (None, input_error),
+        };
         Ok(Self { stream, handle, sample_rate: rate, input, input_error })
     }
 
@@ -352,7 +362,7 @@ pub fn smoke_test(device: Option<String>, buffer: Option<u32>) -> anyhow::Result
 /// for HW-01 (recording); exits non-zero when no input opens.
 pub fn capture_smoke(device: Option<String>, channels: rawdawg_audio_io::capture::InputChannels) -> anyhow::Result<i32> {
     let req = InputConfigRequest { device_id: device, sample_rate_hz: None, buffer_frames: None, channels };
-    let (stream, mut queues) = match InputStream::open(&req) {
+    let (stream, mut queues) = match InputStream::open(&req).and_then(|(stream, queues)| stream.start().map(|()| (stream, queues))) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("capture smoke: no input stream: {e}");

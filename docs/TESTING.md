@@ -99,10 +99,17 @@ microKEY2) with a Windows package produced by CI. Record each result in
    callbacks* stay at 0 (or note the counts), *Load* peak, "late MIDI" in the status bar.
 7. Close and reopen rawDAWg: it opens the ASIO driver again. Unplug the interface and start:
    "Audio unavailable" names the missing ASIO device; it does not start on WASAPI.
-8. Enable the input on the same ASIO driver and record a take; then choose another ASIO driver
-   for the input: the input reports "one driver at a time", the output keeps running.
-9. Press Rescan while ASIO runs: the ASIO drivers stay in the list.
-10. Back on WASAPI: the buffer list shows one size, the hint explains shared mode, audio runs.
+8. Tick *Open an input device* and choose the same ASIO driver: nothing reopens until Apply.
+   Apply: audio starts with the input open and does not hang (the input starts capturing
+   after the output runs), and a take records. Then choose another ASIO driver for the input
+   and Apply: the input reports "one driver at a time", the output runs.
+9. Press Rescan while ASIO runs: the ASIO drivers stay in the list. With the output on
+   WASAPI and an ASIO input saved but switched off, restart rawDAWg (ASIO is not listed at
+   start), tick the input and Apply (it opens by its saved name), then choose Audio system
+   ASIO: the status line says its drivers cannot be listed while an ASIO device is open, and
+   nothing changes.
+10. Back on WASAPI with **System default**: the sample rates, the buffer list (one size) and
+    the hint (shared mode) are the Windows device's, not the ASIO driver's; audio runs.
 11. `rawdawg.exe --audio-smoke --device "asio:Focusrite USB ASIO"`: exit code 0; copy its two
     lines (buffers, callback size, latency, glitch counts).
 

@@ -400,7 +400,7 @@ impl Sampler {
 
     /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
     /// that channel; the other channels' play on. As with a note off, the sustain pedal holds
-    /// them until it lifts (MIDI 1.0, appendix A-5) and a one-shot plays out unless it loops.
+    /// them until it lifts (MIDI 1.0, All Notes Off under the Hold pedal) and a one-shot plays out unless it loops.
     fn notes_off_channel(&mut self, source: u8, channel: u8) {
         let pedal = self.sustain.is_down(channel);
         let looped = self.patch.loop_mode == LoopMode::Forward;

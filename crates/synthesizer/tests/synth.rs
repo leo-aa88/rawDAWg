@@ -608,7 +608,7 @@ fn tone(buf: &[f32], freq: f64) -> f64 {
 #[test]
 fn all_notes_off_waits_for_the_sustain_pedal_of_its_channel() {
     // review 6163174319: All Notes Off (CC 123) released the addressed channel's notes with its
-    // sustain pedal down; MIDI 1.0 (appendix A-5) has the pedal hold them, as it holds a note
+    // sustain pedal down; MIDI 1.0 (All Notes Off under the Hold pedal) has the pedal hold them, as it holds a note
     // off. Pedal down on channel 0, A on 0 (220 Hz) and A on 1 (880 Hz), CC 123 on 0: both
     // play on; the pedal lifts: the 220 Hz note ends, channel 1's plays on
     let mut h = Harness::new(sine_patch(), SR, 256);

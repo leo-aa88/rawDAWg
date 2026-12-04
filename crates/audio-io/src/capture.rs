@@ -114,11 +114,13 @@ pub struct CaptureStatus {
 }
 
 pub struct InputStream {
-    _stream: cpal::Stream,
+    stream: cpal::Stream,
     pub status: Arc<CaptureStatus>,
     pub sample_rate_hz: u32,
     pub device_name: String,
     pub device_channels: u16,
+    /// The audio system the input was opened in.
+    pub backend: crate::AudioBackend,
 }
 
 /// Consumer ends of a capture: the writer queue and the monitor queue.
@@ -247,10 +249,16 @@ fn negotiate_input(device: &cpal::Device, req: &InputConfigRequest) -> Result<cp
 }
 
 impl InputStream {
-    /// Open and start an input stream. Non-RT. The returned queues are the writer's and
-    /// the engine's (monitor) ends.
+    /// Open an input stream, not yet capturing: [`Self::start`] starts it. Non-RT. The
+    /// returned queues are the writer's and the engine's (monitor) ends.
+    ///
+    /// Opened paused so that an output on the same ASIO driver can be built after it: CPAL
+    /// holds the driver's stream lock while it stops the driver and makes the output's buffers,
+    /// and a playing input's callback takes that lock (a paused one returns before it), so a
+    /// driver whose stop waits for its callback would hang there (cpal 0.18.2,
+    /// `host/asio/stream.rs`; unverified on hardware until HW-02).
     pub fn open(req: &InputConfigRequest) -> Result<(Self, CaptureQueues), StreamError> {
-        let (_host, device) = find_input_device(req)?;
+        let (host, device) = find_input_device(req)?;
         let supported = negotiate_input(&device, req)?;
         let mut config = supported.config();
         // the input follows the output's buffer where it can; a size it does not offer moves to
@@ -279,8 +287,13 @@ impl InputStream {
             other => return Err(StreamError::Build(format!("unsupported input sample format {other:?}"))),
         }
         .map_err(|e| StreamError::Build(e.to_string()))?;
-        stream.play().map_err(|e| StreamError::Play(e.to_string()))?;
-        Ok((Self { _stream: stream, status, sample_rate_hz: sample_rate, device_name, device_channels: config.channels }, queues))
+        let backend = crate::devices::backend_of(host.id());
+        Ok((Self { stream, status, sample_rate_hz: sample_rate, device_name, device_channels: config.channels, backend }, queues))
+    }
+
+    /// Start capturing. With an output on the same device, call it once the output runs.
+    pub fn start(&self) -> Result<(), StreamError> {
+        self.stream.play().map_err(|e| StreamError::Play(e.to_string()))
     }
 
     pub fn is_failed(&self) -> bool {

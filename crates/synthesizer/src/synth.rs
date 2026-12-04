@@ -450,7 +450,7 @@ impl Synth {
 
     /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
     /// that channel, the other channels' play on. The sustain pedal holds them as it holds a
-    /// note off (MIDI 1.0, appendix A-5): with the pedal down they sound until it lifts. The
+    /// note off (MIDI 1.0, All Notes Off under the Hold pedal): with the pedal down they sound until it lifts. The
     /// engine's own cancellation of a source is `EventKind::AllNotesOff`, every channel, pedal
     /// or not.
     fn all_notes_off_channel(&mut self, source: u8, channel: u8) {
@@ -581,9 +581,10 @@ impl Synth {
                 // MIDI separates silencing the voices from resetting the controllers
                 CC_ALL_SOUND_OFF => self.all_sound_off(ev.channel),
                 CC_RESET_ALL_CONTROLLERS => {
-                    // the defaults of MIDI's RP-015 this synth follows: bend centre, mod wheel and
-                    // pressure off, pedal up (the same set the engine restores a reset as,
-                    // rawdawg_audio_engine::schedule::RESET_DEFAULTS)
+                    // the defaults of MIDI's RP-015 for the controllers this synth keeps: bend
+                    // centre, mod wheel and pressure off, pedal up (the engine restores a reset
+                    // as these and the other RP-015 defaults a hosted plugin may keep,
+                    // `rawdawg_audio_engine::schedule::ScheduledController::reset_writes`)
                     for kind in [
                         EventKind::PitchBend { value: 0.0 },
                         EventKind::ChannelPressure { value: 0.0 },

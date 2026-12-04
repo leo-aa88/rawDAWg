@@ -279,7 +279,7 @@ impl EngineHandle {
         loop {
             match self.record.pop()? {
                 Recorded::Event(ev) => return Some(ev),
-                Recorded::Start { .. } | Recorded::StartPedal { .. } | Recorded::WrapPedal { .. } | Recorded::End { .. } => {}
+                Recorded::Start { .. } | Recorded::End { .. } => {}
             }
         }
     }
@@ -386,13 +386,6 @@ impl EngineHandle {
     }
 }
 
-/// Whether `ev` stays when everything from `source` (all when `None`) is cancelled: events of
-/// other sources, note-offs and sustain pedal-ups. A cancellation stops notes from starting and
-/// ends them; it never takes a release away. A hosted plugin cannot be told which source a note
-/// came from (the adapters pass on no per-source all-notes-off), so a device's note-offs and
-/// pedal-up queued before its cancellation are what ends its notes there and lifts its pedal
-/// (review 6163823108: a dropped pedal-up left the pedal down); a release held for a later
-/// block may end a note that already started.
 /// Sort the echo (channel, event) stably into the order the processors apply events (frame,
 /// then kind, then arrival), without allocating: runs of 16 by insertion, then merged through
 /// `scratch` (preallocated at the echo's capacity; by insertion alone if it is smaller).
@@ -448,62 +441,19 @@ fn sort_echo(echo: &mut [(usize, TimedEvent)], scratch: &mut Vec<(usize, TimedEv
     }
 }
 
-/// Follow the sustain pedals of rack `rack` through the events its processor gets this block, in
-/// the order it applies them: as the instruments keep them (ADR 0012), whoever sends them
-/// (live input, the pattern, the controller restore). Bounded, no allocation; a rack beyond
-/// [`crate::commands::LIVE_PEDAL_RACKS`] with a pedal down is not followed.
-fn follow_pedals(pedals: &mut crate::commands::LivePedals, rack: rawdawg_types::ChannelId, events: &[TimedEvent]) {
-    let slot = |pedals: &crate::commands::LivePedals| pedals.iter().position(|p| p.is_some_and(|(id, _)| id == rack));
-    for ev in events {
-        let ch = usize::from(ev.channel & 15);
-        match ev.kind {
-            EventKind::Control { cc: 64, value } if value >= 0.5 => {
-                let i = slot(pedals).or_else(|| pedals.iter().position(|p| p.is_none()));
-                if let Some(i) = i {
-                    let (_, down) = pedals[i].get_or_insert((rack, [None; 16]));
-                    down[ch] = Some(ev.source);
-                }
-            }
-            EventKind::Control { cc: 64 | 121, .. } => {
-                if let Some(i) = slot(pedals)
-                    && let Some((_, down)) = pedals[i].as_mut()
-                {
-                    down[ch] = None;
-                }
-            }
-            // a cancellation lifts the pedals its source pressed (all live input's for every
-            // source: the pattern's stays); a reset lifts every one
-            EventKind::AllNotesOff { source } => {
-                if let Some(i) = slot(pedals)
-                    && let Some((_, down)) = pedals[i].as_mut()
-                {
-                    for by in down.iter_mut() {
-                        if by.is_some_and(|by| match source {
-                            Some(s) => by == s,
-                            None => by != EventSource::Transport,
-                        }) {
-                            *by = None;
-                        }
-                    }
-                }
-            }
-            EventKind::Reset => {
-                if let Some(i) = slot(pedals) {
-                    pedals[i] = None;
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(i) = slot(pedals)
-        && pedals[i].is_some_and(|(_, down)| down.iter().all(|by| by.is_none()))
-    {
-        pedals[i] = None;
-    }
-}
-
+/// Whether `ev` stays when everything from `source` (all when `None`) is cancelled: events of
+/// other sources, note-offs and sustain pedal-ups. A cancellation stops notes from starting and
+/// ends them; it never takes a release away. A hosted plugin cannot be told which source a note
+/// came from (the adapters pass on no per-source all-notes-off), so a device's note-offs and
+/// pedal-up queued before its cancellation are what ends its notes there and lifts its pedal
+/// (review 6163823108: a dropped pedal-up left the pedal down); a release held for a later
+/// block may end a note that already started. A parameter write is no note: it stays (a knob
+/// moved in the block of a panic was dropped uncounted, and the processor kept the old value
+/// under the new one shown).
 fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
-    source.is_some_and(|s| ev.source != s) || matches!(ev.kind, EventKind::NoteOff { .. }) || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
+    source.is_some_and(|s| ev.source != s)
+        || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. })
+        || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
 }
 
 /// Bounded per-channel event staging.
@@ -652,12 +602,6 @@ pub struct Engine {
     /// Scratch for sorting the echo into the order the processors apply it (frame, then kind)
     /// without allocating. Preallocated ([`ECHO_CAPACITY`]).
     echo_scratch: Vec<(usize, TimedEvent)>,
-    /// The sustain pedal of each rack and MIDI channel as its processor received it (ADR 0012:
-    /// one per channel, the last to press or lift it decides, live input, the pattern and the
-    /// controller restore alike; a source's cancellation lifts the pedal it pressed): who
-    /// pressed each. Kept whether or not a take records: a take starts with those live input
-    /// pressed (review 6178142049: one the pattern lifted since is not down).
-    live_pedals: crate::commands::LivePedals,
     /// Per source, the last offset a live event got in this block: a source's events take
     /// strictly increasing offsets, so a release never sorts before its note (events of one
     /// frame are ordered by kind, releases first). Reset each block; bounded.
@@ -738,10 +682,6 @@ pub struct Engine {
     /// A recording's `Start` is on the record queue and its `End` is not: what ends recording
     /// then ends it on the queue.
     recording_open: bool,
-    /// The open recording's start frame and whether its first loop wrap has been reported
-    /// ([`Recorded::WrapPedal`]).
-    record_start_frame: i64,
-    wrap_reported: bool,
     /// Commands taken from the command queue so far ([`EngineStatus::commands_applied`]).
     commands_applied: u64,
     /// Count-in: frames left and the beat length; playback starts when it reaches zero.
@@ -877,7 +817,6 @@ impl Engine {
             echo: Vec::with_capacity(ECHO_CAPACITY),
             echo_lost: 0,
             echo_scratch: Vec::with_capacity(ECHO_CAPACITY),
-            live_pedals: [None; crate::commands::LIVE_PEDAL_RACKS],
             plans: plan_c,
             status: status.clone(),
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
@@ -918,8 +857,6 @@ impl Engine {
             record: rec_p,
             record_end: None,
             recording_open: false,
-            record_start_frame: 0,
-            wrap_reported: false,
             commands_applied: 0,
             count_in_left: 0,
             count_in_total: 0,
@@ -967,13 +904,6 @@ impl Engine {
         // Keep playing and keep the list of sounding scheduled notes: carried-over
         // processors still hold those voices and need their note-offs. Channels that
         // were rebuilt start silent and simply ignore the eventual note-off.
-        // a rack no longer in the plan keeps no live pedal (its pedal-ups go nowhere), nor one
-        // whose instrument was rebuilt (a new instrument's pedal is up)
-        for p in self.live_pedals.iter_mut() {
-            if p.is_some_and(|(rack, _)| self.plan.channel_index(rack).is_none_or(|i| !self.plan.channels[i].carry_over)) {
-                *p = None;
-            }
-        }
         // a restore a Play, seek or loop wrap left pending goes on writing the pedal; otherwise
         // this swap's restore leaves it
         let musical_pending = self.ctrl_chase && self.chase_keep_pedal.iter().all(|w| *w == 0);
@@ -1093,7 +1023,11 @@ impl Engine {
     fn release(&mut self, source: Option<EventSource>) {
         let ev = TimedEvent::new(0, source.unwrap_or(EventSource::Transport), 0, EventKind::AllNotesOff { source });
         let mut staged = true;
-        for ci in 0..self.plan.channels.len() {
+        // the channels the stage has room for: one beyond it is staged nothing at all (counted
+        // where its events are refused; issue #60), this release included, and counting it as
+        // "full" owed the release again every block, for good, cutting every other channel's
+        // notes each block (independent review of 6180048666; more racks than the stage)
+        for ci in 0..self.plan.channels.len().min(self.stage.events.len()) {
             staged &= self.stage.push(ci, ev);
         }
         if !staged {
@@ -1222,21 +1156,6 @@ impl Engine {
                 && self.record.push(Recorded::Start { frame: self.block_map.frame_at(0), clock: block_clock, mode: self.mode, revision: self.plan.revision }).is_ok()
             {
                 self.recording_open = true;
-                // the pedals live input holds down as the take starts (review 6177186418)
-                let frame = self.block_map.frame_at(0);
-                self.record_start_frame = frame;
-                self.wrap_reported = false;
-                for (rack, pedals) in self.live_pedals.iter().flatten() {
-                    for (ch, by) in pedals.iter().enumerate() {
-                        // live input's, and the pattern's (in the pattern: the take only learns
-                        // the pedal was not up)
-                        if let Some(source) = *by
-                            && self.record.push(Recorded::StartPedal { frame, rack: *rack, channel: ch as u8, source }).is_err()
-                        {
-                            self.status.record_overflows.incr();
-                        }
-                    }
-                }
             }
             if self.recording_open {
                 self.status.record_overflows.add(self.echo_lost as u64);
@@ -2274,37 +2193,11 @@ impl Engine {
             meter_denominator: 4,
             sample_rate: plan.sample_rate.as_f64(),
         };
-        // the block offset of the recording's first loop wrap, when this block has it (the
-        // events after it are on the record queue already; its pedals follow them)
-        let wrap_at = (self.recording_open && !self.wrap_reported && self.block_map.loop_len > 0).then_some(self.block_map.first_len);
-        self.wrap_reported |= wrap_at.is_some();
         let mut voices = 0u64;
         for (ci, ch) in plan.channels.iter_mut().enumerate() {
             let stage = &mut self.stage;
             let events = stage.events.get_mut(ci).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
             sort_events_with(events, &mut stage.scratch);
-            if let Some(w) = wrap_at {
-                // the recording's first loop wrap: the pedals live input holds there (after the
-                // events up to it: the pass ending, and what the wrap's first frame applies)
-                let split = events.partition_point(|e| e.frame as usize <= w);
-                follow_pedals(&mut self.live_pedals, ch.id, &events[..split]);
-                if let Some((_, down)) = self.live_pedals.iter().flatten().find(|(rack, _)| *rack == ch.id) {
-                    for (mc, by) in down.iter().enumerate() {
-                        if let Some(source) = *by
-                            && source != EventSource::Transport
-                            && self
-                                .record
-                                .push(Recorded::WrapPedal { frame: self.block_map.loop_start, start: self.record_start_frame, rack: ch.id, channel: mc as u8, source })
-                                .is_err()
-                        {
-                            self.status.record_overflows.incr();
-                        }
-                    }
-                }
-                follow_pedals(&mut self.live_pedals, ch.id, &events[split..]);
-            } else {
-                follow_pedals(&mut self.live_pedals, ch.id, events);
-            }
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             {
                 let mut outs: [&mut [f32]; 2] = [sl, sr];

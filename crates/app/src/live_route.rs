@@ -225,8 +225,7 @@ impl LiveRoute {
         }
     }
 
-    /// No engine runs: events go back to the UI thread (which plays nothing either, but shows
-    /// the keys).
+    /// No engine runs: nothing plays a device's events (the UI shows the keys).
     pub fn disconnect(&self) {
         self.lock().target = None;
     }
@@ -272,9 +271,13 @@ impl LiveRoute {
 
     /// Place a timed event on the audio stream and queue it for the engine. `true` when the
     /// route took the event (queued it, or dropped it on overflow: counted, and the source is
-    /// cancelled). `false` leaves the event to the UI thread, which only happens where the UI
-    /// is the right place or nothing could play it: no engine, no channel, a controller the UI
-    /// handles, or an event rawDAWg made itself (untimed).
+    /// cancelled), and also when there is nothing to play it: no channel selected, or no engine
+    /// (audio is off or restarting). The UI then shows the key and plays nothing. Such an
+    /// event was left to the UI at first, which played it a frame later: by then a restarted
+    /// engine could be connected and have the key's note-off directly, and the note-on played
+    /// behind it sounded for good (independent review of 6180048666). `false` leaves the event
+    /// to the UI thread, only where the UI is the right place: a controller the UI handles, or
+    /// an event rawDAWg made itself (untimed).
     pub fn deliver(&self, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime) -> bool {
         if time.is_untimed() {
             return false;
@@ -285,9 +288,9 @@ impl LiveRoute {
         {
             return false;
         }
-        let Some(selected) = st.channel else { return false };
+        let Some(selected) = st.channel else { return true };
         let RouteState { target, overflowed, owed, generation, sounding, pedals, .. } = &mut *st;
-        let Some((sender, sample_rate)) = target.as_mut() else { return false };
+        let Some((sender, sample_rate)) = target.as_mut() else { return true };
         let source = event.source;
         // a cancellation owed to this source comes first; until it is queued its events wait
         // behind it by being dropped (counted), never ahead of it
@@ -488,9 +491,11 @@ mod tests {
         let src = EventSource::MidiDevice(0);
         let cc = |cc: u8| TimedEvent::new(0, src, 0, EventKind::Control { cc, value: 1.0 });
         let on = TimedEvent::note_on(0, src, 0, 1, 60, 0.8);
-        // no channel selected: nothing can play it
+        // no channel selected: nothing can play it, and the route says it is dealt with (the
+        // UI shows the key; it must not play it a frame later, when a channel may be selected)
         route.set_destination(None, &UiControls::default());
-        assert!(!route.deliver(&mut timing, &on, now()));
+        assert!(route.deliver(&mut timing, &on, now()));
+        assert_eq!(route.queued(), 0, "nothing was queued for it");
         // a mapped controller is the UI's (it moves a parameter); the sustain pedal is not
         route.set_destination(Some(channel), &UiControls { learn: false, mapped: vec![UiControl { device: None, channel: None, cc: 74 }] });
         assert!(!route.deliver(&mut timing, &cc(74), now()), "mapped CC 74 stays with the UI");
@@ -502,10 +507,13 @@ mod tests {
         assert!(route.deliver(&mut timing, &on, now()));
         // events rawDAWg makes itself carry no time and are the UI's
         assert!(!route.deliver(&mut timing, &on, MidiTime::UNTIMED));
-        // audio stops: the route lets go and the UI gets everything again
+        // audio stops (or restarts): nothing plays a note, and the UI is not left to play it
+        // once an engine is back, behind a note-off that engine got directly; a controller the
+        // UI keeps is still the UI's
         route.disconnect();
         assert!(!route.is_connected());
-        assert!(!route.deliver(&mut timing, &on, now()));
+        assert!(route.deliver(&mut timing, &on, now()), "dealt with: shown by the UI, played by nothing");
+        assert!(!route.deliver(&mut timing, &cc(64), now()), "while MIDI learn waits, a controller is the UI's with or without an engine");
         assert_eq!(handle.status.live_input_overflows.get(), 0);
     }
 
