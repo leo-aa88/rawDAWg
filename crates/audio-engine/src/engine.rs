@@ -666,22 +666,31 @@ const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_
 /// The channel of an echoed release staged on every channel.
 const ECHO_ALL_CHANNELS: usize = usize::MAX;
 
-/// A cancellation's boundary for one kept release ([`Engine::release_fences`]).
+/// A cancellation's boundary on one channel ([`Engine::release_fences`]): while a release of
+/// every source sent to the channel before it is outstanding (held for later, waiting for its
+/// plan, or played in this block), the cancelled source's input for the channel sent after it
+/// waits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ReleaseFence {
     channel: rawdawg_types::ChannelId,
-    /// The cancelled source: its input sent after the cancellation waits.
-    source: EventSource,
-    /// The release, by its place in the command stream ([`Sent::DIRECT`] for direct input),
-    /// and by its arrival number once it is held (direct input only).
-    release_cmd: u64,
-    release_arrival: u64,
-    /// When the release is due while it still waits for its plan (a timed one's frame, or 0).
-    due: u64,
-    /// What counts as sent after the cancellation: commands numbered from `after_cmd`, direct
-    /// input that arrived after `after_arrival`.
+    /// The cancelled source; `None` for every source (fences merged when the table was full:
+    /// every source's input after the earliest boundary waits, which delays and never exposes).
+    source: Option<EventSource>,
+    /// Sent before the cancellation: commands numbered below `after_cmd`, direct input that
+    /// arrived at or before `after_arrival`.
     after_cmd: u64,
     after_arrival: u64,
+    /// The block (its first stream frame) in which a release it waits for was staged: the
+    /// fence holds until that block has been rendered, as the release's offset in it may follow
+    /// the protected input's (review 6196340347).
+    played_at: Option<u64>,
+}
+
+impl ReleaseFence {
+    /// Whether an event sent as `sent` (arrival number `arrival`) was sent before the cancellation.
+    fn before(&self, sent: Sent, arrival: u64) -> bool {
+        if sent.seq != Sent::DIRECT.seq { sent.seq < self.after_cmd } else { arrival <= self.after_arrival }
+    }
 }
 
 /// What travels on the live input queue: the input and the panic number it was sent under.
@@ -794,8 +803,9 @@ pub struct Engine {
     /// Boundaries left by a cancellation of a source that kept an older all-notes-off of every
     /// source (it still ends the other sources' notes), held for later or waiting for its plan:
     /// that source's input for the channel sent after the cancellation waits until the release
-    /// has played, so the release does not end it (reviews 6195053853, 6195474097). Bounded
-    /// ([`MAX_PENDING_LIVE`]); each ends with its release.
+    /// has played, so the release does not end it (reviews 6195053853, 6195474097, 6196340347).
+    /// One per channel and source; bounded ([`MAX_PENDING_LIVE`], more than the channels an
+    /// engine stages: when full, a channel's fences merge into one, so there is always room).
     release_fences: Vec<ReleaseFence>,
     /// Arrival number of the next live event.
     live_seq: u64,
@@ -1140,59 +1150,117 @@ impl Engine {
     /// already ended `source`'s, and what `source` sends after it must not be ended by the older
     /// release (ADR 0011). Its input for that channel sent after the cancellation waits for the
     /// release instead ([`Self::release_fence_due`]); what was sent before (other releases
-    /// included) keeps its time. Bounded: with no room left the fence is not recorded, counted.
+    /// included) keeps its time. One fence per channel and source: a later cancellation of the
+    /// same source moves its boundary (what came between was cancelled too). Never refused: a
+    /// full table merges a channel's fences ([`Self::merge_fences`]).
     fn fence_held_releases(&mut self, source: EventSource) {
         let (after_cmd, after_arrival) = (self.commands_applied, self.live_seq);
-        let fence = |fences: &mut Vec<ReleaseFence>, status: &EngineStatus, f: ReleaseFence| {
-            if !fences.contains(&f) {
-                if fences.len() < fences.capacity() {
-                    fences.push(f);
-                } else {
-                    status.dropped_events.incr();
-                }
-            }
-        };
+        // each channel with a release kept (bounded by the queues; `add_fence` keeps one per
+        // channel and source)
         for i in 0..self.pending_live.len() {
-            let (channel, ev, due, arrival, sent) = self.pending_live[i];
+            let (channel, ev, ..) = self.pending_live[i];
             if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
-                let f = ReleaseFence { channel, source, release_cmd: sent.seq, release_arrival: arrival, due, after_cmd, after_arrival };
-                fence(&mut self.release_fences, &self.status, f);
+                self.add_fence(channel, source, after_cmd, after_arrival);
             }
         }
         for i in 0..self.fenced.len() {
-            let (channel, ev, due, sent) = match &self.fenced[i] {
-                (EngineCommand::Live { channel, event }, sent) => (*channel, *event, 0, *sent),
-                (EngineCommand::LiveAt { channel, event, stream_frame }, sent) => (*channel, *event, *stream_frame, *sent),
+            let channel = match &self.fenced[i].0 {
+                EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } if matches!(event.kind, EventKind::AllNotesOff { source: None }) => *channel,
                 _ => continue,
             };
-            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
-                let f = ReleaseFence { channel, source, release_cmd: sent.seq, release_arrival: u64::MAX, due, after_cmd, after_arrival };
-                fence(&mut self.release_fences, &self.status, f);
-            }
+            self.add_fence(channel, source, after_cmd, after_arrival);
         }
     }
 
-    /// When the release of fence `f` is due, while it has not played: held for later (its
-    /// frame), or still waiting for its plan.
-    fn fenced_release_due(&self, f: &ReleaseFence) -> Option<u64> {
-        if f.release_cmd != Sent::DIRECT.seq {
-            let held = self.pending_live.iter().find(|h| h.4.seq == f.release_cmd).map(|h| h.2);
-            held.or_else(|| self.fenced.iter().any(|(_, s)| s.seq == f.release_cmd).then_some(f.due))
-        } else {
-            self.pending_live.iter().find(|h| h.3 == f.release_arrival).map(|h| h.2)
+    /// Record the boundary of a cancellation of `source` on `channel` (see
+    /// [`Self::fence_held_releases`]).
+    fn add_fence(&mut self, channel: rawdawg_types::ChannelId, source: EventSource, after_cmd: u64, after_arrival: u64) {
+        // covered already: every source's input after an earlier boundary waits
+        if self.release_fences.iter().any(|f| f.channel == channel && f.source.is_none()) {
+            return;
         }
+        if let Some(f) = self.release_fences.iter_mut().find(|f| f.channel == channel && f.source == Some(source)) {
+            f.after_cmd = after_cmd;
+            f.after_arrival = after_arrival;
+            return;
+        }
+        if self.release_fences.len() == self.release_fences.capacity() {
+            self.merge_fences();
+        }
+        let f = ReleaseFence { channel, source: Some(source), after_cmd, after_arrival, played_at: None };
+        if self.release_fences.len() < self.release_fences.capacity() {
+            self.release_fences.push(f);
+        } else {
+            // unreachable: merged, there is one fence per channel at most, fewer than the room
+            self.status.dropped_events.incr();
+        }
+    }
+
+    /// Merge every channel's fences into one for every source with the earliest boundary (its
+    /// sources' input after their own boundaries still waits; others' waits too, which only
+    /// delays it). Leaves at most one fence per channel.
+    fn merge_fences(&mut self) {
+        let mut i = 0;
+        while i < self.release_fences.len() {
+            let mut merged = self.release_fences[i];
+            let mut j = i + 1;
+            while j < self.release_fences.len() {
+                let f = self.release_fences[j];
+                if f.channel == merged.channel {
+                    merged.after_cmd = merged.after_cmd.min(f.after_cmd);
+                    merged.after_arrival = merged.after_arrival.min(f.after_arrival);
+                    merged.played_at = merged.played_at.max(f.played_at);
+                    self.release_fences.swap_remove(j);
+                } else {
+                    j += 1;
+                }
+            }
+            merged.source = None;
+            self.release_fences[i] = merged;
+            i += 1;
+        }
+    }
+
+    /// The frame input waiting at fence `f` waits for: the latest outstanding release of every
+    /// source sent to its channel before its boundary (held: its frame; waiting for its plan:
+    /// its frame or 0), or the next block when one was staged in this block. `None` when none is
+    /// outstanding.
+    fn fence_due(&self, f: &ReleaseFence) -> Option<u64> {
+        let next_block = self.rendered + self.block_frames as u64;
+        let mut due = f.played_at.filter(|at| *at == self.rendered).map(|_| next_block);
+        for h in &self.pending_live {
+            if h.0 == f.channel && matches!(h.1.kind, EventKind::AllNotesOff { source: None }) && f.before(h.4, h.3) {
+                due = due.max(Some(h.2));
+            }
+        }
+        for (cmd, sent) in &self.fenced {
+            let (channel, event, frame) = match cmd {
+                EngineCommand::Live { channel, event } => (*channel, *event, 0),
+                EngineCommand::LiveAt { channel, event, stream_frame } => (*channel, *event, *stream_frame),
+                _ => continue,
+            };
+            if channel == f.channel && matches!(event.kind, EventKind::AllNotesOff { source: None }) && sent.seq < f.after_cmd {
+                due = due.max(Some(frame));
+            }
+        }
+        due
     }
 
     /// The stream frame `source`'s input for `channel` (numbered `seq` on arrival, sent as
-    /// `sent`) waits for: the latest release its cancellation kept that has not played, when the
-    /// input was sent after that cancellation.
+    /// `sent`) waits for, when it was sent after a cancellation that kept an older release.
     fn release_fence_due(&self, channel: rawdawg_types::ChannelId, source: EventSource, seq: u64, sent: Sent) -> Option<u64> {
-        self.release_fences
-            .iter()
-            .filter(|f| f.channel == channel && f.source == source)
-            .filter(|f| if sent.seq != Sent::DIRECT.seq { sent.seq >= f.after_cmd } else { seq > f.after_arrival })
-            .filter_map(|f| self.fenced_release_due(f))
-            .max()
+        self.release_fences.iter().filter(|f| f.channel == channel && f.source.is_none_or(|s| s == source) && !f.before(sent, seq)).filter_map(|f| self.fence_due(f)).max()
+    }
+
+    /// A release of every source staged now on `channel` (sent as `sent`, arrival `arrival`):
+    /// the fences it holds stay until this block has been rendered.
+    fn release_staged(&mut self, channel: rawdawg_types::ChannelId, sent: Sent, arrival: u64) {
+        let block = self.rendered;
+        for f in self.release_fences.iter_mut() {
+            if f.channel == channel && f.before(sent, arrival) {
+                f.played_at = Some(block);
+            }
+        }
     }
 
     /// Drop the held events for `channel` from `source` (all when `None`) that arrived before
@@ -1627,6 +1695,9 @@ impl Engine {
         self.report(sent.report_for(&event), staged);
         if staged {
             self.echo_event(ci, ev);
+            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) && !self.release_fences.is_empty() {
+                self.release_staged(channel, sent, seq);
+            }
             return;
         }
         self.status.dropped_events.incr();
@@ -2494,7 +2565,7 @@ impl Engine {
         // fences whose release has played (or gone) end
         let mut i = 0;
         while i < self.release_fences.len() {
-            if self.fenced_release_due(&self.release_fences[i]).is_some() {
+            if self.fence_due(&self.release_fences[i]).is_some() {
                 i += 1;
             } else {
                 self.release_fences.swap_remove(i);
