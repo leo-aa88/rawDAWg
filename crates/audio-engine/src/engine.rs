@@ -559,6 +559,10 @@ impl EventStage {
             e.retain(|ev| survives_cancel(ev, source));
         }
     }
+    /// Whether `channel`'s stage has room for one more event.
+    fn has_room(&self, channel: usize) -> bool {
+        self.events.get(channel).is_some_and(|v| v.len() < v.capacity())
+    }
     /// Push without growing; returns false when full.
     #[inline]
     fn push(&mut self, channel: usize, ev: TimedEvent) -> bool {
@@ -1453,27 +1457,11 @@ impl Engine {
             self.report(sent.report_for(&event), false);
             return;
         }
-        // an all-notes-off (or a reset) also cancels the notes of its source (every source)
-        // sent to its channel before it and still waiting for a later block, or they would start
-        // after it. Only once it is known to reach its channel, and only there: a dropped event
-        // changes nothing, and what was sent after it plays (review 6185392784). A panic of the
-        // whole graph is a command of its own
-        if let EventKind::AllNotesOff { source } = event.kind {
-            self.purge_pending_before(channel, source, seq);
-        } else if matches!(event.kind, EventKind::Reset) {
-            self.purge_pending_before(channel, None, seq);
-        }
         if param {
             if let Some(ev) = self.stage_param(ci, event, offset, sent) {
                 self.echo_event(ci, ev);
             }
             return;
-        }
-        // ...and its notes already staged earlier in this block on this channel (the release
-        // sorts to the block start, so a staged note-on would sound after it)
-        if let EventKind::AllNotesOff { source } = event.kind {
-            self.stage.purge_channel(ci, source);
-            self.echo.retain(|(c, e)| *c != ci || survives_cancel(e, source));
         }
         // after the source's previous event in this block, or the next block when it is full
         let Some(offset) = self.ordered_offset(event.source, offset) else {
@@ -1482,6 +1470,25 @@ impl Engine {
         };
         let mut ev = event;
         ev.frame = offset;
+        // an all-notes-off (or a reset) also cancels the notes of its source (every source) sent
+        // to its channel before it: those still waiting for a later block, or they would start
+        // after it, and those staged earlier in this block (the release sorts to the block
+        // start, so a staged note-on would sound after it). Only once it is admitted, and only
+        // there: staged, or for an all-notes-off with no room, owed as its source's release
+        // (never dropped). A reset with no room is dropped and changes nothing (reviews
+        // 6185392784, 6186277358). A panic of the whole graph is a command of its own
+        let fits = self.stage.has_room(ci);
+        match ev.kind {
+            EventKind::AllNotesOff { source } => {
+                self.purge_pending_before(channel, source, seq);
+                if fits {
+                    self.stage.purge_channel(ci, source);
+                    self.echo.retain(|(c, e)| *c != ci || survives_cancel(e, source));
+                }
+            }
+            EventKind::Reset if fits => self.purge_pending_before(channel, None, seq),
+            _ => {}
+        }
         let staged = self.stage.push(ci, ev);
         self.report(sent.report_for(&event), staged);
         if staged {

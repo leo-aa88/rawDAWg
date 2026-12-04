@@ -5269,3 +5269,53 @@ fn a_held_reset_cancels_only_what_was_sent_before_it_to_the_channel_it_reaches()
         assert!(key_level > 0.02, "{ends:?} for the replaced synth leaves the device's note held for its channel: {key_level}");
     }
 }
+
+/// Issue 38, review 6186277358: a live reset or all-notes-off cancels the notes sent before it
+/// only when it is admitted. With a 64-event stage, a note is held for a later block, then 64
+/// parameter changes fill the synth's stage and a reset follows: the reset is dropped (counted)
+/// and the held note still plays. An all-notes-off with no room is owed as its source's release
+/// (never dropped), so it cancels the held note; a reset with room does too.
+#[test]
+fn a_reset_with_no_room_changes_nothing_and_an_owed_all_notes_off_still_cancels_the_held_note() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let mut limits = EngineLimits::DEFAULT;
+    limits.max_scheduled_events_per_block = 64;
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+    // (dropped events, level once the held note is due) after `ends`, sent behind `fill`
+    // parameter changes in the block before the note is due
+    let after = |ends: EventKind, fill: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut block = |engine: &mut Engine| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            rms(&l)
+        };
+        block(&mut engine);
+        let due = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 4 * 256;
+        assert!(handle.send(EngineCommand::LiveAt { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.9), stream_frame: due }).is_ok());
+        block(&mut engine);
+        for _ in 0..fill {
+            assert!(handle.send(EngineCommand::Param { instance: p.channels[0].instrument.id, id: master, value: d.default_normalized }).is_ok());
+        }
+        assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::new(0, EventSource::TypingKeyboard, 0, ends) }).is_ok());
+        block(&mut engine);
+        let dropped = engine.status().dropped_events.get();
+        let out: Vec<f32> = (0..40).map(|_| block(&mut engine)).collect();
+        (dropped, out[30..].iter().copied().fold(0.0f32, f32::max))
+    };
+    let (dropped, level) = after(EventKind::Reset, 64);
+    assert_eq!(dropped, 1, "the reset had no room (counted)");
+    assert!(level > 0.02, "the dropped reset left the held note: {level}");
+    let (dropped, level) = after(EventKind::AllNotesOff { source: Some(EventSource::TypingKeyboard) }, 64);
+    assert_eq!(dropped, 1, "the all-notes-off had no room (counted, owed)");
+    assert!(level < 1e-4, "the owed all-notes-off cancelled the held note: {level}");
+    let (dropped, level) = after(EventKind::Reset, 0);
+    assert_eq!(dropped, 0);
+    assert!(level < 1e-4, "a reset with room cancelled the held note: {level}");
+}

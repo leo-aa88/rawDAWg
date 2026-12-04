@@ -263,6 +263,15 @@ impl Harness {
         h
     }
 
+    /// Replace the engine as an audio restart does (a device or buffer change): a new deviceless
+    /// engine takes the old one's place and the app sets it up ([`App::engine_started`]).
+    fn restart_engine(&mut self) {
+        let (sys, engine) = crate::audio::AudioSystem::without_device(rawdawg_types::units::SampleRate(48_000), &self.app.limits);
+        self.app.audio = AudioState::Running(Box::new(sys));
+        self.engine = Some(engine);
+        self.app.engine_started();
+    }
+
     /// Render `blocks` audio callbacks (left then right per block); nothing without an engine.
     fn play_blocks(&mut self, blocks: usize) -> Vec<f32> {
         let Some(engine) = self.engine.as_mut() else { return Vec::new() };
@@ -8088,6 +8097,145 @@ fn a_mapped_master_change_applied_before_a_refused_preset_is_rebuilt_reaches_the
     let (heard, exported) = heard_and_exported(&mut h);
     assert_level("a mapped Master change, then the refused preset's rebuild, then the commit", heard, exported);
     assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Map CC 20 to the Master of the first synth and settle; returns the Master descriptor.
+fn map_cc20_to_master(h: &mut Harness) -> &'static rawdawg_types::params::ParamDescriptor {
+    use rawdawg_project::{AutomationTarget, Command, MidiMapping};
+    let instance = h.app.project.channels[0].instrument.id;
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    let target = AutomationTarget { instance_id: instance, param_id: d.id.0 };
+    h.app.apply(Command::SetMidiMappings {
+        mappings: vec![MidiMapping { id: rawdawg_types::MappingId::new(), device: None, channel: None, cc: 20, target, min: 0.0, max: 1.0, invert: false }],
+    });
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    d
+}
+
+/// Move the control mapped by [`map_cc20_to_master`] to `db`, and keep it moving (not committed)
+/// until the test commits it, however slowly the frames run here.
+fn move_cc20(h: &mut Harness, d: &rawdawg_types::params::ParamDescriptor, db: f64) {
+    use rawdawg_types::events::EventKind;
+    let cc = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 20, value: d.to_normalized(db) });
+    assert!(h.app.handle_midi_control(&cc), "the mapping took the controller");
+    let instance = h.app.project.channels[0].instrument.id;
+    h.app.midi_dirty.insert(instance, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+}
+
+/// Issue 38, review 6186277358: a mapped Master change the old engine applied is not lost to an
+/// audio restart (a device or buffer change) before the controller's change is committed. The
+/// new engine's synth is built from the project, which does not have it yet: it is sent again.
+/// A change still on its way to the old engine is sent to the new one too.
+#[test]
+fn a_mapped_master_change_the_old_engine_applied_reaches_the_new_engines_synth() {
+    let mut h = playing_note();
+    let d = map_cc20_to_master(&mut h);
+    move_cc20(&mut h, d, -30.0);
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.params_in_flight.is_empty(), "the old engine applied it");
+    let restart = |h: &mut Harness| {
+        h.restart_engine();
+        h.key(egui::Key::Space, egui::Modifiers::NONE);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        assert!(h.app.is_playing());
+    };
+    restart(&mut h);
+    h.app.commit_midi_changes(true);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("a mapped Master change, an audio restart, then the commit", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+    // a committed change the old engine never took (its callbacks held): numbered by the old
+    // engine, it is sent to the new one (whose synth the project already gives it)
+    let instance = h.app.project.channels[0].instrument.id;
+    let glide = rawdawg_types::ParamId(rawdawg_synthesizer::params::PORTAMENTO);
+    h.audio_held = true;
+    super::synth_panel::apply_edits(&mut h.app, instance, vec![(glide, 0.3, true, true)]);
+    h.frame(vec![]);
+    assert!(matches!(h.app.params_in_flight[..], [super::ParamInFlight { seq: Some(_), .. }]), "{:?}", h.app.params_in_flight);
+    h.audio_held = false;
+    restart(&mut h);
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("a change on its way to the old engine, then an audio restart", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "the change on its way was sent to the new engine and confirmed");
+}
+
+/// Issue 38, review 6186277358: comparing a recovery autosave plays it as it was saved, not with
+/// the document's live edits, and the document plays with them again afterwards. The document
+/// has Master at −6 dB committed and a mapped control at −12 dB not committed yet, applied
+/// before the comparison and, in some cases, moved on to −20 dB while the autosave plays. The
+/// autosave has the same synth (same instance) at −30 dB, at −12 dB, or as the document was
+/// committed (its synth would carry over into the comparison and back); the control's change
+/// is committed after the comparison or while the autosave plays.
+#[test]
+fn comparing_an_autosave_plays_it_as_saved_and_the_document_keeps_its_live_edits() {
+    use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
+    let export = |p: &rawdawg_project::Project| rawdawg_dsp::math::rms(&render_project(p, &OfflineOptions { tail_seconds: 0.0, ..Default::default() }).unwrap().0);
+    let cases = [(Some(-30.0), true, false), (None, true, false), (None, false, true), (None, false, false), (Some(-12.0), false, false)];
+    for (autosave_db, move_while_comparing, commit_while_comparing) in cases {
+        let what = |s: &str| format!("{s} (autosave Master {autosave_db:?}, moved while comparing: {move_while_comparing}, committed while comparing: {commit_while_comparing})");
+        let mut h = playing_note();
+        let instance = h.app.project.channels[0].instrument.id;
+        let d = map_cc20_to_master(&mut h);
+        super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-6.0), true, true)]);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let mut autosave = h.app.project.clone();
+        if let Some(db) = autosave_db {
+            let mut synth = rawdawg_synthesizer::Synth::default();
+            synth.load_state(&serde_json::to_vec(&autosave.channels[0].instrument.state).unwrap()).unwrap();
+            synth.set_param(d.id, d.to_normalized(db));
+            autosave.channels[0].instrument.state = serde_json::from_slice(&synth.save_state()).unwrap();
+        }
+        move_cc20(&mut h, d, -12.0);
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        // the recovery offer, compared: listen to the autosave
+        h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+        h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave: autosave.clone(), changes: vec![], listen_autosave: false });
+        h.app.listen_to_autosave(true);
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        let saved = export(&autosave);
+        assert_level(&what("the autosave as saved"), rawdawg_dsp::math::rms(&h.listen_loop()), saved);
+        // the control moves on while the autosave plays: the document's change waits
+        if move_while_comparing {
+            move_cc20(&mut h, d, -20.0);
+        }
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        if commit_while_comparing {
+            h.app.commit_midi_changes(true);
+            for _ in 0..4 {
+                h.frame(vec![]);
+            }
+        }
+        assert_level(&what("the autosave, the control moved meanwhile"), rawdawg_dsp::math::rms(&h.listen_loop()), saved);
+        // back to the document: it plays with the control's change, committed then if not yet
+        h.app.listen_to_autosave(false);
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        h.app.commit_midi_changes(true);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let (heard, exported) = heard_and_exported(&mut h);
+        assert_level(&what("the document after the comparison"), heard, exported);
+        assert!(h.app.params_in_flight.is_empty(), "{}", what("every change confirmed"));
+    }
 }
 
 #[test]
