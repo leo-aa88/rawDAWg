@@ -80,6 +80,11 @@ pub struct Args {
     #[arg(long)]
     pub list_audio_devices: bool,
 
+    /// Print the audio systems this build can open (one per line: ALSA, WASAPI, ASIO, …) and
+    /// exit. No device is touched.
+    #[arg(long)]
+    pub audio_backends: bool,
+
     /// Open the default (or --device) output and play a 1 s A4 test tone, then exit.
     #[arg(long)]
     pub audio_smoke: bool,
@@ -143,6 +148,12 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     }
     if args.scan_plugins {
         return crate::plugins::scan_cli(args.catalog.clone());
+    }
+    if args.audio_backends {
+        for b in rawdawg_audio_io::compiled_backends() {
+            println!("{}", b.label());
+        }
+        return Ok(0);
     }
     if args.list_audio_devices {
         let snap = rawdawg_audio_io::enumerate();

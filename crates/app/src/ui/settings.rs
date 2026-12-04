@@ -3,7 +3,8 @@
 
 use super::{App, AudioState};
 use crate::theme;
-use rawdawg_audio_io::stream::StreamConfigRequest;
+use rawdawg_audio_io::stream::{ActualConfig, StreamConfigRequest};
+use rawdawg_audio_io::{AudioBackend, BufferRange, DeviceInfo, DeviceSnapshot, StreamStatus};
 use rawdawg_types::SampleRate;
 
 #[derive(Default)]
@@ -21,6 +22,132 @@ impl SettingsState {
     pub fn request(&self) -> StreamConfigRequest {
         StreamConfigRequest { device_id: self.device_id.clone(), sample_rate_hz: self.sample_rate, buffer_frames: self.buffer }
     }
+
+    /// The audio system the chosen device belongs to: the one its id names (also when the
+    /// device is gone or its system is not part of this build), else the system's default.
+    pub fn backend(&self, devices: &DeviceSnapshot) -> Option<AudioBackend> {
+        match &self.device_id {
+            Some(id) => devices.find(id).map(|d| d.backend).or_else(|| AudioBackend::of_device_id(id)),
+            None => devices.default_backend,
+        }
+    }
+
+    /// The device the settings would open, when it is known.
+    pub fn device<'a>(&self, devices: &'a DeviceSnapshot) -> Option<&'a DeviceInfo> {
+        match &self.device_id {
+            Some(id) => devices.find(id),
+            None => devices.default_output(),
+        }
+    }
+
+    /// Choose a device. A sample rate or buffer size the new device does not offer goes back
+    /// to "Device default" here, where it is seen, instead of being refused on Apply.
+    pub fn choose_device(&mut self, devices: &DeviceSnapshot, id: Option<String>) {
+        self.device_id = id;
+        let Some(d) = self.device(devices) else { return };
+        if self.sample_rate.is_some_and(|r| !d.supported_project_rates().contains(&r)) {
+            self.sample_rate = None;
+        }
+        let range = d.output_buffer_range(self.sample_rate);
+        if self.buffer.is_some_and(|b| !range.contains(b)) {
+            self.buffer = None;
+        }
+    }
+
+    /// Choose an audio system: its default output (the system default device for the
+    /// system's own default backend).
+    pub fn choose_backend(&mut self, devices: &DeviceSnapshot, backend: AudioBackend) {
+        let id = if devices.default_backend == Some(backend) { None } else { devices.first_output_of(backend).map(|d| d.id.clone()) };
+        self.choose_device(devices, id);
+    }
+}
+
+/// What a device id shows when the device itself is not in the list: the driver's name for
+/// ASIO (its id is the name), otherwise that a saved device is meant.
+fn missing_device_label(id: &str) -> String {
+    match (AudioBackend::of_device_id(id), id.split_once(':')) {
+        (Some(AudioBackend::Asio), Some((_, name))) => format!("{name} (not found)"),
+        _ => "Saved device (not found)".to_owned(),
+    }
+}
+
+fn frames_ms(frames: u64, sample_rate: u32) -> String {
+    format!("{frames} frames ({:.1} ms)", frames as f64 / f64::from(sample_rate.max(1)) * 1000.0)
+}
+
+/// What the buffer control can say about the chosen device before anything is opened.
+pub(crate) fn buffer_hint(backend: Option<AudioBackend>, range: BufferRange, sample_rate: Option<u32>) -> Option<String> {
+    let ms = |f: u32| sample_rate.map_or(String::new(), |r| format!(" ({:.1} ms)", rawdawg_audio_io::buffer::frames_to_ms(f, r)));
+    match (range.only(), backend) {
+        (Some(only), Some(AudioBackend::Wasapi)) => {
+            Some(format!("Windows runs this device at {only} frames{} in shared mode, whatever is asked. For a smaller buffer choose the interface's ASIO driver.", ms(only)))
+        }
+        (Some(only), Some(b)) if b.owns_buffer_size() => {
+            Some(format!("The {} driver is set to {only} frames{}. Change it in the driver's own control panel.", b.label(), ms(only)))
+        }
+        (Some(only), _) => Some(format!("This device runs at {only} frames{} only.", ms(only))),
+        (None, Some(b)) if b.owns_buffer_size() => Some(format!("\"Device default\" uses the size set in the {} driver's own control panel.", b.label())),
+        _ => None,
+    }
+}
+
+/// The audio diagnostics as label/value rows. Three things are kept apart: the buffer (how
+/// much audio one callback carries), the callback time (how long rendering it took, and the
+/// load that is of its deadline) and the output latency (what the driver reports between the
+/// callback and the converter). Anything the backend does not report says so.
+pub(crate) fn diagnostics(c: &ActualConfig, st: &StreamStatus) -> Vec<(&'static str, String)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let sr = c.sample_rate_hz;
+    let size = |f: Option<u32>, none: &str| f.map_or_else(|| none.to_owned(), |f| frames_ms(u64::from(f), sr));
+    let observed = match st.callback_frames_range() {
+        None => "no callback yet".to_owned(),
+        Some((lo, hi)) if lo == hi => frames_ms(lo, sr),
+        Some((lo, hi)) => format!(
+            "{lo}–{hi} frames ({:.1}–{:.1} ms), varies; last {}",
+            lo as f64 / f64::from(sr.max(1)) * 1000.0,
+            hi as f64 / f64::from(sr.max(1)) * 1000.0,
+            st.last_callback_frames.load(Relaxed)
+        ),
+    };
+    let latency = match st.output_latency_ms() {
+        Some(ms) => format!("{ms:.1} ms, as reported by the {}", if c.backend == AudioBackend::Asio { "driver" } else { "audio system" }),
+        None => "not reported by this audio system".to_owned(),
+    };
+    let errors = match (st.errors.get(), st.error_message()) {
+        (0, _) => "0".to_owned(),
+        (n, Some(m)) => format!("{n} ({m})"),
+        (n, None) => format!("{n}"),
+    };
+    let mut rows = vec![
+        ("Audio system", c.backend.label().to_owned()),
+        ("Device", c.device_name.clone()),
+        ("Sample rate", format!("{sr} Hz")),
+        ("Sample format", c.sample_format.clone()),
+        ("Channels", c.channels.to_string()),
+        ("Buffer requested", size(c.buffer.requested_frames, "device default")),
+        ("Buffer negotiated", size(c.buffer.negotiated_frames, "not reported by this audio system")),
+        ("Callback size", observed),
+        ("Output latency", latency),
+        ("Callback time", format!("last {:.2} ms · max {:.2} ms", st.last_callback_ns.load(Relaxed) as f64 / 1e6, st.max_callback_ns.load(Relaxed) as f64 / 1e6)),
+        ("Load", format!("{:.0}% of the callback's deadline · peak {:.0}%", st.last_load.load() * 100.0, st.max_load.load() * 100.0)),
+        ("Xruns", format!("{} reported by the audio system · {} late callbacks", st.xruns.get(), st.late_callbacks.get())),
+        ("Stream errors", errors),
+    ];
+    if st.realtime_denied.load(Relaxed) {
+        rows.push(("Scheduling", "real-time priority was refused for the audio thread (audio plays; glitches are more likely under load)".to_owned()));
+    }
+    if st.device_changes.get() > 0 {
+        rows.push(("Device changes", format!("the system moved this stream to another default device {} time(s)", st.device_changes.get())));
+    }
+    rows
+}
+
+/// The one-line summary of the running stream.
+pub(crate) fn running_summary(c: &ActualConfig, st: &StreamStatus) -> String {
+    let frames = st.last_callback_frames.load(std::sync::atomic::Ordering::Relaxed);
+    let buffer = if frames > 0 { frames_ms(frames, c.sample_rate_hz) } else { "starting".to_owned() };
+    let latency = st.output_latency_ms().map_or_else(|| "latency not reported".to_owned(), |ms| format!("output latency {ms:.1} ms"));
+    format!("Running: {} · {} · {} Hz · {buffer} · {latency}", c.backend.label(), c.device_name, c.sample_rate_hz)
 }
 
 pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
@@ -57,7 +184,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     .input_device_id
                     .as_ref()
                     .and_then(|id| app.devices.find(id))
-                    .or_else(|| app.devices.devices.iter().find(|d| d.is_default_input))
+                    .or_else(|| app.devices.default_input())
                     .and_then(|d| d.default_input_channels)
                     .unwrap_or(2)
                     .max(1);
@@ -144,111 +271,14 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     ui.label(egui::RichText::new("Audio is off").color(theme::TEXT_SECONDARY));
                 }
             }
+            // remembered at once, opened by Apply: only Apply changes the running stream (an
+            // input control used to reopen it with the output's unapplied draft, and save that)
             if changed {
                 app.save_prefs();
-                apply = true;
             }
         });
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Output device");
-            let current_name = app.settings.device_id.as_ref().and_then(|id| app.devices.find(id)).map(|d| d.name.clone()).unwrap_or_else(|| "System default".to_owned());
-            egui::ComboBox::from_id_salt("audio-device").selected_text(current_name).width(300.0).show_ui(ui, |ui| {
-                if ui.selectable_label(app.settings.device_id.is_none(), "System default").clicked() {
-                    app.settings.device_id = None;
-                }
-                for d in app.devices.devices.iter().filter(|d| d.supports_output()) {
-                    let label = format!("{} [{}]", d.name, d.backend.label());
-                    if ui.selectable_label(app.settings.device_id.as_deref() == Some(d.id.as_str()), label).clicked() {
-                        app.settings.device_id = Some(d.id.clone());
-                    }
-                }
-            });
-            if ui.button("Rescan").clicked() {
-                rescan = true;
-            }
-        });
-        let supported_rates: Vec<u32> = match app.settings.device_id.as_ref().and_then(|id| app.devices.find(id)) {
-            Some(d) => d.supported_project_rates(),
-            None => app.devices.default_output().map(|d| d.supported_project_rates()).unwrap_or_else(|| SampleRate::SUPPORTED.to_vec()),
-        };
-        ui.horizontal(|ui| {
-            ui.label("Sample rate");
-            let text = app.settings.sample_rate.map(|r| SampleRate(r).to_string()).unwrap_or_else(|| "Device default".to_owned());
-            egui::ComboBox::from_id_salt("audio-rate").selected_text(text).show_ui(ui, |ui| {
-                if ui.selectable_label(app.settings.sample_rate.is_none(), "Device default").clicked() {
-                    app.settings.sample_rate = None;
-                }
-                for r in SampleRate::SUPPORTED {
-                    let ok = supported_rates.contains(&r);
-                    let label = if ok { SampleRate(r).to_string() } else { format!("{} (not offered by device)", SampleRate(r)) };
-                    if ui.add_enabled(ok, egui::Button::selectable(app.settings.sample_rate == Some(r), label)).clicked() {
-                        app.settings.sample_rate = Some(r);
-                    }
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.label("Buffer");
-            let text = app.settings.buffer.map(|b| format!("{b} frames")).unwrap_or_else(|| "Device default".to_owned());
-            egui::ComboBox::from_id_salt("audio-buffer").selected_text(text).show_ui(ui, |ui| {
-                if ui.selectable_label(app.settings.buffer.is_none(), "Device default").clicked() {
-                    app.settings.buffer = None;
-                }
-                for b in rawdawg_types::limits::EngineLimits::PREFERRED_BLOCK_SIZES {
-                    let latency_ms = app.settings.sample_rate.map(|r| b as f64 / r as f64 * 1000.0);
-                    let label = match latency_ms {
-                        Some(ms) => format!("{b} frames ({ms:.1} ms)"),
-                        None => format!("{b} frames"),
-                    };
-                    if ui.selectable_label(app.settings.buffer == Some(b), label).clicked() {
-                        app.settings.buffer = Some(b);
-                    }
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Apply").on_hover_text("Reopen the audio device with these settings").clicked() {
-                apply = true;
-            }
-            match &app.audio {
-                AudioState::Running(sys) => {
-                    let c = &sys.stream.config;
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Actual: {} · {} · {} Hz · {} ch · {} · buffer {}",
-                            c.device_name,
-                            c.backend.label(),
-                            c.sample_rate_hz,
-                            c.channels,
-                            c.sample_format,
-                            c.requested_buffer_frames.map(|b| b.to_string()).unwrap_or_else(|| "device default".into())
-                        ))
-                        .color(theme::TEXT_SECONDARY),
-                    );
-                }
-                AudioState::Failed(e) => {
-                    ui.label(egui::RichText::new(format!("Not running: {e}")).color(theme::ERROR));
-                }
-                AudioState::Disabled => {
-                    ui.label(egui::RichText::new("Audio off").color(theme::WARNING));
-                }
-            }
-        });
-        if let AudioState::Running(sys) = &app.audio {
-            let st = &sys.stream.status;
-            ui.label(
-                egui::RichText::new(format!(
-                    "callbacks {} · xruns {} · last callback {:.2} ms · max {:.2} ms · reported output latency {:.1} ms",
-                    st.callbacks.get(),
-                    st.xruns.get(),
-                    st.last_callback_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
-                    st.max_callback_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
-                    st.output_latency_s.load() * 1000.0
-                ))
-                .color(theme::TEXT_SECONDARY),
-            );
-        }
+        output_section(app, ui, &mut apply, &mut rescan);
         ui.separator();
         ui.heading("MIDI input");
         if !app.midi.is_available() {
@@ -290,8 +320,8 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     Err(e) => app.status_line = format!("MIDI: {e}"),
                 }
             } else {
-                for ev in app.midi.disable(&id) {
-                    app.live(ev);
+                if let Some((source, releases)) = app.midi.disable(&id) {
+                    app.end_midi_source(source, &releases);
                 }
                 app.prefs.midi_enabled.retain(|x| x != &id);
             }
@@ -307,7 +337,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         ui.monospace("Z X C V B N M , . /     white keys C D E F G A B C D E");
         ui.label(egui::RichText::new("Keys are ignored while a text field is focused or Ctrl/Alt is held; focus loss releases held notes.").color(theme::TEXT_SECONDARY));
         if rescan {
-            app.devices = rawdawg_audio_io::enumerate();
+            app.rescan_audio_devices();
         }
         if apply {
             let req = app.settings.request();
@@ -315,6 +345,178 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         }
     });
     app.show_settings = open;
+}
+
+/// Choose an audio system in Settings. One whose devices were not asked for at startup (ASIO:
+/// listing loads every installed driver) is scanned now; if it has no device, nothing changes
+/// and the status line says what to do.
+fn choose_backend(app: &mut App, backend: AudioBackend) {
+    if app.devices.unscanned.contains(&backend) {
+        // a single-driver audio system cannot list its drivers while one of them is open (an
+        // input on it, opened by its saved id without a scan): listing would find none, or
+        // only the open one
+        if app.single_driver_backends_in_use().contains(&backend) {
+            app.status_line =
+                format!("{0} drivers cannot be listed while a {0} device is open. Stop audio or switch the {0} input off, Apply, then choose {0} again.", backend.label());
+            return;
+        }
+        app.devices = app.devices.with_scanned(backend);
+    }
+    if app.devices.first_output_of(backend).is_none() && app.devices.default_backend != Some(backend) {
+        app.status_line = format!("No {0} driver found. Install your audio interface's own {0} driver, connect the interface, and choose {0} again.", backend.label());
+        return;
+    }
+    app.settings.choose_backend(&app.devices, backend);
+}
+
+/// The output: audio system, device, sample rate and buffer; then what is actually running.
+fn output_section(app: &mut App, ui: &mut egui::Ui, apply: &mut bool, rescan: &mut bool) {
+    let backend = app.settings.backend(&app.devices);
+    let backends = app.devices.selectable_backends();
+    ui.horizontal(|ui| {
+        ui.label("Audio system");
+        // a saved device of an audio system that has no device here and is not part of this build
+        let label = |b: AudioBackend| {
+            if backends.contains(&b) || rawdawg_audio_io::compiled_backends().contains(&b) { b.label().to_owned() } else { format!("{} (not in this build)", b.label()) }
+        };
+        let text = backend.map_or_else(|| "None".to_owned(), label);
+        if backends.len() > 1 || backend.is_some_and(|b| !backends.contains(&b)) {
+            // the same interface appears once per audio system: choosing the system first keeps
+            // its ASIO driver and its Windows device apart
+            egui::ComboBox::from_id_salt("audio-backend").selected_text(text).show_ui(ui, |ui| {
+                for b in &backends {
+                    if ui.selectable_label(backend == Some(*b), b.label()).on_hover_text(b.hint()).clicked() && backend != Some(*b) {
+                        choose_backend(app, *b);
+                    }
+                }
+            });
+        } else {
+            ui.label(egui::RichText::new(text).color(theme::TEXT_SECONDARY));
+        }
+        if let Some(b) = backend {
+            ui.add(egui::Label::new(egui::RichText::new(b.hint()).color(theme::TEXT_SECONDARY).small()).truncate()).on_hover_text(b.hint());
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Output device");
+        let default_here = backend == app.devices.default_backend;
+        let current_name = match &app.settings.device_id {
+            Some(id) => app.devices.find(id).map_or_else(|| missing_device_label(id), |d| d.name.clone()),
+            None => "System default".to_owned(),
+        };
+        egui::ComboBox::from_id_salt("audio-device").selected_text(current_name).width(300.0).show_ui(ui, |ui| {
+            if default_here && ui.selectable_label(app.settings.device_id.is_none(), "System default").clicked() {
+                app.settings.choose_device(&app.devices, None);
+            }
+            let ids: Vec<(String, String)> =
+                app.devices.devices.iter().filter(|d| d.supports_output() && Some(d.backend) == backend).map(|d| (d.id.clone(), d.name.clone())).collect();
+            for (id, name) in ids {
+                if ui.selectable_label(app.settings.device_id.as_deref() == Some(id.as_str()), name).clicked() {
+                    app.settings.choose_device(&app.devices, Some(id));
+                }
+            }
+        });
+        if ui.button("Rescan").on_hover_text("Look for audio devices again (ASIO drivers are listed again once audio is stopped)").clicked() {
+            *rescan = true;
+        }
+    });
+    let device = app.settings.device(&app.devices);
+    let supported_rates: Vec<u32> = device.map(|d| d.supported_project_rates()).unwrap_or_else(|| SampleRate::SUPPORTED.to_vec());
+    let range = device.map_or(BufferRange::Unknown, |d| d.output_buffer_range(app.settings.sample_rate));
+    // the rate "Device default" opens at (a driver may report none while idle): unknown is
+    // shown without milliseconds, never as 0.0 ms
+    let rate_for_ms = app.settings.sample_rate.or(device.and_then(|d| d.default_output_rate()));
+    ui.horizontal(|ui| {
+        ui.label("Sample rate");
+        let text = app.settings.sample_rate.map(|r| SampleRate(r).to_string()).unwrap_or_else(|| "Device default".to_owned());
+        egui::ComboBox::from_id_salt("audio-rate").selected_text(text).show_ui(ui, |ui| {
+            if ui.selectable_label(app.settings.sample_rate.is_none(), "Device default").clicked() {
+                app.settings.sample_rate = None;
+            }
+            for r in SampleRate::SUPPORTED {
+                let ok = supported_rates.contains(&r);
+                let label = if ok { SampleRate(r).to_string() } else { format!("{} (not offered by device)", SampleRate(r)) };
+                if ui.add_enabled(ok, egui::Button::selectable(app.settings.sample_rate == Some(r), label)).clicked() {
+                    app.settings.sample_rate = Some(r);
+                }
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Buffer");
+        let with_ms = |b: u32| match rate_for_ms {
+            Some(r) => format!("{b} frames ({:.1} ms)", rawdawg_audio_io::buffer::frames_to_ms(b, r)),
+            None => format!("{b} frames"),
+        };
+        // a size saved earlier that this device does not offer stays visible, marked, until changed
+        let text = match app.settings.buffer {
+            Some(b) if range.contains(b) => with_ms(b),
+            Some(b) => format!("{b} frames (not offered by device)"),
+            None => "Device default".to_owned(),
+        };
+        egui::ComboBox::from_id_salt("audio-buffer").selected_text(text).show_ui(ui, |ui| {
+            if ui.selectable_label(app.settings.buffer.is_none(), "Device default").clicked() {
+                app.settings.buffer = None;
+            }
+            // only sizes the chosen device offers
+            for b in rawdawg_audio_io::buffer_choices(range, &rawdawg_types::limits::EngineLimits::PREFERRED_BLOCK_SIZES) {
+                if ui.selectable_label(app.settings.buffer == Some(b), with_ms(b)).clicked() {
+                    app.settings.buffer = Some(b);
+                }
+            }
+        });
+        if let BufferRange::Range { min, max } = range
+            && min != max
+        {
+            ui.label(egui::RichText::new(format!("device offers {min}–{max} frames")).color(theme::TEXT_SECONDARY).small());
+        }
+    });
+    if let Some(hint) = buffer_hint(backend, range, rate_for_ms) {
+        ui.label(egui::RichText::new(hint).color(theme::TEXT_SECONDARY).small());
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Apply").on_hover_text("Reopen the audio device with these settings").clicked() {
+            *apply = true;
+        }
+        match &app.audio {
+            AudioState::Running(sys) => {
+                let text = running_summary(&sys.stream.config, &sys.stream.status);
+                ui.add(egui::Label::new(egui::RichText::new(&text).color(theme::TEXT_SECONDARY)).truncate()).on_hover_text(text);
+            }
+            AudioState::Failed(e) => {
+                ui.label(egui::RichText::new(format!("Not running: {e}")).color(theme::ERROR));
+            }
+            AudioState::Disabled => {
+                ui.label(egui::RichText::new("Audio off").color(theme::WARNING));
+            }
+        }
+    });
+    if let AudioState::Running(sys) = &app.audio {
+        // a buffer that is not the requested one always says why, outside the details
+        if let Some(note) = sys.note() {
+            ui.label(egui::RichText::new(note).color(theme::WARNING));
+        }
+        let (config, status) = (&sys.stream.config, &sys.stream.status);
+        egui::CollapsingHeader::new("Audio diagnostics").id_salt("audio-diagnostics").default_open(false).show(ui, |ui| {
+            egui::Grid::new("audio-diagnostics-grid").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
+                for (label, value) in diagnostics(config, status) {
+                    ui.label(egui::RichText::new(label).color(theme::TEXT_SECONDARY));
+                    ui.add(egui::Label::new(&value).truncate()).on_hover_text(&value);
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("Reset peaks").on_hover_text("Forget the longest callback, the peak load and the callback size range").clicked() {
+                    status.reset_peaks();
+                }
+                ui.label(
+                    egui::RichText::new("Buffer = audio per callback · callback time = how long rendering it took · output latency = from the callback to the converter")
+                        .color(theme::TEXT_SECONDARY)
+                        .small(),
+                );
+            });
+        });
+    }
 }
 
 /// Third-party plugin catalog: scan, search roots, timeout, quarantine, crash notice.

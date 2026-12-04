@@ -209,6 +209,19 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo xtask package --format deb
 
+      # Windows packages carry the ASIO host (ADR 0010): the SDK pinned by checksum, and
+      # libclang for bindgen, exactly as in CI
+      - name: Fetch the pinned ASIO SDK and locate libclang (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          sdk="$(packaging/windows/fetch-asio-sdk.sh "$(cygpath -u "$RUNNER_TEMP")/asio-sdk")"
+          echo "ASIO SDK at $sdk"
+          echo "CPAL_ASIO_DIR=$sdk" >> "$GITHUB_ENV"
+          if [ ! -f "/c/Program Files/LLVM/bin/libclang.dll" ]; then choco install llvm -y --no-progress; fi
+          test -f "/c/Program Files/LLVM/bin/libclang.dll"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
       - name: Install WiX
         if: runner.os == 'Windows'
         shell: pwsh
@@ -246,7 +259,11 @@ jobs:
           if [ "$got" != "rawdawg $VERSION" ]; then echo "::error::packaged binary reports '$got', expected 'rawdawg $VERSION'"; exit 1; fi
           "$exe" --headless-render ../../fixtures/demo.rawdawg --output demo.wav
           test "$(wc -c < demo.wav)" -gt 100000
-          echo "packaged binary: $got, demo rendered"
+          # the audio systems built into the packaged binary: a Windows release without ASIO is not a release
+          "$exe" --audio-backends | tr -d '\r' > backends.txt
+          cat backends.txt
+          if [ "$RUNNER_OS" = "Linux" ]; then grep -qx 'ALSA' backends.txt; else grep -qx 'ASIO' backends.txt && grep -qx 'WASAPI' backends.txt; fi
+          echo "packaged binary: $got, demo rendered, audio systems: $(tr '\n' ' ' < backends.txt)"
 
       - name: Check that every package was produced
         env:
@@ -321,7 +338,9 @@ jobs:
           rawdawg
           \`\`\`
 
-          Windows: run the MSI, or unzip the portable build and start \`rawdawg.exe\`.
+          Windows: run the MSI, or unzip the portable build and start \`rawdawg.exe\`. The Windows
+          build opens audio interfaces through their own ASIO driver (Settings → Audio system) as
+          well as through WASAPI. ASIO is a trademark and software of Steinberg Media Technologies GmbH.
 
           Each package installs the rawDAWg CLAP and VST3 plugins for other hosts. Verify the
           downloads with \`sha256sum -c SHA256SUMS.txt\`. See the

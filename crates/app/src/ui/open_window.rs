@@ -1,4 +1,4 @@
-//! File › Open in a window of its own (DATA-01, CORE-06; ADR 0012): the folder browser of the
+//! File › Open in a window of its own (DATA-01, CORE-06; ADR 0013): the folder browser of the
 //! Save As window, a field for a name or a path, and the recent projects. The window only
 //! chooses what to open: `App::request_open` and `App::open_project_checked` open it (the lock,
 //! the load, recovery, the notices), and they alone decide whether it can be opened.

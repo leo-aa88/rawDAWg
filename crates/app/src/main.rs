@@ -4,6 +4,7 @@
 mod audio;
 mod calibrate;
 mod cli;
+mod live_route;
 mod plugins;
 mod prefs;
 mod theme;

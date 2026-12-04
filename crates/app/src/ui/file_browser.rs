@@ -1,5 +1,5 @@
 //! What the Save As and Open windows' folder browser reads (DATA-01, CORE-06; ADR 0009, ADR
-//! 0012): what a folder holds, read on a thread of its own so a slow or network folder never
+//! 0013): what a folder holds, read on a thread of its own so a slow or network folder never
 //! stalls the window, the places in the sidebar, the rules a project name and its target folder
 //! follow on both systems, and what a name typed to open means. No egui here: `file_window`,
 //! `save_as` and `open_window` draw it.

@@ -963,7 +963,32 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
         std::fs::write(&path, serde_json::to_vec_pretty(&snap)?)?;
         Ok((format!("{} hosts, {} devices, output available: {}", snap.hosts.len(), snap.devices.len(), snap.has_output()), Some(path.display().to_string())))
     }));
+    checks.push(check("HL-13 audio systems built into this platform's build (Windows: WASAPI and native ASIO)", &["PLAT-02"], || {
+        // the same audio layer and build configuration as the rawdawg binary (ADR 0010)
+        let built: Vec<&str> = rawdawg_audio_io::compiled_backends().iter().map(|b| b.label()).collect();
+        check_audio_systems(&built, cfg!(target_os = "windows"))?;
+        Ok((built.join(", "), None))
+    }));
     checks
+}
+
+/// What a build must be able to open: WASAPI and ASIO on Windows (a Windows build without
+/// ASIO is not an official build), ALSA elsewhere, and no ASIO off Windows.
+fn check_audio_systems(built: &[&str], windows: bool) -> anyhow::Result<()> {
+    let required: &[&str] = if windows { &["WASAPI", "ASIO"] } else { &["ALSA"] };
+    for system in required {
+        if !built.contains(system) {
+            bail!(
+                "{system} is not part of this build (it has: {}){}",
+                built.join(", "),
+                if windows { "; Windows builds need LLVM and the ASIO SDK, see CONTRIBUTING.md" } else { "" }
+            );
+        }
+    }
+    if !windows && built.contains(&"ASIO") {
+        bail!("ASIO in a build that is not for Windows: {}", built.join(", "));
+    }
+    Ok(())
 }
 
 fn plugin_checks(root: &Path, out: &Path) -> Vec<Check> {
@@ -1329,4 +1354,21 @@ fn walkdir(root: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_audio_systems;
+
+    #[test]
+    fn a_windows_build_must_open_wasapi_and_asio_and_a_linux_build_alsa() {
+        assert!(check_audio_systems(&["WASAPI", "ASIO"], true).is_ok());
+        let no_asio = check_audio_systems(&["WASAPI"], true).unwrap_err().to_string();
+        assert!(no_asio.contains("ASIO is not part of this build") && no_asio.contains("CONTRIBUTING.md"), "{no_asio}");
+        assert!(check_audio_systems(&["ASIO"], true).is_err(), "WASAPI stays the fallback");
+        assert!(check_audio_systems(&["ALSA"], false).is_ok());
+        assert!(check_audio_systems(&["ALSA", "JACK", "PipeWire"], false).is_ok(), "optional Linux backends are fine");
+        assert!(check_audio_systems(&["JACK"], false).is_err());
+        assert!(check_audio_systems(&["ALSA", "ASIO"], false).is_err());
+    }
 }

@@ -50,6 +50,20 @@ sudo apt install build-essential pkg-config libasound2-dev libjack-jackd2-dev li
 On Windows: the MSVC Build Tools, and the WiX v5 CLI for the MSI (`dotnet tool install --global
 wix --version 5.0.2`).
 
+Windows builds always include the ASIO audio host (ADR 0010), which needs two more things:
+
+- **LLVM** (libclang, used by bindgen): install it (`winget install LLVM.LLVM`) and, if the
+  build does not find it, set `LIBCLANG_PATH` to its `bin` folder (`C:\Program Files\LLVM\bin`).
+- **The Steinberg ASIO SDK**, pinned by checksum. From Git Bash, once per shell:
+  `export CPAL_ASIO_DIR="$(packaging/windows/fetch-asio-sdk.sh)"` (PowerShell:
+  `$env:CPAL_ASIO_DIR = bash packaging/windows/fetch-asio-sdk.sh`). Without the variable the
+  `asio-sys` build script downloads the SDK Steinberg currently serves into `%TEMP%\asio_sdk`;
+  that works, but it is not the reviewed version. The SDK is never committed to this repository.
+
+If you cannot install LLVM, `RUSTFLAGS="--cfg rawdawg_no_asio"` builds a WASAPI-only binary.
+It is for development only: `cargo xtask package` refuses to package a binary without ASIO.
+`rawdawg --audio-backends` prints what a binary was built with.
+
 The checks CI runs, in order:
 
 ```bash
@@ -70,8 +84,12 @@ Platform code should also be type-checked for the other OS. From Linux:
 
 ```bash
 rustup target add x86_64-pc-windows-msvc
-cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
 ```
+
+`DOCS_RS=1` makes the `asio-sys` build script write stub bindings instead of compiling the ASIO
+SDK, which needs MSVC (it is how docs.rs builds that crate). The Windows code, CPAL's ASIO host
+included, is type-checked; the real compile and link happen on Windows, in CI.
 
 Longer runs, when your change touches them: `cargo xtask fuzz` (parsers),
 `cargo run --release -p xtask -- bench-audio` (performance) and

@@ -4,7 +4,7 @@
 //! in the engine. Nothing in the callback allocates, locks or blocks; a full queue drops
 //! the block and counts it (the writer inserts silence for the lost range, flagged).
 
-use crate::stream::{ConfigRange, StreamError, choose_config};
+use crate::stream::{ConfigRange, StreamError};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
@@ -48,6 +48,44 @@ impl Default for InputChannels {
     }
 }
 
+impl InputChannels {
+    /// The stream width that contains the selected channels (highest index + 1).
+    pub fn width_needed(self) -> u16 {
+        match self {
+            InputChannels::Mono(c) => c.saturating_add(1),
+            InputChannels::Stereo(l, r) => l.max(r).saturating_add(1),
+        }
+    }
+
+    /// For people: "input 7", "inputs 1 + 2".
+    pub fn describe(self) -> String {
+        match self {
+            InputChannels::Mono(c) => format!("input {}", u32::from(c) + 1),
+            InputChannels::Stereo(l, r) => format!("inputs {} + {}", u32::from(l) + 1, u32::from(r) + 1),
+        }
+    }
+}
+
+/// The input configuration to open for `channels` at `rate`: the narrowest stream that
+/// contains the selected channels (a driver such as ASIO offers every width from one channel
+/// to all of them, and a wider stream only costs copying), then the preferred sample format.
+/// A device that cannot supply that width is refused with what it offers: recording another
+/// physical input than the one chosen would be silent damage.
+pub fn choose_input_config(ranges: &[ConfigRange], rate: u32, channels: InputChannels) -> Result<ConfigRange, String> {
+    let need = channels.width_needed();
+    let at_rate: Vec<&ConfigRange> = ranges.iter().filter(|r| r.min_rate_hz <= rate && rate <= r.max_rate_hz).collect();
+    if at_rate.is_empty() {
+        let mut offered: Vec<String> = ranges.iter().map(|r| format!("{}ch {}-{} Hz {:?}", r.channels, r.min_rate_hz, r.max_rate_hz, r.sample_format)).collect();
+        offered.sort();
+        offered.dedup();
+        return Err(format!("{rate} Hz is not offered for input; offered: {}", offered.join("; ")));
+    }
+    at_rate.iter().filter(|r| r.channels >= need).min_by_key(|r| (r.channels, crate::stream::format_rank(r.sample_format))).map(|r| (*r).clone()).ok_or_else(|| {
+        let widest = at_rate.iter().map(|r| r.channels).max().unwrap_or(0);
+        format!("{} is not available: this input device has {widest} channel(s) at {rate} Hz", channels.describe())
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct InputConfigRequest {
     /// Device id from [`crate::DeviceInfo::id`], or `None` for the default input.
@@ -68,17 +106,21 @@ pub struct CaptureStatus {
     pub peak_l: AtomicF32,
     pub peak_r: AtomicF32,
     pub input_latency_s: AtomicF64,
+    /// Overruns the backend reported (the stream keeps running).
+    pub xruns: Counter,
     pub failed: AtomicBool,
     pub errors: Counter,
     pub error: std::sync::Mutex<Option<String>>,
 }
 
 pub struct InputStream {
-    _stream: cpal::Stream,
+    stream: cpal::Stream,
     pub status: Arc<CaptureStatus>,
     pub sample_rate_hz: u32,
     pub device_name: String,
     pub device_channels: u16,
+    /// The audio system the input was opened in.
+    pub backend: crate::AudioBackend,
 }
 
 /// Consumer ends of a capture: the writer queue and the monitor queue.
@@ -99,27 +141,23 @@ pub struct CaptureProducer {
 }
 
 impl CaptureProducer {
-    /// A producer with its queues (no device): tests and the mock capture path.
-    pub fn new(device_channels: usize, map: InputChannels) -> (Self, CaptureQueues) {
+    /// A producer with its queues for a stream of `device_channels` (also tests and the mock
+    /// capture path). A selected channel outside the stream is refused, never moved to another.
+    pub fn new(device_channels: usize, map: InputChannels) -> Result<(Self, CaptureQueues), StreamError> {
+        if usize::from(map.width_needed()) > device_channels {
+            return Err(StreamError::UnsupportedConfig(map.describe(), format!("the input stream has {device_channels} channel(s)")));
+        }
         let (wp, wc) = ControlQueue::create::<CaptureBlock>(QUEUE_BLOCKS);
         let (mp, mc) = ControlQueue::create::<CaptureBlock>(QUEUE_BLOCKS);
         let map = match map {
             InputChannels::Mono(c) => (usize::from(c), usize::from(c)),
             InputChannels::Stereo(l, r) => (usize::from(l), usize::from(r)),
         };
-        let n = device_channels.max(1);
-        (
-            Self {
-                writer: wp,
-                monitor: mp,
-                status: Arc::new(CaptureStatus::default()),
-                pending: CaptureBlock::default(),
-                stream_frame: 0,
-                channels: n,
-                map: (map.0.min(n - 1), map.1.min(n - 1)),
-            },
+        let n = device_channels;
+        Ok((
+            Self { writer: wp, monitor: mp, status: Arc::new(CaptureStatus::default()), pending: CaptureBlock::default(), stream_frame: 0, channels: n, map },
             CaptureQueues { writer: wc, monitor: mc },
-        )
+        ))
     }
 
     /// Feed interleaved device samples (any count). RT-safe: fixed blocks, no allocation.
@@ -178,16 +216,7 @@ impl CaptureProducer {
 
 fn find_input_device(req: &InputConfigRequest) -> Result<(cpal::Host, cpal::Device), StreamError> {
     if let Some(id) = &req.device_id {
-        for host_id in cpal::available_hosts() {
-            let Ok(host) = cpal::host_from_id(host_id) else { continue };
-            let Ok(devices) = host.devices() else { continue };
-            for d in devices {
-                if d.id().map(|i| i.to_string()).as_deref() == Ok(id.as_str()) {
-                    return Ok((host, d));
-                }
-            }
-        }
-        return Err(StreamError::DeviceNotFound(id.clone()));
+        return crate::stream::device_by_id_string(id);
     }
     let host = cpal::default_host();
     let dev = host.default_input_device().ok_or(StreamError::NoDevice)?;
@@ -202,7 +231,7 @@ fn negotiate_input(device: &cpal::Device, req: &InputConfigRequest) -> Result<cp
         .iter()
         .map(|r| ConfigRange { channels: r.channels(), min_rate_hz: r.min_sample_rate(), max_rate_hz: r.max_sample_rate(), sample_format: r.sample_format() })
         .collect();
-    match choose_config(&plain, want_rate) {
+    match choose_input_config(&plain, want_rate, req.channels) {
         Ok(chosen) => {
             let r = ranges
                 .iter()
@@ -215,53 +244,76 @@ fn negotiate_input(device: &cpal::Device, req: &InputConfigRequest) -> Result<cp
                 .expect("chosen range comes from the list");
             Ok((*r).with_sample_rate(want_rate))
         }
-        Err(nearest) => Err(StreamError::UnsupportedConfig(format!("{want_rate} Hz input"), nearest.join("; "))),
+        Err(why) => Err(StreamError::UnsupportedConfig(format!("{want_rate} Hz input, {}", req.channels.describe()), why)),
     }
 }
 
 impl InputStream {
-    /// Open and start an input stream. Non-RT. The returned queues are the writer's and
-    /// the engine's (monitor) ends.
+    /// Open an input stream, not yet capturing: [`Self::start`] starts it. Non-RT. The
+    /// returned queues are the writer's and the engine's (monitor) ends.
+    ///
+    /// Opened paused so that an output on the same ASIO driver can be built after it: CPAL
+    /// holds the driver's stream lock while it stops the driver and makes the output's buffers,
+    /// and a playing input's callback takes that lock (a paused one returns before it), so a
+    /// driver whose stop waits for its callback would hang there (cpal 0.18.2,
+    /// `host/asio/stream.rs`; unverified on hardware until HW-02).
     pub fn open(req: &InputConfigRequest) -> Result<(Self, CaptureQueues), StreamError> {
-        let (_host, device) = find_input_device(req)?;
+        let (host, device) = find_input_device(req)?;
         let supported = negotiate_input(&device, req)?;
         let mut config = supported.config();
-        if let Some(b) = req.buffer_frames {
-            let ok = match supported.buffer_size() {
-                cpal::SupportedBufferSize::Range { min, max } => (*min..=*max).contains(&b),
-                cpal::SupportedBufferSize::Unknown => true,
-            };
-            if ok {
-                config.buffer_size = cpal::BufferSize::Fixed(b);
-            }
+        // the input follows the output's buffer where it can; a size it does not offer moves to
+        // the nearest one it does (capture is re-blocked into fixed blocks either way)
+        let plan = crate::buffer::plan_buffer(req.buffer_frames, crate::stream::buffer_range_of(supported.buffer_size()));
+        if let Some(b) = plan.ask {
+            config.buffer_size = cpal::BufferSize::Fixed(b);
+        }
+        if let Some(note) = &plan.note {
+            log::info!("audio input: {note}");
         }
         let channels = usize::from(config.channels);
         let sample_rate = config.sample_rate;
-        let (producer, queues) = CaptureProducer::new(channels, req.channels);
+        let (producer, queues) = CaptureProducer::new(channels, req.channels)?;
         let status = producer.status.clone();
         let err_status = status.clone();
-        let err_cb = move |e: cpal::Error| {
-            err_status.errors.incr();
-            err_status.failed.store(true, Ordering::Relaxed);
-            if let Ok(mut m) = err_status.error.lock() {
-                *m = Some(e.to_string());
-            }
-        };
+        let err_cb = move |e: cpal::Error| record_capture_error(&err_status, &e);
         let device_name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "input".into());
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => build::<f32>(&device, &config, producer, err_cb),
+            cpal::SampleFormat::F64 => build::<f64>(&device, &config, producer, err_cb),
             cpal::SampleFormat::I16 => build::<i16>(&device, &config, producer, err_cb),
+            cpal::SampleFormat::I24 => build::<cpal::I24>(&device, &config, producer, err_cb),
             cpal::SampleFormat::U16 => build::<u16>(&device, &config, producer, err_cb),
             cpal::SampleFormat::I32 => build::<i32>(&device, &config, producer, err_cb),
             other => return Err(StreamError::Build(format!("unsupported input sample format {other:?}"))),
         }
         .map_err(|e| StreamError::Build(e.to_string()))?;
-        stream.play().map_err(|e| StreamError::Play(e.to_string()))?;
-        Ok((Self { _stream: stream, status, sample_rate_hz: sample_rate, device_name, device_channels: config.channels }, queues))
+        let backend = crate::devices::backend_of(host.id());
+        Ok((Self { stream, status, sample_rate_hz: sample_rate, device_name, device_channels: config.channels, backend }, queues))
+    }
+
+    /// Start capturing. With an output on the same device, call it once the output runs.
+    pub fn start(&self) -> Result<(), StreamError> {
+        self.stream.play().map_err(|e| StreamError::Play(e.to_string()))
     }
 
     pub fn is_failed(&self) -> bool {
         self.status.failed.load(Ordering::Relaxed)
+    }
+}
+
+/// Record a backend error: a reported overrun or a notice keeps the capture running (atomics
+/// only); anything else ends it.
+pub fn record_capture_error(status: &CaptureStatus, e: &cpal::Error) {
+    match crate::stream::classify_error(e.kind()) {
+        crate::stream::ErrorClass::Xrun => status.xruns.incr(),
+        crate::stream::ErrorClass::Notice => {}
+        crate::stream::ErrorClass::Fatal => {
+            status.errors.incr();
+            status.failed.store(true, Ordering::Relaxed);
+            if let Ok(mut m) = status.error.lock() {
+                *m = Some(e.to_string());
+            }
+        }
     }
 }
 
@@ -294,9 +346,51 @@ where
 mod tests {
     use super::*;
 
+    /// What CPAL's ASIO host offers for a driver with `inputs` channels: every width from one
+    /// to all of them, at each rate, in the driver's one format.
+    fn asio_inputs(inputs: u16) -> Vec<ConfigRange> {
+        [44_100u32, 48_000]
+            .into_iter()
+            .flat_map(|rate| (1..=inputs).map(move |channels| ConfigRange { channels, min_rate_hz: rate, max_rate_hz: rate, sample_format: cpal::SampleFormat::I32 }))
+            .collect()
+    }
+
+    #[test]
+    fn the_input_stream_is_wide_enough_for_the_chosen_channels() {
+        let asio = asio_inputs(8);
+        // the reviewer's case: mono input 7 of an eight-input driver used to open a stereo
+        // stream and record input 2
+        let c = choose_input_config(&asio, 48_000, InputChannels::Mono(6)).unwrap();
+        assert_eq!(c.channels, 7, "the narrowest stream that holds input 7");
+        assert_eq!(choose_input_config(&asio, 48_000, InputChannels::Stereo(4, 5)).unwrap().channels, 6);
+        assert_eq!(choose_input_config(&asio, 48_000, InputChannels::Mono(0)).unwrap().channels, 1);
+        assert_eq!(choose_input_config(&asio, 48_000, InputChannels::Stereo(0, 1)).unwrap().channels, 2);
+        // the producer for that stream takes input 7, nothing else
+        let (mut p, mut q) = CaptureProducer::new(usize::from(c.channels), InputChannels::Mono(6)).unwrap();
+        // input 7 carries 0.5, every other input its own number in hundredths
+        let data: Vec<f32> = (0..BLOCK_FRAMES).flat_map(|_| (0..7).map(|ch| if ch == 6 { 0.5 } else { (ch + 1) as f32 / 100.0 })).collect();
+        p.push_interleaved(&data);
+        let block = q.writer.pop().expect("a block");
+        assert!(block.left.iter().chain(block.right.iter()).all(|v| *v == 0.5), "input 7 recorded, on both sides");
+        // a device without that input is refused with what it has, not recorded from another one
+        let stereo_only = asio_inputs(2);
+        let err = choose_input_config(&stereo_only, 48_000, InputChannels::Mono(6)).unwrap_err();
+        assert!(err.contains("input 7") && err.contains("2 channel(s)"), "{err}");
+        assert!(matches!(CaptureProducer::new(2, InputChannels::Mono(6)), Err(StreamError::UnsupportedConfig(..))), "no silent clamp to the last channel");
+        assert!(CaptureProducer::new(2, InputChannels::Stereo(1, 2)).is_err());
+        // a rate the device does not offer is still named as such
+        assert!(choose_input_config(&asio, 96_000, InputChannels::Mono(0)).unwrap_err().contains("96000 Hz"));
+        // among equally wide streams the better format wins
+        let mixed = vec![
+            ConfigRange { channels: 2, min_rate_hz: 48_000, max_rate_hz: 48_000, sample_format: cpal::SampleFormat::I16 },
+            ConfigRange { channels: 2, min_rate_hz: 48_000, max_rate_hz: 48_000, sample_format: cpal::SampleFormat::F32 },
+        ];
+        assert_eq!(choose_input_config(&mixed, 48_000, InputChannels::Stereo(0, 1)).unwrap().sample_format, cpal::SampleFormat::F32);
+    }
+
     #[test]
     fn producer_blocks_are_stamped_contiguously_and_overflow_is_counted() {
-        let (mut p, mut q) = CaptureProducer::new(4, InputChannels::Stereo(2, 3));
+        let (mut p, mut q) = CaptureProducer::new(4, InputChannels::Stereo(2, 3)).unwrap();
         // 3 callbacks of 300 frames × 4 channels: channel 2 carries a ramp, channel 3 its negative
         for c in 0..3 {
             let data: Vec<f32> = (0..300)

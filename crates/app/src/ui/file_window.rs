@@ -1,4 +1,4 @@
-//! What the Save As and Open windows share (DATA-01, CORE-06; ADR 0009, ADR 0012): the folder
+//! What the Save As and Open windows share (DATA-01, CORE-06; ADR 0009, ADR 0013): the folder
 //! browser's state and drawing (path bar, places, list, list keys), how each window is built as
 //! an OS window of its own, the main window's wait for it, and the rule for a question's
 //! answers (a deliberate act, a moment after the question appeared).

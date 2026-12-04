@@ -8,7 +8,7 @@ use rawdawg_dsp::filter::{FilterMode, Svf};
 use rawdawg_dsp::math::{db_to_lin, sanitize};
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail, find_descriptor};
 use rawdawg_synthesizer::registry::{NoteKey, SustainTable, source_slot};
-use rawdawg_types::events::{EventKind, TimedEvent};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping, ParamUnit};
 use rawdawg_types::{AssetId, ParamId};
 use serde::{Deserialize, Serialize};
@@ -323,7 +323,7 @@ impl Sf2Player {
     }
 
     fn note_off(&mut self, key: NoteKey) {
-        let pedal = self.sustain.is_down(key.source, key.channel);
+        let pedal = self.sustain.is_down(key.channel);
         for v in &mut self.voices {
             if v.key == Some(key) && !v.released {
                 if pedal {
@@ -336,13 +336,95 @@ impl Sf2Player {
         }
     }
 
+    /// The engine's cancellation of `source` (every source when `None`).
     fn all_notes_off(&mut self, source: Option<u8>) {
+        // it lifts the pedals the source pressed (a pedal left down would hold the next notes;
+        // reviews 6163823108, 6164028285)
+        let lifted = self.sustain.cancel(source);
+        for ch in 0..16u8 {
+            if lifted & (1 << ch) != 0 {
+                self.release_sustained(ch);
+            }
+        }
+        match source {
+            // a panic of everything silences every voice
+            // a panic of everything silences every voice, and the transport's cancellation
+            // (Stop, Pause) its notes, whatever pedal is down
+            None => {
+                for v in &mut self.voices {
+                    if v.key.is_some() {
+                        v.released = true;
+                        v.env.note_off();
+                    }
+                }
+            }
+            Some(s) if s == source_slot(EventSource::Transport) => {
+                for v in &mut self.voices {
+                    if v.key.is_some_and(|k| k.source == s) {
+                        v.released = true;
+                        v.env.note_off();
+                    }
+                }
+            }
+            // a device's cancellation is a note off for each of its notes (one pass): a pedal
+            // another input holds keeps them, so a take replays it as it was heard (ADR 0012,
+            // review 6165370230)
+            Some(s) => {
+                for v in &mut self.voices {
+                    if let Some(k) = v.key
+                        && k.source == s
+                        && !v.released
+                    {
+                        if self.sustain.is_down(k.channel) {
+                            v.sustained = true;
+                        } else {
+                            v.released = true;
+                            v.env.note_off();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pedal of `channel` lifted: the notes it held end, whoever played them (ADR 0012).
+    fn release_sustained(&mut self, channel: u8) {
         for v in &mut self.voices {
             if let Some(k) = v.key
-                && source.is_none_or(|s| s == k.source)
+                && v.sustained
+                && k.channel == channel
             {
+                v.sustained = false;
                 v.released = true;
                 v.env.note_off();
+            }
+        }
+    }
+
+    /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
+    /// that channel; the other channels' play on. As with a note off, the sustain pedal holds
+    /// them until it lifts (MIDI 1.0, All Notes Off under the Hold pedal).
+    fn notes_off_channel(&mut self, source: u8, channel: u8) {
+        let pedal = self.sustain.is_down(channel);
+        for v in &mut self.voices {
+            if v.key.is_some_and(|k| k.source == source && k.channel == channel) && !v.released {
+                if pedal {
+                    v.sustained = true;
+                } else {
+                    v.released = true;
+                    v.env.note_off();
+                }
+            }
+        }
+    }
+
+    /// All sound off (CC 120) on MIDI `channel`: its voices stop at once, the other channels'
+    /// play on; bend and pedal keep their state.
+    fn sound_off(&mut self, channel: u8) {
+        for v in &mut self.voices {
+            if v.key.is_some_and(|k| k.channel == channel) {
+                v.key = None;
+                v.env.reset();
             }
         }
     }
@@ -356,21 +438,20 @@ impl Sf2Player {
                 let down = value >= 0.5;
                 self.sustain.set(source, ev.channel, down);
                 if !down {
-                    for v in &mut self.voices {
-                        if let Some(k) = v.key
-                            && v.sustained
-                            && k.source == source
-                            && k.channel == ev.channel
-                        {
-                            v.sustained = false;
-                            v.released = true;
-                            v.env.note_off();
-                        }
-                    }
+                    self.release_sustained(ev.channel);
                 }
             }
-            EventKind::Control { cc: 123, .. } => self.all_notes_off(Some(source)),
-            EventKind::Control { cc: 120, .. } | EventKind::Reset => self.reset(),
+            // a MIDI channel message: the notes of this source on this channel
+            EventKind::Control { cc: 123, .. } => self.notes_off_channel(source, ev.channel),
+            // all sound off (CC 120) silences the voices; the controllers stay (MIDI)
+            EventKind::Control { cc: 120, .. } => self.sound_off(ev.channel),
+            // reset all controllers (CC 121): bend centre, pedal up
+            EventKind::Control { cc: 121, .. } => {
+                for kind in [EventKind::PitchBend { value: 0.0 }, EventKind::Control { cc: 64, value: 0.0 }] {
+                    self.handle_event(&TimedEvent { kind, ..*ev });
+                }
+            }
+            EventKind::Reset => self.reset(),
             EventKind::PitchBend { value } => {
                 self.bend[usize::from(ev.channel) % 16] = value;
                 let bend = value * self.patch.bend_range;

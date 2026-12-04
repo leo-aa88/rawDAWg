@@ -236,3 +236,67 @@ fn vst3_notes_without_ids_are_addressed_by_pitch() {
     // VST3 addresses note expressions by id only, so id-less notes get pressure, not expressions
     check_pitch("VST3", &mut rt, false);
 }
+
+/// Device A holds notes on MIDI channels 0 and 1 while device B plays on channel 0; then A is
+/// ended the way rawDAWg's MIDI route ends a device: a note-off for each held note, on its
+/// channel, then the all-notes-off of A. B plays on until its own release. With `same_key`, B
+/// plays A's channel-0 note exactly: the same key, MIDI channel and note id (every device
+/// numbers its notes from 1), so only the source tells them apart.
+fn device_end_scenario(same_key: bool) -> Vec<(usize, TimedEvent)> {
+    let b_pitch = if same_key { 57 } else { 64 };
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let at = |block: usize, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(7, source, channel, kind));
+    vec![
+        at(0, a, 0, EventKind::NoteOn { note_id: 1, pitch: 57, velocity: 0.8 }),
+        at(0, a, 1, EventKind::NoteOn { note_id: 2, pitch: 60, velocity: 0.8 }),
+        at(0, b, 0, EventKind::NoteOn { note_id: 1, pitch: b_pitch, velocity: 0.7 }),
+        at(40, a, 0, EventKind::NoteOff { note_id: 1, pitch: 57 }),
+        at(40, a, 1, EventKind::NoteOff { note_id: 2, pitch: 60 }),
+        at(40, a, 0, EventKind::AllNotesOff { source: Some(a) }),
+        at(100, b, 0, EventKind::NoteOff { note_id: 1, pitch: b_pitch }),
+    ]
+}
+
+fn check_device_end(format: &str, hosted: &mut dyn Processor) {
+    for same_key in [false, true] {
+        let scenario = device_end_scenario(same_key);
+        let reference = render(native().as_mut(), &scenario);
+        hosted.reset();
+        let got = render(hosted, &scenario);
+        let d = max_diff(&got, &reference);
+        assert!(d < 1e-5, "{format}, same key {same_key}: ending one device must release its notes and only its notes (max diff {d})");
+        // B is still heard after A ended (both halves of the rendering hold left then right)
+        let n = got.len() / 2;
+        let b_alone = &got[60 * BLOCK..95 * BLOCK];
+        assert!(rawdawg_dsp::math::rms(b_alone) > 0.01, "{format}, same key {same_key}: the other device's note was cut");
+        assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}, same key {same_key}: released, nothing hangs");
+    }
+}
+
+#[test]
+fn clap_a_device_that_ends_releases_its_notes_and_spares_the_others() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    check_device_end("CLAP", &mut rt);
+}
+
+#[test]
+fn vst3_a_device_that_ends_releases_its_notes_and_spares_the_others() {
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    // SAFETY: the module was described above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    check_device_end("VST3", &mut rt);
+}

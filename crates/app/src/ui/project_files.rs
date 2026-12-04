@@ -206,6 +206,13 @@ impl App {
     /// the project, then open the other one. A project never saved goes through Save As first;
     /// a save that is refused asks again, with the reason.
     pub(crate) fn save_and_open(&mut self, next: PathBuf) -> OpenRequest {
+        // a recording session that started while the question was up: nothing is saved or opened
+        // until its take is in (checked before anything is changed); the question stays, saying why
+        if self.recording_blocks() {
+            self.files.open_prompt = Some(next);
+            self.files.prompt_note = Some(self.status_line.clone());
+            return OpenRequest::Waiting;
+        }
         self.files.open_prompt = None;
         self.save_project_checked();
         if !self.history.is_dirty() {
@@ -572,7 +579,7 @@ impl App {
     /// Save to the current folder (revision stamped; autosaves cleared on success).
     pub(crate) fn save_project_checked(&mut self) {
         // one save at a time: a Save As running (its trash step included) holds every other save
-        if self.saving_blocks() {
+        if self.saving_blocks() || self.recording_blocks() {
             return;
         }
         if let Some(r) = &self.files.read_only {
@@ -619,7 +626,7 @@ impl App {
         }
         // the project is held as it is until the save is done: what is written is what is open
         // and nothing is half-way into it: recording, writing automation, a drag on a control
-        if self.record.take.is_some() || self.record.audio.is_some() {
+        if self.recording_blocks() {
             self.files.error = Some("Stop recording first: Save As writes the project as it is".into());
             return;
         }
@@ -891,6 +898,13 @@ impl App {
             self.status_line = "Saving… rawDAWg closes when the save is done".into();
             return;
         }
+        // a recording session holds rawDAWg open until its take is in (a "Save and close" that
+        // finished meanwhile included): nothing closes on a recording
+        if close_requested && self.recording_blocks() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.files.closing = false;
+            return;
+        }
         // closing the main window gives up a Save As in progress first (also one "Save and
         // close" opened: asking again is the answer to a second close), and an Open window
         if close_requested && matches!(self.files.dialog, Some(FileDialog::SaveAs | FileDialog::Open)) {
@@ -945,11 +959,12 @@ impl App {
         }
     }
 
-    /// A recording or an audio take is under way: switching projects waits until it is stopped
-    /// (the take belongs to this project and is written into its folder). Says so when it does.
+    /// A recording session is on ([`Self::recording_session`]): project persistence (Save,
+    /// Save As, Open, New, Close) waits until the engine ended the recording and its take is
+    /// committed (the two are exclusive; the take belongs to this project). Says so when it does.
     pub(crate) fn recording_blocks(&mut self) -> bool {
-        if self.record.take.is_some() || self.record.audio.is_some() {
-            self.status_line = "Stop recording first: the take belongs to this project".into();
+        if self.recording_session() {
+            self.status_line = "Recording… stop recording first: saving, opening and closing wait until the take is in".into();
             true
         } else {
             false
@@ -1432,11 +1447,22 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         });
     }
     // ---- unsaved changes on close
+    /// A prompt's answer waits while a recording session is on (it may have started while the
+    /// prompt was open): the prompt stays, saying why.
+    fn prompt_waits_for_recording(app: &mut App) -> bool {
+        let waits = app.recording_blocks();
+        if waits {
+            app.files.prompt_note = Some(app.status_line.clone());
+        }
+        waits
+    }
     if app.files.close_prompt {
         egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label("Save the project before closing?");
             ui.horizontal(|ui| {
-                if ui.button("Save and close").clicked() {
+                // a recording that started while the prompt was open: nothing is saved, given
+                // up or closed until it is in (checked before anything is changed)
+                if ui.button("Save and close").clicked() && !prompt_waits_for_recording(app) {
                     app.save_project_checked();
                     app.files.close_prompt = false;
                     if !app.history.is_dirty() {
@@ -1451,7 +1477,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                         app.files.prompt_note = Some(app.status_line.clone());
                     }
                 }
-                if ui.button("Discard and close").clicked() {
+                if ui.button("Discard and close").clicked() && !prompt_waits_for_recording(app) {
                     app.give_up_session_work();
                     app.history.mark_saved();
                     app.files.close_prompt = false;
@@ -1474,7 +1500,9 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         egui::Window::new("Unsaved changes").id(egui::Id::unique("open-unsaved-prompt")).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(format!("Save the current project before opening {name}?"));
             ui.horizontal(|ui| {
-                if ui.button("Save and open").clicked() {
+                // a recording that started while the prompt was open: nothing is saved or
+                // opened until it is in (checked before anything is changed)
+                if ui.button("Save and open").clicked() && !prompt_waits_for_recording(app) {
                     app.save_and_open(next.clone());
                 }
                 // the current work goes only once the other project opened (see open_project_checked)

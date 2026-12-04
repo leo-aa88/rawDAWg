@@ -1,7 +1,7 @@
 # Implementation plan — File › Open in a window of its own
 
 Status: implemented on branch `feat/open-window`, the four owner decisions with their defaults
-(ADR 0012 holds what was decided and what an independent review changed; the desktop gate is
+(ADR 0013 holds what was decided and what an independent review changed; the desktop gate is
 open) · Date: 2026-12-01 · Requirements: DATA-01, CORE-06 (no specification text changes) ·
 Builds on ADR 0009 (the Save As window, PR #37, merged as `a8c0120`)
 
@@ -133,7 +133,7 @@ unsaved changes as before.
 
 ## Scope, invariants, failure model, accepted limitations
 
-Recorded in [ADR 0012](../adr/0012-open-window.md) ("Scope"); reviews judge findings against it.
+Recorded in [ADR 0013](../adr/0013-open-window.md) ("Scope"); reviews judge findings against it.
 
 ## Slices
 
@@ -141,7 +141,7 @@ Each slice ends with the six checks of AGENTS.md green, tests mutation-checked, 
 commit. Branch `feat/open-window` from `origin/main` (the checkout is on the merged
 `feat/save-as-window`, nine commits behind).
 
-1. **Record the decision.** ADR 0012 (0010 and 0011 are taken by PR #43's branch): context,
+1. **Record the decision.** ADR 0013 (0010–0012 are taken by PR #43; written as 0012 and renumbered when PR #43 was merged first): context,
    decision and alternatives from "Design"; the Scope, Invariants, Failure model and Accepted
    limitations sections move there, and this file keeps the slices and links to it. `PROGRESS.md`
    entry.
@@ -159,7 +159,7 @@ commit. Branch `feat/open-window` from `origin/main` (the checkout is on the mer
    section and in troubleshooting), `docs/verification/requirements.md` (DATA-01, CORE-06
    evidence), `PROGRESS.md` (the gate "Save As window on desktops" becomes "File windows on
    desktops" and gains the Open steps; commands with exit statuses), the `--ui-preset` help text
-   in `cli.rs`. Then one independent review that gets the diff and ADR 0012, not conclusions.
+   in `cli.rs`. Then one independent review that gets the diff and ADR 0013, not conclusions.
 
 ## Verification criteria
 

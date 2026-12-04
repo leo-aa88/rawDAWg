@@ -554,7 +554,7 @@ fn automation_curve_schedules_sampled_param_events_and_renders_a_ramp() {
     // master gain: 0 at bar 1, linear to 1 at bar 2 (tick 3840), step down to 0.25 at bar 3 start
     let (p, _) =
         automation_song(vec![(0, 0.0, Interpolation::Linear), (3840, 1.0, Interpolation::Linear), (3841, 0.25, Interpolation::Step)], rawdawg_project::AutomationMode::Read);
-    let s = Schedule::for_song(&p, &p.tempo_map().unwrap(), SampleRate(48_000));
+    let s = Schedule::for_song(&p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
     assert!(!s.params.is_empty());
     assert_eq!(s.params[0].frame, 0);
     assert_eq!(s.params[0].value, 0.0);
@@ -575,7 +575,7 @@ fn automation_curve_schedules_sampled_param_events_and_renders_a_ramp() {
     assert!(late > 0.1 && after < late * 0.5, "step down to 0.25 after bar 2: late {late} after {after}");
     // Off mode produces no events
     let (p_off, _) = automation_song(vec![(0, 0.0, Interpolation::Linear), (3840, 1.0, Interpolation::Linear)], rawdawg_project::AutomationMode::Off);
-    assert!(Schedule::for_song(&p_off, &p_off.tempo_map().unwrap(), SampleRate(48_000)).params.is_empty());
+    assert!(Schedule::for_song(&p_off, &p_off.tempo_map().unwrap(), SampleRate(48_000)).unwrap().params.is_empty());
 }
 
 #[test]
@@ -1473,14 +1473,14 @@ fn pattern_automation_loops_with_the_pattern_and_follows_its_clips_in_song_mode(
         muted: false,
         content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(1920), looped: true },
     });
-    let s = Schedule::for_song(&p, &tempo, rate);
+    let s = Schedule::for_song(&p, &tempo, rate).unwrap();
     let events: Vec<(i64, f32)> = s.params.iter().map(|q| (q.frame, q.value)).collect();
     // clip at bar 3 (frame 192000), entering half way: loud; the pattern restarts at frame
     // 240000 (quiet), its step comes at 288000 (loud), it restarts at 336000 (quiet)
     assert_eq!(events, vec![(192_000, 1.0), (240_000, 0.2), (288_000, 1.0), (336_000, 0.2)]);
     // an Off pattern curve plays nowhere
     p.automation[0].mode = rawdawg_project::AutomationMode::Off;
-    assert!(Schedule::for_song(&p, &tempo, rate).params.is_empty());
+    assert!(Schedule::for_song(&p, &tempo, rate).unwrap().params.is_empty());
     assert!(Schedule::for_pattern(&p, pid, &tempo, rate).params.is_empty());
 }
 
@@ -1549,13 +1549,15 @@ fn timed_live_events_land_on_their_stream_frame_or_are_counted_late() {
     assert_eq!(late, 1);
     let d = (0..8000).map(|k| (late_out[1024 + k] - reference[1024 + k]).abs()).fold(0.0f32, f32::max);
     assert!(d < 1e-6, "late = as soon as possible (max diff {d})");
-    // the hold is bounded: beyond its capacity events play at once and count as late
+    // the hold is bounded: the event that does not fit is dropped and its source cancelled
+    // (which empties the source's part of the hold but its note-offs, so the rest fits
+    // again), counted late
     let many: Vec<EngineCommand> = (0..rawdawg_audio_engine::engine::MAX_PENDING_LIVE as u64 + 10)
-        .map(|k| EngineCommand::LiveAt { channel: ch, event: TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, 1, 69), stream_frame: 100_000 + k })
+        .map(|k| EngineCommand::LiveAt { channel: ch, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, k as u32, 69, 0.9), stream_frame: 100_000 + k })
         .collect();
     let many = std::cell::RefCell::new(Some(many));
     let (_, late) = run(&|b| if b == 1 { many.borrow_mut().take().unwrap() } else { vec![] }, 3);
-    assert_eq!(late, 10);
+    assert_eq!(late, 1);
 }
 
 #[test]
@@ -1684,4 +1686,2751 @@ fn a_morph_rack_keeps_its_notes_and_automated_position_across_a_recompile() {
     for (k, block) in out[swap_at - 256..swap_at + 2048].chunks(256).enumerate() {
         assert!(rms(block) > 0.01, "the note keeps sounding through the swap (block {k})");
     }
+}
+
+/// An engine on the default project's synth channel, with its live input sender.
+fn live_rig(block: usize) -> (Engine, rawdawg_audio_engine::EngineHandle, rawdawg_audio_engine::LiveInputSender, rawdawg_types::ChannelId) {
+    live_rig_with(block, &EngineLimits::DEFAULT)
+}
+
+/// [`live_rig`] with other limits.
+fn live_rig_with(block: usize, limits: &EngineLimits) -> (Engine, rawdawg_audio_engine::EngineHandle, rawdawg_audio_engine::LiveInputSender, rawdawg_types::ChannelId) {
+    live_rig_notes(block, limits, &[])
+}
+
+/// [`live_rig_with`] on a pattern with these notes.
+fn live_rig_notes(
+    block: usize,
+    limits: &EngineLimits,
+    notes: &[(i64, i64, u8)],
+) -> (Engine, rawdawg_audio_engine::EngineHandle, rawdawg_audio_engine::LiveInputSender, rawdawg_types::ChannelId) {
+    assert!(limits.is_valid());
+    let p = project_with_notes(notes);
+    let ch = p.channels[0].id;
+    let plan = compile(&p, 1, block, limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), block, limits);
+    engine.install_plan(plan);
+    let live = handle.take_live_input().expect("one live input");
+    (engine, handle, live, ch)
+}
+
+fn render_peak(engine: &mut Engine, block: usize, blocks: usize) -> f32 {
+    let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
+    let mut peak = 0.0f32;
+    for _ in 0..blocks {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        peak = l.iter().chain(&r).fold(peak, |m, s| m.max(s.abs()));
+    }
+    peak
+}
+
+#[test]
+fn a_burst_of_direct_input_is_rendered_without_allocating_and_in_bounded_batches() {
+    use rawdawg_audio_engine::engine::{LIVE_CANCEL_RESERVE, MAX_INPUTS_PER_BLOCK};
+    let (mut engine, handle, mut live, ch) = live_rig(64);
+    render_peak(&mut engine, 64, 1);
+    let capacity = live.free_slots();
+    // every slot but the reserve, all due in the next block: notes, releases and controllers
+    // from 24 devices (one source gets one frame per event: a block holds 64 of its events)
+    let burst = capacity - LIVE_CANCEL_RESERVE;
+    assert!(burst > 2 * MAX_INPUTS_PER_BLOCK, "the burst is larger than a block's batch");
+    for k in 0..burst as u32 {
+        let src = EventSource::MidiDevice((k / 3 % 24) as u16);
+        let pitch = 36 + (k % 48) as u8;
+        let event = match k % 3 {
+            0 => TimedEvent::note_on(0, src, 0, k, pitch, 0.5),
+            1 => TimedEvent::note_off(0, src, 0, k - 1, pitch),
+            _ => TimedEvent::new(0, src, 0, rawdawg_types::events::EventKind::Control { cc: 1, value: (k % 128) as f32 / 127.0 }),
+        };
+        // a device's timestamps only move forward: spread over the next block in order
+        assert!(live.send_event(ch, event, 64 + u64::from(k) * 64 / burst as u64), "event {k}");
+    }
+    assert!(!live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.5), 64), "the reserve is not for events");
+    assert_eq!(handle.status.live_input_overflows.get(), 1, "and the refusal is counted");
+    // one block takes one batch, and sorting and staging it allocate nothing
+    let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+    let (_, allocs) = measure_rt(|| engine.render_block(&mut l, &mut r));
+    assert_eq!(allocs, 0, "the render thread allocated while taking a burst of direct input");
+    assert_eq!(live.free_slots() - LIVE_CANCEL_RESERVE, MAX_INPUTS_PER_BLOCK, "one batch per block, not the whole queue");
+    // the rest follows in later blocks, still without allocating
+    let (_, allocs) = measure_rt(|| {
+        for _ in 0..8 {
+            engine.render_block(&mut l, &mut r);
+        }
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(live.free_slots(), capacity, "drained");
+    assert_eq!(handle.status.dropped_events.get(), 0, "nothing was dropped on the way");
+}
+
+#[test]
+fn a_cancel_on_the_live_queue_ends_every_note_sent_before_it_staged_held_or_sounding() {
+    let src = EventSource::MidiDevice(0);
+    let on = |id| TimedEvent::note_on(0, src, 0, id, 60, 0.9);
+    // reference: without a cancel the notes sound
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, on(1), 256 + 100));
+    assert!(render_peak(&mut engine, 256, 40) > 0.01);
+    // staged in this block (frame 100 of it), then cancelled in the same drain: never starts
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, on(1), 256 + 100));
+    assert!(live.send_cancel(src));
+    assert_eq!(render_peak(&mut engine, 256, 40), 0.0, "a note staged before the cancel must not start after it");
+    // held for a later block, then cancelled
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, on(1), 256 * 4));
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_cancel(src));
+    assert_eq!(render_peak(&mut engine, 256, 40), 0.0, "a held note must not start after the cancel");
+    // sounding, then cancelled: released
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, on(1), 256));
+    assert!(render_peak(&mut engine, 256, 10) > 0.01);
+    assert!(live.send_cancel(src));
+    render_peak(&mut engine, 256, 400);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "released");
+    // only that source: another device's note plays on
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(1), 0, 1, 60, 0.9), 256 + 100));
+    assert!(live.send_cancel(src));
+    assert!(render_peak(&mut engine, 256, 40) > 0.01, "another source is not cancelled");
+}
+
+#[test]
+fn a_panic_also_drops_direct_notes_already_staged_in_its_block() {
+    let src = EventSource::MidiDevice(0);
+    for panic in [EngineCommand::Panic { source: Some(src) }, EngineCommand::Panic { source: None }] {
+        let (mut engine, mut handle, mut live, ch) = live_rig(256);
+        render_peak(&mut engine, 256, 1);
+        // the direct note is drained into this block at frame 100; the panic comes after it
+        assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 100));
+        handle.send(panic.clone()).unwrap();
+        assert_eq!(render_peak(&mut engine, 256, 40), 0.0, "{panic:?}: the note started after the panic");
+    }
+}
+
+#[test]
+fn a_cancel_is_an_exact_position_in_the_live_queue() {
+    use rawdawg_audio_engine::engine::LIVE_CANCEL_RESERVE;
+    let (mut engine, _handle, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    let noisy = EventSource::MidiDevice(1);
+    let src = EventSource::MidiDevice(0);
+    // a note of `src` four batches deep, then the queue fills completely
+    while live.free_slots() > LIVE_CANCEL_RESERVE + 1 {
+        assert!(live.send_event(ch, TimedEvent::new(0, noisy, 0, rawdawg_types::events::EventKind::PitchBend { value: 0.0 }), 256 + 100));
+    }
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 100));
+    while live.send_cancel(noisy) {}
+    assert!(!live.send_cancel(src), "no room: the caller keeps it (the route owes it)");
+    // a batch later there is room: queued now, behind the note
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_cancel(src));
+    // and a key sent after it plays, though the queue is still full of other traffic
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 2, 64, 0.9), 0));
+    let mut heard = 0.0f32;
+    for _ in 0..40 {
+        heard = heard.max(render_peak(&mut engine, 256, 1));
+    }
+    assert!(heard > 0.01, "the key after the cancellation was erased");
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 2, 64), 0));
+    render_peak(&mut engine, 256, 400);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "the note before the cancellation still sounds");
+}
+
+#[test]
+fn an_event_that_spills_over_twice_keeps_its_place_before_its_sources_later_events() {
+    // the review's probe: 32-frame blocks, 64 late bends, then a note-on and its note-off of
+    // the same source on later frames. The note-on spills into two later blocks; it used to be
+    // appended behind its own held release and sound for good
+    let (mut engine, handle, mut live, ch) = live_rig(32);
+    render_peak(&mut engine, 32, 8);
+    let src = EventSource::MidiDevice(0);
+    for k in 0..64u64 {
+        assert!(live.send_event(ch, TimedEvent::new(0, src, 0, rawdawg_types::events::EventKind::PitchBend { value: 0.0 }), 10 + k));
+    }
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 200));
+    // due in the block after the next one (320..352): still held while the note-on spills
+    // the second time
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 330));
+    render_peak(&mut engine, 32, 6000);
+    assert!(render_peak(&mut engine, 32, 20) < 1e-4, "the note-on was put behind its release");
+    assert_eq!(handle.status.dropped_events.get(), 0, "nothing was dropped");
+}
+
+#[test]
+fn a_release_never_overtakes_its_note_inside_the_engine() {
+    let src = EventSource::MidiDevice(0);
+    let sounding_after = |engine: &mut Engine| {
+        render_peak(engine, 256, 400);
+        render_peak(engine, 256, 4)
+    };
+    // both late: they used to land on frame 0 together, where the release sorts first
+    let (mut engine, _h, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 4);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 10));
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 20));
+    assert!(sounding_after(&mut engine) < 1e-4, "two late events: the release came first and the note stuck");
+    assert_eq!(_h.status.late_events.get(), 2, "both were late");
+    // both held for one later block: drained in the order they came, or the release (placed
+    // first) would push its note-on behind it
+    let (mut engine, _h2, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 * 4 + 10));
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 256 * 4 + 20));
+    assert!(sounding_after(&mut engine) < 1e-4, "a held pair was drained out of order and the note stuck");
+    // the hold is full: the note-on is held, the release used to play at once
+    let (mut engine, handle, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    let far = 256 * 30;
+    for k in 0..rawdawg_audio_engine::engine::MAX_PENDING_LIVE as u64 - 1 {
+        assert!(live.send_event(ch, TimedEvent::new(0, EventSource::MidiDevice(5), 0, rawdawg_types::events::EventKind::PitchBend { value: 0.0 }), far + 400 + k));
+    }
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), far));
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), far + 300));
+    render_peak(&mut engine, 256, 1);
+    assert!(handle.status.dropped_events.get() >= 1, "the event that did not fit is counted");
+    assert!(sounding_after(&mut engine) < 1e-4, "the held note started after its release");
+    // the same pair through the UI's command queue, both late after a burst of other commands
+    let (mut engine, mut handle, _live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 4);
+    let instance = engine.plan().channels[0].instance_id;
+    for _ in 0..rawdawg_audio_engine::engine::MAX_INPUTS_PER_BLOCK + 10 {
+        handle.send(EngineCommand::Param { instance, id: rawdawg_types::ParamId(u32::MAX), value: 0.5 }).unwrap();
+    }
+    handle.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::note_on(0, src, 0, 1, 60, 0.9), stream_frame: 10 }).unwrap();
+    handle.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::note_off(0, src, 0, 1, 60), stream_frame: 20 }).unwrap();
+    assert!(sounding_after(&mut engine) < 1e-4, "a pair split across command batches stuck");
+    // and a release lost to a full command queue becomes a cancellation of its source
+    let (mut engine, mut handle, _live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.9) }).unwrap();
+    while handle.send(EngineCommand::Param { instance, id: rawdawg_types::ParamId(u32::MAX), value: 0.5 }).is_ok() {}
+    assert!(handle.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 1, 60) }).is_err());
+    // its panic is owed: queued by the UI's next frame that finds room
+    for _ in 0..400 {
+        render_peak(&mut engine, 256, 1);
+        handle.flush_panics();
+    }
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "the note whose release did not fit is still sounding");
+    // and a key typed after that panic plays
+    handle.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 2, 64, 0.9) }).unwrap();
+    assert!(render_peak(&mut engine, 256, 20) > 0.01, "the key after the owed panic was cut");
+}
+
+#[test]
+fn two_writes_of_one_parameter_in_one_block_end_on_the_later_one() {
+    // the review's probe: two edits of one parameter in one callback, the later one lower
+    let (mut engine, mut handle, _live, _ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    let instance = engine.plan().channels[0].instance_id;
+    let id = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    handle.send(EngineCommand::Param { instance, id, value: 0.9 }).unwrap();
+    handle.send(EngineCommand::Param { instance, id, value: 0.1 }).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let got = engine.plan_mut().channels[0].processor.param(id).expect("the synth has a master gain");
+    assert!((got - 0.1).abs() < 1e-4, "the earlier write applied last: {got}");
+}
+
+#[test]
+fn the_block_stamp_is_one_blocks_or_none() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (mut engine, handle, _live, _ch) = live_rig(256);
+    let st = &handle.status;
+    assert_eq!(st.block_stamp(), None, "nothing rendered yet: no stamp to place events with");
+    render_peak(&mut engine, 256, 3);
+    let stamp = st.block_stamp().expect("a consistent stamp");
+    assert_eq!((stamp.start_frame, stamp.frames), (512, 256));
+    // a reader that meets the writer halfway (new time written, frame and length not yet)
+    // gets nothing rather than a mix of two blocks
+    st.stamp_seq.fetch_add(1, SeqCst);
+    st.block_wall_us.store(stamp.wall_us + 5_333, SeqCst);
+    assert_eq!(st.block_stamp(), None);
+    st.block_start_frame.store(768, SeqCst);
+    st.stamp_seq.fetch_add(1, SeqCst);
+    assert_eq!(st.block_stamp().map(|s| s.start_frame), Some(768), "complete again: the new block");
+}
+
+#[test]
+fn a_panic_of_every_source_ends_exactly_the_direct_input_sent_before_it() {
+    use rawdawg_audio_engine::engine::MAX_INPUTS_PER_BLOCK;
+    use rawdawg_types::events::EventKind;
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let controller = |k: u32| TimedEvent::new(0, EventSource::MidiDevice(2 + (k % 16) as u16), 0, EventKind::Control { cc: 1, value: 0.0 });
+    // the review's probe: a full batch of other traffic, a note behind it, then Escape. The
+    // note was sent before the panic; it used to be drained a block after it and sound on
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    for k in 0..MAX_INPUTS_PER_BLOCK as u32 {
+        assert!(live.send_event(ch, controller(k), 0));
+    }
+    assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 0));
+    handle.send(EngineCommand::Panic { source: None }).unwrap();
+    assert_eq!(render_peak(&mut engine, 256, 40), 0.0, "a note sent before the panic survived it");
+    assert_eq!(handle.status.dropped_events.get(), 0);
+    // the inverse: the panic first, then a direct note. The live queue is drained first, and
+    // the panic used to erase the note sent after it
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Panic { source: None }).unwrap();
+    assert!(live.send_event(ch, TimedEvent::note_on(0, b, 0, 1, 60, 0.9), 256 + 10));
+    assert!(render_peak(&mut engine, 256, 40) > 0.01, "a note sent after the panic was erased by it");
+    // a panic that waited for room in the command queue: a note sounding before it ends, a
+    // note sent after it waits for it and then plays
+    for later in [false, true] {
+        let (mut engine, mut handle, mut live, ch) = live_rig(256);
+        render_peak(&mut engine, 256, 1);
+        assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 256));
+        assert!(render_peak(&mut engine, 256, 4) > 0.01);
+        while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+        assert!(handle.send(EngineCommand::Panic { source: None }).is_ok(), "no room: the handle keeps the panic (nothing to retry)");
+        if later {
+            assert!(live.send_event(ch, TimedEvent::note_on(0, b, 0, 1, 64, 0.9), 0));
+        }
+        for _ in 0..400 {
+            handle.flush_panics();
+            render_peak(&mut engine, 256, 1);
+        }
+        let heard = render_peak(&mut engine, 256, 4);
+        if later {
+            assert!(heard > 0.01, "the note sent after the owed panic was erased by it");
+        } else {
+            assert!(heard < 1e-4, "the owed panic did not end the note sent before it");
+        }
+    }
+}
+
+#[test]
+fn a_cancel_releases_its_notes_even_when_its_block_is_full() {
+    use rawdawg_types::events::EventKind;
+    // the smallest valid stage: 16 events per channel and block
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let bend = TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 });
+    let sounding_after = |engine: &mut Engine| {
+        render_peak(engine, 256, 400);
+        render_peak(engine, 256, 4)
+    };
+    // the review's probe: a sounding note, a block filled by another device, then the cancel.
+    // Its release found no room and was dropped; the note sounded on. With a key sent after
+    // the cancel, that key must wait behind the release, not be cut by it
+    for later in [false, true] {
+        let (mut engine, handle, mut live, ch) = live_rig_with(256, &limits);
+        render_peak(&mut engine, 256, 1);
+        assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 256));
+        assert!(render_peak(&mut engine, 256, 10) > 0.01);
+        for _ in 0..16 {
+            assert!(live.send_event(ch, bend, 0));
+        }
+        assert!(live.send_cancel(a));
+        if later {
+            assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 2, 64, 0.9), 0));
+        }
+        let heard = sounding_after(&mut engine);
+        if later {
+            assert!(heard > 0.01, "the key sent after the cancel was cut by its release");
+        } else {
+            assert!(heard < 1e-4, "the cancel's release was lost in a full block");
+        }
+        assert_eq!(handle.status.dropped_events.get(), 0, "nothing is dropped: the release waits a block");
+    }
+    // a note-off that finds the block full: its note still ends (the source's release follows
+    // in the next block)
+    let (mut engine, handle, mut live, ch) = live_rig_with(256, &limits);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 256));
+    assert!(render_peak(&mut engine, 256, 10) > 0.01);
+    for _ in 0..16 {
+        assert!(live.send_event(ch, bend, 0));
+    }
+    assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 1, 60), 0));
+    assert!(sounding_after(&mut engine) < 1e-4, "a note-off dropped in a full block left its note sounding");
+    assert_eq!(handle.status.dropped_events.get(), 1, "the note-off that did not fit is counted");
+    // the same for All Notes Off (CC 123), a note off for each note of its channel (MIDI 1.0)
+    let (mut engine, handle, mut live, ch) = live_rig_with(256, &limits);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 256));
+    assert!(render_peak(&mut engine, 256, 10) > 0.01);
+    for _ in 0..16 {
+        assert!(live.send_event(ch, bend, 0));
+    }
+    assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 }), 0));
+    assert!(sounding_after(&mut engine) < 1e-4, "an All Notes Off dropped in a full block left its note sounding");
+    assert_eq!(handle.status.dropped_events.get(), 1, "the All Notes Off that did not fit is counted");
+    // review 6163823108: a sustain pedal-up (or a Reset All Controllers) that finds the block
+    // full was dropped and the pedal held its note for good. It is owed to its channel and
+    // lifts the pedal at the start of the next block; the source's later events wait behind it
+    let pedal = |value| TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value });
+    for lift in [pedal(0.0), TimedEvent::new(0, a, 0, EventKind::Control { cc: 121, value: 0.0 })] {
+        let (mut engine, handle, mut live, ch) = live_rig_with(256, &limits);
+        render_peak(&mut engine, 256, 1);
+        assert!(live.send_event(ch, pedal(1.0), 256));
+        assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 256));
+        assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 1, 60), 512));
+        assert!(sounding_after(&mut engine) > 0.01, "the pedal holds the note");
+        for _ in 0..16 {
+            assert!(live.send_event(ch, bend, 0));
+        }
+        assert!(live.send_event(ch, lift, 0));
+        // the next key of the device, sent after the lift, sounds after it: not held by the pedal
+        assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 2, 64, 0.9), 0));
+        assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 2, 64), 0));
+        assert!(sounding_after(&mut engine) < 1e-4, "{:?} dropped in a full block left the pedal holding its note", lift.kind);
+        assert_eq!(handle.status.dropped_events.get(), 1, "the lift that did not fit is counted");
+    }
+    // review 6163823108: a lift owed when the device is cancelled in the same block was
+    // dropped with the cancellation, and the pedal stayed down: the device's next note, played
+    // with the pedal up, was held. A pedal-up survives a cancellation as a note-off does (a
+    // hosted plugin learns of no per-device cancellation), a Reset All Controllers as the
+    // pedal-up it owes; and the next note ends
+    for lift in [pedal(0.0), TimedEvent::new(0, a, 0, EventKind::Control { cc: 121, value: 0.0 })] {
+        let (mut engine, _handle, mut live, ch) = live_rig_with(256, &limits);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
+        engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        render_peak(&mut engine, 256, 1);
+        assert!(live.send_event(ch, pedal(1.0), 256));
+        render_peak(&mut engine, 256, 2);
+        for _ in 0..16 {
+            assert!(live.send_event(ch, bend, 0));
+        }
+        assert!(live.send_event(ch, lift, 0));
+        assert!(live.send_cancel(a));
+        render_peak(&mut engine, 256, 4);
+        let controls: Vec<EventKind> = seen.lock().unwrap().iter().map(|(_, k)| *k).filter(|k| matches!(k, EventKind::Control { cc: 64 | 121, .. })).collect();
+        assert_eq!(controls, vec![EventKind::Control { cc: 64, value: 1.0 }, EventKind::Control { cc: 64, value: 0.0 }], "{:?}: the pedal lifts after the cancellation", lift.kind);
+    }
+    // in the instrument: the cancellation itself lifts the device's pedal, so its next note,
+    // played with the pedal up, ends
+    let (mut engine, _handle, mut live, ch) = live_rig_with(256, &limits);
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, pedal(1.0), 256));
+    render_peak(&mut engine, 256, 2);
+    assert!(live.send_cancel(a));
+    render_peak(&mut engine, 256, 2);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 3, 67, 0.9), 0));
+    assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 3, 67), 0));
+    assert!(sounding_after(&mut engine) < 1e-4, "the next note was held by a pedal the cancellation left down");
+}
+
+#[test]
+fn the_recorder_gets_the_notes_the_engine_played_and_the_releases_of_a_cancel() {
+    use rawdawg_audio_engine::Take;
+    use rawdawg_types::events::EventKind;
+    let src = EventSource::MidiDevice(0);
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let mut take = Take::new(
+        rawdawg_types::PatternId::new(),
+        ch,
+        1 << 20,
+        0,
+        false,
+        rawdawg_transport::TempoMap::constant(rawdawg_types::units::UsPerQuarter(500_000)),
+        SampleRate(48_000),
+        0.0,
+    );
+    // the review's probe: a note staged at frame 100 of the next block and cancelled in the
+    // same drain. It never plays, and it used to be recorded anyway
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 100));
+    assert!(live.send_cancel(src));
+    assert_eq!(render_peak(&mut engine, 256, 4), 0.0);
+    while let Some(ev) = handle.poll_recorded() {
+        assert!(!matches!(ev.event.kind, EventKind::NoteOn { .. }), "recorded a note the engine never played: {ev:?}");
+        take.push(ev);
+    }
+    // a sounding note ended by a cancel ends there in the take too (25 frames per tick)
+    let on_frame: u64 = 256 * 5;
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 2, 64, 0.9), on_frame));
+    assert!(render_peak(&mut engine, 256, 10) > 0.01);
+    let cancel_frame: u64 = 256 * 15;
+    assert!(live.send_cancel(src));
+    render_peak(&mut engine, 256, 40);
+    while let Some(ev) = handle.poll_recorded() {
+        take.push(ev);
+    }
+    take.finish(48_000 * 4);
+    assert_eq!(take.notes.len(), 1, "{:?}", take.notes);
+    assert_eq!(take.notes[0].pitch, 64);
+    assert_eq!(take.notes[0].tick.0, on_frame as i64 / 25);
+    assert_eq!(take.notes[0].duration_ticks.0, (cancel_frame - on_frame) as i64 / 25, "the note runs to the cancel, not to the end of the take");
+}
+
+#[test]
+fn a_source_cancellation_under_pressure_never_becomes_a_release_of_every_source() {
+    use rawdawg_audio_engine::engine::OWED_RELEASES;
+    use rawdawg_types::events::EventKind;
+    // the review's probe, past the boundary: the smallest valid stage filled by one device,
+    // then more cancellations of other devices than the engine can owe at once. The ninth used
+    // to turn into a release of every source and cut device 0's held note
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    // devices the synth tells apart from device 0 (it folds device numbers into a few voice
+    // source slots; a device sharing device 0's slot would release its note by design)
+    let slot = rawdawg_synthesizer::registry::source_slot;
+    let devices: Vec<u16> = (1..).filter(|&d| slot(EventSource::MidiDevice(d)) != slot(EventSource::MidiDevice(0))).take(OWED_RELEASES + 8).collect();
+    let run = |held: u16| {
+        let (mut engine, handle, mut live, ch) = live_rig_with(256, &limits);
+        render_peak(&mut engine, 256, 1);
+        assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(held), 0, 1, 60, 0.9), 256));
+        assert!(render_peak(&mut engine, 256, 10) > 0.01);
+        let filler = EventSource::MidiDevice(u16::MAX);
+        for _ in 0..16 {
+            assert!(live.send_event(ch, TimedEvent::new(0, filler, 0, EventKind::PitchBend { value: 0.0 }), 0));
+        }
+        for &d in &devices {
+            assert!(live.send_cancel(EventSource::MidiDevice(d)), "cancel {d}");
+        }
+        render_peak(&mut engine, 256, 400);
+        let heard = render_peak(&mut engine, 256, 4);
+        assert_eq!(handle.status.dropped_events.get(), 0, "nothing dropped: the input waits");
+        heard
+    };
+    assert!(run(0) > 0.01, "a device nobody cancelled was released");
+    // and the cancellations past the boundary still happen, in later blocks
+    assert!(run(*devices.last().unwrap()) < 1e-4, "the last cancellation was lost");
+}
+
+#[test]
+fn a_panic_that_did_not_fit_is_kept_not_handed_back() {
+    // the review's probe: a full command queue, Escape, a direct note after it, one block of
+    // room. The returned (already numbered) panic used to be retried by the caller and applied
+    // twice, the second time erasing the note
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    let sent = handle.send(EngineCommand::Panic { source: None });
+    assert_eq!(sent, Ok(()), "nothing to retry: the handle keeps the panic");
+    assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9), 0));
+    render_peak(&mut engine, 256, 1);
+    // what a caller does with a refused command: send it again (here, nothing came back)
+    if let Err(back) = sent {
+        let _ = handle.send(back);
+    }
+    let mut heard = 0.0f32;
+    for _ in 0..40 {
+        handle.flush_panics();
+        heard = heard.max(render_peak(&mut engine, 256, 1));
+    }
+    assert!(heard > 0.01, "the note sent after the panic was erased");
+    // a source's panic is kept the same way
+    while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    assert_eq!(handle.send(EngineCommand::Panic { source: Some(EventSource::MidiDevice(0)) }), Ok(()));
+}
+
+#[test]
+fn stop_moves_while_midi_cancellations_keep_the_owed_releases_full() {
+    use rawdawg_audio_engine::engine::OWED_RELEASES;
+    use rawdawg_types::events::EventKind;
+    // the review's probe: the smallest valid stage, the owed releases filled, Stop queued, then
+    // a new group of 16 cancellations every callback. The live queue refilled the list before
+    // the commands were looked at, and Stop waited for as long as the MIDI traffic lasted
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle, mut live, ch) = live_rig_with(256, &limits);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(engine.is_playing());
+    for _ in 0..16 {
+        assert!(live.send_event(ch, TimedEvent::new(0, EventSource::MidiDevice(u16::MAX), 0, EventKind::PitchBend { value: 0.0 }), 0));
+    }
+    let mut next = 0u16;
+    let mut cancel_group = |live: &mut rawdawg_audio_engine::LiveInputSender, n: usize| {
+        for _ in 0..n {
+            // five groups of 16 sources in rotation: a group is no longer owed when it comes back
+            assert!(live.send_cancel(EventSource::MidiDevice(next % 80)));
+            next += 1;
+        }
+    };
+    cancel_group(&mut live, OWED_RELEASES);
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Stop).unwrap();
+    let mut blocks = 0;
+    while engine.is_playing() {
+        assert!(blocks < 3, "Stop still waiting after {blocks} callbacks of MIDI cancellations");
+        cancel_group(&mut live, 16);
+        render_peak(&mut engine, 256, 1);
+        blocks += 1;
+    }
+    assert_eq!(handle.status.dropped_events.get(), 0);
+}
+
+#[test]
+fn stop_releases_a_sequenced_note_when_owed_midi_releases_fill_the_block() {
+    use rawdawg_types::events::EventKind;
+    // the review's probe: a sequenced note sounding, 16 MIDI releases owed from the previous
+    // block, then Stop. The carried-over releases filled the 16-event stage, Stop dropped the
+    // note's release with its entry, and the note sustained after the transport stopped
+    // With `traffic`, 16 more cancellations arrive every callback after Stop: their releases
+    // then fill each block's stage too, and the note's kept release must still come first
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    for (owed, traffic) in [(15u16, false), (16, false), (16, true)] {
+        let (mut engine, mut handle, mut live, ch) = live_rig_notes(256, &limits, &[(0, 3840, 60)]);
+        handle.send(EngineCommand::Play).unwrap();
+        assert!(render_peak(&mut engine, 256, 10) > 0.01, "the sequenced note plays");
+        // this block: another device fills the stage, so the cancellations' releases are owed
+        for _ in 0..16 {
+            assert!(live.send_event(ch, TimedEvent::new(0, EventSource::MidiDevice(u16::MAX), 0, EventKind::PitchBend { value: 0.0 }), 0));
+        }
+        for d in 0..owed {
+            assert!(live.send_cancel(EventSource::MidiDevice(d)));
+        }
+        render_peak(&mut engine, 256, 1);
+        // next block: the owed releases come first and fill its stage; Stop is handled after
+        handle.send(EngineCommand::Stop).unwrap();
+        let mut next = 0u16;
+        let mut heard = 0.0f32;
+        for k in 0..405 {
+            if traffic {
+                for _ in 0..16 {
+                    // five groups of 16 sources in rotation: a group is no longer owed when it comes back
+                    assert!(live.send_cancel(EventSource::MidiDevice(100 + next % 80)));
+                    next += 1;
+                }
+            }
+            let peak = render_peak(&mut engine, 256, 1);
+            if k == 0 {
+                assert!(!engine.is_playing());
+            }
+            if k >= 401 {
+                heard = heard.max(peak);
+            }
+        }
+        assert!(heard < 1e-4, "{owed} owed releases, traffic {traffic}: the sequenced note sustained after Stop (peak {heard})");
+        assert_eq!(handle.status.dropped_events.get(), 0, "{owed} owed releases: nothing dropped");
+    }
+}
+
+#[test]
+fn a_live_event_after_a_song_loop_wrap_inside_a_block_is_recorded_after_the_loop_start() {
+    use rawdawg_audio_engine::Take;
+    use rawdawg_types::events::EventKind;
+    // the review's probe: a Song loop from bar 1 beat 3 (tick 1920, frame 48 000) to bar 2
+    // (tick 3840, frame 96 000), and a block that wraps it part way through. A note and a CC
+    // after the wrap sound inside the loop; they used to be recorded past the loop end
+    let mut p = project_with_notes(&[]);
+    p.r#loop = Some(rawdawg_project::LoopRange { start_tick: Tick(1920), end_tick: Tick(3840), enabled: true });
+    let ch = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    // 25 frames per tick: block 1 plays frames 95 625..95 881; block 2 plays 95 881..96 000,
+    // wraps at its offset 119 and plays 48 000..48 137
+    handle.send(EngineCommand::SeekTick(3825)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(engine.position_frame(), 95_881);
+    let src = EventSource::MidiDevice(0);
+    // a pitch bend before the wrap in the same block, then the note and the CC after it
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::PitchBend { value: 0.25 }), 256 + 50));
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 200));
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: 74, value: 0.5 }), 256 + 210));
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(engine.position_frame(), 48_137, "the block wrapped the loop");
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 256 * 4 + 10));
+    render_peak(&mut engine, 256, 3);
+    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_recorded()).collect();
+    let at = |kind: fn(&EventKind) -> bool| recorded.iter().find(|r| kind(&r.event.kind)).map(|r| (r.frame, r.clock)).expect("recorded");
+    // offset 50 is before the wrap: on the first span
+    assert_eq!(at(|k| matches!(k, EventKind::PitchBend { .. })), (95_931, 306));
+    // offset 200 is 81 frames after the wrap; the clock counts every frame played (block 1's 256)
+    assert_eq!(at(|k| matches!(k, EventKind::NoteOn { .. })), (48_081, 456));
+    assert_eq!(at(|k| matches!(k, EventKind::Control { .. })), (48_091, 466));
+    // block 5 plays from 48 649
+    assert_eq!(at(|k| matches!(k, EventKind::NoteOff { .. })), (48_659, 1034));
+    // a Song take places them inside the loop, where they replay
+    let tempo = p.tempo_map().unwrap();
+    let mut take = Take::new(rawdawg_types::PatternId::new(), ch, i64::MAX / 4, 0, false, tempo, SampleRate(48_000), 0.0);
+    for r in recorded {
+        take.push(r);
+    }
+    assert_eq!(take.notes.len(), 1);
+    assert_eq!(take.notes[0].tick.0, 48_081 / 25);
+    assert_eq!(take.notes[0].duration_ticks.0, (48_081 + 578) / 25 - 48_081 / 25);
+    let ticks: Vec<i64> = take.controllers.iter().map(|c| c.tick.0).collect();
+    assert_eq!(ticks, [95_931 / 25, 48_091 / 25]);
+    assert!(ticks.iter().chain([&take.notes[0].tick.0]).all(|t| (1920..3840).contains(t)), "everything sits inside the loop: {ticks:?}");
+}
+
+#[test]
+fn a_block_that_wraps_a_short_loop_more_often_than_its_span_table_holds_records_every_event_inside_the_loop() {
+    use rawdawg_types::events::EventKind;
+    // the review's probe: a one-tick Song loop (25 frames at 120 BPM and 48 kHz) wraps ten
+    // times in a 256-frame block; the span table keeps eight. An event on a dropped span was
+    // recorded from the last span kept, at or past the loop end
+    let mut p = project_with_notes(&[]);
+    p.r#loop = Some(rawdawg_project::LoopRange { start_tick: Tick(1920), end_tick: Tick(1921), enabled: true });
+    let ch = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    // block 1: 48 000 → 48 025 ten times, then 48 000 → 48 006
+    assert_eq!(engine.position_frame(), 48_006);
+    // block 2: 19 frames to the loop end, then passes from offsets 19, 44, … 169 (the eight
+    // spans kept), 194 (the first dropped), 219 and 244
+    let src = EventSource::MidiDevice(0);
+    let sent = [(10, 48_016), (194, 48_000), (200, 48_006), (255, 48_011)];
+    for (i, (offset, _)) in sent.iter().enumerate() {
+        let ev = TimedEvent::new(0, src, 0, EventKind::Control { cc: 1 + i as u8, value: 0.5 });
+        assert!(live.send_event(ch, ev, 256 + offset));
+    }
+    render_peak(&mut engine, 256, 1);
+    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_recorded()).collect();
+    let frames: Vec<(u64, i64)> = recorded.iter().map(|r| (r.clock as u64 - 256, r.frame)).collect();
+    assert_eq!(frames, sent.map(|(o, f)| (o, f)), "each event on the pass of the loop it played in");
+    assert!(recorded.iter().all(|r| (48_000..48_025).contains(&r.frame)), "inside the loop: {frames:?}");
+}
+
+#[test]
+fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recorded() {
+    use rawdawg_audio_engine::Recorded;
+    use rawdawg_types::events::EventKind;
+    let src = EventSource::MidiDevice(0);
+    let cc = |n: u8| TimedEvent::new(0, src, 0, EventKind::Control { cc: n, value: 0.5 });
+    let drain = |handle: &mut rawdawg_audio_engine::EngineHandle| std::iter::from_fn(|| handle.poll_record()).collect::<Vec<_>>();
+    let ends = |rec: &[Recorded]| rec.iter().filter_map(|r| if let Recorded::End { clock } = r { Some(*clock) } else { None }).collect::<Vec<_>>();
+    let starts = |rec: &[Recorded]| rec.iter().filter_map(|r| if let Recorded::Start { clock, .. } = r { Some(*clock) } else { None }).collect::<Vec<_>>();
+    // a recording starts with the first block recorded; Rec off, Pause and Stop each end it at
+    // the clock of the last block recorded
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, cc(1), 256 + 10));
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let rec = drain(&mut handle);
+    assert!(
+        matches!(rec.as_slice(), [Recorded::Start { frame: 0, clock: 0, mode: TransportMode::Pattern, revision: 1 }, Recorded::Event(e), Recorded::End { clock: 512 }] if e.clock == 266),
+        "{rec:?}"
+    );
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Pause).unwrap();
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Stop).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let rec = drain(&mut handle);
+    assert_eq!(starts(&rec), [768, 1024], "Rec on again, then Play after the Pause");
+    assert_eq!(ends(&rec), [1024, 1280], "Pause after the block from 768, Stop after the one from 1024");
+    // Rec off while nothing records ends nothing
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(drain(&mut handle).is_empty());
+
+    // a full record queue: the end waits for room, and nothing recorded after it overtakes it
+    // (48 slots: the live queue keeps 32 for cancellations)
+    let limits = EngineLimits { max_control_messages_per_queue: 48, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle, mut live, ch) = live_rig_with(256, &limits);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    for block in 1..6u64 {
+        for i in 0..10u64 {
+            assert!(live.send_event(ch, cc(i as u8), block * 256 + i), "block {block} event {i}");
+        }
+        render_peak(&mut engine, 256, 1);
+    }
+    assert_eq!(handle.status.record_overflows.get(), 3, "the start and 47 of 50 fit");
+    // Rec off and on again in one block, with a CC in it: the end has no room yet
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    assert!(live.send_event(ch, cc(50), 6 * 256 + 5));
+    render_peak(&mut engine, 256, 1);
+    let full = drain(&mut handle);
+    assert_eq!(full.len(), 48);
+    assert!(ends(&full).is_empty(), "no room for the end yet");
+    assert!(live.send_event(ch, cc(60), 7 * 256 + 5));
+    render_peak(&mut engine, 256, 1);
+    let rec = drain(&mut handle);
+    assert!(
+        matches!(rec.as_slice(), [Recorded::End { clock: 1536 }, Recorded::Start { clock: 1792, .. }, Recorded::Event(e)] if e.clock == 7 * 256 + 5),
+        "the end first, at the clock of Rec off, then the next recording: {rec:?}"
+    );
+    assert_eq!(handle.status.record_overflows.get(), 4, "the CC played while the end waited is counted");
+}
+
+#[test]
+fn a_block_records_by_the_state_its_commands_leave_also_for_live_input_staged_before_them() {
+    use rawdawg_audio_engine::Recorded;
+    // the review's probe: playing with Rec off, then Rec on and a direct MIDI note due at
+    // offset 50 of the same block. The live queue is read before the commands: the note was
+    // staged while the engine still had Rec off, played, and never recorded
+    let src = EventSource::MidiDevice(0);
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 50));
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    assert!(render_peak(&mut engine, 256, 1) > 0.0, "the note plays in that block");
+    let rec: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert!(
+        matches!(rec.as_slice(), [Recorded::Start { frame: 256, clock: 256, mode: TransportMode::Pattern, revision: 1 }, Recorded::Event(e)] if e.clock == 256 + 50 && matches!(e.event.kind, rawdawg_types::events::EventKind::NoteOn { .. })),
+        "{rec:?}"
+    );
+    // and the other way: Rec off in the block of a note staged while recording: the block is
+    // not recorded (the recording ended at its start), so the note is not either
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 2, 62, 0.9), 512 + 50));
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let rec: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert_eq!(rec, [Recorded::End { clock: 512 }]);
+    assert_eq!(handle.status.record_overflows.get(), 0);
+}
+
+#[test]
+fn applied_commands_are_published_after_what_their_block_recorded() {
+    use rawdawg_audio_engine::Recorded;
+    use rawdawg_types::events::EventKind;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the app holds a recording session until the engine reports it applied the Rec switches
+    // and transport commands sent (review 6145160539): that count goes out with the block's
+    // transport state, after the block's recording is on the record queue, so a reader that
+    // sees it and then drains the queue has the start of a recording the block began
+    let src = EventSource::MidiDevice(0);
+    let (mut engine, mut handle, mut live, ch) = live_rig(256);
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: 1, value: 0.5 }), 10));
+    assert_eq!((handle.commands_sent(), handle.applied()), (2, 0), "nothing applied before a block");
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(handle.applied(), handle.commands_sent(), "the block applied both");
+    assert!(handle.status.playing.load(Relaxed), "with the transport it left");
+    let rec: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert!(matches!(rec.as_slice(), [Recorded::Start { .. }, Recorded::Event(_)]), "{rec:?}");
+    // a command the next block takes is counted with that block
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    assert_eq!(handle.applied() + 1, handle.commands_sent());
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(handle.applied(), 3);
+    assert!(matches!(std::iter::from_fn(|| handle.poll_record()).collect::<Vec<_>>().as_slice(), [Recorded::End { clock: 256 }]));
+    // and the plan revision in use goes out after the starts recorded with earlier plans
+    assert_eq!(handle.plan_in_use(), 1);
+}
+
+#[test]
+fn stop_or_pause_during_a_count_in_cancels_it() {
+    use rawdawg_audio_engine::Recorded;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6145421552: Stop during a count-in left it counting; at its end the transport
+    // started playing, and recording, though the user had stopped it
+    for stop in [EngineCommand::Stop, EngineCommand::Pause] {
+        let (mut engine, mut handle, _live, _ch) = live_rig(256);
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::PlayWithCountIn { beats: 4 }).unwrap();
+        render_peak(&mut engine, 256, 10);
+        assert!(handle.status.count_in_frames.load(Relaxed) > 0, "counting in");
+        handle.send(stop.clone()).unwrap();
+        render_peak(&mut engine, 256, 1);
+        assert_eq!(handle.status.count_in_frames.load(Relaxed), 0, "{stop:?} ends the count-in");
+        // past where the four beats would have ended (375 blocks)
+        let after = render_peak(&mut engine, 256, 400);
+        assert!(!handle.status.playing.load(Relaxed), "{stop:?}: nothing starts playing");
+        assert_eq!(after, 0.0, "{stop:?}: no click after it");
+        assert!(std::iter::from_fn(|| handle.poll_record()).all(|r| !matches!(r, Recorded::Start { .. })), "{stop:?}: nothing recorded");
+        // and Play with a count-in starts a new one
+        handle.send(EngineCommand::PlayWithCountIn { beats: 1 }).unwrap();
+        render_peak(&mut engine, 256, 1);
+        assert!(handle.status.count_in_frames.load(Relaxed) > 0);
+    }
+}
+
+#[test]
+fn transport_commands_taken_in_one_block_move_the_playhead_in_their_order() {
+    use rawdawg_project::TempoPoint;
+    use rawdawg_types::units::UsPerQuarter;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6145920113: a seek waited for the end of the block's commands while Stop moved the
+    // playhead at once, so Seek then Stop in one block ended at the seek, and a count-in after a
+    // seek was timed at the old position
+    let at = |first: EngineCommand, second: EngineCommand| {
+        let (mut engine, mut handle, _live, _ch) = live_rig(256);
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, 4);
+        handle.send(first).unwrap();
+        handle.send(second).unwrap();
+        render_peak(&mut engine, 256, 1);
+        (handle.status.playing.load(Relaxed), handle.status.position_tick.load(Relaxed))
+    };
+    assert_eq!(at(EngineCommand::SeekTick(960), EngineCommand::Stop), (false, 0), "Stop last: back at the start");
+    assert_eq!(at(EngineCommand::Stop, EngineCommand::SeekTick(960)), (false, 960), "the seek last: where it was clicked");
+    // Song mode, 120 BPM in bar 1, 60 BPM from bar 2: a one-beat count-in after a seek to bar 2
+    // lasts a beat at 60 BPM (48 000 frames), not at 120 (24 000)
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.tempo.push(TempoPoint { tick: Tick(3840), us_per_quarter: UsPerQuarter(1_000_000) });
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::SeekTick(3840)).unwrap();
+    handle.send(EngineCommand::PlayWithCountIn { beats: 1 }).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(handle.status.count_in_frames.load(Relaxed), 48_000 - 256, "timed at the seek's tempo");
+    assert_eq!(engine.position_frame(), 96_000, "and counting in from bar 2");
+    // a seek back still ends the notes the transport was playing (their note-offs are far
+    // ahead of the new position, and they start again where they are scheduled)
+    let p = project_with_notes(&[(1000, 1000, 69)]);
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::Play).unwrap();
+    // into the note: tick 1 000 is frame 25 000, block 98
+    render_peak(&mut engine, 256, 110);
+    assert_eq!(handle.status.active_voices.load(Relaxed), 1, "the note sounds");
+    handle.send(EngineCommand::SeekTick(0)).unwrap();
+    // 60 blocks: the synth's release is over (about 35 blocks after a Stop), the note's next
+    // start (tick 1 000, about 98 blocks) not yet reached
+    render_peak(&mut engine, 256, 60);
+    assert!(handle.status.position_tick.load(Relaxed) < 1000);
+    assert_eq!(handle.status.active_voices.load(Relaxed), 0, "released by the seek");
+}
+
+#[test]
+fn pattern_mode_converts_ticks_and_frames_with_the_tempo_its_schedule_plays() {
+    use rawdawg_project::TempoPoint;
+    use rawdawg_types::units::UsPerQuarter;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6146045732: Pattern mode plays (and a Pattern take is read) at the tempo at tick 0,
+    // but a seek, the playhead and a count-in used the song's tempo map. 120 BPM from tick 0,
+    // 60 BPM from tick 960, a seek to tick 1 920 in Pattern mode: frame 72 000 by the song's
+    // map, skipping the pattern's note at tick 1 920 (frame 48 000 at 120 BPM)
+    let mut p = project_with_notes(&[(1920, 480, 69)]);
+    p.tempo.push(TempoPoint { tick: Tick(960), us_per_quarter: UsPerQuarter(1_000_000) });
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(engine.position_frame(), 48_000 + 256, "the seek at 120 BPM");
+    assert_eq!(handle.status.position_tick.load(Relaxed), 1920 + 10, "the playhead reported at 120 BPM");
+    assert_eq!(handle.status.active_voices.load(Relaxed), 1, "the note at the seek plays");
+    // a count-in there is timed at 120 BPM too
+    handle.send(EngineCommand::Stop).unwrap();
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::PlayWithCountIn { beats: 1 }).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(handle.status.count_in_frames.load(Relaxed), 24_000 - 256);
+    // switching to Song keeps the playhead's tick (each mode its own map): tick 1 920 is
+    // frame 72 000 there
+    handle.send(EngineCommand::Stop).unwrap();
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!((engine.position_frame(), handle.status.position_tick.load(Relaxed)), (72_000, 1920));
+    // the offline renderer starts a Pattern render at the same frame: the note at tick 1 920
+    // sounds at the start of a render from there
+    let opts = OfflineOptions { start_tick: Tick(1920), end_tick: Some(Tick(2400)), tail_seconds: 0.0, ..Default::default() };
+    let (l, _r, _stats) = render_project(&p, &opts).unwrap();
+    assert_eq!(l.len(), 12_000, "480 ticks at 120 BPM");
+    assert!(peak(&l[..6_000]) > 0.1, "the note plays from the start");
+}
+
+/// A processor that keeps the transport it was last given (tests of what hosted plugins see).
+struct TransportSpy(std::sync::Arc<std::sync::Mutex<Option<rawdawg_dsp::processor::TransportView>>>);
+
+impl rawdawg_dsp::processor::Processor for TransportSpy {
+    fn type_id(&self) -> &'static str {
+        "test.transport_spy"
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn descriptors(&self) -> &'static [rawdawg_types::params::ParamDescriptor] {
+        &[]
+    }
+    fn prepare(&mut self, _spec: &rawdawg_dsp::processor::PrepareSpec) -> Result<(), rawdawg_dsp::processor::PrepareError> {
+        Ok(())
+    }
+    fn process(&mut self, ctx: &mut rawdawg_dsp::processor::ProcessContext<'_>) {
+        *self.0.lock().unwrap() = Some(*ctx.transport);
+    }
+    fn reset(&mut self) {}
+    fn param(&self, _id: rawdawg_types::ParamId) -> Option<f32> {
+        None
+    }
+    fn set_param(&mut self, _id: rawdawg_types::ParamId, _normalized: f32) -> bool {
+        false
+    }
+    fn save_state(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn processors_are_told_the_position_and_tempo_of_the_block_start_on_the_modes_tempo_map() {
+    use rawdawg_project::TempoPoint;
+    use rawdawg_types::units::UsPerQuarter;
+    // review 6146045732 → 6146212520: hosted plugins were given the quarter-note position as
+    // seconds times the tempo last published for the UI (refreshed on plan and mode changes
+    // only), one tempo for the whole timeline. 120 BPM to tick 960, 60 BPM after it
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.tempo.push(TempoPoint { tick: Tick(960), us_per_quarter: UsPerQuarter(1_000_000) });
+    let limits = EngineLimits::DEFAULT;
+    let rig = |p: &Project, max: usize| {
+        let (mut engine, handle) = Engine::new(SampleRate(48_000), max, &limits);
+        engine.install_plan(compile(p, 1, max, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        engine.plan_mut().channels[0].processor = Box::new(TransportSpy(seen.clone()));
+        (engine, handle, seen)
+    };
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    // a seek to tick 1 920 in Pattern, then Song: the block starts at frame 72 000, quarter 2,
+    // 60 BPM (not 1.5 s × 60 BPM = 1.5 quarters)
+    let (mut engine, mut handle, seen) = rig(&p, 256);
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let t = seen.lock().unwrap().expect("processed");
+    assert_eq!(t.block_start_frame, 72_000);
+    assert!(close(t.position_quarters, 2.0) && close(t.tempo_bpm, 60.0), "{t:?}");
+    // Song playback across the tempo step: block 99 starts at frame 25 344, tick 986.88
+    let (mut engine, mut handle, seen) = rig(&p, 256);
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 100);
+    let t = seen.lock().unwrap().expect("processed");
+    assert_eq!(t.block_start_frame, 99 * 256);
+    assert!(close(t.position_quarters, (960.0 + (99.0 * 256.0 - 24_000.0) / 50.0) / 960.0) && close(t.tempo_bpm, 60.0), "{t:?}");
+    // Pattern mode (one bar at 120 BPM, 96 000 frames) in 333-frame blocks: block 288 starts at
+    // 95 904 and wraps inside; it is told where it started, not where it ended minus its length
+    let (mut engine, mut handle, seen) = rig(&p, 512);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 333, 289);
+    let t = seen.lock().unwrap().expect("processed");
+    assert_eq!(t.block_start_frame, 95_904);
+    assert!(close(t.position_quarters, 95_904.0 / 24_000.0) && close(t.tempo_bpm, 120.0), "{t:?}");
+}
+
+#[test]
+fn the_metronome_clicks_on_both_sides_of_a_loop_wrap_inside_a_block() {
+    // review 6146376622: the metronome looked for beats between the block's end and its length
+    // before it, which after a wrap inside the block is the wrong stretch of the song. A pattern
+    // of 964 ticks at 120 BPM loops at frame 24 100; a block from frame 23 950 crosses the beat
+    // at 24 000 (offset 50), wraps at offset 150, and starts the next pass on its downbeat
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.patterns[0].length_ticks = Tick(964);
+    let block = |seek: i64| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        engine.render_block(&mut l, &mut r);
+        l
+    };
+    // a click as it starts on a downbeat, for comparison: the pattern's first block. The output
+    // comes later by the master limiter's look-ahead: a click starts with a zero sample, so the
+    // first one heard is one after the delay
+    let downbeat = block(0);
+    let delay = downbeat.iter().position(|v| *v != 0.0).expect("a click") - 1;
+    // tick 958 is frame 23 950
+    let l = block(958);
+    assert_eq!(peak(&l[..50 + delay]), 0.0, "nothing before the beat");
+    assert!(peak(&l[50 + delay..150 + delay]) > 0.1, "the beat at frame 24 000, before the wrap");
+    let after = &l[150 + delay..];
+    let fresh = &downbeat[delay..delay + after.len()];
+    assert!(after.iter().zip(fresh).all(|(a, b)| (a - b).abs() < 1e-6), "a new downbeat click where the loop starts again: {after:?}");
+}
+
+#[test]
+fn the_metronome_clicks_on_the_rulers_beats_after_a_meter_change() {
+    use rawdawg_project::MeterPoint;
+    // review 6146515641: a bar of 7/8 then 4/4 from tick 3 360. The metronome rounded to
+    // multiples of the beat from tick 0: nothing at the 4/4 downbeat (3 360), a click at 3 840
+    // instead, and every 4/4 beat half a quarter off the ruler. 120 BPM: 25 frames a tick
+    let limits = EngineLimits::DEFAULT;
+    let render = |p: &Project, seek: i64, frames: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        let mut out = Vec::with_capacity(frames);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        while out.len() < frames {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    let mut plain = Project::new_default("t", serde_json::json!({}));
+    plain.patterns[0].length_ticks = Tick(3840 * 4);
+    // a downbeat click and a beat click as they start, on a plain 4/4 grid; the output comes
+    // later by the limiter's look-ahead (a click starts with a zero sample)
+    let bar = render(&plain, 0, 256);
+    let delay = bar.iter().position(|v| *v != 0.0).expect("a click") - 1;
+    let beat = render(&plain, 960, 256);
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    let mut p = plain.clone();
+    p.meter = vec![MeterPoint { tick: Tick(0), numerator: 7, denominator: 8 }, MeterPoint { tick: Tick(3360), numerator: 4, denominator: 4 }];
+    // from the 4/4 downbeat: a bar click at once, nothing at 3 840 (12 000 frames on), a beat
+    // click at 4 320 (24 000 frames on)
+    let out = render(&p, 3360, 24_000 + delay + 256);
+    assert!(same(&out[delay..delay + 200], &bar[delay..delay + 200]), "the downbeat clicks where the new bar starts");
+    assert!(peak(&out[delay + 11_900..delay + 23_900]) < 0.01, "no click off the ruler's grid");
+    assert!(same(&out[delay + 24_000..delay + 24_200], &beat[delay..delay + 200]), "the second beat of the 4/4 bar");
+
+    // one block across the change, its beats stepped through each meter: 400 BPM (7.5 frames a
+    // tick), a bar of 3/32 (beats of 120 ticks, 900 frames) then 4/4 from tick 360. In an
+    // 8 192-frame block: beats at frames 0, 900, 1 800, the 4/4 downbeat at 2 700, and the next
+    // beat only at 2 700 + 7 200; stepping by the 3/32 beat clicked again at 3 600
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 8192, &limits);
+    let fast = |mut p: Project| {
+        p.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter(150_000);
+        p
+    };
+    let block = |engine: &mut Engine, handle: &mut rawdawg_audio_engine::EngineHandle, p: &Project| {
+        engine.install_plan(compile(p, 1, 8192, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+        engine.render_block(&mut l, &mut r);
+        l
+    };
+    let fast_bar = block(&mut engine, &mut handle, &fast(plain.clone()));
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 8192, &limits);
+    let mut q = fast(plain.clone());
+    q.meter = vec![MeterPoint { tick: Tick(0), numerator: 3, denominator: 32 }, MeterPoint { tick: Tick(360), numerator: 4, denominator: 4 }];
+    let out = block(&mut engine, &mut handle, &q);
+    for at in [0, 900, 1800] {
+        assert!(peak(&out[delay + at..delay + at + 100]) > 0.1, "a 3/32 beat at frame {at}");
+    }
+    assert!(same(&out[delay + 2700..delay + 2700 + 1800], &fast_bar[delay..delay + 1800]), "the 4/4 downbeat, and no click a 3/32 beat after it");
+}
+
+#[test]
+fn the_metronome_clicks_every_beat_of_the_largest_block() {
+    use rawdawg_project::MeterPoint;
+    // review 6146623830: the metronome collected at most eight clicks a block and dropped the
+    // rest. 400 BPM (7.5 frames a tick) in 3/32 (beats of 120 ticks, 900 frames): an
+    // 8 192-frame block holds ten beats, at offsets 0 … 8 100; the ninth and tenth were silent.
+    // One such block must sound as the same timeline played in 256-frame blocks
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.patterns[0].length_ticks = Tick(3840 * 4);
+    p.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter(150_000);
+    p.meter = vec![MeterPoint { tick: Tick(0), numerator: 3, denominator: 32 }];
+    let render = |block: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 8192, &limits);
+        engine.install_plan(compile(&p, 1, 8192, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        let mut out = Vec::with_capacity(8192);
+        let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
+        while out.len() < 8192 {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    let large = render(8192);
+    let small = render(256);
+    assert_eq!(large.len(), small.len());
+    let delay = small.iter().position(|v| *v != 0.0).expect("a click") - 1;
+    // the ninth beat sounds in the small blocks: a new click at offset 7 200 (louder than the
+    // eighth's tail there)
+    assert!(peak(&small[delay + 7200..delay + 7300]) > 0.3, "the ninth beat, in 256-frame blocks");
+    let worst = large.iter().zip(&small).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-6, "one 8 192-frame block sounds as the same timeline in 256-frame blocks (difference {worst})");
+}
+
+#[test]
+fn the_metronome_starts_with_the_first_block_played_after_a_count_in() {
+    // review 6146779041: the count-in ends inside its last block and turns playback on there;
+    // the metronome took that block (which played nothing of the song) as played and clicked
+    // tick 0 at its start, then again where playback started: two downbeats 256 frames apart.
+    // 120 BPM, a one-bar count-in (96 000 frames, 375 blocks of 256), the metronome on
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.patterns[0].length_ticks = Tick(3840 * 4);
+    let render = |count_in: bool, frames: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(true)).unwrap();
+        handle.send(if count_in { EngineCommand::PlayWithCountIn { beats: 4 } } else { EngineCommand::Play }).unwrap();
+        let mut out = Vec::with_capacity(frames);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        while out.len() < frames {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    // the downbeat as playback starts without a count-in (the output later by the limiter's
+    // look-ahead; a click starts with a zero sample)
+    let downbeat = render(false, 2048);
+    let delay = downbeat.iter().position(|v| *v != 0.0).expect("a click") - 1;
+    let out = render(true, 96_000 + 2048);
+    assert_eq!(peak(&out[delay + 95_744..delay + 96_000]), 0.0, "the count-in's last block clicks no downbeat");
+    let start = &out[delay + 96_000..delay + 96_000 + 1500];
+    let worst = start.iter().zip(&downbeat[delay..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-6, "one downbeat, where playback starts (difference {worst})");
+}
+
+#[test]
+fn a_count_in_in_bars_counts_the_bars_of_the_meter_where_playback_starts() {
+    use rawdawg_project::MeterPoint;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6154311609: the app turned the bar preference into beats with the project's first
+    // meter and the engine counted them in the meter at the playhead: one bar after a bar of
+    // 7/8, at the 4/4 downbeat (tick 3 360), was seven quarters (3.5 s at 120 BPM), its first
+    // click unaccented. In bars, the engine counts the bar where playback starts
+    let limits = EngineLimits::DEFAULT;
+    let mut plain = Project::new_default("t", serde_json::json!({}));
+    plain.patterns[0].length_ticks = Tick(3840 * 4);
+    let mut p = plain.clone();
+    p.meter = vec![MeterPoint { tick: Tick(0), numerator: 7, denominator: 8 }, MeterPoint { tick: Tick(3360), numerator: 4, denominator: 4 }];
+    let first_block = |p: &Project, seek: i64| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::PlayWithCountInBars { bars: 1 }).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        engine.render_block(&mut l, &mut r);
+        (handle.status.count_in_frames.load(Relaxed), l)
+    };
+    let (left, click) = first_block(&p, 3360);
+    assert_eq!(left, 96_000 - 256, "four quarters at 120 BPM");
+    let (_, accented) = first_block(&plain, 0);
+    assert!(click.iter().zip(&accented).all(|(a, b)| (a - b).abs() < 1e-6), "its first click accented, as a 4/4 bar's");
+    // in the 7/8 bar: seven eighths (12 000 frames each)
+    let (left, _) = first_block(&p, 0);
+    assert_eq!(left, 7 * 12_000 - 256);
+}
+
+#[test]
+fn a_count_in_at_a_meter_change_whose_frame_rounds_down_counts_the_new_meter() {
+    use rawdawg_project::MeterPoint;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6154618656: 44.1 kHz, 120 BPM, a bar of 5/32 then 4/4 from tick 600 (frame
+    // 13 781.25, scheduled at 13 781). A seek to 600 landed on 13 781, read back as tick 599
+    // (the exact inverse, floored): the count-in took 5/32's bar, five 32nds (0.31 s)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.sample_rate_hz = SampleRate(44_100);
+    p.patterns[0].length_ticks = Tick(3840 * 4);
+    p.meter = vec![MeterPoint { tick: Tick(0), numerator: 5, denominator: 32 }, MeterPoint { tick: Tick(600), numerator: 4, denominator: 4 }];
+    let (mut engine, mut handle) = Engine::new(SampleRate(44_100), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::SeekTick(600)).unwrap();
+    handle.send(EngineCommand::PlayWithCountInBars { bars: 1 }).unwrap();
+    render_peak(&mut engine, 256, 1);
+    assert_eq!(engine.position_frame(), 13_781);
+    assert_eq!(handle.status.position_tick.load(Relaxed), 600, "the playhead reads back as the tick sought");
+    assert_eq!(handle.status.count_in_frames.load(Relaxed), 4 * 22_050 - 256, "a bar of 4/4: four quarters at 120 BPM");
+}
+
+#[test]
+fn a_take_saves_a_note_played_on_a_rounded_tick_at_that_tick() {
+    use rawdawg_audio_engine::{Recorded, Take};
+    use rawdawg_types::events::EventKind;
+    // review 6154783297: 44.1 kHz, 120 BPM, tick 600 is frame 13 781.25, scheduled at 13 781.
+    // After a seek to 600, a note and a CC played on the first frame were saved at tick 599
+    // (the exact inverse, floored), which replays at 13 758, 23 samples early
+    let limits = EngineLimits::DEFAULT;
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    p.sample_rate_hz = SampleRate(44_100);
+    let ch = p.channels[0].id;
+    let (mut engine, mut handle) = Engine::new(SampleRate(44_100), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::SeekTick(600)).unwrap();
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    let src = EventSource::MidiDevice(0);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 0));
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: 1, value: 0.5 }), 0));
+    // released on tick 1 544 (frame 35 463.75, played at 35 464: a tick whose frame rounds up,
+    // so the duration is told apart from one measured from tick 599)
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 35_464 - 13_781));
+    render_peak(&mut engine, 256, 100);
+    let tempo = p.tempo_map().unwrap();
+    // the take as the app reads it: a Song take from where its recording started
+    let mut take = Take::new(rawdawg_types::PatternId::new(), ch, i64::MAX / 4, 0, false, tempo.clone(), SampleRate(44_100), 0.0);
+    let mut played_at = None;
+    for r in std::iter::from_fn(|| handle.poll_record()) {
+        match r {
+            Recorded::Start { frame, .. } => assert_eq!(frame, 13_781, "recording starts where the seek put the playhead"),
+            Recorded::Event(ev) => {
+                if matches!(ev.event.kind, EventKind::NoteOn { .. }) {
+                    played_at = Some(ev.frame);
+                }
+                take.push(ev);
+            }
+            Recorded::End { .. } => {}
+        }
+    }
+    take.finish(100 * 256);
+    assert_eq!(played_at, Some(13_781));
+    assert_eq!(take.notes.len(), 1);
+    let note = &take.notes[0];
+    assert_eq!((note.tick.0, note.duration_ticks.0), (600, 944), "saved on the tick played, to the tick released");
+    assert_eq!(tempo.tick_to_frame(note.tick, SampleRate(44_100)), 13_781, "and replayed on the frame it was played on");
+    assert_eq!(take.controllers.iter().map(|c| c.tick.0).collect::<Vec<_>>(), [600], "the CC too");
+}
+
+/// A processor that keeps the events it was given, with the project frame each played on
+/// (tests of what an instrument hears).
+struct EventSpy(std::sync::Arc<std::sync::Mutex<Vec<(i64, rawdawg_types::events::EventKind)>>>);
+
+impl rawdawg_dsp::processor::Processor for EventSpy {
+    fn type_id(&self) -> &'static str {
+        "test.event_spy"
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn descriptors(&self) -> &'static [rawdawg_types::params::ParamDescriptor] {
+        &[]
+    }
+    fn prepare(&mut self, _spec: &rawdawg_dsp::processor::PrepareSpec) -> Result<(), rawdawg_dsp::processor::PrepareError> {
+        Ok(())
+    }
+    fn process(&mut self, ctx: &mut rawdawg_dsp::processor::ProcessContext<'_>) {
+        use rawdawg_types::events::EventKind;
+        let mut seen = self.0.lock().unwrap();
+        for e in ctx.events.iter() {
+            if matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::PitchBend { .. } | EventKind::Control { .. } | EventKind::ChannelPressure { .. })
+            {
+                seen.push((ctx.transport.block_start_frame + i64::from(e.frame), e.kind));
+            }
+        }
+    }
+    fn reset(&mut self) {}
+    fn param(&self, _id: rawdawg_types::ParamId) -> Option<f32> {
+        None
+    }
+    fn set_param(&mut self, _id: rawdawg_types::ParamId, _normalized: f32) -> bool {
+        false
+    }
+    fn save_state(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn recorded_controllers_play_back_in_pattern_and_song_mode() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use rawdawg_types::events::EventKind;
+    // review 6155028980: the expression a take records (CC, pitch bend, pressure) was stored in
+    // the pattern's lane but no schedule read it: a note bent while recorded replayed unbent.
+    // 120 BPM, 25 frames a tick: a note over ticks 0–1 920, bent up at 960 and back at 1 800, a
+    // mod wheel at 480
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(0, 1920, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers =
+        vec![ctl(480, ControllerKind::Cc { cc: 1, value: 0.25 }), ctl(960, ControllerKind::PitchBend { value: 0.5 }), ctl(1800, ControllerKind::PitchBend { value: 0.0 })];
+    let play = |p: &Project, mode: TransportMode, seek: i64, blocks: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+        engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        handle.send(EngineCommand::SetMode(mode)).unwrap();
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, blocks);
+        seen.lock().unwrap().clone()
+    };
+    let bend = |v: f32| EventKind::PitchBend { value: v };
+    let short = |events: Vec<(i64, EventKind)>| -> Vec<(i64, String)> {
+        events
+            .into_iter()
+            .map(|(f, k)| {
+                (
+                    f,
+                    match k {
+                        EventKind::NoteOn { pitch, .. } => format!("on {pitch}"),
+                        EventKind::NoteOff { pitch, .. } => format!("off {pitch}"),
+                        EventKind::PitchBend { value } => format!("bend {value}"),
+                        EventKind::Control { cc, value } => format!("cc{cc} {value}"),
+                        k => format!("{k:?}"),
+                    },
+                )
+            })
+            .collect()
+    };
+    // Pattern mode, from the start: each at its frame, the note between them
+    let events = short(play(&p, TransportMode::Pattern, 0, 200));
+    assert_eq!(
+        events,
+        [(0, "on 60".to_string()), (12_000, "cc1 0.25".into()), (24_000, "bend 0.5".into()), (45_000, "bend 0".into()), (48_000, "off 60".into())],
+        "replayed as recorded"
+    );
+    // a seek between the bends: the bend and the mod wheel in force there are set at once
+    let events = play(&p, TransportMode::Pattern, 1200, 10);
+    let at_start: Vec<_> = events.iter().filter(|(f, _)| *f == 30_000).map(|(_, k)| *k).collect();
+    assert!(at_start.contains(&bend(0.5)) && at_start.contains(&EventKind::Control { cc: 1, value: 0.25 }), "chased at the seek: {at_start:?}");
+    // Song mode: the pattern as a clip at bar 2 (tick 3 840): the same, 96 000 frames later
+    let mut song = p.clone();
+    let track = rawdawg_types::TrackId::new();
+    song.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    song.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(3840),
+        length_ticks: Tick(3840),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: song.patterns[0].id, source_offset_ticks: Tick(0), looped: false },
+    });
+    let events = short(play(&song, TransportMode::Song, 0, 600));
+    assert_eq!(
+        events,
+        [(96_000, "on 60".to_string()), (108_000, "cc1 0.25".into()), (120_000, "bend 0.5".into()), (141_000, "bend 0".into()), (144_000, "off 60".into())],
+        "replayed inside the clip"
+    );
+}
+
+#[test]
+fn a_recorded_pitch_bend_sounds_the_same_whatever_the_block_size() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    // review 6155028980, found replaying it: a voice took up a bend at its next control update
+    // (every 16 samples) counted from wherever the synth's render call began, and those calls
+    // begin at the block's start and at each event in it, so a bend inside a block was heard
+    // a few samples earlier or later depending on the block size (HL-04 failed on the demo)
+    let mut p = project_with_notes(&[(0, 3000, 60)]);
+    p.patterns[0].lanes[0].controllers = (0..12)
+        .map(|i| ControllerEvent {
+            id: rawdawg_types::ControllerEventId::new(),
+            tick: Tick(97 + i * 131),
+            channel: 0,
+            kind: ControllerKind::PitchBend { value: -0.5 + i as f32 / 12.0 },
+        })
+        .collect();
+    let render = |block: usize| render_project(&p, &OfflineOptions { block_frames: block, tail_seconds: 0.1, ..Default::default() }).unwrap().0;
+    let reference = render(2048);
+    for block in [32, 127, 256, 511] {
+        let other = render(block);
+        let err = reference.iter().zip(&other).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err <= 1e-5, "{block}-frame blocks differ from 2 048-frame blocks by {err}");
+    }
+}
+
+#[test]
+fn restoring_recorded_controllers_reads_a_bounded_index_however_long_the_recording() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6155753843: the catch-up at a seek walked back through every recorded controller
+    // before the playhead until it had seen each key, so one old mod wheel behind 100 000 bends
+    // cost 100 000 reads in the audio callback (and again at every loop wrap)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840 * 64);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    let mut controllers = vec![ctl(10, ControllerKind::Cc { cc: 1, value: 0.7 })];
+    controllers.extend((0..100_000).map(|i| ctl(100 + i * 2, ControllerKind::PitchBend { value: (i % 100) as f32 / 100.0 - 0.5 })));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    // tick 200 001: the last bend before it is number 99 950 (tick 199 999), value -0.5 + 50/100
+    handle.send(EngineCommand::SeekTick(200_001)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let at_seek: Vec<EventKind> = seen.lock().unwrap().iter().filter(|(f, _)| *f == 200_001 * 25).map(|(_, k)| *k).collect();
+    assert!(at_seek.contains(&EventKind::Control { cc: 1, value: 0.7 }), "the old mod wheel restored: {at_seek:?}");
+    assert!(at_seek.contains(&EventKind::PitchBend { value: 0.0 }), "the latest bend restored: {at_seek:?}");
+    // two controllers, one binary search each: about log2 of their events, not their count
+    let reads = engine.last_chase_reads();
+    assert!(reads <= 2 * 18, "the catch-up read {reads} index entries");
+}
+
+#[test]
+fn a_song_clip_entering_its_pattern_late_starts_with_the_expression_recorded_before_it() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use rawdawg_types::events::EventKind;
+    // review 6155753843: a clip entering its pattern at a source offset dropped the controllers
+    // before that point: a bend at tick 240 and a note at 960, the clip entering at 480, played
+    // the note unbent (or with whatever bend was left). At the clip's first frame the latest
+    // value of each controller before the entry is set, before a controller recorded at the
+    // entry itself and before the notes
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(960, 480, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers =
+        vec![ctl(100, ControllerKind::Cc { cc: 1, value: 0.2 }), ctl(240, ControllerKind::PitchBend { value: 0.5 }), ctl(480, ControllerKind::Cc { cc: 1, value: 0.8 })];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(3840),
+        length_ticks: Tick(2000),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(480), looped: false },
+    });
+    let play = |seek: i64, blocks: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+        engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+        handle.send(EngineCommand::SeekTick(seek)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, blocks);
+        seen.lock().unwrap().clone()
+    };
+    // through the clip's start (frame 96 000): the mod wheel recorded at the entry itself (0.8:
+    // the value before the entry, 0.2, would be replaced at the same sample, so only the last
+    // of the frame is kept), the bend from before the entry, then the note at tick 3 840 + 480
+    // (frame 108 000), bent
+    let events = play(0, 440);
+    let start: Vec<EventKind> = events.iter().filter(|(f, _)| *f == 96_000).map(|(_, k)| *k).collect();
+    let cc: Vec<f32> = start.iter().filter_map(|k| if let EventKind::Control { cc: 1, value } = k { Some(*value) } else { None }).collect();
+    assert_eq!(cc, [0.8], "the value recorded at the entry wins over the one before it");
+    assert!(start.contains(&EventKind::PitchBend { value: 0.5 }), "the bend in force at the entry: {start:?}");
+    let on = events.iter().position(|(_, k)| matches!(k, EventKind::NoteOn { .. })).expect("the note");
+    assert_eq!(events[on].0, 108_000);
+    let bend = events.iter().position(|(_, k)| *k == EventKind::PitchBend { value: 0.5 }).unwrap();
+    assert!(bend < on, "bent before it starts");
+    // from a seek inside the clip, before the note: the same state at the seek
+    let events = play(3840 + 300, 2);
+    let at_seek: Vec<EventKind> = events.iter().filter(|(f, _)| *f == (3840 + 300) * 25).map(|(_, k)| *k).collect();
+    assert!(at_seek.contains(&EventKind::PitchBend { value: 0.5 }) && at_seek.contains(&EventKind::Control { cc: 1, value: 0.8 }), "{at_seek:?}");
+}
+
+#[test]
+fn dense_recorded_controllers_leave_room_for_notes_and_bounded_work_per_block() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6156087506: playback staged every recorded controller of a block, however many,
+    // and visited each one even once the stage was full: 4 096 updates of one CC at a note's
+    // frame filled the default 4 096-slot stage, and the note-on was dropped
+    let limits = EngineLimits::DEFAULT;
+    let ctl = |tick: i64, channel: u8, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel, kind };
+    let play = |p: &Project, blocks: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(70_000)));
+        engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, blocks);
+        let dropped = handle.status.dropped_events.get();
+        (seen.lock().unwrap().clone(), dropped)
+    };
+    // one CC written 4 096 times at the note's frame (tick 100, frame 2 500): the last value and
+    // the note
+    let mut p = project_with_notes(&[(100, 480, 60)]);
+    p.patterns[0].lanes[0].controllers = (0..4096).map(|i| ctl(100, 0, ControllerKind::Cc { cc: 1, value: i as f32 / 4095.0 })).collect();
+    let (events, _) = play(&p, 12);
+    let at: Vec<EventKind> = events.iter().filter(|(f, _)| *f == 2_500).map(|(_, k)| *k).collect();
+    assert_eq!(at.iter().filter(|k| matches!(k, EventKind::Control { .. })).collect::<Vec<_>>(), [&EventKind::Control { cc: 1, value: 1.0 }], "one value: the last");
+    assert!(at.iter().any(|k| matches!(k, EventKind::NoteOn { pitch: 60, .. })), "the note plays: {}", at.len());
+    // 2 048 different controllers (CC 0–127 on MIDI channels 0–15) at the note's frame: the note
+    // plays, at most the block's budget of controllers is staged, the rest is counted
+    let mut p = project_with_notes(&[(100, 480, 60)]);
+    p.patterns[0].lanes[0].controllers = (0..16u8).flat_map(|ch| (0..128u8).map(move |cc| (ch, cc))).map(|(ch, cc)| ctl(100, ch, ControllerKind::Cc { cc, value: 0.5 })).collect();
+    let (events, dropped) = play(&p, 12);
+    let block_of_note: Vec<&(i64, EventKind)> = events.iter().filter(|(f, _)| (2_304..2_560).contains(f)).collect();
+    assert!(block_of_note.iter().any(|(_, k)| matches!(k, EventKind::NoteOn { pitch: 60, .. })), "the note plays");
+    let staged = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { .. })).count();
+    assert!(staged <= rawdawg_audio_engine::engine::MAX_CONTROLLERS_PER_BLOCK, "{staged} controllers staged in one block");
+    assert!(dropped >= (2048 - staged) as u64, "the rest counted: {dropped}");
+    // the next block restores the state of the first 256 restorable controllers, one write each,
+    // at most 256 writes (the resets of all controllers among them, CC 121 on MIDI channels 0
+    // and 1, are not sent: their defaults are, the bend and pressure among them)
+    let next: usize = events
+        .iter()
+        .filter(|(f, k)| (2_560..2_816).contains(f) && matches!(k, EventKind::Control { .. } | EventKind::PitchBend { .. } | EventKind::ChannelPressure { .. }))
+        .count();
+    assert_eq!(next, rawdawg_audio_engine::schedule::MAX_CHASED_CONTROLLERS, "restored in the next block");
+}
+
+#[test]
+fn a_song_whose_clips_repeat_a_tiny_pattern_too_often_is_refused_before_anything_is_placed() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6156087506: a one-tick pattern with a controller, looped by a clip 2^40 ticks long,
+    // made the Song schedule place one controller per tick: memory ran out while compiling
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(1);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 0.5 } }];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(1 << 40),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: true },
+    });
+    let started = std::time::Instant::now();
+    let err = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).err().expect("refused");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "at once, before placing anything");
+    assert!(matches!(err, rawdawg_audio_engine::CompileError::Invalid(ref m) if m.contains("notes and controllers")), "{err}");
+    // an empty lane looped as long walks no repetitions either
+    p.patterns[0].lanes[0].controllers.clear();
+    let started = std::time::Instant::now();
+    assert!(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_ok());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn a_full_controller_restore_leaves_the_block_room_to_play_its_own_controllers() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6156607936: the restore after a seek and the controllers a block plays shared one
+    // budget: 256 controllers to restore used it all, the block's own bend was skipped and
+    // another restore asked for, and so on every block: each bend a block late, the note on its
+    // frame hearing the one before. 255 CCs (MIDI channels 0–14, CC 0–16 but 6) and the bend
+    // set at tick 10; after a seek to 1 000 (frame 25 000, a block's start) a bend and a note in
+    // that block and in each of the five after it (25 frames a tick, 256 a block)
+    let limits = EngineLimits::DEFAULT;
+    let ctl = |tick: i64, channel: u8, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel, kind };
+    let ticks: Vec<i64> = (0..6).map(|k| (25_000 + 256 * k + 50 + 24) / 25).collect();
+    for (k, t) in ticks.iter().enumerate() {
+        assert!((25_000 + 256 * k as i64..25_256 + 256 * k as i64).contains(&(t * 25)), "one in each block");
+    }
+    let mut p = project_with_notes(&ticks.iter().enumerate().map(|(i, t)| (*t, 5, 60 + i as u8)).collect::<Vec<_>>());
+    p.patterns[0].length_ticks = Tick(3840);
+    let mut controllers: Vec<ControllerEvent> =
+        (0..15u8).flat_map(|ch| (0..18u8).filter(|cc| *cc != 6).map(move |cc| (ch, cc))).take(255).map(|(ch, cc)| ctl(10, ch, ControllerKind::Cc { cc, value: 0.5 })).collect();
+    controllers.push(ctl(10, 0, ControllerKind::PitchBend { value: -0.25 }));
+    controllers.extend(ticks.iter().enumerate().map(|(i, t)| ctl(*t, 0, ControllerKind::PitchBend { value: i as f32 / 10.0 })));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    assert_eq!(engine.plan().pattern_schedule.controller_chase.len(), 256, "exactly 256 to restore");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SeekTick(1000)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 30);
+    let events = seen.lock().unwrap().clone();
+    assert!(events.iter().filter(|(f, _)| *f == 25_000).count() >= 256, "restored at the seek");
+    for (i, t) in ticks.iter().enumerate() {
+        let frame = t * 25;
+        let here: Vec<EventKind> = events.iter().filter(|(f, _)| *f == frame).map(|(_, k)| *k).collect();
+        let bend = here.iter().position(|k| *k == EventKind::PitchBend { value: i as f32 / 10.0 });
+        let note = here.iter().position(|k| matches!(k, EventKind::NoteOn { .. }));
+        assert!(bend.is_some() && note.is_some() && bend < note, "tick {t}: the bend on its frame, before the note: {here:?}");
+    }
+}
+
+#[test]
+fn a_pedal_lifted_and_pressed_again_at_one_frame_releases_the_notes_it_held() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6156607936: of a pedal lift and press at one frame only the press was kept (as if
+    // a later value replaced an earlier one), so the note the pedal held went on sounding. A
+    // note at 0–240 held by the pedal (down at 100); at 480 the pedal goes up and down again; a
+    // note at 600–700 is then held by it. At tick 1 440 the first has faded, the second sounds
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(0, 240, 60), (600, 100, 67)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let pedal = |tick: i64, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc: 64, value } };
+    p.patterns[0].lanes[0].controllers = vec![pedal(100, 1.0), pedal(480, 0.0), pedal(480, 1.0)];
+    let sched = rawdawg_audio_engine::schedule::Schedule::for_pattern(&p, p.patterns[0].id, &p.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!(sched.controllers.iter().filter(|c| c.frame == 12_000).count(), 2, "both transitions kept, in order");
+    // an action (all notes off, CC 123) plays where recorded but is never restored: at every
+    // loop wrap it would cut the notes
+    let mut q = p.clone();
+    q.patterns[0].lanes[0].controllers.push(ControllerEvent {
+        id: rawdawg_types::ControllerEventId::new(),
+        tick: Tick(2000),
+        channel: 0,
+        kind: ControllerKind::Cc { cc: 123, value: 0.0 },
+    });
+    let sched = rawdawg_audio_engine::schedule::Schedule::for_pattern(&q, q.patterns[0].id, &q.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!((sched.controllers.len(), sched.controller_chase.len()), (4, 1), "played, not restored (only the pedal is)");
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 36_000 / 256);
+    assert_eq!(handle.status.active_voices.load(Relaxed), 1, "the first note released by the lift, the second held by the press");
+}
+
+#[test]
+fn a_muted_track_does_not_count_toward_the_songs_size() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6156607936: the size check counted clips on muted tracks, which are never placed,
+    // so an oversized clip there refused the whole plan (Pattern playback too)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(1);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 0.5 } }];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(1 << 40),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: true },
+    });
+    assert!(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_err(), "refused while the track plays");
+    p.tracks[0].mute = true;
+    let started = std::time::Instant::now();
+    assert!(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_ok(), "the track muted: nothing of it is placed");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn a_late_clip_entry_carries_in_states_but_not_commands() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Note, Track};
+    use rawdawg_types::events::EventKind;
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6156885115: the state a clip entering its pattern late starts with took every
+    // controller recorded before the entry, commands too: an all-sound-off (CC 120) at tick 240,
+    // the clip entering at 480, killed every voice of the instrument at the clip's first sample,
+    // a note of another clip still sounding there included. The bend before the entry (at 100)
+    // is still carried in
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(960, 480, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(240, ControllerKind::Cc { cc: 120, value: 0.0 })];
+    // another pattern on the same instrument: a long note across the late clip's start
+    let mut held = p.patterns[0].clone();
+    held.id = rawdawg_types::PatternId::new();
+    held.lanes[0].controllers.clear();
+    held.lanes[0].notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: 48, velocity: 0.9, channel: 0 }];
+    let held_id = held.id;
+    p.patterns.push(held);
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |start: i64, len: i64, pattern_id, offset: i64| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(start),
+        length_ticks: Tick(len),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: false },
+    };
+    p.clips.push(clip(2000, 3000, held_id, 0));
+    p.clips.push(clip(3840, 2000, p.patterns[0].id, 480));
+    let render = |spy: bool, blocks: usize| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+        if spy {
+            engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+        }
+        handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, blocks);
+        let voices = handle.status.active_voices.load(Relaxed);
+        (seen.lock().unwrap().clone(), voices)
+    };
+    // the clip starts at frame 96 000 (block 375): what the instrument gets there
+    let (events, _) = render(true, 380);
+    let at_entry: Vec<EventKind> = events.iter().filter(|(f, _)| *f == 96_000).map(|(_, k)| *k).collect();
+    assert!(at_entry.contains(&EventKind::PitchBend { value: 0.5 }), "the bend in force at the entry: {at_entry:?}");
+    assert!(!at_entry.iter().any(|k| matches!(k, EventKind::Control { cc: 120, .. })), "no all-sound-off replayed: {at_entry:?}");
+    // with the synth: the other clip's note still sounds just after the entry
+    let (_, voices) = render(false, 380);
+    assert_eq!(voices, 1, "the held note survives the late clip's start");
+}
+
+#[test]
+fn same_frame_midi_controls_reach_the_processor_in_their_recorded_order() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6156885115: the block's final sort ordered controls of one frame by CC number, so
+    // an RPN select and its data entry recorded as CC 101, 100, 6, 38 reached the processor as
+    // 6, 38, 100, 101: the data entry acted on the previous parameter. In recorded order now,
+    // still before a note-on of that frame
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(100, 480, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let cc = |cc: u8, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value } };
+    p.patterns[0].lanes[0].controllers = vec![cc(101, 0.0), cc(100, 0.0), cc(6, 2.0 / 127.0), cc(38, 0.0)];
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 12);
+    let at: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(f, _)| *f == 2_500)
+        .map(|(_, k)| match k {
+            EventKind::Control { cc, .. } => format!("cc{cc}"),
+            EventKind::NoteOn { .. } => "on".into(),
+            k => format!("{k:?}"),
+        })
+        .collect();
+    assert_eq!(at, ["cc101", "cc100", "cc6", "cc38", "on"]);
+}
+
+#[test]
+fn splitting_a_looped_clip_charges_each_half_only_for_the_passes_it_plays() {
+    use rawdawg_audio_engine::schedule::{MAX_SCHEDULED_EVENTS, Schedule};
+    use rawdawg_project::{Clip, ClipContent, Track};
+    // review 6156885115: the size check counted each looped clip's passes from the pattern's
+    // first, so the right half of a split (entering at an offset) was charged for the left
+    // half's passes too: 1 024 events over 1 500 passes is 1 536 000 in one clip, 2 304 000
+    // once split, over the limit. Placement walked those passes as well
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&(0..1024).map(|i| (i, 1, 60)).collect::<Vec<_>>());
+    p.patterns[0].length_ticks = Tick(1024);
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(start),
+        length_ticks: Tick(len),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: true },
+    };
+    let pid = p.patterns[0].id;
+    let mut whole = p.clone();
+    whole.clips.push(clip(0, 1500 * 1024, 0, pid));
+    let mut split = p.clone();
+    split.clips.push(clip(0, 750 * 1024, 0, pid));
+    split.clips.push(clip(750 * 1024, 750 * 1024, 750 * 1024, pid));
+    assert_eq!(Schedule::song_events(&whole), 1_536_000);
+    assert_eq!(Schedule::song_events(&split), 1_536_000, "the halves together cover the same passes");
+    assert!(Schedule::song_events(&split) <= MAX_SCHEDULED_EVENTS, "admissible after the split");
+    // a clip entering after 2^40 ticks of passes, ten ticks long: ten passes counted and walked
+    let mut late = p.clone();
+    late.patterns[0].length_ticks = Tick(1);
+    late.patterns[0].lanes[0].notes.truncate(1);
+    late.clips.push(clip(0, 10, 1 << 40, pid));
+    assert_eq!(Schedule::song_events(&late), 10);
+    let started = std::time::Instant::now();
+    assert!(compile(&late, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).is_ok());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "no walk through the passes before the entry");
+}
+
+#[test]
+fn a_clip_split_where_a_controller_reset_preceded_it_sounds_as_the_whole_clip() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6157135988: the state a late entry carries in left out the commands but not their
+    // effect: the synth's all-sound-off (CC 120) also centred the bend, so the whole clip played
+    // its note at tick 960 unbent and the right half of a split at 480 bent it (the bend at 100
+    // carried in). All sound off now leaves the controllers alone, as MIDI has it; a reset of
+    // all controllers (CC 121) is carried in, in recorded order, and still cancels the bend
+    for command in [120u8, 121] {
+        let mut p = project_with_notes(&[(960, 480, 60)]);
+        p.patterns[0].length_ticks = Tick(3840);
+        let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+        p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(240, ControllerKind::Cc { cc: command, value: 0.0 })];
+        let track = rawdawg_types::TrackId::new();
+        p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+        let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+            id: rawdawg_types::ClipId::new(),
+            track_id: track,
+            start_tick: Tick(start),
+            length_ticks: Tick(len),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: false },
+        };
+        let pid = p.patterns[0].id;
+        let mut whole = p.clone();
+        whole.clips.push(clip(0, 3840, 0, pid));
+        let mut split = p.clone();
+        split.clips.push(clip(0, 480, 0, pid));
+        split.clips.push(clip(480, 3360, 480, pid));
+        let opts = OfflineOptions { mode: TransportMode::Song, end_tick: Some(Tick(2400)), tail_seconds: 0.0, ..Default::default() };
+        let (a, _, _) = render_project(&whole, &opts).unwrap();
+        let (b, _, _) = render_project(&split, &opts).unwrap();
+        assert!(peak(&a) > 0.05, "the note sounds");
+        let err = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(err < 1e-6, "CC {command}: the split sounds as the whole clip (difference {err})");
+    }
+}
+
+#[test]
+fn a_seek_restores_the_state_a_controller_reset_left() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6157135988: a bend at 100 then a reset of all controllers at 240: a seek to 480
+    // restores the state they leave, the bend centred (review 6157979554: the reset itself is
+    // not sent, its pedal-up would release notes a later pedal-down holds)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(240, ControllerKind::Cc { cc: 121, value: 0.0 })];
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(64)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SeekTick(480)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let at: Vec<EventKind> = seen.lock().unwrap().iter().filter(|(f, _)| *f == 12_000).map(|(_, k)| *k).collect();
+    // the reset's defaults (review 6158602133: also for controllers not set before it), the
+    // bend among them (one write each, in no particular order)
+    let mut at: Vec<String> = at.iter().map(|k| format!("{k:?}")).collect();
+    at.sort();
+    let mut want: Vec<String> = [
+        EventKind::PitchBend { value: 0.0 },
+        EventKind::ChannelPressure { value: 0.0 },
+        EventKind::Control { cc: 1, value: 0.0 },
+        EventKind::Control { cc: 11, value: 1.0 },
+        EventKind::Control { cc: 64, value: 0.0 },
+        EventKind::Control { cc: 65, value: 0.0 },
+        EventKind::Control { cc: 66, value: 0.0 },
+        EventKind::Control { cc: 67, value: 0.0 },
+    ]
+    .iter()
+    .map(|k| format!("{k:?}"))
+    .collect();
+    want.sort();
+    assert_eq!(at, want);
+}
+
+#[test]
+fn the_songs_size_counts_what_partial_passes_keep_and_one_entry_value_per_controller() {
+    use rawdawg_audio_engine::schedule::{MAX_SCHEDULED_EVENTS, Schedule};
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6157135988: a late entry was charged one value per controller event, though it
+    // carries in one per controller: 1 025 samples of one bend over 2 046 passes is 2 097 150
+    // (two under the limit); split at a pass boundary the right half was charged 1 025 more
+    // and the song refused
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(1025);
+    p.patterns[0].lanes[0].controllers = (0..1025)
+        .map(|t| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(t), channel: 0, kind: ControllerKind::PitchBend { value: (t % 7) as f32 / 10.0 } })
+        .collect();
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(start),
+        length_ticks: Tick(len),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: true },
+    };
+    let pid = p.patterns[0].id;
+    let mut whole = p.clone();
+    whole.clips.push(clip(0, 2046 * 1025, 0, pid));
+    assert_eq!(Schedule::song_events(&whole), 2_097_150);
+    let mut split = p.clone();
+    split.clips.push(clip(0, 1023 * 1025, 0, pid));
+    split.clips.push(clip(1023 * 1025, 1023 * 1025, 1023 * 1025, pid));
+    // (review 6159062388: a split's right half continues the left half and carries in nothing)
+    assert_eq!(Schedule::song_events(&split), 2_097_150, "the split costs what the whole clip did");
+    assert!(Schedule::song_events(&split) <= MAX_SCHEDULED_EVENTS);
+    // partial passes count what they keep: four controllers a pass at ticks 0–3, a clip entering
+    // at 2 for 5 ticks keeps 2 and 3, then 0, 1, 2 (5), plus the one bend carried in
+    let mut part = p.clone();
+    part.patterns[0].length_ticks = Tick(4);
+    part.patterns[0].lanes[0].controllers.truncate(4);
+    part.clips.push(clip(0, 5, 2, pid));
+    assert_eq!(Schedule::song_events(&part), 5 + 1);
+}
+
+#[test]
+fn a_note_the_pedal_holds_across_a_split_rings_on_as_in_the_whole_clip() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6157979554: a reset of all controllers at 100, the pedal down at 200, a note from
+    // 240 to 360 held by it; split at 480. The right half replayed the reset (pedal up: the held
+    // note released) and then the pedal down: the note stopped at the split, though both its
+    // ends belong to the left half. The entry now carries the state they leave (pedal down)
+    let mut p = project_with_notes(&[(240, 120, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::Cc { cc: 121, value: 0.0 }), ctl(200, ControllerKind::Cc { cc: 64, value: 1.0 })];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(start),
+        length_ticks: Tick(len),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: false },
+    };
+    let pid = p.patterns[0].id;
+    let mut whole = p.clone();
+    whole.clips.push(clip(0, 3840, 0, pid));
+    let mut split = p.clone();
+    split.clips.push(clip(0, 480, 0, pid));
+    split.clips.push(clip(480, 3360, 480, pid));
+    let opts = OfflineOptions { mode: TransportMode::Song, end_tick: Some(Tick(960)), tail_seconds: 0.0, ..Default::default() };
+    let (a, _, _) = render_project(&whole, &opts).unwrap();
+    let (b, _, _) = render_project(&split, &opts).unwrap();
+    assert!(peak(&a[600 * 25..]) > 0.05, "the note still rings after the split point (held by the pedal)");
+    let err = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(err < 1e-6, "the split sounds as the whole clip (difference {err})");
+}
+
+#[test]
+fn a_controller_at_the_patterns_end_counts_and_walks_no_pass() {
+    use rawdawg_audio_engine::schedule::Schedule;
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6157979554: a controller exactly at the pattern's end (allowed by the project)
+    // belongs to no pass, yet the middle passes counted it: a lane holding only that, looped
+    // 2^30 times, was charged 2^30 events (and walked every pass)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(4);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(4), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 0.5 } }];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(4 << 30),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: true },
+    });
+    assert_eq!(Schedule::song_events(&p), 0);
+    let started = std::time::Instant::now();
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "no walk through the passes");
+    assert!(plan.song_schedule.controllers.is_empty(), "nothing placed");
+}
+
+#[test]
+fn a_reset_before_the_first_bend_is_restored_at_a_seek_and_at_a_late_entry() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use std::sync::atomic::Ordering::Relaxed;
+    // review 6158602133: a reset of all controllers at 100, a note at 350, a bend at 700. Played
+    // past 700 and sought back to 300, the restore sent nothing (no controller had a value
+    // before the reset) and the synth kept the bend: the note at 350 played bent, though it
+    // plays centred when reached through tick 100. A reset now writes the defaults of what it
+    // covers, set before it or not
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(350, 300, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::Cc { cc: 121, value: 0.0 }), ctl(700, ControllerKind::PitchBend { value: 1.0 })];
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let note = |engine: &mut Engine| {
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut out = Vec::new();
+        while out.len() < 6_000 {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    // straight through: from 300 the note at 350 (1 250 frames on)
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    let straight = note(&mut engine);
+    // on past the bend at 700 (tick 800), then back to 300
+    while handle.status.position_tick.load(Relaxed) < 800 {
+        render_peak(&mut engine, 256, 1);
+    }
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    let after_seek = note(&mut engine);
+    let (f_straight, f_seek) = (dominant_frequency(&straight[2_000..], 48_000.0), dominant_frequency(&after_seek[2_000..], 48_000.0));
+    assert!(peak(&after_seek[2_000..]) > 0.05, "the note sounds");
+    assert!((f_straight - f_seek).abs() < 1.0, "the note at the pitch it has straight through: {f_straight} Hz, after the seek {f_seek} Hz");
+    // a late clip entering after the reset starts with the same defaults
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(3840),
+        length_ticks: Tick(2000),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(300), looped: false },
+    });
+    let song = rawdawg_audio_engine::schedule::Schedule::for_song(&p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+    let at_entry: Vec<_> = song.controllers.iter().filter(|c| c.frame == 96_000).map(|c| c.kind).collect();
+    assert!(at_entry.contains(&ControllerKind::PitchBend { value: 0.0 }) && at_entry.contains(&ControllerKind::Cc { cc: 64, value: 0.0 }), "{at_entry:?}");
+}
+
+#[test]
+fn placing_a_loop_walks_only_its_playable_controllers() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    // review 6158602133: the size check counted only playable controllers, but each pass of the
+    // placement filtered the whole lane again: one playable controller beside 100 000 at the
+    // pattern's end, over 200 000 passes, tested the discarded ones 2 * 10^10 times. The lane is
+    // filtered once now: work grows with the source plus what is placed
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(4);
+    let ctl = |tick: i64| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 0.5 } };
+    let mut controllers = vec![ctl(0)];
+    controllers.extend((0..100_000).map(|_| ctl(4)));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(4 * 200_000),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: true },
+    });
+    let started = std::time::Instant::now();
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let took = started.elapsed();
+    assert_eq!(plan.song_schedule.controllers.len(), 200_000, "one per pass");
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}: no walk through the discarded events on every pass");
+}
+
+#[test]
+fn a_split_continues_the_songs_controller_state_without_a_snapshot_at_the_seam() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use rawdawg_types::events::EventKind;
+    // review 6159062388: clip A resets all controllers at 100 and plays a note at 600; clip B,
+    // on the same instrument, bends to 0.5 at 300. Whole, A's note plays bent (B's bend is the
+    // latest). Split A at 480 and its right half injected A's own entry state (the reset's
+    // default bend) at the seam: the note played centred. A split's right half continues the
+    // left half: no snapshot at the seam, the song's merged timeline holds there
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(600, 240, 60)]);
+    p.patterns[0].length_ticks = Tick(1000);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    p.patterns[0].lanes[0].controllers = vec![ctl(100, ControllerKind::Cc { cc: 121, value: 0.0 })];
+    let mut bender = p.patterns[0].clone();
+    bender.id = rawdawg_types::PatternId::new();
+    bender.lanes[0].notes.clear();
+    bender.lanes[0].controllers = vec![ctl(300, ControllerKind::PitchBend { value: 0.5 })];
+    let (a_id, b_id) = (p.patterns[0].id, bender.id);
+    p.patterns.push(bender);
+    let (ta, tb) = (rawdawg_types::TrackId::new(), rawdawg_types::TrackId::new());
+    for t in [ta, tb] {
+        p.tracks.push(Track { id: t, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    }
+    let clip = |track, start: i64, len: i64, offset: i64, pattern_id| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(start),
+        length_ticks: Tick(len),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: false },
+    };
+    let mut whole = p.clone();
+    whole.clips.push(clip(ta, 0, 1000, 0, a_id));
+    whole.clips.push(clip(tb, 0, 1000, 0, b_id));
+    let mut split = p.clone();
+    split.clips.push(clip(ta, 0, 480, 0, a_id));
+    split.clips.push(clip(ta, 480, 520, 480, a_id));
+    split.clips.push(clip(tb, 0, 1000, 0, b_id));
+    let opts = OfflineOptions { mode: TransportMode::Song, end_tick: Some(Tick(1000)), tail_seconds: 0.0, ..Default::default() };
+    let (a, _, _) = render_project(&whole, &opts).unwrap();
+    let (b, _, _) = render_project(&split, &opts).unwrap();
+    assert!(peak(&a[600 * 25..]) > 0.05, "the note sounds");
+    let err = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(err < 1e-6, "the split sounds as the whole clip (difference {err})");
+    // a seek into the right half restores the merged timeline's state: B's bend, after A's reset
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&split, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(64)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::SeekTick(550)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let bends: Vec<EventKind> = seen.lock().unwrap().iter().filter(|(f, k)| *f == 550 * 25 && matches!(k, EventKind::PitchBend { .. })).map(|(_, k)| *k).collect();
+    assert_eq!(bends, [EventKind::PitchBend { value: 0.5 }], "B's bend, the latest on that instrument");
+}
+
+#[test]
+fn a_restore_of_many_resets_leaves_a_small_stage_room_for_the_note_at_the_seek() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6159062388: a reset of all controllers expands into eight defaults with no budget:
+    // with the stage set to 16 events a channel, the resets of a few MIDI channels filled it
+    // before the note at the seek position. Review 6159616101: and a restore still took the room
+    // of a bend due at that very frame, which was then lost. Restored and played controllers now
+    // each have a quarter of a channel's stage (half stays for notes); a restore that does not
+    // fit goes on at the next block; a bend at the seek frame arrives after the restored values
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[(300, 240, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let mut controllers: Vec<ControllerEvent> = (0..16u8)
+        .map(|ch| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(10), channel: ch, kind: ControllerKind::Cc { cc: 121, value: 0.0 } })
+        .collect();
+    controllers.push(ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(300), channel: 0, kind: ControllerKind::PitchBend { value: 0.7 } });
+    p.patterns[0].lanes[0].controllers = controllers;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let at: Vec<EventKind> = seen.lock().unwrap().iter().filter(|(f, _)| *f == 300 * 25).map(|(_, k)| *k).collect();
+    let note = at.iter().position(|k| matches!(k, EventKind::NoteOn { pitch: 60, .. })).unwrap_or_else(|| panic!("the note at the seek plays: {at:?}"));
+    let last_bend = at[..note].iter().rev().find(|k| matches!(k, EventKind::PitchBend { .. }));
+    assert_eq!(last_bend, Some(&EventKind::PitchBend { value: 0.7 }), "the bend recorded at the seek frame, after the restored values, before the note: {at:?}");
+    let restored = at.iter().filter(|k| !matches!(k, EventKind::NoteOn { .. })).count() - 1;
+    assert!(restored <= 4, "restored controllers took at most a quarter of the stage: {restored}");
+    assert!(engine.last_chase_reads() <= 17 * 2, "a binary search per controller: {}", engine.last_chase_reads());
+    // the rest of the restore follows in the next blocks: every channel's pedal up arrives
+    render_peak(&mut engine, 256, 40);
+    let pedals = seen.lock().unwrap().iter().filter(|(_, k)| *k == EventKind::Control { cc: 64, value: 0.0 }).count();
+    assert_eq!(pedals, 16, "the whole restore, over several blocks");
+}
+
+#[test]
+fn a_large_arrangement_compiles_without_a_scan_per_clip() {
+    use rawdawg_audio_engine::schedule::{Schedule, SongClips};
+    use rawdawg_project::{Clip, ClipContent, Track};
+    // review 6159616101: whether a clip continues another was found by scanning every clip,
+    // for each lane of each clip, in the size check and the placement: 100 000 one-note clips
+    // made some 2 * 10^10 visits. One index of where the clips stop, built once, answers it
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(0, 5, 60)]);
+    p.patterns[0].length_ticks = Tick(10);
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let pid = p.patterns[0].id;
+    let clip = |i: i64, offset: i64, looped: bool| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(i * 10),
+        length_ticks: Tick(10),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(offset), looped },
+    };
+    // 100 000 clips each starting the pattern (source offset 0), and 100 000 pieces of one long
+    // looped clip split every 10 ticks (each continuing the one before)
+    for (name, clips) in [("fresh clips", (0..100_000).map(|i| clip(i, 0, false)).collect::<Vec<_>>()), ("split pieces", (0..100_000).map(|i| clip(i, i * 10, true)).collect())] {
+        let mut q = p.clone();
+        q.clips = clips;
+        let started = std::time::Instant::now();
+        assert_eq!(Schedule::song_events(&q), 100_000, "{name}");
+        let plan = compile(&q, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        let took = started.elapsed();
+        assert_eq!(plan.song_schedule.notes.len(), 100_000, "{name}");
+        assert!(took < std::time::Duration::from_secs(3), "{name}: {took:?}");
+        let index = SongClips::of(&q);
+        let continuing = index.continues.iter().filter(|c| **c).count();
+        assert_eq!(continuing, if name == "split pieces" { 99_999 } else { 0 }, "{name}");
+    }
+}
+
+#[test]
+fn a_played_controller_refused_for_room_is_restored_at_the_next_block() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6159616101: a controller due in a block but refused by the stage advanced the
+    // cursor and was lost until the next seek. Six controllers at one frame with a stage of 16
+    // (a quarter, 4, for played controllers): two do not fit, and the next blocks restore them
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    p.patterns[0].lanes[0].controllers =
+        (20..26u8).map(|cc| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value: 0.5 } }).collect();
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 16);
+    let got: std::collections::BTreeSet<u8> = seen.lock().unwrap().iter().filter_map(|(_, k)| if let EventKind::Control { cc, .. } = k { Some(*cc) } else { None }).collect();
+    assert_eq!(got, (20..26).collect(), "every controller reaches the instrument");
+}
+
+#[test]
+fn a_value_refused_during_an_unfinished_restore_is_still_restored() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6160233863: a played value refused for room only asked for "a restore", which went
+    // on from where an unfinished one had stopped, past the refused controller: its new value
+    // never arrived. Stage of 16 (a quarter, 4, for restored and for played controllers): CC
+    // 20–25 set at tick 10; a seek to 300 restores 20–23 and stops at 24; in that block CC 30–33
+    // take the played quarter and a new CC 20 value (0.9) is refused. It is restored all the same
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let cc = |tick: i64, cc: u8, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc, value } };
+    let mut controllers: Vec<ControllerEvent> = (20..26).map(|n| cc(10, n, 0.5)).collect();
+    controllers.extend((30..34).map(|n| cc(301, n, 0.5)));
+    controllers.push(cc(302, 20, 0.9));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let first: Vec<EventKind> = seen.lock().unwrap().iter().map(|(_, k)| *k).collect();
+    assert!(!first.contains(&EventKind::Control { cc: 20, value: 0.9 }), "the new CC 20 found no room in its block: {first:?}");
+    render_peak(&mut engine, 256, 8);
+    let last_20 = seen.lock().unwrap().iter().rev().find_map(|(_, k)| if let EventKind::Control { cc: 20, value } = k { Some(*value) } else { None });
+    assert_eq!(last_20, Some(0.9), "CC 20's newest value reaches the instrument");
+    let got: std::collections::BTreeSet<u8> = seen.lock().unwrap().iter().filter_map(|(_, k)| if let EventKind::Control { cc, .. } = k { Some(*cc) } else { None }).collect();
+    assert!((20..26).all(|n| got.contains(&n)), "and the rest of the restore: {got:?}");
+}
+
+#[test]
+fn a_loop_wrap_inside_a_block_restores_the_controllers_at_the_wrap() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, LoopRange, Track};
+    use rawdawg_types::events::EventKind;
+    // review 6160233863 (independent review): the restore marked all 256 controllers pending but
+    // cleared only the ones there are, so it ran again at the start of every block and the
+    // restore a loop wrap asks for waited for the next block. Song loop 960–3840, bend +0.5 at
+    // 480 and -0.5 at 2 000, a note at 960; 255-frame blocks (the wrap falls inside one): at
+    // each wrap the note starts after the +0.5 the loop start has
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(960, 240, 60)]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::PitchBend { value } };
+    p.patterns[0].lanes[0].controllers = vec![ctl(480, 0.5), ctl(2000, -0.5)];
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(3840),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: false },
+    });
+    p.r#loop = Some(LoopRange { start_tick: Tick(960), end_tick: Tick(3840), enabled: true });
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::SetMode(TransportMode::Song)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    // two passes and a half: 96 000 + 2 * 72 000 frames
+    render_peak(&mut engine, 255, 250_000 / 255);
+    let events = seen.lock().unwrap().clone();
+    let ons: Vec<usize> = events.iter().enumerate().filter(|(_, (_, k))| matches!(k, EventKind::NoteOn { .. })).map(|(i, _)| i).collect();
+    assert!(ons.len() >= 3, "the note at every pass: {}", ons.len());
+    for &on in &ons[1..] {
+        let bend = events[..on].iter().rev().find_map(|(_, k)| if let EventKind::PitchBend { value } = k { Some(*value) } else { None });
+        assert_eq!(bend, Some(0.5), "the loop start's bend restored at the wrap, before the note");
+    }
+}
+
+#[test]
+fn a_controller_reset_refused_for_room_writes_its_defaults_when_restored() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // review 6160233863 (independent review): a refused reset of all controllers was restored on
+    // its own, and skipped every default whose controller had an earlier value of its own, as if
+    // that controller's restore would write it, though only the reset was pending: the bend and
+    // the pedal stayed. Stage of 16 (4 played a block): bend +0.5 and pedal down at 100; at 300
+    // CC 2–5 fill the played quarter and a reset at 301 is refused
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    let mut controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(100, ControllerKind::Cc { cc: 64, value: 1.0 })];
+    controllers.extend((2..6).map(|cc| ctl(300, ControllerKind::Cc { cc, value: 0.5 })));
+    controllers.push(ctl(301, ControllerKind::Cc { cc: 121, value: 0.0 }));
+    p.patterns[0].lanes[0].controllers = controllers;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[0].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 40);
+    let events = seen.lock().unwrap().clone();
+    assert!(!events.iter().any(|(_, k)| matches!(k, EventKind::Control { cc: 121, .. })), "the reset found no room (and is never sent as such)");
+    let last_bend = events.iter().rev().find_map(|(_, k)| if let EventKind::PitchBend { value } = k { Some(*value) } else { None });
+    let last_pedal = events.iter().rev().find_map(|(_, k)| if let EventKind::Control { cc: 64, value } = k { Some(*value) } else { None });
+    assert_eq!((last_bend, last_pedal), (Some(0.0), Some(0.0)), "its defaults written when it was restored");
+}
+
+#[test]
+fn a_busy_rack_does_not_hold_back_another_racks_restore() {
+    use rawdawg_project::{ControllerEvent, ControllerKind, Lane};
+    use rawdawg_types::events::EventKind;
+    // review 6160701540: the restore walked the controllers rack by rack and stopped at the
+    // first that did not fit its rack's room: with rack A's controllers refused and pending again
+    // every block, rack B's bend (after them in order) never arrived. Stage of 16 (a quarter, 4,
+    // for restored values per rack): A has CC 20–24 to restore and, every block after a seek,
+    // CC 30–33 fill its played quarter and new CC 20–23 values are refused; B has a bend
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let mut rack_b = p.channels[0].clone();
+    rack_b.id = rawdawg_types::ChannelId::new();
+    rack_b.instrument.id = rawdawg_types::InstanceId::new();
+    let b_id = rack_b.id;
+    p.channels.push(rack_b);
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    let mut a: Vec<ControllerEvent> = (20..25).map(|cc| ctl(10, ControllerKind::Cc { cc, value: 0.5 })).collect();
+    // every 10 ticks (a block is 10.24): every block has its share of A's traffic
+    for m in 0..30 {
+        let t = 300 + 10 * m;
+        a.extend((30..34).map(|cc| ctl(t, ControllerKind::Cc { cc, value: (m % 2) as f32 })));
+        a.extend((20..24).map(|cc| ctl(t, ControllerKind::Cc { cc, value: (m % 3) as f32 / 2.0 })));
+    }
+    p.patterns[0].lanes[0].controllers = a;
+    p.patterns[0].lanes.push(Lane { channel_id: b_id, notes: vec![], controllers: vec![ctl(10, ControllerKind::PitchBend { value: 0.5 })] });
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let seen_b = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[1].processor = Box::new(EventSpy(seen_b.clone()));
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 24);
+    let bends: Vec<EventKind> = seen_b.lock().unwrap().iter().filter(|(_, k)| matches!(k, EventKind::PitchBend { .. })).map(|(_, k)| *k).collect();
+    assert_eq!(bends.first(), Some(&EventKind::PitchBend { value: 0.5 }), "rack B's bend restored despite rack A's traffic");
+}
+
+#[test]
+fn undoing_or_rolling_back_a_track_removal_keeps_the_clip_order_and_the_winning_value() {
+    use rawdawg_audio_engine::schedule::Schedule;
+    use rawdawg_project::{Clip, ClipContent, Command, ControllerEvent, ControllerKind, Track};
+    // review 6160701540: removing a track re-added its clips at the end of the list when undone,
+    // and the list's order decides, on one track, whose controller value plays at a shared moment.
+    // [U, A, B]: U on another track, A and B on one track bending at 600 (B, later, wins). A batch
+    // removing A then U's track, undone, gave [B, A, U]: A won. A batch that fails after them
+    // rolled back the same way
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(1000);
+    let ctl = |value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(600), channel: 0, kind: ControllerKind::PitchBend { value } };
+    let mut b_pat = p.patterns[0].clone();
+    b_pat.id = rawdawg_types::PatternId::new();
+    p.patterns[0].lanes[0].controllers = vec![ctl(0.2)];
+    b_pat.lanes[0].controllers = vec![ctl(0.8)];
+    let (a_pat, b_pat_id) = (p.patterns[0].id, b_pat.id);
+    p.patterns.push(b_pat);
+    let (t1, t2) = (rawdawg_types::TrackId::new(), rawdawg_types::TrackId::new());
+    // U's track above A and B's (the lower track wins a shared moment: A or B here)
+    for t in [t2, t1] {
+        p.tracks.push(Track { id: t, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    }
+    let clip = |track, pattern_id| Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(1000),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(0), looped: false },
+    };
+    let (u, a, b) = (clip(t2, a_pat), clip(t1, a_pat), clip(t1, b_pat_id));
+    p.clips = vec![u.clone(), a.clone(), b.clone()];
+    let order = |p: &rawdawg_project::Project| p.clips.iter().map(|c| c.id).collect::<Vec<_>>();
+    let heard = |p: &rawdawg_project::Project| {
+        let song = Schedule::for_song(p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+        song.controllers.iter().filter(|c| c.frame == 600 * 25).map(|c| c.kind).collect::<Vec<_>>()
+    };
+    let before = (order(&p), heard(&p));
+    assert_eq!(before.1, [ControllerKind::PitchBend { value: 0.8 }], "B wins");
+    // the batch and its undo
+    let inverse = Command::Batch { commands: vec![Command::RemoveClip { id: a.id }, Command::RemoveTrack { id: t2 }] }.apply(&mut p).unwrap();
+    inverse.apply(&mut p).unwrap();
+    assert_eq!((order(&p), heard(&p)), before, "undone: the same order, the same winner");
+    // a batch failing after those two is rolled back to the same order
+    let failing = Command::Batch { commands: vec![Command::RemoveClip { id: a.id }, Command::RemoveTrack { id: t2 }, Command::RemoveClip { id: rawdawg_types::ClipId::new() }] };
+    assert!(failing.apply(&mut p).is_err());
+    assert_eq!((order(&p), heard(&p)), before, "rolled back: the same order, the same winner");
+}
+
+#[test]
+fn a_rack_that_fills_the_restore_cap_every_block_does_not_hold_back_a_later_rack() {
+    use rawdawg_project::{ControllerEvent, ControllerKind, Lane};
+    use rawdawg_types::events::EventKind;
+    // review 6161024506: a restore that ran out of the block's writes (256) stopped, and the next
+    // one started again from the first controller: rack A, filling the cap by itself (16 resets
+    // of all controllers, 128 defaults, and 128 controllers of its own) and marked to restore
+    // again every block (its playback over the block's budget), kept rack B's bend from ever
+    // arriving. Each restore now starts where the last one stopped
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].length_ticks = Tick(3840);
+    let mut rack_b = p.channels[0].clone();
+    rack_b.id = rawdawg_types::ChannelId::new();
+    rack_b.instrument.id = rawdawg_types::InstanceId::new();
+    let b_id = rack_b.id;
+    p.channels.push(rack_b);
+    let ctl = |tick: i64, channel: u8, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel, kind };
+    let mut a: Vec<ControllerEvent> = (0..16u8).map(|ch| ctl(10, ch, ControllerKind::Cc { cc: 121, value: 0.0 })).collect();
+    let own = |tick: i64, value: f32| (0..16u8).flat_map(move |ch| (20..28u8).map(move |cc| (ch, cc))).map(move |(ch, cc)| ctl(tick, ch, ControllerKind::Cc { cc, value }));
+    a.extend(own(20, 0.5));
+    // after the seek, three frames of all 128 a block: over the block's 256 played controllers
+    for m in 0..30 {
+        for f in 0..3 {
+            a.extend(own(300 + 10 * m + f, (m % 2) as f32));
+        }
+    }
+    p.patterns[0].lanes[0].controllers = a;
+    p.patterns[0].lanes.push(Lane { channel_id: b_id, notes: vec![], controllers: vec![ctl(10, 0, ControllerKind::PitchBend { value: 0.5 })] });
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    assert_eq!(engine.plan().pattern_schedule.controller_chase.len(), 16 + 128 + 1, "B's bend indexed, after A's");
+    let seen_b = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(256)));
+    engine.plan_mut().channels[1].processor = Box::new(EventSpy(seen_b.clone()));
+    handle.send(EngineCommand::SeekTick(300)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 24);
+    let bend = seen_b.lock().unwrap().iter().find_map(|(_, k)| if let EventKind::PitchBend { value } = k { Some(*value) } else { None });
+    assert_eq!(bend, Some(0.5), "rack B's bend restored despite rack A filling the cap every block");
+}
+
+#[test]
+fn stopping_lifts_the_pedal_a_pattern_pressed_and_play_presses_it_again() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // ADR 0012: one sustain pedal per MIDI channel, whoever presses it. A pattern that holds the
+    // pedal down is stopped: its pedal must not hold the notes played live after, and Play
+    // presses it again (the controllers are restored at the playhead)
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 1.0 } }];
+    let ch = p.channels[0].id;
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().unwrap();
+    let a = EventSource::MidiDevice(0);
+    let key = |engine: &mut Engine, live: &mut rawdawg_audio_engine::LiveInputSender, id| {
+        assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, id, 60, 0.9), 0));
+        render_peak(engine, 256, 4);
+        assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, id, 60), 0));
+        render_peak(engine, 256, 400);
+        render_peak(engine, 256, 4)
+    };
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 8);
+    assert!(key(&mut engine, &mut live, 1) > 0.01, "playing: the pattern's pedal holds the live note too (one pedal)");
+    handle.send(EngineCommand::Stop).unwrap();
+    render_peak(&mut engine, 256, 400);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "stopping ends what the pedal held");
+    assert!(key(&mut engine, &mut live, 2) < 1e-4, "stopped: the pattern's pedal no longer holds a live note");
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 8);
+    assert!(key(&mut engine, &mut live, 3) > 0.01, "Play presses it again");
+    // Stop silences the pattern's notes also while a live pedal is held (independent review:
+    // the transport's cancellation is a forced release, a device's is a note off)
+    let mut p = project_with_notes(&[(0, 3840, 64)]);
+    p.patterns[0].lanes[0].controllers.clear();
+    let ch = p.channels[0].id;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let mut live = handle.take_live_input().unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 8);
+    assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 0));
+    render_peak(&mut engine, 256, 4);
+    handle.send(EngineCommand::Stop).unwrap();
+    render_peak(&mut engine, 256, 400);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "Stop left the pattern's note to the live pedal");
+}
+
+#[test]
+fn an_edit_while_playing_does_not_lift_the_pedal_a_live_player_holds() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // independent review of ADR 0012: a plan swap (any edit while playing) restores the
+    // pattern's controllers at the playhead; with one pedal per MIDI channel its pedal-up cut
+    // the sustain a live player held. The pattern's pedal is up from tick 0; the player holds
+    // the pedal and a note; an edit swaps the plan: the note is still held. Play and seeks
+    // still restore the pedal
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 0.0 } }];
+    let ch = p.channels[0].id;
+    let first = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+    // an edit that keeps the instrument: its voices and pedal carry over
+    let second = compile(&p, 2, 256, &limits, &first.fingerprints, &rawdawg_audio_engine::NoAssets).unwrap();
+    assert!(second.plan.channels[0].carry_over);
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(first.plan);
+    let mut live = handle.take_live_input().unwrap();
+    let a = EventSource::MidiDevice(0);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 8);
+    assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 0));
+    assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 0));
+    render_peak(&mut engine, 256, 4);
+    assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 1, 60), 0));
+    render_peak(&mut engine, 256, 4);
+    assert!(handle.publish_plan(second.plan).is_ok());
+    // well past the 180 ms release, inside the pattern's first pass (96 000 frames: its own
+    // pedal-up at tick 0 plays again at the wrap, as recorded)
+    render_peak(&mut engine, 256, 60);
+    assert!(render_peak(&mut engine, 256, 4) > 0.01, "the edit lifted the player's pedal");
+    // a seek restores the pattern's pedal (up), also in the block of another edit: the held
+    // note ends
+    let third = compile(&p, 3, 256, &limits, &second.fingerprints, &rawdawg_audio_engine::NoAssets).unwrap();
+    assert!(handle.publish_plan(third.plan).is_ok());
+    handle.send(EngineCommand::SeekTick(10)).unwrap();
+    render_peak(&mut engine, 256, 60);
+    assert!(render_peak(&mut engine, 256, 4) < 1e-4, "a seek restores the pattern's pedal");
+}
+
+#[test]
+fn after_an_edits_restore_a_refused_pattern_pedal_is_still_restored() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // the plan swap's restore leaves the pedal alone only while it runs: after it, a pattern
+    // pedal that finds its block full is restored at the next block as any controller is. The
+    // pattern presses the pedal at tick 200 (frame 5 000) and plays a note from tick 100 to 300;
+    // an edit swaps the plan before, and another device fills the block of the press
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let mut p = project_with_notes(&[(100, 200, 60)]);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(200), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 1.0 } }];
+    let ch = p.channels[0].id;
+    let first = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+    let second = compile(&p, 2, 256, &limits, &first.fingerprints, &rawdawg_audio_engine::NoAssets).unwrap();
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(first.plan);
+    let mut live = handle.take_live_input().unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 2);
+    assert!(handle.publish_plan(second.plan).is_ok());
+    render_peak(&mut engine, 256, 2);
+    // the press is due in block 19 (frames 4 864..5 120): fill that block's stage
+    render_peak(&mut engine, 256, 15);
+    let b = EventSource::MidiDevice(1);
+    for _ in 0..16 {
+        assert!(live.send_event(ch, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 0));
+    }
+    // the note ends at tick 300 (frame 7 500) and, unheld, is silent 180 ms later (frame 16 140,
+    // block 63); the restored pedal holds it. Checked in blocks 66..70, inside the pattern's
+    // first pass (its loop wrap would restore the pedal anyway)
+    render_peak(&mut engine, 256, 47);
+    assert!(render_peak(&mut engine, 256, 4) > 0.01, "the pattern's pedal was lost after the edit's restore");
+}
+
+#[test]
+fn a_recording_holds_the_live_events_of_its_blocks_and_no_state_from_before() {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    use rawdawg_types::events::EventKind;
+    // the recorder captures events, not inferred state (owner decision on review 6180048666,
+    // ADR 0012): a pedal pressed before Rec and held through the recording's start and its loop
+    // wrap puts nothing on the record queue; its lift, played while recording, is the one event.
+    // The pattern (3 840 ticks, 96 000 frames) lifts its own pedal at tick 0: the snapshot this
+    // replaces reported the live pedal down at a block-aligned wrap, before that lift played
+    let limits = EngineLimits::DEFAULT;
+    let a = EventSource::MidiDevice(0);
+    let mut p = project_with_notes(&[]);
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(0), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 0.0 } }];
+    let ch = p.channels[0].id;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let mut live = handle.take_live_input().unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 9);
+    assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 2_500));
+    render_peak(&mut engine, 256, 351);
+    // armed at frame 92 160: recording starts with the next block and wraps at 96 000
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 0.0 }), 96_000 + 17_500));
+    render_peak(&mut engine, 256, 200);
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    render_peak(&mut engine, 256, 2);
+    let recorded: Vec<rawdawg_audio_engine::Recorded> = std::iter::from_fn(|| handle.poll_record()).collect();
+    assert!(matches!(recorded.first(), Some(rawdawg_audio_engine::Recorded::Start { frame: 92_160, .. })), "{:?}", recorded.first());
+    assert!(matches!(recorded.last(), Some(rawdawg_audio_engine::Recorded::End { .. })), "{:?}", recorded.last());
+    let events: Vec<(i64, EventKind)> = recorded
+        .iter()
+        .filter_map(|r| match r {
+            rawdawg_audio_engine::Recorded::Event(ev) => Some((ev.frame, ev.event.kind)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events, vec![(17_500, EventKind::Control { cc: 64, value: 0.0 })], "the lift played while recording, where it sounded after the wrap; nothing else");
+    assert_eq!(recorded.len(), 3, "a start, that event, an end: {recorded:?}");
+}
+
+#[test]
+fn a_parameter_write_in_the_block_of_a_panic_is_applied() {
+    // independent review of 6180048666: a panic of every source purges the block's stage of
+    // everything but releases, and a parameter write staged in that block (a knob moved as
+    // Escape is pressed, a mapped controller) went with it, uncounted: the processor kept the
+    // old value under the new one the UI shows
+    let (mut engine, mut handle, _live, _ch) = live_rig(256);
+    render_peak(&mut engine, 256, 1);
+    let instance = engine.plan().channels[0].instance_id;
+    let id = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    handle.send(EngineCommand::Param { instance, id, value: 0.9 }).unwrap();
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Param { instance, id, value: 0.1 }).unwrap();
+    handle.send(EngineCommand::Panic { source: None }).unwrap();
+    render_peak(&mut engine, 256, 1);
+    let got = engine.plan_mut().channels[0].processor.param(id).expect("the synth has a master gain");
+    assert!((got - 0.1).abs() < 1e-4, "the write before the panic was dropped with it: {got}");
+}
+
+#[test]
+fn stop_with_more_racks_than_the_stage_holds_does_not_cut_the_notes_of_every_later_block() {
+    // independent review of 6180048666: the live engine's stage has one list per mixer channel
+    // the limits allow (128), a project may have more rack channels (up to the processing
+    // nodes, 512), and a plan handed to the running engine does not grow the stage. Stop's
+    // release of the transport's notes could not be staged on the racks past the stage, was
+    // owed, and was owed again every block for good: an all-notes-off at the start of every
+    // block from then on, on every rack. Here the stage holds as many racks as the project has
+    // mixer channels, and the project has one rack more
+    let mut p = project_with_notes(&[(0, 1920, 60)]);
+    for _ in 0..p.mixer.channels.len() {
+        let mut more = p.channels[0].clone();
+        more.id = rawdawg_types::ChannelId::new();
+        more.instrument = rawdawg_project::Instance::native("native.synth", serde_json::Value::Null);
+        for pat in &mut p.patterns {
+            pat.lanes.push(rawdawg_project::Lane { channel_id: more.id, notes: vec![], controllers: vec![] });
+        }
+        p.channels.push(more);
+    }
+    rawdawg_project::validate(&p).unwrap();
+    let limits = EngineLimits { max_mixer_channels: p.mixer.channels.len() as u32, ..EngineLimits::DEFAULT };
+    assert!(limits.is_valid() && (limits.max_mixer_channels as usize) < p.channels.len(), "more racks than the stage holds");
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    // handed over as the app does (no `install_plan`, which grows the stage off the audio thread)
+    assert!(handle.publish_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan).is_ok());
+    render_peak(&mut engine, 256, 1);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 20);
+    handle.send(EngineCommand::Stop).unwrap();
+    render_peak(&mut engine, 256, 100);
+    handle.send(EngineCommand::Play).unwrap();
+    render_peak(&mut engine, 256, 2);
+    // the note (2 s long) sounds on, well past the attack: not released at every block's start
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut quiet = 0;
+    for _ in 0..120 {
+        engine.render_block(&mut l, &mut r);
+        if l.iter().fold(0.0f32, |m, s| m.max(s.abs())) < 1e-3 {
+            quiet += 1;
+        }
+    }
+    assert_eq!(quiet, 0, "the first rack's note was cut after Stop: {quiet} silent blocks of 120");
 }

@@ -1,9 +1,10 @@
-# ADR 0012 — File › Open in a window of its own
+# ADR 0013 — File › Open in a window of its own
 
 Status: accepted · Date: 2026-12-01 · Requirements: DATA-01, CORE-06; no specification text
 changes · Builds on ADR 0009 (the Save As window)
 
-(Numbers 0010 and 0011 belong to the ASIO and MIDI-route work of PR #43.)
+(Numbers 0010, 0011 and 0012 belong to the ASIO, MIDI-route and sustain-pedal work of PR #43;
+this decision was written as 0012 and renumbered when that work was merged first.)
 
 ## Context
 

@@ -137,7 +137,11 @@ pub struct Plan {
     pub scratch: AudioBuffer,
     pub pattern_schedule: Schedule,
     pub song_schedule: Schedule,
+    /// The project's tempo map: Song mode's.
     pub tempo: TempoMap,
+    /// Pattern mode's: the tempo at tick 0 throughout, as the pattern schedule and a Pattern
+    /// take use it ([`Schedule::for_pattern`]).
+    pub pattern_tempo: TempoMap,
     pub meter: MeterMap,
     pub any_solo: bool,
     pub solo_mixer: Vec<bool>,
@@ -751,7 +755,7 @@ pub fn compile_with(
     let meter = project.meter_map().map_err(|e| CompileError::Invalid(e.to_string()))?;
     let pattern_schedule =
         project.selected_pattern.or_else(|| project.patterns.first().map(|p| p.id)).map(|pid| Schedule::for_pattern(project, pid, &tempo, rate)).unwrap_or_default();
-    let song_schedule = Schedule::for_song(project, &tempo, rate);
+    let song_schedule = Schedule::for_song(project, &tempo, rate).map_err(CompileError::Invalid)?;
     let loop_frames = (song_schedule.loop_start_frame, song_schedule.loop_end_frame);
     let (audio_clips, stream_worker) = audio_clip_nodes(project, &tempo, rate, master_index, assets, loop_frames);
     let _ = Db::UNITY;
@@ -768,6 +772,7 @@ pub fn compile_with(
         scratch: AudioBuffer::new(2, max_frames),
         pattern_schedule,
         song_schedule,
+        pattern_tempo: TempoMap::constant(tempo.tempo_at(rawdawg_types::units::Tick::ZERO)),
         tempo,
         meter,
         any_solo,
@@ -784,6 +789,16 @@ pub fn compile_with(
 }
 
 impl Plan {
+    /// The tempo map ticks and frames are converted with in `mode`: the one its schedule was
+    /// built with, so a seek, the playhead, a count-in and the metronome agree with what plays
+    /// and with how a take of that mode is read.
+    pub fn tempo_for(&self, mode: crate::commands::TransportMode) -> &TempoMap {
+        match mode {
+            crate::commands::TransportMode::Pattern => &self.pattern_tempo,
+            crate::commands::TransportMode::Song => &self.tempo,
+        }
+    }
+
     /// An empty plan (no channels) used before the first compile and in no-project states.
     pub fn empty(rate: SampleRate, max_frames: usize) -> Self {
         let sr = rate.as_f64() as f32;
@@ -820,6 +835,7 @@ impl Plan {
             pattern_schedule: Schedule::default(),
             song_schedule: Schedule::default(),
             tempo: TempoMap::default(),
+            pattern_tempo: TempoMap::default(),
             meter: MeterMap::default(),
             any_solo: false,
             solo_mixer: vec![false],
