@@ -692,10 +692,6 @@ struct ReleaseFence {
     /// release an earlier boundary waited for is forgotten (review 6197222462).
     older_cmd: u64,
     older_arrival: u64,
-    /// The block (its first stream frame) in which a release it waits for was staged: the
-    /// fence holds until that block has been rendered, as the release's offset in it may follow
-    /// the protected input's (review 6196340347).
-    played_at: Option<u64>,
 }
 
 impl ReleaseFence {
@@ -829,6 +825,10 @@ pub struct Engine {
     /// One per channel and source; bounded ([`MAX_PENDING_LIVE`], more than the channels an
     /// engine stages: when full, a channel's fences merge into one, so there is always room).
     release_fences: Vec<ReleaseFence>,
+    /// Releases of every source staged in this block: channel, place in the command stream and
+    /// arrival number (cleared with the stage). Bounded ([`ECHO_CAPACITY`], the live events a
+    /// block can place).
+    staged_releases: Vec<(rawdawg_types::ChannelId, Sent, u64)>,
     /// Arrival number of the next live event.
     live_seq: u64,
     sample_rate: SampleRate,
@@ -1013,6 +1013,7 @@ impl Engine {
             block_frames: 0,
             pending_live: Vec::with_capacity(MAX_PENDING_LIVE),
             release_fences: Vec::with_capacity(MAX_RELEASE_FENCES),
+            staged_releases: Vec::with_capacity(ECHO_CAPACITY),
             live_seq: 0,
             live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
             live_order_len: 0,
@@ -1194,13 +1195,9 @@ impl Engine {
         }
         // and one already staged in this block (it plays at its offset in it, which may follow
         // the source's next input there: review 6197222462)
-        let block = self.rendered;
-        for ci in 0..self.plan.channels.len().min(self.stage.events.len()) {
-            if self.stage.events[ci].iter().any(|e| matches!(e.kind, EventKind::AllNotesOff { source: None })) {
-                let channel = self.plan.channels[ci].id;
-                let i = self.add_fence(channel, source, after_cmd, after_arrival);
-                self.release_fences[i].played_at = Some(block);
-            }
+        for i in 0..self.staged_releases.len() {
+            let (channel, ..) = self.staged_releases[i];
+            self.add_fence(channel, source, after_cmd, after_arrival);
         }
     }
 
@@ -1230,15 +1227,7 @@ impl Engine {
         }
         // below the bound (merged above when full: into one fence at most, which covers every
         // channel and source); the capacity is reserved in `new`, so this does not allocate
-        self.release_fences.push(ReleaseFence {
-            channel: Some(channel),
-            source: Some(source),
-            after_cmd,
-            after_arrival,
-            older_cmd: after_cmd,
-            older_arrival: after_arrival,
-            played_at: None,
-        });
+        self.release_fences.push(ReleaseFence { channel: Some(channel), source: Some(source), after_cmd, after_arrival, older_cmd: after_cmd, older_arrival: after_arrival });
         self.release_fences.len() - 1
     }
 
@@ -1250,7 +1239,6 @@ impl Engine {
             all.after_arrival = all.after_arrival.min(f.after_arrival);
             all.older_cmd = all.older_cmd.max(f.older_cmd);
             all.older_arrival = all.older_arrival.max(f.older_arrival);
-            all.played_at = all.played_at.max(f.played_at);
         }
         all.channel = None;
         all.source = None;
@@ -1274,7 +1262,6 @@ impl Engine {
                     merged.after_arrival = merged.after_arrival.min(f.after_arrival);
                     merged.older_cmd = merged.older_cmd.max(f.older_cmd);
                     merged.older_arrival = merged.older_arrival.max(f.older_arrival);
-                    merged.played_at = merged.played_at.max(f.played_at);
                     self.release_fences.swap_remove(j);
                 } else {
                     j += 1;
@@ -1299,14 +1286,16 @@ impl Engine {
     fn fence_due(&self, f: &ReleaseFence, channel: Option<rawdawg_types::ChannelId>) -> Option<u64> {
         let next_block = self.rendered + self.block_frames as u64;
         let counts = |c: rawdawg_types::ChannelId| channel.map_or(f.on(c), |ch| ch == c && f.on(c));
-        // a release staged in this block: on the channel asked about, or on any when merged
-        let staged_here = match channel {
-            Some(ch) => {
-                self.plan.channel_index(ch).and_then(|ci| self.stage.events.get(ci)).is_some_and(|e| e.iter().any(|ev| matches!(ev.kind, EventKind::AllNotesOff { source: None })))
+        // a release it waits for staged in this block: its offset there may follow the input's,
+        // so the input waits for the next block (review 6196340347); only that release's own
+        // channel and place in the command stream count (review 6198226783: a release sent after
+        // the boundary, staged for the input's channel, held the input back)
+        let mut due = None;
+        for &(c, sent, arrival) in &self.staged_releases {
+            if counts(c) && f.older(sent, arrival) {
+                due = Some(next_block);
             }
-            None => true,
-        };
-        let mut due = f.played_at.filter(|at| *at == self.rendered && staged_here).map(|_| next_block);
+        }
         for h in &self.pending_live {
             if counts(h.0) && matches!(h.1.kind, EventKind::AllNotesOff { source: None }) && f.older(h.4, h.3) {
                 due = due.max(Some(h.2));
@@ -1340,17 +1329,6 @@ impl Engine {
             .filter(|f| f.on(channel) && f.source.is_none_or(|s| s == event.source) && !f.before(sent, seq))
             .filter_map(|f| self.fence_due(f, Some(channel)))
             .max()
-    }
-
-    /// A release of every source staged now on `channel` (sent as `sent`, arrival `arrival`):
-    /// the fences it holds stay until this block has been rendered.
-    fn release_staged(&mut self, channel: rawdawg_types::ChannelId, sent: Sent, arrival: u64) {
-        let block = self.rendered;
-        for f in self.release_fences.iter_mut() {
-            if f.on(channel) && f.older(sent, arrival) {
-                f.played_at = Some(block);
-            }
-        }
     }
 
     /// Drop the held events for `channel` from `source` (all when `None`) that arrived before
@@ -1717,8 +1695,11 @@ impl Engine {
         let param = matches!(event.kind, EventKind::Param { .. });
         // the source's release is owed (it did not fit in this block): what it sends after
         // waits for the next block, where the release comes first. A parameter change ends no
-        // note: it does not wait (or a later change could overtake it)
-        if !param && self.owes_release(event.source, channel) {
+        // note: it does not wait (or a later change could overtake it); nor does an all-notes-
+        // off, which is a release itself and, once admitted, cancels the waiting input it ends
+        // (review 6198226783: a release for B waited behind one owed on A, in a full hold)
+        let release = matches!(event.kind, EventKind::AllNotesOff { .. });
+        if !param && !release && self.owes_release(event.source, channel) {
             let next_block = self.rendered + self.block_frames as u64;
             return self.hold_live(channel, event, next_block, seq, sent);
         }
@@ -1785,8 +1766,13 @@ impl Engine {
         self.report(sent.report_for(&event), staged);
         if staged {
             self.echo_event(ci, ev);
-            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) && !self.release_fences.is_empty() {
-                self.release_staged(channel, sent, seq);
+            // (kept for this block: a cancellation in it, and the fences, look it up)
+            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
+                if self.staged_releases.len() < self.staged_releases.capacity() {
+                    self.staged_releases.push((channel, sent, seq));
+                } else {
+                    self.status.dropped_events.incr();
+                }
             }
             return;
         }
@@ -2614,6 +2600,7 @@ impl Engine {
         }
         // 2. commands (timed live events due in this block first)
         self.stage.clear();
+        self.staged_releases.clear();
         self.block_frames = frames;
         // the stamp timed input is placed with: odd sequence while its three fields change
         self.status.stamp_seq.fetch_add(1, Ordering::AcqRel);

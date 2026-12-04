@@ -5915,7 +5915,7 @@ fn a_full_boundary_table_and_hold_still_let_a_real_channels_release_and_notes_th
     let limits = EngineLimits::DEFAULT;
     let ends = |from| TimedEvent::new(0, from, 0, EventKind::AllNotesOff { source: None });
     // (`typing`: whether the typing note sounds on B first)
-    let b_after = |then: EngineCommand, typing: bool| {
+    let b_after = |then: Vec<EngineCommand>, typing: bool| {
         let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
         engine.install_plan(compile(&two, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
         engine.enable_stems();
@@ -5941,14 +5941,70 @@ fn a_full_boundary_table_and_hold_still_let_a_real_channels_release_and_notes_th
         block(&mut engine);
         assert!(handle.send(EngineCommand::LiveAt { channel: a, event: ends(EventSource::TypingKeyboard), stream_frame: start + 256 + 100 }).is_ok());
         assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::Mouse) }).is_ok());
-        assert!(handle.send(then).is_ok());
+        for cmd in then {
+            assert!(handle.send(cmd).is_ok());
+        }
         for _ in 0..40 {
             block(&mut engine);
         }
         strip_level(&engine, &two, 1)
     };
-    let released = b_after(EngineCommand::Live { channel: b, event: ends(EventSource::Mouse) }, true);
+    let released = b_after(vec![EngineCommand::Live { channel: b, event: ends(EventSource::Mouse) }], true);
     assert!(released < 1e-4, "the mouse's release for B ended the typing note: {released}");
-    let played = b_after(EngineCommand::Live { channel: b, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 72, 0.9) }, false);
+    let note = EngineCommand::Live { channel: b, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 72, 0.9) };
+    let played = b_after(vec![note.clone()], false);
     assert!(played > 0.02, "the mouse's new note for B plays: {played}");
+    // review 6198226783: a release the mouse stages for B after its panic does not hold its next
+    // note for B back (the staged release that does is A's, sent before the panic)
+    let played = b_after(vec![EngineCommand::Live { channel: b, event: ends(EventSource::Mouse) }, note], false);
+    assert!(played > 0.02, "the mouse's note for B after its release for B plays: {played}");
+}
+
+/// Issue 38, review 6198226783: a release owed to one channel does not hold back another
+/// channel's release. With a 64-event stage and a typing note on B, the hold is full of later
+/// parameter changes; A's stage is filled and the mouse's all-notes-off of its own notes for A is
+/// owed; then the mouse sends an all-notes-off of every source for B, which has room: B's typing
+/// note ends.
+#[test]
+fn a_release_owed_to_one_channel_does_not_hold_back_anothers_release() {
+    use rawdawg_audio_engine::engine::MAX_PENDING_LIVE;
+    use rawdawg_types::events::EventKind;
+    let two = project_with_two_strips();
+    let (a, b) = (two.channels[0].id, two.channels[1].id);
+    let mut limits = EngineLimits::DEFAULT;
+    limits.max_scheduled_events_per_block = 64;
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+    let change = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: master, value: d.default_normalized });
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&two, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    engine.enable_stems();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+    };
+    assert!(handle.send(EngineCommand::Live { channel: b, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 48, 0.9) }).is_ok());
+    for _ in 0..8 {
+        block(&mut engine);
+    }
+    assert!(strip_level(&engine, &two, 1) > 0.02, "the typing note sounds on B");
+    let later = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 200 * 256;
+    for _ in 0..MAX_PENDING_LIVE {
+        assert!(handle.send(EngineCommand::LiveAt { channel: a, event: change, stream_frame: later }).is_ok());
+    }
+    block(&mut engine);
+    for _ in 0..64 {
+        assert!(handle.send(EngineCommand::Live { channel: a, event: change }).is_ok());
+    }
+    let mouse_off = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: Some(EventSource::Mouse) });
+    assert!(handle.send(EngineCommand::Live { channel: a, event: mouse_off }).is_ok());
+    let every_off = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None });
+    assert!(handle.send(EngineCommand::Live { channel: b, event: every_off }).is_ok());
+    for _ in 0..40 {
+        block(&mut engine);
+    }
+    let level = strip_level(&engine, &two, 1);
+    assert!(level < 1e-4, "the release for B ended the typing note: {level}");
 }
