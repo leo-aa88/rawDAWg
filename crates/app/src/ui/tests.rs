@@ -8036,6 +8036,60 @@ fn a_refused_preset_load_is_not_lost_to_a_master_move_before_its_rebuild() {
     assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
 }
 
+/// Issue 38, review 6185392784: the opposite order. A Master change from a mapped MIDI control,
+/// made while a refused preset load waits for its rebuild, is applied by the synth that is
+/// about to be replaced, and the rebuild comes before the controller's change is committed (it
+/// rests for 300 ms first). The rebuilt synth still gets the change: the engine plays what the
+/// project exports once it is committed.
+#[test]
+fn a_mapped_master_change_applied_before_a_refused_preset_is_rebuilt_reaches_the_rebuilt_synth() {
+    use rawdawg_project::{AutomationTarget, Command, MidiMapping};
+    use rawdawg_types::events::EventKind;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    let instance = h.app.project.channels[0].instrument.id;
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    let target = AutomationTarget { instance_id: instance, param_id: d.id.0 };
+    h.app.apply(Command::SetMidiMappings {
+        mappings: vec![MidiMapping { id: rawdawg_types::MappingId::new(), device: None, channel: None, cc: 20, target, min: 0.0, max: 1.0, invert: false }],
+    });
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    h.audio_held = true;
+    for db in [-1.0, -2.0, -3.0, -4.0] {
+        h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(db) });
+    }
+    // a preset 20 dB quieter than the sound that plays
+    let mut preset = h.app.synth_mirrors[&instance].patch().clone();
+    preset.name = "Quiet".into();
+    for layer in &mut preset.layers {
+        layer.level_db -= 20.0;
+    }
+    super::synth_panel::commit_patch(&mut h.app, instance, preset);
+    assert!(h.app.recompile_pending, "the preset's plan did not fit");
+    // the controller moves Master to −30 dB: sent to the synth that plays, committed after it rests
+    let cc = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 20, value: d.to_normalized(-30.0) });
+    assert!(h.app.handle_midi_control(&cc), "the mapping took the controller");
+    // still moving, however slowly the frames run here: committed only when the test says so
+    h.app.midi_dirty.insert(instance, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+    // the engine takes the fader plans and applies the change to the outgoing synth
+    h.audio_held = false;
+    h.play_blocks(8);
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    assert!(!h.app.recompile_pending, "rebuilt once the engine had room");
+    assert!(h.app.midi_dirty.contains_key(&instance), "the controller's change is not committed yet");
+    h.app.commit_midi_changes(true);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("a mapped Master change, then the refused preset's rebuild, then the commit", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
 #[test]
 fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_draft() {
     use rawdawg_audio_io::stream::ActualConfig;

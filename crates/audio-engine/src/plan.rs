@@ -918,6 +918,15 @@ impl Plan {
         self.slot_instances.iter().position(|x| *x == id)
     }
 
+    /// The processor of instance `id`, and whether it is carried over from the plan playing
+    /// (`false`: built from the project for this plan).
+    pub fn processor_of(&self, id: InstanceId) -> Option<(&dyn Processor, bool)> {
+        match self.slots.get(self.slot_of(id)?)? {
+            Slot::Channel(ci) => self.channels.get(*ci).map(|c| (c.processor.as_ref(), c.carry_over)),
+            Slot::Insert { mixer, insert } => self.mixer.get(*mixer)?.inserts.get(*insert).map(|i| (i.processor.as_ref(), i.carry_over)),
+        }
+    }
+
     /// RT-safe, bounded: move live state from `old` into this plan, so a recompile changes
     /// only what was edited.
     ///

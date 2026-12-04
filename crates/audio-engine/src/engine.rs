@@ -617,6 +617,11 @@ impl Sent {
     }
 }
 
+/// The source every parameter change taken live is staged under ([`Engine::stage_param`]): a
+/// parameter belongs to no source, and one source keeps the changes of a frame in arrival order.
+/// Scheduled automation (`Transport`) sorts before it at one frame, as the mouse always did.
+const LIVE_PARAM_SOURCE: EventSource = EventSource::Mouse;
+
 /// Sources whose live events are ordered separately within a block.
 const LIVE_ORDER_SOURCES: usize = 32;
 
@@ -1084,6 +1089,12 @@ impl Engine {
         self.pending_live.retain(|(_, e, _, _, _)| survives_cancel(e, source));
     }
 
+    /// Drop the held events for `channel` from `source` (all when `None`) that arrived before
+    /// `seq` and do not survive a cancellation; bounded, no allocation.
+    fn purge_pending_before(&mut self, channel: rawdawg_types::ChannelId, source: Option<EventSource>, seq: u64) {
+        self.pending_live.retain(|(c, e, _, s, _)| *c != channel || *s > seq || survives_cancel(e, source));
+    }
+
     /// RT: report what became of a numbered parameter command (its slot was reserved when it
     /// was sent, so the queue has room).
     fn report(&mut self, seq: Option<u64>, applied: bool) {
@@ -1429,13 +1440,6 @@ impl Engine {
             let next_block = self.rendered + self.block_frames as u64;
             return self.hold_live(channel, event, next_block, seq, sent);
         }
-        // an all-notes-off (a disconnected device's release, focus loss) also cancels that
-        // source's notes still waiting for a later block, or they would start after it
-        if let EventKind::AllNotesOff { source } = event.kind {
-            self.purge_pending(source);
-        } else if matches!(event.kind, EventKind::Reset) {
-            self.purge_pending(None);
-        }
         let Some(ci) = self.plan.channel_index(channel) else {
             self.status.dropped_events.incr();
             self.report(sent.report_for(&event), false);
@@ -1448,6 +1452,16 @@ impl Engine {
         if sent.seq < self.plan.built_at(ci) {
             self.report(sent.report_for(&event), false);
             return;
+        }
+        // an all-notes-off (or a reset) also cancels the notes of its source (every source)
+        // sent to its channel before it and still waiting for a later block, or they would start
+        // after it. Only once it is known to reach its channel, and only there: a dropped event
+        // changes nothing, and what was sent after it plays (review 6185392784). A panic of the
+        // whole graph is a command of its own
+        if let EventKind::AllNotesOff { source } = event.kind {
+            self.purge_pending_before(channel, source, seq);
+        } else if matches!(event.kind, EventKind::Reset) {
+            self.purge_pending_before(channel, None, seq);
         }
         if param {
             if let Some(ev) = self.stage_param(ci, event, offset, sent) {
@@ -1494,10 +1508,16 @@ impl Engine {
     /// The changes of a block reach the processor in the order the engine took them: those at
     /// one frame keep it through the stable sort, and none is moved after its source's other
     /// events, so an older change never lands after a newer one (review 6185093348: a mouse
-    /// change moved to frame 1 overtook a mapped controller's at frame 0). Counted when the
-    /// stage is full, reported when its sender asked; returns the staged event.
+    /// change moved to frame 1 overtook a mapped controller's at frame 0). The sort orders the
+    /// events of one frame by source and MIDI channel before their arrival, so every change is
+    /// staged as [`LIVE_PARAM_SOURCE`] on MIDI channel 0: changes of one parameter from any
+    /// sender compare equal (review 6185392784: a device's change sorted after a later
+    /// `Param`). Counted when the stage is full, reported when its sender asked; returns the
+    /// staged event.
     fn stage_param(&mut self, slot: usize, mut ev: TimedEvent, offset: u32, sent: Sent) -> Option<TimedEvent> {
         ev.frame = offset;
+        ev.source = LIVE_PARAM_SOURCE;
+        ev.channel = 0;
         let staged = self.stage.push(slot, ev);
         if !staged {
             self.status.dropped_events.incr();
@@ -1569,7 +1589,7 @@ impl Engine {
             }
             EngineCommand::SetLoopEnabled(b) => self.loop_enabled_override = Some(b),
             EngineCommand::Param { instance, id, value } => {
-                let ev = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id, value });
+                let ev = TimedEvent::new(0, LIVE_PARAM_SOURCE, 0, EventKind::Param { id, value });
                 match self.plan.slot_of(instance) {
                     // in order with the UI's live parameter events (one rule for every change)
                     Some(slot) if sent.seq >= self.plan.built_at(slot) => {

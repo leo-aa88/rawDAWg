@@ -5040,6 +5040,16 @@ fn parameter_changes_taken_in_one_block_apply_in_the_order_they_were_sent() {
     assert!(mouse_last < 1e-3, "the mouse's −60 dB, sent last, plays: {mouse_last}");
     let loud_last = level_after(vec![mouse(-60.0), mouse(-60.0), mapped(-3.0)]);
     assert!(loud_last > 0.02, "the mapped −3 dB, sent last, plays: {loud_last}");
+    // review 6185392784: other sources and MIDI channels sort differently at one frame; the
+    // order sent still decides
+    let device = |db: f64| EngineCommand::Live {
+        channel: p.channels[0].id,
+        event: TimedEvent::new(0, EventSource::MidiDevice(0), 3, EventKind::Param { id: master, value: d.to_normalized(db) }),
+    };
+    let after_device = level_after(vec![device(-6.0), mapped(-60.0)]);
+    assert!(after_device < 1e-3, "the mapped −60 dB, sent after a device's change, plays: {after_device}");
+    let device_last = level_after(vec![mapped(-6.0), mouse(-3.0), device(-60.0)]);
+    assert!(device_last < 1e-3, "the device's −60 dB, sent last, plays: {device_last}");
 }
 
 /// Issue 38, review 6185093348: a key's release the engine has no room to keep while a plan
@@ -5168,4 +5178,94 @@ fn a_key_read_after_a_later_plan_reaches_only_the_processor_it_was_sent_to() {
     assert!(on_replacement < 1e-4, "the replacement does not play the key sent to the synth it replaced: {on_replacement}");
     let released = tail_after(true, off.clone(), &p);
     assert!(released < 1e-4, "the carried synth's key ended: {released}");
+}
+
+/// Issue 38, review 6185392784: a live reset or all-notes-off changes nothing unless it reaches
+/// its channel, and there it cancels only what was sent before it. A reset held for a synth that
+/// the next plan replaces is dropped without cancelling the note held for the replacement; a
+/// reset that does play leaves the note sent after it, and the note held for another channel.
+#[test]
+fn a_held_reset_cancels_only_what_was_sent_before_it_to_the_channel_it_reaches() {
+    use rawdawg_types::events::EventKind;
+    let mut two = project_with_notes(&[]);
+    let mut other = two.channels[0].clone();
+    other.id = rawdawg_types::ChannelId::new();
+    other.instrument.id = rawdawg_types::InstanceId::new();
+    other.name = "Other".into();
+    // on a strip of its own, so its level is read apart
+    let mut strip = two.mixer.channels.iter().find(|m| m.id == two.channels[0].mixer_id).unwrap().clone();
+    strip.id = rawdawg_types::MixerChannelId::new();
+    strip.name = "Other".into();
+    strip.output_id = Some(two.mixer.master_id);
+    other.mixer_id = strip.id;
+    two.mixer.channels.push(strip);
+    two.channels.push(other);
+    rawdawg_project::validate(&two).unwrap();
+    let (key, other) = (two.channels[0].id, two.channels[1].id);
+    let limits = EngineLimits::DEFAULT;
+    // `ends` held for `key`, due in 4 blocks; then (with `replace`, a plan that replaces the
+    // synth of `key`), a note for `key` due a block after it; the levels of both channels after.
+    // With `direct`, the note for `key` comes from a device on the direct route instead, sent
+    // just before `ends` (that route has no place in the command stream: no plan drops it)
+    let levels = |ends: EventKind, replace: bool, direct: bool| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        let first = compile(&two, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+        let live = first.fingerprints.clone();
+        assert!(handle.publish_plan(first.plan).is_ok());
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        engine.render_block(&mut l, &mut r);
+        let start = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 256;
+        let due = start + 4 * 256;
+        if direct {
+            let mut device = handle.take_live_input().unwrap();
+            assert!(device.send_event(key, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9), due + 256));
+        }
+        // a note for the other channel, sent before the reset and due after it
+        assert!(handle.send(EngineCommand::LiveAt { channel: other, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 2, 64, 0.9), stream_frame: due + 256 }).is_ok());
+        assert!(handle.send(EngineCommand::LiveAt { channel: key, event: TimedEvent::new(0, EventSource::TypingKeyboard, 0, ends), stream_frame: due }).is_ok());
+        engine.render_block(&mut l, &mut r);
+        if replace {
+            let mut next = two.clone();
+            next.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { name: "replacement".into(), ..Default::default() }).unwrap();
+            let plan = compile(&next, 2, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap().plan;
+            assert!(!plan.channels[0].carry_over);
+            assert!(handle.publish_plan(plan).is_ok());
+            engine.render_block(&mut l, &mut r);
+            assert_eq!(engine.plan().revision, 2);
+        }
+        if !direct {
+            assert!(
+                handle.send(EngineCommand::LiveAt { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.9), stream_frame: due + 256 }).is_ok()
+            );
+        }
+        let mut stems = (0.0f32, 0.0f32);
+        engine.enable_stems();
+        for _ in 0..40 {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+        }
+        let ids = engine.mixer_ids();
+        let level = |engine: &Engine, ch: usize| {
+            let strip = two.channels[ch].mixer_id;
+            let index = ids.iter().position(|m| *m == strip).unwrap();
+            engine.stem(index, 256).map_or(0.0, |(l, _)| rms(l))
+        };
+        stems.0 = level(&engine, 0);
+        stems.1 = level(&engine, 1);
+        stems
+    };
+    for ends in [EventKind::Reset, EventKind::AllNotesOff { source: Some(EventSource::TypingKeyboard) }, EventKind::AllNotesOff { source: None }] {
+        let (key_level, other_level) = levels(ends, true, false);
+        assert!(key_level > 0.02, "{ends:?} for the replaced synth leaves the replacement's note: {key_level}");
+        assert!(other_level > 0.02, "{ends:?} for one channel leaves another's note: {other_level}");
+        let (key_level, other_level) = levels(ends, false, false);
+        assert!(key_level > 0.02, "{ends:?} leaves the note sent after it: {key_level}");
+        assert!(other_level > 0.02, "{ends:?} for one channel leaves another's note: {other_level}");
+    }
+    // dropped for the replaced synth, a reset changes nothing, not even what was sent before it
+    for ends in [EventKind::Reset, EventKind::AllNotesOff { source: None }] {
+        let (key_level, _) = levels(ends, true, true);
+        assert!(key_level > 0.02, "{ends:?} for the replaced synth leaves the device's note held for its channel: {key_level}");
+    }
 }

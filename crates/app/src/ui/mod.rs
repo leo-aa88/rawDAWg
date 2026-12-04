@@ -98,6 +98,37 @@ pub struct ParamInFlight {
     pub seq: Option<u64>,
 }
 
+/// The parameter values to send again after `plan` (review 6185392784): of the parameters
+/// changed live (`live_edits`), those whose processor the plan builds anew from the project
+/// with another value than its control shows (its mirror). A change confirmed by the processor
+/// the plan replaces was confirmed for that processor only; until the project has it (a mapped
+/// controller commits once it rests, a drag when it ends) the new processor is built without it.
+/// A parameter the new processor already has is the project's: it leaves `live_edits`, as do
+/// those of instances the plan no longer has. A processor carried over keeps what it applied.
+fn replays_for(
+    plan: &rawdawg_audio_engine::Plan,
+    live_edits: &mut std::collections::HashSet<(rawdawg_types::InstanceId, rawdawg_types::ParamId)>,
+    synths: &HashMap<rawdawg_types::InstanceId, Synth>,
+    others: &HashMap<rawdawg_types::InstanceId, Box<dyn Processor>>,
+) -> Vec<(rawdawg_types::InstanceId, rawdawg_types::ParamId, f32)> {
+    let mut replays = Vec::new();
+    live_edits.retain(|&(instance, id)| {
+        let Some((processor, carried)) = plan.processor_of(instance) else { return false };
+        if carried {
+            return true;
+        }
+        let shown = synths.get(&instance).and_then(|m| m.param(id)).or_else(|| others.get(&instance).and_then(|m| m.param(id)));
+        match shown {
+            Some(value) if processor.param(id) != Some(value) => {
+                replays.push((instance, id, value));
+                true
+            }
+            _ => false,
+        }
+    });
+    replays
+}
+
 pub(crate) enum AudioState {
     Disabled,
     Running(Box<AudioSystem>),
@@ -195,6 +226,10 @@ pub(crate) struct App {
     /// value the control shows when the queue refused them or the engine dropped them (see
     /// [`Self::settle_params`]). The running processor keeps its notes.
     pub params_in_flight: Vec<ParamInFlight>,
+    /// Parameters changed live (through the engine, before the project has the value): a plan
+    /// that builds their processor anew from the project gets the value each control shows sent
+    /// again after it ([`replays_for`]).
+    pub live_edits: std::collections::HashSet<(rawdawg_types::InstanceId, rawdawg_types::ParamId)>,
     pub prefs: Preferences,
     pub typing_enabled: bool,
     /// Held typing notes: key → (note id, pitch) so release uses the original pitch.
@@ -374,6 +409,7 @@ impl App {
             plan_error: None,
             recompile_pending: false,
             params_in_flight: Vec::new(),
+            live_edits: Default::default(),
             typing_enabled: true,
             held: HashMap::new(),
             next_note_id: 1,
@@ -634,9 +670,15 @@ impl App {
         match compiled {
             Ok(out) => {
                 sys.handle.collect_retired();
+                let replays = replays_for(&out.plan, &mut self.live_edits, &self.synth_mirrors, &self.other_mirrors);
                 match self.record.publish_plan(&mut sys.handle, out.plan, tempo) {
                     Ok(_) => {
                         self.plan_error = None;
+                        // sent after the plan: they wait for it and reach the processors it built
+                        for (instance, id, value) in replays {
+                            self.params_in_flight.retain(|p| (p.instance, p.id) != (instance, id));
+                            self.params_in_flight.push(ParamInFlight { instance, id, value, seq: None });
+                        }
                         // the old worker stops when replaced; the retired plan's streams go with it
                         self.stream_worker = out.stream_worker;
                         if !out.missing_plugins.is_empty() {
@@ -741,6 +783,7 @@ impl App {
                 match param {
                     // numbered: kept until a report says a processor applied it (settle_params)
                     Some((instance, id, value)) => {
+                        self.live_edits.insert((instance, id));
                         let seq = engine.send_numbered(cmd).ok();
                         // the newest change of a parameter is the one that has to arrive
                         self.params_in_flight.retain(|p| (p.instance, p.id) != (instance, id));
