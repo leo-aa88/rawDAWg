@@ -31,6 +31,9 @@ no web view, no JUCE.
   16 effect families from parametric EQ and dynamics to granular, spectral and convolution reverb.
 - **Files**: folder projects with autosave and crash recovery, `.rawdawgpreset` presets, WAV/FLAC
   and stem export, MIDI import and export.
+- **Audio**: ALSA on Ubuntu (JACK and PipeWire as build options); on Windows both WASAPI and
+  the interface makers' own **ASIO** drivers for low latency, with the running buffer, load,
+  reported latency and glitches shown as they are. MIDI notes go straight to the audio engine.
 - **Plugins**: hosts third-party CLAP and VST3 plugins (isolated scanning, quarantine, safe mode,
   their own editor windows), and ships its synth and effects as CLAP and VST3 plugins for other
   hosts.
@@ -74,7 +77,10 @@ installing and troubleshooting.
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.99). On Ubuntu install
 `build-essential pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libudev-dev`
-(plus `libjack-jackd2-dev` for `--features jack`); on Windows the MSVC Build Tools.
+(plus `libjack-jackd2-dev` for `--features jack`); on Windows the MSVC Build Tools, plus LLVM
+and the ASIO SDK for the ASIO support every Windows build carries (two commands, see
+[CONTRIBUTING.md](CONTRIBUTING.md)). ASIO is a trademark and software of Steinberg Media
+Technologies GmbH.
 
 ```bash
 cargo run --release -p rawdawg                  # build and start

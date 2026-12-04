@@ -119,6 +119,27 @@ pub fn pitch_note_id(pitch: u8) -> u32 {
     u32::from(pitch & 0x7F) | PITCH_NOTE_ID
 }
 
+/// The id a note of `source` gets in a hosted plugin (31 bits), the same for its note-on, its
+/// expressions and its release. A plugin is told no source, and every MIDI device numbers its
+/// notes from 1: two keyboards playing one key would otherwise give the plugin one note, and
+/// ending one keyboard would release the other's. The source takes the top 7 bits (MIDI
+/// devices beyond 122 share a tag), the note id the low 24 (it wraps after 16 million notes of
+/// one source). A pitch id (a note without an id) is kept as it is: it is addressed by its key.
+pub fn host_note_id(source: EventSource, note_id: u32) -> u32 {
+    if note_id & PITCH_NOTE_ID != 0 {
+        return note_id;
+    }
+    let tag: u32 = match source {
+        EventSource::Transport => 0,
+        EventSource::TypingKeyboard => 1,
+        EventSource::Mouse => 2,
+        EventSource::Preview => 3,
+        EventSource::Host => 4,
+        EventSource::MidiDevice(n) => 5 + u32::from(n) % 123,
+    };
+    (tag << 24) | (note_id & 0x00FF_FFFF)
+}
+
 impl EventKind {
     /// Rank used for deterministic tie-breaking at equal frame offsets.
     pub fn rank(&self) -> u8 {
@@ -187,7 +208,11 @@ impl TimedEvent {
         Self::new(frame, source, channel, EventKind::NoteOff { note_id, pitch })
     }
 
-    /// Deterministic total order: frame, then kind rank, then source, channel and note/param id.
+    /// Deterministic order: frame, then kind rank, then source, channel and note/param id.
+    /// Events equal under it (two writes of one parameter at one frame) are kept in arrival
+    /// order by the stable sorts above. MIDI controls (CC, bend, pressure) of one source and
+    /// channel at one frame are equal under it, so they reach the processor as they were sent
+    /// or recorded: an (N)RPN select before its data entry, a pedal lift before a press.
     pub fn schedule_cmp(&self, other: &Self) -> Ordering {
         self.frame
             .cmp(&other.frame)
@@ -201,7 +226,6 @@ impl TimedEvent {
         match self.kind {
             EventKind::NoteOn { note_id, pitch, .. } | EventKind::NoteOff { note_id, pitch } => (u64::from(pitch) << 32) | u64::from(note_id),
             EventKind::NotePressure { note_id, .. } | EventKind::NoteExpression { note_id, .. } => u64::from(note_id),
-            EventKind::Control { cc, .. } => u64::from(cc),
             EventKind::Param { id, .. } | EventKind::ParamMod { id, .. } => u64::from(id.0),
             _ => 0,
         }
@@ -212,9 +236,85 @@ impl TimedEvent {
     }
 }
 
-/// Sort a block of events into schedule order (stable, deterministic).
+/// Sort a block of events into schedule order (stable, deterministic). Allocates scratch space
+/// for more than a handful of events: off the audio thread only; the engine uses
+/// [`sort_events_with`].
 pub fn sort_events(events: &mut [TimedEvent]) {
     events.sort_by(TimedEvent::schedule_cmp);
+}
+
+/// Runs sorted by insertion before merging.
+const SORT_RUN: usize = 16;
+
+/// [`sort_events`] without allocating: a stable merge sort through `scratch`, whose capacity
+/// must be prepared (at least `events.len()`, as the engine does per channel). Events equal in
+/// schedule order keep their arrival order (two writes of one parameter at one frame: the later
+/// one wins). If `scratch` is too small it sorts by insertion instead (still stable, still no
+/// allocation, slower).
+pub fn sort_events_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>) {
+    let n = events.len();
+    for run in events.chunks_mut(SORT_RUN) {
+        insertion_sort(run);
+    }
+    if n <= SORT_RUN {
+        return;
+    }
+    if scratch.capacity() < n {
+        insertion_sort(events);
+        return;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(events);
+    let mut width = SORT_RUN;
+    let mut in_events = true;
+    while width < n {
+        if in_events {
+            merge_pass(events, scratch, width);
+        } else {
+            merge_pass(scratch, events, width);
+        }
+        in_events = !in_events;
+        width *= 2;
+    }
+    if !in_events {
+        events.copy_from_slice(scratch);
+    }
+}
+
+fn insertion_sort(v: &mut [TimedEvent]) {
+    for i in 1..v.len() {
+        let mut j = i;
+        while j > 0 && v[j].schedule_cmp(&v[j - 1]) == Ordering::Less {
+            v.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+}
+
+/// Merge adjacent sorted runs of `width` from `src` into `dst` (same length), stably.
+fn merge_pass(src: &[TimedEvent], dst: &mut [TimedEvent], width: usize) {
+    let n = src.len();
+    let mut start = 0;
+    while start < n {
+        let mid = (start + width).min(n);
+        let end = (start + 2 * width).min(n);
+        let (mut i, mut j, mut k) = (start, mid, start);
+        while i < mid && j < end {
+            // the right run's event goes first only when strictly earlier: equal ones keep order
+            if src[j].schedule_cmp(&src[i]) == Ordering::Less {
+                dst[k] = src[j];
+                j += 1;
+            } else {
+                dst[k] = src[i];
+                i += 1;
+            }
+            k += 1;
+        }
+        dst[k..k + (mid - i)].copy_from_slice(&src[i..mid]);
+        k += mid - i;
+        dst[k..k + (end - j)].copy_from_slice(&src[j..end]);
+        start = end;
+    }
 }
 
 /// Normalize a MIDI 1.0 byte triple into an [`EventKind`] (velocity-0 note-on → note-off).
@@ -239,9 +339,91 @@ pub fn midi_message_to_kind(status: u8, data1: u8, data2: u8, note_id: u32) -> O
     }
 }
 
+/// A pitch bend (-1.0..=1.0, as [`EventKind::PitchBend`] carries it: `(raw - 8192) / 8192`)
+/// as MIDI's 14-bit value: 8192 is the centre, 0..=16383 the range. The inverse of the input's
+/// decoding for every value a device can send (-8192..=8191 steps).
+pub fn bend_to_midi(value: f32) -> u16 {
+    ((value.clamp(-1.0, 1.0) * 8192.0).round() + 8192.0).clamp(0.0, 16383.0) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pitch_bend_goes_back_to_the_14_bit_value_it_came_from() {
+        // every value a device can send, decoded as the input does and encoded again. The
+        // hosted CLAP adapter scaled by 8191.5 and sent every upward bend one step low
+        for raw in 0..=16383u16 {
+            let value = (f32::from(raw) - 8192.0) / 8192.0;
+            assert_eq!(bend_to_midi(value), raw);
+        }
+        assert_eq!((bend_to_midi(0.0), bend_to_midi(1.0), bend_to_midi(-1.0), bend_to_midi(7.0)), (8192, 16383, 0, 16383), "centre, and the ends clamped");
+    }
+
+    #[test]
+    fn a_hosted_plugin_tells_two_sources_notes_apart_and_keeps_key_only_notes() {
+        let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        assert_ne!(host_note_id(a, 1), host_note_id(b, 1), "two keyboards' first notes are two notes");
+        assert_eq!(host_note_id(a, 1), host_note_id(a, 1), "a note keeps its id from note-on to release");
+        assert_ne!(host_note_id(a, 1), host_note_id(a, 2));
+        assert!(host_note_id(EventSource::MidiDevice(u16::MAX), 0x00FF_FFFF) <= 0x7FFF_FFFF, "31 bits");
+        assert_eq!(host_note_id(EventSource::Transport, 7), 7, "sequenced notes keep their ids");
+        assert_eq!(host_note_id(a, pitch_note_id(60)), pitch_note_id(60), "a note without an id stays addressed by its key");
+    }
+
+    /// A block of events with many ties under the schedule order, in a mixed arrival order.
+    fn tied_block(n: u32) -> Vec<TimedEvent> {
+        let mut rng = 0x9E37_79B9u32;
+        (0..n)
+            .map(|k| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let frame = rng % 9;
+                let src = if rng & 0x100 == 0 { EventSource::MidiDevice(1) } else { EventSource::TypingKeyboard };
+                match rng % 6 {
+                    0 => TimedEvent::new(frame, src, 0, EventKind::Param { id: ParamId(3), value: (k % 100) as f32 / 100.0 }),
+                    1 => TimedEvent::new(frame, src, 0, EventKind::Control { cc: 7, value: (k % 128) as f32 / 127.0 }),
+                    2 => TimedEvent::new(frame, src, 0, EventKind::PitchBend { value: 0.0 }),
+                    3 => TimedEvent::note_on(frame, src, 0, k, 60, 0.5),
+                    4 => TimedEvent::note_off(frame, src, 0, k, 60),
+                    _ => TimedEvent::new(frame, src, 0, EventKind::AllNotesOff { source: Some(src) }),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_allocation_free_sort_keeps_arrival_order_among_equal_events() {
+        // the review's case: two writes of one parameter at one frame, the later one lower.
+        // It must apply last, as the stable sort always made it.
+        let src = EventSource::Transport;
+        let write = |value: f32| TimedEvent::new(5, src, 0, EventKind::Param { id: ParamId(1), value });
+        let mut evs = vec![TimedEvent::note_on(0, src, 0, 1, 60, 0.5), write(0.8), write(0.1)];
+        // room for the largest block below, so every size takes the merge path
+        let mut scratch = Vec::with_capacity(1024);
+        sort_events_with(&mut evs, &mut scratch);
+        assert_eq!(evs[2], write(0.1), "the later write wins");
+        // and the same as the standard stable sort on every size around the run and merge widths
+        for n in [0u32, 1, 15, 16, 17, 31, 33, 100, 257, 1000] {
+            let block = tied_block(n);
+            let mut expected = block.clone();
+            expected.sort_by(TimedEvent::schedule_cmp);
+            let mut got = block.clone();
+            sort_events_with(&mut got, &mut scratch);
+            assert_eq!(got, expected, "{n} events");
+            // without room in the scratch it falls back to a stable insertion sort
+            let mut tight = block.clone();
+            sort_events_with(&mut tight, &mut Vec::new());
+            assert_eq!(tight, expected, "{n} events, no scratch");
+        }
+        // the scratch is not grown: what was prepared is all it uses
+        let cap = scratch.capacity();
+        let mut big = tied_block(1000);
+        sort_events_with(&mut big, &mut scratch);
+        assert_eq!(scratch.capacity(), cap);
+    }
 
     #[test]
     fn schedule_order_puts_offs_before_ons_at_same_frame() {

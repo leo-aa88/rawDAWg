@@ -156,6 +156,22 @@ impl TempoMap {
         self.tick_us_to_tick_floor(tick_us)
     }
 
+    /// The tick the playhead is on at `frame` in the sample-rounded timeline the schedule uses:
+    /// the last tick whose [`Self::tick_to_frame`] is at or before `frame`. A seek to a tick
+    /// that rounds down to its frame reads back as that tick, where
+    /// [`Self::frame_to_tick_floor`] (the exact inverse) gives the one before it.
+    pub fn tick_at_frame(&self, frame: i64, rate: SampleRate) -> Tick {
+        // the exact inverse is within one tick of it (one rounding of half a frame)
+        let mut t = self.frame_to_tick_floor(frame, rate).0;
+        while self.tick_to_frame(Tick(t + 1), rate) <= frame {
+            t += 1;
+        }
+        while t > i64::MIN && self.tick_to_frame(Tick(t), rate) > frame {
+            t -= 1;
+        }
+        Tick(t)
+    }
+
     /// Fractional tick position at a frame (for display / smooth playhead).
     pub fn frame_to_tick_f64(&self, frame: i64, rate: SampleRate) -> f64 {
         let tick_us = frame as f64 * (PPQ as f64) * 1_000_000.0 / rate.as_f64();
@@ -273,6 +289,20 @@ impl MeterMap {
     /// Start tick of the bar containing `tick`.
     pub fn bar_start_containing(&self, tick: Tick) -> Tick {
         self.bar_start_tick(self.position(tick).bar)
+    }
+
+    /// The first beat at or after `tick`, on the grid of the meter in force there, counted from
+    /// where that meter starts (the ruler's beats): after a 7/8 bar the 4/4 beats fall on the
+    /// new bar's start, not on multiples of a quarter from tick 0. A meter change is always on
+    /// a bar of the meter before it (checked in [`Self::new`]), so on one of its beats: the
+    /// beats of one meter lead exactly to the next. No allocation.
+    pub fn beat_at_or_after(&self, tick: Tick) -> Tick {
+        let i = self.index_for_tick(tick.0);
+        let e = &self.entries[i];
+        let beat = e.meter.beat_ticks().0.max(1);
+        let rel = tick.0 - e.tick.0;
+        let up = rel.div_euclid(beat) + i64::from(rel.rem_euclid(beat) != 0);
+        Tick(e.tick.0 + up * beat)
     }
 }
 
@@ -412,6 +442,42 @@ mod tests {
             MapError::Unordered(0)
         );
         assert_eq!(TempoMap::new(vec![TempoEntry { tick: Tick(0), us_per_quarter: UsPerQuarter(10) }]).unwrap_err(), MapError::InvalidTempo(10));
+    }
+
+    #[test]
+    fn the_playhead_tick_is_read_on_the_sample_rounded_timeline() {
+        // review 6154311609: at 44.1 kHz and 120 BPM tick 600 is frame 13 781.25, scheduled at
+        // 13 781; the exact inverse of 13 781 is tick 599.99, floored to 599
+        let r = SampleRate(44_100);
+        let m = TempoMap::constant(UsPerQuarter(500_000));
+        assert_eq!(m.tick_to_frame(Tick(600), r), 13_781);
+        assert_eq!(m.frame_to_tick_floor(13_781, r), Tick(599));
+        assert_eq!(m.tick_at_frame(13_781, r), Tick(600));
+        // the last tick scheduled at or before each frame, over a stretch, also across a tempo step
+        let stepped =
+            TempoMap::new(vec![TempoEntry { tick: Tick(0), us_per_quarter: UsPerQuarter(500_000) }, TempoEntry { tick: Tick(700), us_per_quarter: UsPerQuarter(333_333) }])
+                .unwrap();
+        for map in [&m, &stepped] {
+            for frame in 0..40_000 {
+                let want = (0..4_000).take_while(|t| map.tick_to_frame(Tick(*t), r) <= frame).last().unwrap();
+                assert_eq!(map.tick_at_frame(frame, r), Tick(want), "frame {frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn beats_follow_each_meter_from_where_it_starts() {
+        // review 6146515641: 7/8 (beats of 480) then 4/4 from tick 3 360: the 4/4 beats are at
+        // 3 360, 4 320, 5 280, 6 240, not on multiples of 960 from tick 0
+        let mm = MeterMap::new(vec![MeterEntry { tick: Tick(0), meter: Meter::new(7, 8).unwrap() }, MeterEntry { tick: Tick(3360), meter: Meter::FOUR_FOUR }]).unwrap();
+        let beats: Vec<i64> =
+            std::iter::successors(Some(mm.beat_at_or_after(Tick(0))), |t| Some(mm.beat_at_or_after(Tick(t.0 + 1)))).take_while(|t| t.0 <= 6240).map(|t| t.0).collect();
+        assert_eq!(beats, [0, 480, 960, 1440, 1920, 2400, 2880, 3360, 4320, 5280, 6240], "across the change");
+        assert_eq!(mm.beat_at_or_after(Tick(3360)), Tick(3360), "the new bar's downbeat itself");
+        assert_eq!(mm.beat_at_or_after(Tick(3361)), Tick(4320));
+        assert_eq!(mm.beat_at_or_after(Tick(2881)), Tick(3360), "the change comes before the next 7/8 beat would");
+        assert_eq!(mm.beat_at_or_after(Tick(-1)), Tick(0), "a count-in uses the first meter");
+        assert_eq!(mm.beat_at_or_after(Tick(-481)), Tick(-480));
     }
 
     #[test]

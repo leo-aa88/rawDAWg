@@ -797,22 +797,22 @@ pub struct ClapProcessor {
     values: Vec<f32>,
 }
 
-/// A note on `pitch`: with its id, or (a pitch id: the note has none) with "any id", as CLAP
-/// expects for notes without ids.
-fn note_target(ch: u16, pitch: u8, note_id: u32) -> Pckn {
+/// A note on `pitch`: with its id (one per source: `host_note_id`), or (a pitch id: the note
+/// has none) with "any id", as CLAP expects for notes without ids.
+fn note_target(ch: u16, pitch: u8, source: rawdawg_types::events::EventSource, note_id: u32) -> Pckn {
     if note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 {
         Pckn::new(0u16, ch, u16::from(pitch), Match::<u32>::All)
     } else {
-        Pckn::new(0u16, ch, u16::from(pitch), note_id & 0x7FFF_FFFF)
+        Pckn::new(0u16, ch, u16::from(pitch), rawdawg_types::events::host_note_id(source, note_id))
     }
 }
 
 /// Who a per-note event addresses: the note with that id, or (a pitch id) the note on that key.
-fn expression_target(ch: u16, note_id: u32) -> Pckn {
+fn expression_target(ch: u16, source: rawdawg_types::events::EventSource, note_id: u32) -> Pckn {
     if note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 {
         Pckn::new(0u16, ch, (note_id & 0x7F) as u16, Match::<u32>::All)
     } else {
-        Pckn::new(0u16, ch, Match::<u16>::All, note_id & 0x7FFF_FFFF)
+        Pckn::new(0u16, ch, Match::<u16>::All, rawdawg_types::events::host_note_id(source, note_id))
     }
 }
 
@@ -827,19 +827,24 @@ impl ClapProcessor {
             match e.kind {
                 EventKind::NoteOn { note_id, pitch, velocity } => {
                     if self.layout.accepts_clap_notes || !self.layout.accepts_midi {
-                        self.events_in.push(&NoteOnEvent::new(t, note_target(ch, pitch, note_id), f64::from(velocity)));
+                        self.events_in.push(&NoteOnEvent::new(t, note_target(ch, pitch, e.source, note_id), f64::from(velocity)));
                     } else {
                         self.events_in.push(&MidiEvent::new(t, 0, [0x90 | ch as u8, pitch & 0x7F, (velocity * 127.0).round().clamp(1.0, 127.0) as u8]));
                     }
                 }
                 EventKind::NoteOff { note_id, pitch } => {
                     if self.layout.accepts_clap_notes || !self.layout.accepts_midi {
-                        self.events_in.push(&NoteOffEvent::new(t, note_target(ch, pitch, note_id), 0.0));
+                        self.events_in.push(&NoteOffEvent::new(t, note_target(ch, pitch, e.source, note_id), 0.0));
                     } else {
                         self.events_in.push(&MidiEvent::new(t, 0, [0x80 | ch as u8, pitch & 0x7F, 0]));
                     }
                 }
-                EventKind::AllNotesOff { .. } | EventKind::Reset => {
+                // one source's all-notes-off (a MIDI device ended) cannot be told to a plugin:
+                // CLAP addresses notes by channel and key, not by who played them, so passing
+                // it on would also cut the other devices' notes. The device's own note-offs
+                // come before it; only an all-notes-off of every source (a panic) goes through.
+                EventKind::AllNotesOff { source: Some(_) } => {}
+                EventKind::AllNotesOff { source: None } | EventKind::Reset => {
                     if self.layout.accepts_midi {
                         self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, 123, 0]));
                     } else if self.layout.accepts_clap_notes {
@@ -850,14 +855,14 @@ impl ClapProcessor {
                     self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, cc & 0x7F, (value * 127.0).round().clamp(0.0, 127.0) as u8]));
                 }
                 EventKind::PitchBend { value } if self.layout.accepts_midi => {
-                    let v = ((value.clamp(-1.0, 1.0) + 1.0) * 8191.5).round() as u16;
+                    let v = rawdawg_types::events::bend_to_midi(value);
                     self.events_in.push(&MidiEvent::new(t, 0, [0xE0 | ch as u8, (v & 0x7F) as u8, (v >> 7) as u8]));
                 }
                 EventKind::ChannelPressure { value } if self.layout.accepts_midi => {
                     self.events_in.push(&MidiEvent::new(t, 0, [0xD0 | ch as u8, (value * 127.0).round().clamp(0.0, 127.0) as u8, 0]));
                 }
                 EventKind::NotePressure { note_id, value } if self.layout.accepts_clap_notes => {
-                    self.events_in.push(&NoteExpressionEvent::new(t, expression_target(ch, note_id), NoteExpressionType::Pressure, f64::from(value.clamp(0.0, 1.0))));
+                    self.events_in.push(&NoteExpressionEvent::new(t, expression_target(ch, e.source, note_id), NoteExpressionType::Pressure, f64::from(value.clamp(0.0, 1.0))));
                 }
                 EventKind::NoteExpression { note_id, expression, value } if self.layout.accepts_clap_notes => {
                     let (kind, v) = match expression {
@@ -869,7 +874,7 @@ impl ClapProcessor {
                         NoteExpression::Brightness => (NoteExpressionType::Brightness, f64::from(value.clamp(0.0, 1.0))),
                         NoteExpression::Pressure => (NoteExpressionType::Pressure, f64::from(value.clamp(0.0, 1.0))),
                     };
-                    self.events_in.push(&NoteExpressionEvent::new(t, expression_target(ch, note_id), kind, v));
+                    self.events_in.push(&NoteExpressionEvent::new(t, expression_target(ch, e.source, note_id), kind, v));
                 }
                 EventKind::Param { id, value } => {
                     if let Some(i) = self.descriptors.iter().position(|d| d.id == id) {

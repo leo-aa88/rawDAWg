@@ -3,8 +3,13 @@
 //! clock ([`crate::EngineStatus::block_start_frame`], `block_wall_us`, `block_frames`); an
 //! event sent at process time `wall` sits at `frame_at(wall)` on that clock and plays a constant
 //! latency later. The latency is a jitter buffer: whatever the delivery path costs (the device
-//! driver, the MIDI thread, the UI frame that polls it, the next block's command drain), it
-//! rises at once to what an event needed and falls back slowly, so notes keep their spacing.
+//! driver, the thread that receives the message, the next block's input drain), it rises at
+//! once to what an event needed and falls back slowly, so notes keep their spacing.
+//!
+//! The steady latency is therefore about one block, the margin and the device's own delivery
+//! jitter. It is the same whether the event is placed by the MIDI device's thread (the direct
+//! route, the normal case) or by a slower sender such as the UI thread, whose polling interval
+//! then becomes part of what the buffer has to cover.
 
 /// Never more latency than two blocks plus this; events that need more play as soon as possible
 /// and count as late.
@@ -20,10 +25,14 @@ pub fn frame_at(block_start_frame: u64, block_wall_us: u64, sample_rate: u32, wa
     block_start_frame as i64 + (dt_us as f64 * f64::from(sample_rate) / 1_000_000.0).round() as i64
 }
 
-/// The earliest stream frame a command sent now is sure to reach the engine for: the block after
-/// the next one (the next block may already be draining its commands while this one is sent).
+/// The earliest stream frame an event sent now reaches the engine for: the start of the next
+/// block, where the engine drains its input. (The stamp may be one block old by the time the
+/// event is queued, if a new block began in the few microseconds between reading the stamp and
+/// sending. Such an event misses its frame by less than a block, plays at once and is counted
+/// in `late_events`; the margin covers it entirely for blocks up to 2 ms. Waiting a whole
+/// extra block on every note to exclude that race would cost far more than it saves.)
 pub fn earliest_frame(block_start_frame: u64, block_frames: u32) -> i64 {
-    block_start_frame as i64 + 2 * i64::from(block_frames.max(1))
+    block_start_frame as i64 + i64::from(block_frames.max(1))
 }
 
 /// Where on the stream a timed event plays: `wall_us` placed with the last block's stamp, plus
@@ -114,10 +123,48 @@ mod tests {
             assert!(steady.iter().all(|r| r.2), "block {block}: {} late", steady.iter().filter(|r| !r.2).count());
             let (lo, hi) = steady.iter().fold((i64::MAX, i64::MIN), |(lo, hi), r| (lo.min(r.1), hi.max(r.1)));
             assert!(hi - lo <= 120, "block {block}: latency varies by {} frames", hi - lo);
-            // and it stays bounded: two blocks, a UI frame of polling, delivery and the margin
-            let bound = 2 * i64::from(block) + (0.017 * 48_000.0) as i64 + 150 + 96 + 48;
+            // and it stays bounded: one block, a UI frame of polling, delivery and the margin
+            let bound = i64::from(block) + (0.017 * 48_000.0) as i64 + 150 + 96 + 48;
             assert!(hi <= bound, "block {block}: latency {hi} frames");
         }
+    }
+
+    /// The same phrase placed by the device's own thread: each message is placed the moment it
+    /// arrives (no polling loop in between). Returns the latency of each message in frames and
+    /// whether the engine would see it in time.
+    fn simulate_direct(block: u32, seconds: f64) -> Vec<(i64, bool)> {
+        let block_us = f64::from(block) / f64::from(SR) * 1e6;
+        let mut jb = JitterBuffer::default();
+        let mut rng = 11u64;
+        (0..(seconds * 400.0) as u64)
+            .map(|k| {
+                let sent = 1_000_000 + k * 2_500;
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let arrival = sent + 300 + (rng >> 33) % 700;
+                let b = ((arrival - 1_000_000) as f64 / block_us).floor() as u64;
+                let (bstart, bwall) = (b * u64::from(block), 1_000_000 + (b as f64 * block_us) as u64);
+                let frame = frame_at(bstart, bwall, SR, sent);
+                let target = place_event(&mut jb, bstart, bwall, block, SR, sent, arrival);
+                (target as i64 - frame, target >= (b + 1) * u64::from(block))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn placed_by_the_device_thread_the_latency_is_a_block_and_the_margin_not_a_ui_frame() {
+        for block in [64u32, 128, 256, 480] {
+            let res = simulate_direct(block, 5.0);
+            let steady = &res[200..];
+            assert!(steady.iter().all(|r| r.1), "block {block}: {} late", steady.iter().filter(|r| !r.1).count());
+            let hi = steady.iter().map(|r| r.0).max().unwrap();
+            // one block, 1 ms of delivery, the 2 ms margin: at 64 frames that is under 5 ms,
+            // where the polled route above needs a 17 ms UI frame on top
+            let bound = i64::from(block) + 48 + 96 + 8;
+            assert!(hi <= bound, "block {block}: latency {hi} frames, bound {bound}");
+            assert!(hi >= i64::from(block), "block {block}: an event cannot be placed before the next block ({hi})");
+        }
+        let at_64 = simulate_direct(64, 5.0)[200..].iter().map(|r| r.0).max().unwrap();
+        assert!((at_64 as f64) / 48.0 < 5.0, "64 frames: {:.2} ms", at_64 as f64 / 48.0);
     }
 
     #[test]

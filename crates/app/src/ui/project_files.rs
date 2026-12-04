@@ -534,7 +534,7 @@ impl App {
     /// Save to the current folder (revision stamped; autosaves cleared on success).
     pub(crate) fn save_project_checked(&mut self) {
         // one save at a time: a Save As running (its trash step included) holds every other save
-        if self.saving_blocks() {
+        if self.saving_blocks() || self.recording_blocks() {
             return;
         }
         if let Some(r) = &self.files.read_only {
@@ -581,7 +581,7 @@ impl App {
         }
         // the project is held as it is until the save is done: what is written is what is open
         // and nothing is half-way into it: recording, writing automation, a drag on a control
-        if self.record.take.is_some() || self.record.audio.is_some() {
+        if self.recording_blocks() {
             self.files.error = Some("Stop recording first: Save As writes the project as it is".into());
             return;
         }
@@ -843,8 +843,9 @@ impl App {
 
     /// The one answer to the window system's close request this frame, given before the UI.
     /// While anything holds the close, every request is cancelled, a second click on the window's
-    /// close button included: a Save As still writing, a preset save still running (rawDAWg
-    /// closes once each is done), then unsaved project changes (the question decides). After the
+    /// close button included: a Save As still writing (rawDAWg closes once it is done), a
+    /// recording (nothing closes until its take is in), a preset save still running (rawDAWg
+    /// closes once it is written), then unsaved project changes (the question decides). After the
     /// UI only a preset save started by it is added (`hold_close_for_new_preset_save`).
     fn guard_close(&mut self, ctx: &egui::Context, kept: bool) {
         if !ctx.input(|i| i.viewport().close_requested()) {
@@ -864,6 +865,16 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.files.close_after_save = true;
             self.status_line = "Saving… rawDAWg closes when the save is done".into();
+            return;
+        }
+        // a recording session holds rawDAWg open until its take is in (a "Save and close" that
+        // finished meanwhile included): nothing closes on a recording, and nothing waits to close
+        // after it (this frame's close is answered; a preset save started later in the frame does
+        // not take it up)
+        if self.recording_blocks() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.files.closing = false;
+            self.close_taken_back = true;
             return;
         }
         // a preset save finishes first too; rawDAWg closes once it is written
@@ -956,11 +967,12 @@ impl App {
         }
     }
 
-    /// A recording or an audio take is under way: switching projects waits until it is stopped
-    /// (the take belongs to this project and is written into its folder). Says so when it does.
+    /// A recording session is on ([`Self::recording_session`]): project persistence (Save,
+    /// Save As, Open, New, Close) waits until the engine ended the recording and its take is
+    /// committed (the two are exclusive; the take belongs to this project). Says so when it does.
     pub(crate) fn recording_blocks(&mut self) -> bool {
-        if self.record.take.is_some() || self.record.audio.is_some() {
-            self.status_line = "Stop recording first: the take belongs to this project".into();
+        if self.recording_session() {
+            self.status_line = "Recording… stop recording first: saving, opening and closing wait until the take is in".into();
             true
         } else {
             false
@@ -1446,11 +1458,22 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     // ---- a close waiting for a preset save
     super::presets::close_wait_window(app, ctx);
     // ---- unsaved changes on close
+    /// A prompt's answer waits while a recording session is on (it may have started while the
+    /// prompt was open): the prompt stays, saying why.
+    fn prompt_waits_for_recording(app: &mut App) -> bool {
+        let waits = app.recording_blocks();
+        if waits {
+            app.files.prompt_note = Some(app.status_line.clone());
+        }
+        waits
+    }
     if app.files.close_prompt {
         egui::Window::new("Unsaved changes").collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label("Save the project before closing?");
             ui.horizontal(|ui| {
-                if ui.button("Save and close").clicked() {
+                // a recording that started while the prompt was open: nothing is saved, given
+                // up or closed until it is in (checked before anything is changed)
+                if ui.button("Save and close").clicked() && !prompt_waits_for_recording(app) {
                     app.save_project_checked();
                     app.files.close_prompt = false;
                     if !app.history.is_dirty() {
@@ -1465,7 +1488,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                         app.files.prompt_note = Some(app.status_line.clone());
                     }
                 }
-                if ui.button("Discard and close").clicked() {
+                if ui.button("Discard and close").clicked() && !prompt_waits_for_recording(app) {
                     app.give_up_session_work();
                     app.history.mark_saved();
                     app.files.close_prompt = false;
@@ -1487,7 +1510,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         egui::Window::new("Unsaved changes").id(egui::Id::unique("open-unsaved-prompt")).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(format!("Save the current project before opening {name}?"));
             ui.horizontal(|ui| {
-                if ui.button("Save and open").clicked() {
+                if ui.button("Save and open").clicked() && !prompt_waits_for_recording(app) {
                     app.files.open_prompt = None;
                     app.save_project_checked();
                     if !app.history.is_dirty() {
