@@ -4125,6 +4125,119 @@ fn oscillator_rows_drive_detune_level_switch_octave_and_waveform() {
 }
 
 #[test]
+fn transpose_moves_one_oscillator_by_whole_semitones_apart_from_its_octave_and_is_saved() {
+    use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
+    use rawdawg_synthesizer::params;
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let instance = h.app.project.channels[0].instrument.id;
+    let saved = |h: &Harness| -> rawdawg_synthesizer::Patch { serde_json::from_value(h.app.project.channels[0].instrument.state.clone()).unwrap() };
+    // a sine, and + Oscillator stacks a second one an octave up
+    let start = h.scroll_into_view("Start from", |h| h.node("Start from"));
+    let sine = h.drawn_nodes().into_iter().filter(|(t, r)| t == "Sine" && r.top() > start.top() - 4.0).map(|(_, r)| r).next().unwrap();
+    h.click_at(sine.center(), egui::PointerButton::Primary);
+    let add = h.scroll_into_view("+ Oscillator", |h| h.node("+ Oscillator"));
+    h.click_at(add.center(), egui::PointerButton::Primary);
+    assert_eq!(saved(&h).layers.len(), 2);
+    let pattern = h.app.project.selected_pattern.unwrap();
+    let channel = h.app.project.channels[0].id;
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 57, velocity: 0.8, channel: 0 };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pattern, channel_id: channel, notes: vec![note] });
+    let render = |p: &rawdawg_project::Project| render_project(p, &OfflineOptions { tail_seconds: 0.0, ..OfflineOptions::default() }).expect("render").0;
+    let untransposed = render(&h.app.project);
+    // the column sits between Octave and Detune
+    h.frame(vec![]);
+    let header = |h: &mut Harness, name: &str| h.drawn_nodes().into_iter().find(|(t, _)| t == name).map(|(_, r)| r).unwrap();
+    let (octave, transpose, detune) = (header(&mut h, "Octave"), header(&mut h, "Transpose"), header(&mut h, "Detune"));
+    assert!(octave.right() < transpose.left() && transpose.right() < detune.left(), "{octave:?} {transpose:?} {detune:?}");
+    assert!((octave.center().y - transpose.center().y).abs() < 2.0 && (transpose.center().y - detune.center().y).abs() < 2.0);
+    // dragging OSC 2's Transpose: live while dragging, whole semitones, one undo step
+    let pid = rawdawg_types::ParamId(params::layer_param(1, params::L_TRANSPOSE));
+    let slider = h.scroll_into_view("OSC 2 Transpose", |h| h.node("OSC 2 Transpose"));
+    let depth = h.app.history.undo_len();
+    let (from, to) = (slider.center(), slider.center() + egui::vec2(20.0, 0.0));
+    h.move_to(from);
+    h.frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    for i in 1..=6 {
+        h.frame(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]);
+    }
+    let live = h.app.synth_mirrors[&instance].param(pid).unwrap();
+    assert!(live > 0.5 + 1e-3, "the sound follows the drag before release: {live}");
+    assert_eq!(h.app.history.undo_len(), depth, "nothing committed mid-drag");
+    h.frame(vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    let p = saved(&h);
+    let t = p.layers[1].transpose_semitones;
+    assert!((1..=11).contains(&t), "transposed up: {t}");
+    assert_eq!((p.layers[1].coarse_semitones, p.layers[0].transpose_semitones, p.layers[0].coarse_semitones), (12, 0, 0), "only OSC 2's transposition moved");
+    assert_eq!(h.app.history.undo_len(), depth + 1);
+    assert!(h.drawn_texts().iter().any(|x| *x == format!("{t:+} st")), "readout {t:+} st");
+    // Octave + on OSC 2 moves the octave and keeps the transposition
+    let osc2 = h.node("OSC 2").unwrap();
+    let plus = h
+        .drawn_nodes()
+        .into_iter()
+        .filter(|(x, r)| x == "+" && (r.center().y - osc2.center().y).abs() < 6.0 && r.left() > osc2.right())
+        .map(|(_, r)| r)
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+        .unwrap();
+    h.click_at(plus.center(), egui::PointerButton::Primary);
+    assert_eq!((saved(&h).layers[1].coarse_semitones, saved(&h).layers[1].transpose_semitones), (24, t));
+    // the export plays it, and a saved and reopened project plays the same
+    let transposed = render(&h.app.project);
+    assert_ne!(transposed, untransposed);
+    let dir = std::env::temp_dir().join(format!("rawdawg-ui-transpose-{}.rawdawg", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
+    let reopened = rawdawg_project::load_project_dir(&dir).unwrap();
+    let back: rawdawg_synthesizer::Patch = serde_json::from_value(reopened.channels[0].instrument.state.clone()).unwrap();
+    assert_eq!(back.layers[1].transpose_semitones, t);
+    assert!(render(&reopened) == transposed, "the reopened project renders as it did");
+    let _ = std::fs::remove_dir_all(&dir);
+    // undo: the octave, then the transposition
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((saved(&h).layers[1].coarse_semitones, saved(&h).layers[1].transpose_semitones), (12, t));
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((saved(&h).layers[1].coarse_semitones, saved(&h).layers[1].transpose_semitones), (12, 0));
+}
+
+#[test]
+fn the_transpose_tooltip_names_the_interval() {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let instance = h.app.project.channels[0].instrument.id;
+    for (t, readout, name) in [(7, "+7 st", "Perfect fifth up (+7 semitones)"), (-3, "-3 st", "Minor third down (-3 semitones)"), (0, "0 st", "Unison: plays the note as it is")] {
+        let mut p = h.app.synth_mirrors[&instance].patch().clone();
+        p.layers[0].transpose_semitones = t;
+        super::synth_panel::commit_patch(&mut h.app, instance, p);
+        h.frame(vec![]);
+        let label = h.scroll_into_view(readout, |h| h.drawn_nodes().into_iter().find(|(x, _)| x == readout).map(|(_, r)| r));
+        for at in [label.center(), h.node("OSC 1 Transpose").unwrap().center()] {
+            h.move_to(at);
+            for _ in 0..60 {
+                h.frame(vec![]);
+            }
+            assert!(h.drawn_texts().iter().any(|x| x.contains(name)), "{name} over {at:?}: {:?}", h.drawn_texts());
+            h.move_to(egui::pos2(2.0, 2.0));
+            h.frame(vec![]);
+        }
+    }
+}
+
+#[test]
+fn every_transposition_has_an_interval_name() {
+    use super::synth_panel::interval_name;
+    let names: Vec<String> = (-11..=11).map(interval_name).collect();
+    assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), 23, "all different: {names:?}");
+    assert_eq!(interval_name(1), "Minor second up (+1 semitone)");
+    assert_eq!(interval_name(-11), "Major seventh down (-11 semitones)");
+    assert_eq!(interval_name(6), "Tritone up (+6 semitones)");
+    assert_eq!(interval_name(-7), "Perfect fifth down (-7 semitones)");
+}
+
+#[test]
 fn at_1920_the_oscillators_and_envelope_sit_side_by_side_and_both_work() {
     let mut h = Harness::new(None);
     h.size = egui::vec2(1920.0, 1036.0);
@@ -5014,8 +5127,16 @@ fn transpose_and_voices_show_and_take_their_real_values() {
     h.app.synth_panel.advanced = true;
     h.frame(vec![]);
     let saved = |h: &Harness| -> rawdawg_synthesizer::Patch { serde_json::from_value(h.app.project.channels[0].instrument.state.clone()).unwrap() };
-    let label = h.scroll_into_view("Transpose", |h| h.node("Transpose"));
-    let row: Vec<(String, egui::Rect)> = h.drawn_nodes().into_iter().filter(|(_, r)| (r.center().y - label.center().y).abs() < 6.0 && r.left() > label.right()).collect();
+    // the instrument's Transpose (tuning), not the oscillators' Transpose column: the one whose
+    // row reads +0 st
+    let row_of = |h: &mut Harness, label: egui::Rect| -> Vec<(String, egui::Rect)> {
+        h.drawn_nodes().into_iter().filter(|(_, r)| (r.center().y - label.center().y).abs() < 6.0 && r.left() > label.right()).collect()
+    };
+    let label = h.scroll_into_view("Transpose", |h| {
+        let labels: Vec<egui::Rect> = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Transpose").map(|(_, r)| r).collect();
+        labels.into_iter().find(|l| row_of(h, *l).iter().any(|(t, _)| t == "+0 st"))
+    });
+    let row = row_of(&mut h, label);
     assert!(row.iter().any(|(t, _)| t == "+0 st"), "the readout says +0 st: {row:?}");
     let value = row.iter().filter(|(t, _)| t == "0").map(|(_, r)| *r).next().expect("the slider's value box shows 0, not 48");
     // type 12 into it, as a user does
@@ -5028,8 +5149,7 @@ fn transpose_and_voices_show_and_take_their_real_values() {
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
     h.frame(vec![]);
     assert_eq!(saved(&h).tuning.transpose_semitones, 12, "an octave up, not three octaves down");
-    let label = h.node("Transpose").unwrap();
-    assert!(h.drawn_nodes().into_iter().any(|(t, r)| t == "+12 st" && (r.center().y - label.center().y).abs() < 6.0));
+    assert!(row_of(&mut h, label).iter().any(|(t, _)| t == "+12 st"), "the readout says +12 st");
     // Voices reads 32, the voice count the project stores
     let voices = h.scroll_into_view("Voices", |h| h.node("Voices"));
     let row: Vec<String> = h.drawn_nodes().into_iter().filter(|(_, r)| (r.center().y - voices.center().y).abs() < 6.0).map(|(t, _)| t).collect();

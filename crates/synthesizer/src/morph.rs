@@ -165,6 +165,22 @@ mod tests {
     }
 
     #[test]
+    fn a_blend_takes_the_heaviest_corners_transposition() {
+        let corner = |t: i32| {
+            let mut p = Patch::default();
+            p.layers[0].transpose_semitones = t;
+            p
+        };
+        let c = [corner(0), corner(3), corner(7), corner(-5)];
+        let corners = [&c[0], &c[1], &c[2], &c[3]];
+        for (x, y, want) in [(0.2, 0.3, 0), (0.8, 0.1, 3), (0.1, 0.9, 7), (0.7, 0.8, -5)] {
+            let m = morph(&corners, x, y).unwrap();
+            m.validate().unwrap();
+            assert_eq!(m.layers[0].transpose_semitones, want, "({x}, {y})");
+        }
+    }
+
+    #[test]
     fn incompatible_corners_are_reported_not_faked() {
         let a = Patch::default();
         let mut b = Patch::default();
