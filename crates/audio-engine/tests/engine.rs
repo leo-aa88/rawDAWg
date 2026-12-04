@@ -5731,3 +5731,85 @@ fn repeated_panics_of_one_source_leave_room_for_another_sources_boundary() {
         assert_eq!(engine.status().dropped_events.get(), 0, "no boundary was refused");
     }
 }
+
+/// Issue 38, review 6197222462: a release already staged in the block when a source's panic
+/// runs is kept (it ends the other sources' notes) and holds that source's next input too. A
+/// typing note sounds on A; in one block a typing-sent all-notes-off of every source for sample
+/// 100, a mouse panic and (or not) a new mouse note arrive. The typing note ends; the mouse note
+/// plays on.
+#[test]
+fn a_release_staged_in_the_block_of_a_source_panic_spares_the_sources_new_note() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let tail_after = |new_note: bool| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut block = |engine: &mut Engine| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            rms(&l)
+        };
+        assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 48, 0.9) }).is_ok());
+        for _ in 0..10 {
+            block(&mut engine);
+        }
+        // the next block starts here
+        let at = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 256 + 100;
+        let ends = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::AllNotesOff { source: None });
+        assert!(handle.send(EngineCommand::LiveAt { channel: key, event: ends, stream_frame: at }).is_ok());
+        assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::Mouse) }).is_ok());
+        if new_note {
+            assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 72, 0.9) }).is_ok());
+        }
+        let out: Vec<f32> = (0..40).map(|_| block(&mut engine)).collect();
+        out[30..].to_vec()
+    };
+    let without = tail_after(false);
+    assert!(without.iter().all(|&x| x < 1e-4), "the staged release ended the typing note: {without:?}");
+    let with = tail_after(true);
+    assert!(with.iter().all(|&x| x > 0.02), "the mouse note played after the panic sounds on: {with:?}");
+}
+
+/// Issue 38, review 6197222462: a full table of boundaries merges them without forgetting a
+/// release any of them waited for. Release R1 is held for A and a MIDI device panics; R2 is held
+/// for A later and the mouse panics; panics of other devices fill the table, and a typing panic
+/// merges it. A new mouse note plays on past both releases.
+#[test]
+fn merged_panic_boundaries_still_wait_for_every_release_they_kept() {
+    use rawdawg_audio_engine::engine::MAX_PENDING_LIVE;
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    block(&mut engine);
+    let start = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire);
+    let ends = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::AllNotesOff { source: None });
+    let device = |n: usize| EngineCommand::Panic { source: Some(EventSource::MidiDevice(n as u16)) };
+    assert!(handle.send(EngineCommand::LiveAt { channel: key, event: ends, stream_frame: start + 6 * 256 }).is_ok());
+    assert!(handle.send(device(1000)).is_ok());
+    block(&mut engine);
+    assert!(handle.send(EngineCommand::LiveAt { channel: key, event: ends, stream_frame: start + 16 * 256 }).is_ok());
+    assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::Mouse) }).is_ok());
+    block(&mut engine);
+    // two fences so far: fill the rest of the table, then one more source merges it
+    for n in 0..MAX_PENDING_LIVE - 2 {
+        assert!(handle.send(device(n)).is_ok());
+    }
+    assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::TypingKeyboard) }).is_ok());
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 72, 0.9) }).is_ok());
+    let out: Vec<f32> = (0..30).map(|_| block(&mut engine)).collect();
+    assert!(out[20..].iter().all(|&x| x > 0.02), "the mouse note plays on past both releases: {:?}", &out[20..]);
+}
