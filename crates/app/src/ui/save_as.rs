@@ -4,7 +4,8 @@
 //! the same contents in an embedded window instead.
 
 use super::App;
-use super::file_browser::{self, Entry, EntryKind, Lister, Listing, Place, TargetInfo, TargetState};
+use super::file_browser::{self, EntryKind, TargetInfo, TargetState};
+use super::file_window::{self, Answered, Browser, ListEvent, WaitAnswer, modified_label, project_stem};
 use crate::theme;
 use rawdawg_project::replace::{ReplaceCheck, check_replace};
 use std::path::{Path, PathBuf};
@@ -26,20 +27,14 @@ pub(crate) fn name_field_id() -> egui::Id {
     egui::Id::unique("save-as-name")
 }
 
-pub(crate) const SIZE: egui::Vec2 = egui::vec2(760.0, 480.0);
+#[cfg(test)]
+pub(crate) const SIZE: egui::Vec2 = file_window::SIZE;
 
 pub(crate) struct SaveAsState {
-    /// The folder shown.
-    pub dir: PathBuf,
+    /// The folder browser (the folder shown, its contents, the places, the selection).
+    pub browser: Browser,
     /// The name being typed (also a path: `mixes/Song`, `/home/me/Song`).
     pub name: String,
-    /// The shown folder's contents, once read.
-    pub listing: Option<Listing>,
-    pub lister: Lister,
-    pub places: Vec<Place>,
-    places_rx: Option<mpsc::Receiver<Vec<Place>>>,
-    pub selected: Option<PathBuf>,
-    pub show_hidden: bool,
     /// What Save does with the typed name in the shown folder (kept until either changes), and
     /// the check of a newer name or folder running on a worker thread.
     target: Option<((PathBuf, String), TargetInfo)>,
@@ -51,8 +46,6 @@ pub(crate) struct SaveAsState {
     pub check_name: CheckName,
     /// Checking whether a project may be replaced (it is read: on a worker thread).
     replace_job: Option<(PathBuf, bool, mpsc::Receiver<ReplaceAnswer>)>,
-    /// Where the window opens (centered on the main window; none where the system places it).
-    pub position: Option<egui::Pos2>,
     /// The open project's folder (it is saved with Save, never replaced by Save As).
     pub open_project: Option<PathBuf>,
     /// Why the project at a target cannot be replaced (as long as the target stays).
@@ -63,16 +56,6 @@ pub(crate) struct SaveAsState {
     pub new_folder: Option<String>,
     pub new_folder_error: Option<String>,
     focus_new_folder: bool,
-    /// Where to go instead when the folder Save As started in cannot be read (a remembered
-    /// folder that is gone).
-    fallback: Option<PathBuf>,
-    /// Bring the selected row into view (after moving the selection with the keys).
-    scroll_to_selected: bool,
-    /// The list's scroll position and visible height last frame.
-    list_offset: f32,
-    list_height: f32,
-    /// The Save As window had the keyboard last frame.
-    pub has_focus: bool,
 }
 
 pub(crate) type CheckName = std::sync::Arc<dyn Fn(&Path, &str, Option<&Path>) -> TargetInfo + Send + Sync>;
@@ -89,89 +72,66 @@ pub(crate) struct Confirm {
     /// Give Cancel the keyboard once, when the question appears.
     focus: bool,
     /// When the question was first drawn (the window's clock): Replace takes a click only
-    /// `REPLACE_READY_AFTER` later.
+    /// `QUESTION_READY_AFTER` later.
     shown_at: Option<f64>,
 }
-
-/// How long the replace question is shown before its Replace button takes a click. Replace is
-/// drawn where Save was, so the second click of a double click on Save (a habit, a bouncing
-/// button) would otherwise answer a question nobody has read. Longer than a double click.
-const REPLACE_READY_AFTER: f64 = 0.7;
 
 impl Default for SaveAsState {
     fn default() -> Self {
         Self {
-            dir: PathBuf::new(),
+            browser: Browser::default(),
             name: String::new(),
-            listing: None,
-            lister: Lister::new(std::sync::Arc::new(file_browser::list_dir)),
-            places: Vec::new(),
-            places_rx: None,
-            selected: None,
-            show_hidden: false,
             target: None,
             target_job: None,
             save_when_checked: false,
             check_name: std::sync::Arc::new(file_browser::target_info),
             replace_job: None,
-            position: None,
             open_project: None,
             refusal: None,
             confirm: None,
             new_folder: None,
             new_folder_error: None,
             focus_new_folder: false,
-            fallback: None,
-            scroll_to_selected: false,
-            list_offset: 0.0,
-            list_height: 0.0,
-            has_focus: false,
         }
     }
 }
 
 impl SaveAsState {
     /// Show `dir` (its contents arrive from a worker thread).
+    #[cfg(test)]
     pub fn go(&mut self, dir: PathBuf) {
-        // a Save waiting for its name check was for the folder being left
-        self.save_when_checked = false;
-        self.dir = dir.clone();
-        self.selected = None;
-        self.new_folder = None;
-        self.new_folder_error = None;
-        self.list_offset = 0.0;
-        self.listing = None;
-        self.target = None;
-        self.target_job = None;
-        self.lister.request(dir);
+        self.browser.go(dir);
+        self.left_folder();
     }
 
     /// Read the shown folder again.
     pub fn refresh(&mut self) {
-        let dir = self.dir.clone();
-        let selected = self.selected.take();
-        self.go(dir);
-        self.selected = selected;
+        self.browser.refresh();
+        self.left_folder();
+    }
+
+    /// The browser went to a folder (or read this one again): what was worked out for the one
+    /// it left is dropped. Called right after everything that can move the browser.
+    fn left_folder(&mut self) {
+        if !self.browser.take_moved() {
+            return;
+        }
+        // a Save waiting for its name check was for the folder being left
+        self.save_when_checked = false;
+        self.new_folder = None;
+        self.new_folder_error = None;
+        self.target = None;
+        self.target_job = None;
     }
 
     fn poll(&mut self) {
-        if let Some(l) = self.lister.poll() {
-            let unreadable = l.error.is_some();
-            self.listing = Some(l);
+        if self.browser.poll() {
             // the folder's contents may have changed: check the name again
             self.target = None;
             self.target_job = None;
-            match self.fallback.take() {
-                Some(f) if unreadable => self.go(f),
-                _ => {}
-            }
         }
-        if let Some(rx) = &self.places_rx
-            && let Ok(p) = rx.try_recv()
-        {
-            self.places = p;
-            self.places_rx = None;
-        }
+        // (a start folder that could not be read: the browser went to the fallback)
+        self.left_folder();
         if let Some((key, rx)) = &self.target_job
             && let Ok(info) = rx.try_recv()
         {
@@ -181,7 +141,7 @@ impl SaveAsState {
     }
 
     fn key(&self) -> (PathBuf, String) {
-        (self.dir.clone(), self.name.clone())
+        (self.browser.dir.clone(), self.name.clone())
     }
 
     /// What Save does with the typed name in the shown folder; `None` while that is being
@@ -224,13 +184,13 @@ impl SaveAsState {
 
     /// Still reading the folder or the sidebar, or checking the name or a project to replace.
     pub fn busy(&self) -> bool {
-        self.lister.pending || self.places_rx.is_some() || self.target_job.is_some() || self.replace_job.is_some()
+        self.browser.busy() || self.target_job.is_some() || self.replace_job.is_some()
     }
 
     /// Which of the window's worker threads are still out (tests name it when one never answers).
     #[cfg(test)]
     pub fn busy_with(&self) -> String {
-        format!("listing {}, places {}, name check {}, replace check {}", self.lister.pending, self.places_rx.is_some(), self.target_job.is_some(), self.replace_job.is_some())
+        format!("{}, name check {}, replace check {}", self.browser.busy_with(), self.target_job.is_some(), self.replace_job.is_some())
     }
 
     /// Create the folder being named, select it, and read the folder again.
@@ -242,46 +202,24 @@ impl SaveAsState {
             self.new_folder_error = Some(p);
             return;
         }
-        let path = self.dir.join(&name);
+        let path = self.browser.dir.join(&name);
         match std::fs::create_dir(&path) {
             Ok(()) => {
                 self.refresh();
-                self.selected = Some(path);
-                self.scroll_to_selected = true;
+                self.browser.selected = Some(path);
+                self.browser.scroll_to_selected = true;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.new_folder_error = Some(format!("“{name}” is already here")),
             Err(e) => self.new_folder_error = Some(format!("Could not create “{name}”: {e}")),
         }
     }
 
-    /// Move the selection by `step` rows (folders and projects; files are not picked).
-    fn move_selection(&mut self, step: i32) {
-        let rows: Vec<Entry> = self.visible().into_iter().filter(|e| e.kind != EntryKind::File).collect();
-        if rows.is_empty() {
-            return;
-        }
-        let at = self.selected.as_ref().and_then(|s| rows.iter().position(|e| &e.path == s));
-        let next = match at {
-            None if step > 0 => 0,
-            None => rows.len() - 1,
-            Some(i) => (i as i32 + step).clamp(0, rows.len() as i32 - 1) as usize,
-        };
-        self.pick(&rows[next]);
-        self.scroll_to_selected = true;
-    }
-
-    /// Select an entry (a project gives its name).
-    fn pick(&mut self, e: &Entry) {
+    /// An entry was selected in the list (a project gives its name).
+    fn picked(&mut self, e: &file_browser::Entry) {
         self.save_when_checked = false;
-        self.selected = Some(e.path.clone());
         if e.kind == EntryKind::Project {
-            self.name = e.name.strip_suffix(".rawdawg").unwrap_or(&e.name).to_owned();
+            self.name = project_stem(&e.name).to_owned();
         }
-    }
-
-    /// The entries the list shows.
-    pub fn visible(&self) -> Vec<Entry> {
-        self.listing.iter().flat_map(|l| l.entries.iter()).filter(|e| self.show_hidden || !e.hidden).cloned().collect()
     }
 }
 
@@ -289,27 +227,20 @@ impl App {
     /// Open File › Save As: in the open project's folder (never the hidden one of a project that
     /// was never saved), named after the project.
     pub(crate) fn open_save_as(&mut self) {
+        self.leave_open_window();
         let (dir, fallback) = self.save_as_start_folder();
         let name = super::export::safe_file_name(&self.project.name);
         let recent = self.prefs.recent_projects.clone();
         let parent = self.project_path.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.parent()).map(Path::to_path_buf);
         let st = &mut self.files.save_as;
         st.name = name;
-        st.show_hidden = false;
-        st.fallback = fallback;
-        st.position = None;
-        st.has_focus = false;
         st.refusal = None;
         st.confirm = None;
         st.replace_job = None;
         st.save_when_checked = false;
         st.open_project = parent.as_ref().and(self.project_path.clone());
-        st.go(dir);
-        let (tx, rx) = mpsc::channel();
-        st.places_rx = Some(rx);
-        let _ = std::thread::Builder::new().name("rawdawg-places".into()).spawn(move || {
-            let _ = tx.send(file_browser::places(&recent, parent.as_deref()));
-        });
+        st.browser.start(dir, fallback, recent, parent);
+        st.left_folder();
         self.files.error = None;
         self.files.dialog = Some(super::project_files::FileDialog::SaveAs);
         self.files.focus_field = true;
@@ -321,10 +252,7 @@ impl App {
         if let Some(parent) = self.project_path.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.parent()) {
             return (parent.to_path_buf(), None);
         }
-        let documents = directories::UserDirs::new()
-            .and_then(|u| u.document_dir().map(Path::to_path_buf).or_else(|| Some(u.home_dir().to_path_buf())))
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let documents = file_browser::documents_folder();
         match &self.prefs.last_save_folder {
             // not checked here (a stat of a gone network folder can take seconds): the listing finds out
             Some(last) => (last.clone(), Some(documents)),
@@ -345,26 +273,7 @@ pub(crate) enum Action {
 
 /// Draw the Save As window for this frame and do what it asks.
 pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
-    if just_opened && app.files.save_as.position.is_none() {
-        // centered on the main window where the system lets us place windows
-        app.files.save_as.position = ctx.input(|i| i.viewport().outer_rect).map(|r| (r.center() - SIZE / 2.0).max(r.min));
-    }
-    let mut builder = egui::ViewportBuilder::default()
-        .with_title(TITLE)
-        .with_app_id("rawdawg")
-        .with_inner_size(SIZE)
-        .with_min_inner_size([520.0, 340.0])
-        .with_resizable(true)
-        .with_taskbar(false)
-        .with_window_type(egui::X11WindowType::Dialog);
-    if let Some(p) = app.files.save_as.position {
-        builder = builder.with_position(p);
-    }
-    // egui cannot make the main window its owner, and window managers may stack the main window
-    // over it (and refuse the app's request to raise it): while rawDAWg is the active app, Save
-    // As stays above its windows; while another app is used, it is an ordinary window
-    let active = ctx.input(|i| i.focused) || app.files.save_as.has_focus;
-    builder = builder.with_window_level(if active { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+    let builder = file_window::viewport_builder(ctx, TITLE, &mut app.files.save_as.browser, just_opened);
     let action = ctx.show_viewport_immediate(viewport_id(), builder, |ui, class| contents(app, ui, class, just_opened));
     // while the replace question is open it is the only thing that can save, and while a save
     // runs nothing else happens here
@@ -437,35 +346,21 @@ fn poll_replace_check(st: &mut SaveAsState) {
 /// The main window while Save As is open in its own: dimmed, its controls out of reach, a
 /// click on it (or **Show it**) brings Save As to the front.
 pub(crate) fn main_window_waits(app: &mut App, ctx: &egui::Context) {
-    let mut show = false;
-    let mut cancel = false;
-    // near the top: Save As opens centred, in front of the middle of the main window
-    let id = egui::Id::unique("save-as-open");
-    let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0));
-    let modal = egui::Modal::new(id).area(area).show(ctx, |ui| {
-        ui.label("Save As is open in its own window.");
-        ui.horizontal(|ui| {
-            show = ui.button("Show it").clicked();
-            // (not while it is writing: it finishes first)
-            cancel = ui.add_enabled(app.files.save_job.is_none(), egui::Button::new("Cancel Save As")).clicked();
-        });
-    });
-    if show || modal.backdrop_response.clicked() {
-        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
+    // (no cancelling while it is writing: it finishes first)
+    let can_cancel = app.files.save_job.is_none();
+    match file_window::main_window_waits(ctx, egui::Id::unique("save-as-open"), "Save As is open in its own window.", "Cancel Save As", can_cancel) {
+        WaitAnswer::Show => ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus),
+        WaitAnswer::Cancel => app.close_file_dialog(),
+        WaitAnswer::None => {}
     }
-    if cancel {
-        app.close_file_dialog();
-    }
-}
-
-fn fresh_escape(ui: &egui::Ui) -> bool {
-    ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })))
 }
 
 fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_opened: bool) -> Option<Action> {
     app.files.save_as.poll();
     poll_replace_check(&mut app.files.save_as);
-    app.files.save_as.has_focus = class != egui::ViewportClass::EmbeddedWindow && ui.input(|i| i.focused);
+    // (asked before anything is drawn: Enter in the name field is the field's, not the list's)
+    let keyboard_taken = file_window::keyboard_taken(ui);
+    app.files.save_as.browser.has_focus = class != egui::ViewportClass::EmbeddedWindow && ui.input(|i| i.focused);
     let own_window = class != egui::ViewportClass::EmbeddedWindow;
     // the window's close button and Escape cancel (embedded, the main window routes Escape)
     // (while a save runs, `show` drops whatever is asked here)
@@ -473,7 +368,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     if own_window && ui.input(|i| i.viewport().close_requested()) {
         return Some(Action::Cancel);
     }
-    if own_window && fresh_escape(ui) {
+    if own_window && file_window::fresh_escape(ui) {
         // Escape answers the replace question (no) before it closes the window
         if app.files.save_as.confirm.take().is_some() {
             return None;
@@ -505,7 +400,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     });
     egui::Panel::left("save-as-places").resizable(true).default_size(180.0).show(ui, |ui| ui.add_enabled_ui(browsing, |ui| places(app, ui)));
     egui::CentralPanel::default().show(ui, |ui| {
-        if let Some(a) = ui.add_enabled_ui(browsing, |ui| list(app, ui, just_opened, browsing)).inner {
+        if let Some(a) = ui.add_enabled_ui(browsing, |ui| list(app, ui, just_opened, browsing && !keyboard_taken)).inner {
             action = Some(a);
         }
     });
@@ -525,87 +420,24 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
 
 fn path_bar(app: &mut App, ui: &mut egui::Ui) {
     let st = &mut app.files.save_as;
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let parent = st.dir.parent().map(Path::to_path_buf);
-        if ui.add_enabled(parent.is_some(), egui::Button::new("Up")).on_hover_text("The folder this one is in").clicked()
-            && let Some(p) = parent
-        {
-            st.go(p);
+    let SaveAsState { browser, new_folder, new_folder_error, focus_new_folder, .. } = st;
+    file_window::path_bar(browser, ui, "save-as", 210.0, |ui, browser| {
+        if ui.add_enabled(browser.listing.as_ref().is_some_and(|l| l.error.is_none()), egui::Button::new("New folder")).on_hover_text("A folder in this one").clicked() {
+            *new_folder = Some("New folder".into());
+            *new_folder_error = None;
+            *focus_new_folder = true;
         }
-        if ui.button("Refresh").clicked() {
-            st.refresh();
-        }
-        ui.separator();
-        let mut go = None;
-        egui::ScrollArea::horizontal().id_salt("save-as-crumbs").max_width(ui.available_width() - 210.0).stick_to_right(true).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let crumbs: Vec<PathBuf> = st.dir.ancestors().map(Path::to_path_buf).collect();
-                for (i, c) in crumbs.iter().rev().enumerate() {
-                    if i > 0 {
-                        ui.label(egui::RichText::new("›").color(theme::TEXT_SECONDARY));
-                    }
-                    if ui.add(egui::Button::new(file_browser::folder_label(c)).frame(false)).on_hover_text(c.display().to_string()).clicked() {
-                        go = Some(c.clone());
-                    }
-                }
-            });
-        });
-        if let Some(p) = go {
-            st.go(p);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.checkbox(&mut st.show_hidden, "Show hidden");
-            if ui.add_enabled(st.listing.as_ref().is_some_and(|l| l.error.is_none()), egui::Button::new("New folder")).on_hover_text("A folder in this one").clicked() {
-                st.new_folder = Some("New folder".into());
-                st.new_folder_error = None;
-                st.focus_new_folder = true;
-            }
-        });
     });
-    ui.add_space(2.0);
+    st.left_folder();
 }
 
 fn places(app: &mut App, ui: &mut egui::Ui) {
     let st = &mut app.files.save_as;
     egui::ScrollArea::vertical().id_salt("save-as-places-scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(4.0);
-        if st.places.is_empty() && st.places_rx.is_some() {
-            ui.label(egui::RichText::new("Looking for folders…").color(theme::TEXT_SECONDARY));
-        }
-        let mut go = None;
-        for p in &st.places {
-            let here = p.path == st.dir;
-            if ui.add(egui::Button::selectable(here, egui::RichText::new(&p.label)).truncate()).on_hover_text(p.path.display().to_string()).clicked() {
-                go = Some(p.path.clone());
-            }
-        }
-        if let Some(p) = go {
-            st.go(p);
-        }
+        file_window::places(&mut st.browser, ui);
     });
-}
-
-fn modified_label(t: Option<std::time::SystemTime>) -> String {
-    let Some(ms) = t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64) else { return String::new() };
-    // UTC, day and minute: enough to tell versions apart (no time zone database here)
-    let days = ms.div_euclid(86_400);
-    let secs = ms.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, secs % 3600 / 60)
-}
-
-/// Days since 1970-01-01 → (year, month, day) (Howard Hinnant's algorithm).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+    st.left_folder();
 }
 
 pub(crate) fn new_folder_field_id() -> egui::Id {
@@ -651,107 +483,27 @@ fn new_folder_row(st: &mut SaveAsState, ui: &mut egui::Ui) {
     ui.separator();
 }
 
-/// Up and Down move through the list, Enter opens a folder (or saves onto a project),
-/// Backspace goes up a folder: while no text field has the keyboard.
-fn list_keys(st: &mut SaveAsState, ui: &egui::Ui) -> Option<Action> {
-    if ui.memory(|m| m.focused().is_some()) || st.new_folder.is_some() || st.listing.is_none() {
-        return None;
-    }
-    let (down, up, enter, back) =
-        ui.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Backspace)));
-    if down {
-        st.move_selection(1);
-    }
-    if up {
-        st.move_selection(-1);
-    }
-    if back && let Some(p) = st.dir.parent().map(Path::to_path_buf) {
-        st.go(p);
-        return None;
-    }
-    if enter {
-        let selected = st.selected.clone().and_then(|s| st.visible().into_iter().find(|e| e.path == s));
-        return match selected {
-            Some(e) if e.kind == EntryKind::Folder => {
-                st.go(e.path);
-                None
-            }
-            _ => save_action(st),
-        };
-    }
-    None
-}
-
-fn list(app: &mut App, ui: &mut egui::Ui, just_opened: bool, browsing: bool) -> Option<Action> {
-    let entries = app.files.save_as.visible();
+/// The list: Up and Down move through it, Enter opens a folder (or saves onto a project),
+/// Backspace goes up a folder, while no text field has the keyboard; a click on a project takes
+/// its name, a double click saves onto it.
+fn list(app: &mut App, ui: &mut egui::Ui, just_opened: bool, keys: bool) -> Option<Action> {
     let st = &mut app.files.save_as;
     new_folder_row(st, ui);
-    // the list's keys only while browsing (not behind the replace question)
-    let mut action = if just_opened || !browsing { None } else { list_keys(st, ui) };
-    if let Some(err) = st.listing.as_ref().and_then(|l| l.error.clone()) {
-        ui.colored_label(theme::WARNING, err);
-        return action;
-    }
-    if st.listing.is_none() {
-        ui.label(egui::RichText::new("Reading folder…").color(theme::TEXT_SECONDARY));
-        return action;
-    }
-    if entries.is_empty() {
-        ui.label(egui::RichText::new("This folder is empty").color(theme::TEXT_SECONDARY));
-    }
-    let mut go = None;
-    let row_h = ui.spacing().interact_size.y;
-    let width = ui.available_width();
-    let kind_w = 70.0;
-    let date_w = 130.0;
-    let name_w = (width - kind_w - date_w - 16.0).max(120.0);
-    let mut area = egui::ScrollArea::vertical().id_salt("save-as-list").auto_shrink([false, false]);
-    if std::mem::take(&mut st.scroll_to_selected)
-        && let Some(i) = st.selected.as_ref().and_then(|s| entries.iter().position(|e| &e.path == s))
-    {
-        // keep the selected row in view
-        let pitch = row_h + ui.spacing().item_spacing.y;
-        let (top, bottom) = (i as f32 * pitch, (i + 1) as f32 * pitch);
-        if top < st.list_offset {
-            area = area.vertical_scroll_offset(top);
-        } else if bottom > st.list_offset + st.list_height {
-            area = area.vertical_scroll_offset(bottom - st.list_height);
+    // the list's keys only while browsing (not behind the replace question, nor while a folder
+    // is being named, nor when the keys are a field's or a button's)
+    let keys = !just_opened && keys && st.new_folder.is_none();
+    let events = file_window::list(&mut st.browser, ui, "save-as", keys);
+    st.left_folder();
+    let mut action = None;
+    for event in events {
+        match event {
+            ListEvent::Picked(e) => st.picked(&e),
+            ListEvent::Activated(e) => {
+                st.name = project_stem(&e.name).to_owned();
+                action = save_action(st);
+            }
+            ListEvent::Confirm => action = save_action(st),
         }
-    }
-    let out = area.show_rows(ui, row_h, entries.len(), |ui, rows| {
-        for e in &entries[rows] {
-            ui.horizontal(|ui| {
-                let selected = st.selected.as_ref() == Some(&e.path);
-                let (kind, enabled) = match e.kind {
-                    EntryKind::Folder => ("folder", true),
-                    EntryKind::Project => ("project", true),
-                    EntryKind::File => ("file", false),
-                };
-                let text = egui::RichText::new(&e.name).color(if enabled { theme::TEXT } else { theme::TEXT_SECONDARY });
-                // the name at the left of its row (a grow atom takes the rest)
-                let r = ui.add_enabled(enabled, egui::Button::selectable(selected, (text, egui::Atom::grow())).truncate().min_size(egui::vec2(name_w, row_h)));
-                ui.add_sized([kind_w, row_h], egui::Label::new(egui::RichText::new(kind).color(theme::TEXT_SECONDARY)));
-                ui.add_sized([date_w, row_h], egui::Label::new(egui::RichText::new(modified_label(e.modified)).color(theme::TEXT_SECONDARY))).on_hover_text("Last changed (UTC)");
-                if r.clicked() {
-                    st.pick(e);
-                }
-                if r.double_clicked() {
-                    match e.kind {
-                        EntryKind::Folder => go = Some(e.path.clone()),
-                        EntryKind::Project => {
-                            st.name = e.name.strip_suffix(".rawdawg").unwrap_or(&e.name).to_owned();
-                            action = save_action(st);
-                        }
-                        EntryKind::File => {}
-                    }
-                }
-            });
-        }
-    });
-    st.list_offset = out.state.clamped_offset().y;
-    st.list_height = out.inner_rect.height();
-    if let Some(p) = go {
-        st.go(p);
     }
     action
 }
@@ -871,13 +623,8 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
     }
     let focus = std::mem::take(&mut c.focus);
     let free = c.free.clone();
-    // Replace is ready a moment after the question appeared (see `REPLACE_READY_AFTER`)
-    let now = ui.input(|i| i.time);
-    let waited = now - *c.shown_at.get_or_insert(now);
-    let ready = waited >= REPLACE_READY_AFTER;
-    if !ready {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(REPLACE_READY_AFTER - waited));
-    }
+    // Replace is ready a moment after the question appeared (see `QUESTION_READY_AFTER`)
+    let ready = file_window::question_ready(ui, &mut c.shown_at);
     ui.horizontal(|ui| {
         if ui.button(format!("Use “{}”", free.label)).clicked() {
             st.confirm = None;
@@ -890,15 +637,10 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
             // tool's click. Never Enter: it answers no, on Cancel (which has the keyboard when
             // the question appears) and on Replace alike (`clicked()` would count it as a click)
             let replace = ui.add_enabled(ready, egui::Button::new("Replace"));
-            let (enter, space, by_tool) = ui.input(|i| {
-                let space = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: false, .. }));
-                (i.key_pressed(egui::Key::Enter), space, i.has_accesskit_action_request(replace.id, egui::accesskit::Action::Click))
-            });
-            let on_replace = ready && replace.has_focus();
-            if on_replace && enter {
-                st.confirm = None;
-            } else if replace.clicked_by(egui::PointerButton::Primary) || (on_replace && space) || (ready && by_tool) {
-                action = Some(Action::Replace);
+            match file_window::answered(ui, &replace, ready) {
+                Answered::Declined => st.confirm = None,
+                Answered::Chosen => action = Some(Action::Replace),
+                Answered::No => {}
             }
             let cancel = ui.button("Cancel");
             if focus {
@@ -911,16 +653,4 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
     });
     ui.add_space(4.0);
     action
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn modified_dates_read_as_calendar_days() {
-        let t = |s: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
-        assert_eq!(super::modified_label(t(0)), "1970-01-01 00:00");
-        assert_eq!(super::modified_label(t(951_782_400 + 3_600 + 120)), "2000-02-29 01:02");
-        assert_eq!(super::modified_label(t(1_795_000_000)), "2026-11-18 11:06");
-        assert_eq!(super::modified_label(None), "");
-    }
 }

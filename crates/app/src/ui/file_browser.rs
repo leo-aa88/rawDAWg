@@ -1,7 +1,8 @@
-//! The Save As window's folder browser (DATA-01, CORE-06; ADR 0009): what a folder holds, read
-//! on a thread of its own so a slow or network folder never stalls the window, the places in
-//! the sidebar, and the rules a project name and its target folder follow on both systems.
-//! No egui here: `project_files` draws it.
+//! What the Save As and Open windows' folder browser reads (DATA-01, CORE-06; ADR 0009, ADR
+//! 0013): what a folder holds, read on a thread of its own so a slow or network folder never
+//! stalls the window, the places in the sidebar, the rules a project name and its target folder
+//! follow on both systems, and what a name typed to open means. No egui here: `file_window`,
+//! `save_as` and `open_window` draw it.
 
 use rawdawg_project::persist::{SaveTarget, classify_save_target};
 use std::path::{Path, PathBuf};
@@ -177,6 +178,15 @@ pub(crate) fn places(recent: &[PathBuf], project_parent: Option<&Path>) -> Vec<P
     out
 }
 
+/// The user's documents folder (their home folder where there is none), where a file window
+/// starts when nothing better is known.
+pub(crate) fn documents_folder() -> PathBuf {
+    directories::UserDirs::new()
+        .and_then(|u| u.document_dir().map(Path::to_path_buf).or_else(|| Some(u.home_dir().to_path_buf())))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// A folder's last part ("Projects"), or the whole path for a root.
 pub(crate) fn folder_label(p: &Path) -> String {
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
@@ -334,6 +344,74 @@ pub(crate) fn target_info(dir: &Path, typed: &str, open_project: Option<&Path>) 
         _ => None,
     };
     TargetInfo { state, free }
+}
+
+/// What a name or path typed into the Open window is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenTarget {
+    /// An existing folder that is not a project: a place to go.
+    Folder(PathBuf),
+    /// Anything else, also something that does not exist: opening it says whether it can be
+    /// opened (`App::open_project_checked` is the one judge of that).
+    Candidate(PathBuf),
+}
+
+/// What `typed` in `dir` means to the Open window: a name in `dir` (`Song`, `Song.rawdawg`), a
+/// relative or absolute path, or one from the home folder (`~/Song`). A name that is not there
+/// as typed is the project of that name when that one is. Reads the disk (a few metadata
+/// calls): call it off the UI thread.
+pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
+    // ("Song/" is Song: `without_dots` rebuilds the path from its parts, and a root keeps its
+    // separator)
+    let typed = typed.trim();
+    let home = || directories::UserDirs::new().map(|u| u.home_dir().to_path_buf());
+    let path = match typed.strip_prefix("~/").or_else(|| typed.strip_prefix("~\\")) {
+        Some(rest) => home().map_or_else(|| dir.join(typed), |h| h.join(rest)),
+        None if typed == "~" => home().unwrap_or_else(|| dir.join(typed)),
+        None if Path::new(typed).is_absolute() => PathBuf::from(typed),
+        None => dir.join(typed),
+    };
+    let path = without_dots(&path);
+    // (follows links: a linked folder is a folder)
+    match std::fs::metadata(&path) {
+        Ok(m) if m.is_dir() && !path.join(rawdawg_project::persist::PROJECT_FILE).is_file() => OpenTarget::Folder(path),
+        Ok(_) => OpenTarget::Candidate(path),
+        Err(_) => {
+            let named = with_project_suffix(path.clone());
+            OpenTarget::Candidate(if named.is_dir() { named } else { path })
+        }
+    }
+}
+
+/// `a/./b/../c` → `a/c` (by the path's text: the browser shows where the user said to go). On
+/// Windows a drive without a root (`C:`, `C:Song`) is that drive's root: the drive's current
+/// folder, which is what Windows means by it, is nothing a file window shows.
+fn without_dots(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut parts = path.components().peekable();
+    while let Some(c) = parts.next() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                // (the folder above a root is that root)
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                // above where a relative path starts
+                _ => out.push(".."),
+            },
+            Component::Prefix(p) => {
+                out.push(p.as_os_str());
+                if matches!(p.kind(), std::path::Prefix::Disk(_)) && !matches!(parts.peek(), Some(Component::RootDir)) {
+                    out.push(std::path::MAIN_SEPARATOR_STR);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Whether two paths are the same folder (by their real paths where they exist).
@@ -526,6 +604,67 @@ mod tests {
         assert_eq!(paths.iter().filter(|p| ***p == a).count(), 1, "one entry per folder");
         assert!(!paths.contains(&&root.join("gone")), "missing folders are not offered");
         assert!(p.iter().any(|p| p.label.starts_with("Project folder")));
+    }
+
+    #[test]
+    fn what_is_typed_to_open_is_a_folder_to_go_into_or_something_to_open() {
+        let root = tmp("open");
+        song(&root, "Song.rawdawg");
+        std::fs::create_dir_all(root.join("Mixes")).unwrap();
+        song(&root.join("Mixes"), "Deep.rawdawg");
+        std::fs::write(root.join("notes.txt"), "x").unwrap();
+        let project = root.join("Song.rawdawg");
+        // a project by its name, with or without the suffix, and with a slash after it
+        for typed in ["Song", "Song.rawdawg", " Song ", "Song/", "./Song.rawdawg", "Mixes/../Song"] {
+            assert_eq!(resolve_open(&root, typed), OpenTarget::Candidate(project.clone()), "{typed:?}");
+        }
+        // by a path: relative, absolute, its manifest and its marker (the open resolves those)
+        assert_eq!(resolve_open(&root, "Mixes/Deep"), OpenTarget::Candidate(root.join("Mixes").join("Deep.rawdawg")));
+        assert_eq!(resolve_open(Path::new("/elsewhere"), &project.display().to_string()), OpenTarget::Candidate(project.clone()));
+        assert_eq!(resolve_open(&root, "Song.rawdawg/project.json"), OpenTarget::Candidate(project.join("project.json")));
+        assert_eq!(resolve_open(&root, "Song.rawdawg/project.rawdawg"), OpenTarget::Candidate(project.join("project.rawdawg")));
+        // a folder that is no project is a place to go, also the one above
+        assert_eq!(resolve_open(&root, "Mixes"), OpenTarget::Folder(root.join("Mixes")));
+        assert_eq!(resolve_open(&root.join("Mixes"), ".."), OpenTarget::Folder(root.clone()));
+        assert_eq!(resolve_open(&root, &root.join("Mixes").display().to_string()), OpenTarget::Folder(root.join("Mixes")));
+        // what is not there, and what is no project, are for the open to refuse: never a guess
+        assert_eq!(resolve_open(&root, "Gone"), OpenTarget::Candidate(root.join("Gone")));
+        assert_eq!(resolve_open(&root, "Gone.rawdawg"), OpenTarget::Candidate(root.join("Gone.rawdawg")));
+        assert_eq!(resolve_open(&root, "notes.txt"), OpenTarget::Candidate(root.join("notes.txt")));
+        // a plain folder wins over the project of the same name with the suffix (it is what was typed)
+        std::fs::create_dir_all(root.join("Song")).unwrap();
+        assert_eq!(resolve_open(&root, "Song"), OpenTarget::Folder(root.join("Song")));
+        assert_eq!(resolve_open(&root, "Song.rawdawg"), OpenTarget::Candidate(project.clone()));
+        if let Some(u) = directories::UserDirs::new() {
+            assert!(matches!(resolve_open(&root, "~"), OpenTarget::Folder(p) | OpenTarget::Candidate(p) if p == u.home_dir()));
+            assert_eq!(resolve_open(&root, "~/rawdawg-no-such-project-here"), OpenTarget::Candidate(u.home_dir().join("rawdawg-no-such-project-here")));
+        }
+    }
+
+    #[test]
+    fn dots_in_a_typed_path_are_followed_by_its_text() {
+        for (typed, means) in [("/a/./b/../c", "/a/c"), ("/../a", "/a"), ("a/..", ""), ("a/../../b", "../b"), ("../../b", "../../b"), ("./a/", "a")] {
+            assert_eq!(without_dots(Path::new(typed)), PathBuf::from(means), "{typed:?}");
+        }
+    }
+
+    /// (Windows only: a drive's root keeps its separator, and a drive alone is its root.)
+    #[cfg(windows)]
+    #[test]
+    fn a_typed_drive_is_its_root() {
+        for (typed, means) in [("C:\\", "C:\\"), ("C:/", "C:\\"), ("C:", "C:\\"), ("C:Song", "C:\\Song"), ("C:\\a\\..\\..\\b", "C:\\b")] {
+            assert_eq!(without_dots(Path::new(typed)).as_os_str(), std::ffi::OsStr::new(means), "{typed:?}");
+        }
+        // the root of the drive the temporary folder is on is a folder to go into, typed either way
+        let root = tmp("drive");
+        if let Some(std::path::Component::Prefix(p)) = root.components().next()
+            && matches!(p.kind(), std::path::Prefix::Disk(_))
+        {
+            let drive = p.as_os_str().to_string_lossy().into_owned();
+            for typed in [format!("{drive}\\"), drive.clone()] {
+                assert_eq!(resolve_open(&root, &typed), OpenTarget::Folder(PathBuf::from(format!("{drive}\\"))), "{typed:?}");
+            }
+        }
     }
 
     #[test]
