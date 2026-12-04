@@ -694,10 +694,18 @@ impl App {
         } else {
             std::borrow::Cow::Borrowed(&self.live_fingerprints)
         };
+        // the document's hosted plugins play as they are now while the autosave is compared: one
+        // live instance serves both versions, and the autosave's state loaded into it would
+        // replace the document's unsaved edits (the Compare view says so; review 6186630301)
+        let keep_live: Option<std::collections::HashSet<rawdawg_types::InstanceId>> = auditioning.then(|| {
+            let project = &self.project;
+            self.other_mirrors.iter().filter(|(id, m)| rawdawg_plugin_host::is_hosted(m.as_ref()) && project.instance(**id).is_some()).map(|(id, _)| *id).collect()
+        });
         let mut externals = crate::plugins::AppExternals {
             host: &mut self.plugin_host,
             mirrors: &mut self.other_mirrors,
             live_fingerprints: &self.live_fingerprints,
+            keep_live: keep_live.as_ref(),
             unavailable: Vec::new(),
             live_ids: Vec::new(),
         };
@@ -728,7 +736,15 @@ impl App {
                             self.status_line = format!("{} plugin(s) not available (state preserved): {why}", out.missing_plugins.len());
                         }
                         self.plugin_host.mark_live(live_ids);
-                        self.live_fingerprints = out.fingerprints;
+                        let before = std::mem::replace(&mut self.live_fingerprints, out.fingerprints);
+                        // a kept plugin still holds the document's state: the plan after the
+                        // comparison does not load the document's saved state over its edits
+                        for id in keep_live.iter().flatten() {
+                            match before.get(id) {
+                                Some(f) => self.live_fingerprints.insert(*id, *f),
+                                None => self.live_fingerprints.remove(id),
+                            };
+                        }
                         self.slots = out.slots;
                         for (id, sender) in out.table_senders {
                             self.table_senders.insert(id, sender);
@@ -896,18 +912,24 @@ impl App {
                 }
             }
         }
-        let project = &self.project;
-        self.params_in_flight.retain(|p| project.instance(p.instance).is_some());
+        // only a value a control shows now is sent again: with none (Undo, a preset or a reopened
+        // project rebuilt the controls from the project, which a native effect's control is then
+        // made from again), the project is what plays and the old value is not sent over it
+        // (review 6186630301: a refused effect edit came back after its Undo)
+        let (project, synths, others) = (&self.project, &self.synth_mirrors, &self.other_mirrors);
+        let shown = |p: &ParamInFlight| synths.get(&p.instance).and_then(|m| m.param(p.id)).or_else(|| others.get(&p.instance).and_then(|m| m.param(p.id)));
+        self.params_in_flight.retain(|p| project.instance(p.instance).is_some() && (p.seq.is_some() || shown(p).is_some()));
         // the autosave being compared plays: the document's changes wait until it plays again
         if self.auditioning_autosave() {
             return;
         }
         for k in 0..self.params_in_flight.len() {
-            let ParamInFlight { instance, id, value, seq } = self.params_in_flight[k];
+            let ParamInFlight { instance, id, seq, .. } = self.params_in_flight[k];
             if seq.is_some() {
                 continue;
             }
-            let shown = self.synth_mirrors.get(&instance).and_then(|m| m.param(id)).or_else(|| self.other_mirrors.get(&instance).and_then(|m| m.param(id))).unwrap_or(value);
+            // (none without a control is left: see above)
+            let Some(shown) = self.synth_mirrors.get(&instance).and_then(|m| m.param(id)).or_else(|| self.other_mirrors.get(&instance).and_then(|m| m.param(id))) else { continue };
             let Some(engine) = engine_handle!(self) else { return };
             match engine.send_numbered(EngineCommand::Param { instance, id, value: shown }) {
                 Ok(n) => self.params_in_flight[k] = ParamInFlight { instance, id, value: shown, seq: Some(n) },

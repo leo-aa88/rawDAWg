@@ -8238,6 +8238,132 @@ fn comparing_an_autosave_plays_it_as_saved_and_the_document_keeps_its_live_edits
     }
 }
 
+/// Issue 38, review 6186630301: an effect edit the engine's full queue refused is not sent
+/// after its Undo. A native Stereo insert's Gain goes from 0 to −30 dB while the command queue
+/// is full (the edit is committed, its send waits); the rack is shown and the edit undone, which
+/// rebuilds the controls from the project (the effect's go with its closed editor). Once the
+/// queue has room, the effect plays at 0 dB, as the project exports it.
+#[test]
+fn an_effect_edit_the_engine_refused_is_not_sent_after_its_undo() {
+    use rawdawg_project::{Command, Instance};
+    let mut h = playing_note_in(Harness::with_engine_limits(|l| l.max_control_messages_per_queue = 16));
+    let strip = h.app.project.channels[0].mixer_id;
+    let stereo = Instance::native(rawdawg_effects::stereo::TYPE_ID, serde_json::Value::Null);
+    let id = stereo.id;
+    h.app.apply(Command::AddInsert { mixer_id: strip, instance: stereo, index: None });
+    h.app.effect_editor = Some(id);
+    h.app.editor_view = EditorView::Effect;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let gain = rawdawg_types::ParamId(rawdawg_effects::stereo::P_GAIN);
+    let d = *h.app.other_mirrors.get(&id).expect("the effect's controls").descriptors().iter().find(|d| d.id == gain).unwrap();
+    // the engine's callbacks are late and its command queue full
+    h.audio_held = true;
+    {
+        let AudioState::Running(sys) = &mut h.app.audio else { unreachable!() };
+        while sys.handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    }
+    super::effect_panel::apply_edits(&mut h.app, id, rawdawg_effects::stereo::TYPE_ID, vec![(gain, d.to_normalized(-30.0), true, true)]);
+    assert!(matches!(h.app.params_in_flight[..], [super::ParamInFlight { seq: None, .. }]), "refused, waiting: {:?}", h.app.params_in_flight);
+    // the rack, and Undo
+    h.app.effect_editor = None;
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    h.app.undo();
+    assert!(!h.app.other_mirrors.contains_key(&id), "the effect's controls went with the Undo");
+    h.audio_held = false;
+    for _ in 0..8 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("an effect edit refused, then undone", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "nothing left to send");
+}
+
+/// Issue 38, review 6186630301: while a recovery autosave is compared, the document's
+/// third-party plugins play with their settings in the document (one live instance serves both
+/// versions), and the Compare view says so before listening. The autosave's saved state is not
+/// loaded into the live instance, and when the document plays again its saved state is not
+/// loaded over what the instance holds and the project does not have yet (as a plugin window's
+/// edit before it is committed: here a Decay of 0.9). The autosave saves the plugin as the
+/// document does, or with another Size (0.6).
+#[test]
+fn comparing_an_autosave_keeps_the_documents_plugins_as_they_are_and_says_so() {
+    let lib = hosted_catalog();
+    let module_path = lib.path.clone();
+    let (size, decay) = (rawdawg_types::ParamId(rawdawg_effects::reverb::P_SIZE), rawdawg_types::ParamId(rawdawg_effects::reverb::P_DECAY));
+    // plugin states made on an instance that never plays (its values are set in the plugin)
+    let states = {
+        let mut aux = Harness::new(None);
+        aux.app.plugin_host.catalog.insert_library(lib.clone());
+        let (reverb, _) = aux.app.plugin_host.catalog.find(rawdawg_plugin_host::Format::Clap, "rawdawg.fx.reverb", None).map(|(l, p)| (p.clone(), l.path.clone())).unwrap();
+        let master = aux.app.project.mixer.master_id;
+        aux.app.add_catalog_plugin(&reverb, &module_path, master);
+        aux.frame(vec![]);
+        let id = aux.app.project.mixer_channel(master).unwrap().inserts[0].id;
+        let m = aux.app.other_mirrors.get_mut(&id).expect("an inactive instance");
+        let defaults = (m.param(size).unwrap(), m.param(decay).unwrap());
+        m.set_param(size, 0.6);
+        let other_size: serde_json::Value = serde_json::from_slice(&m.save_state()).unwrap();
+        m.set_param(size, defaults.0);
+        m.set_param(decay, 0.9);
+        let unsaved: Vec<u8> = m.save_state();
+        (defaults, other_size, unsaved)
+    };
+    let ((default_size, _), other_size, unsaved) = states;
+    for autosave_differs in [false, true] {
+        let what = |s: &str| format!("{s} (the autosave's plugin state differs: {autosave_differs})");
+        let mut h = playing_note();
+        h.app.plugin_host.catalog.insert_library(lib.clone());
+        let master = h.app.project.mixer.master_id;
+        let (reverb, _) = h.app.plugin_host.catalog.find(rawdawg_plugin_host::Format::Clap, "rawdawg.fx.reverb", None).map(|(l, p)| (p.clone(), l.path.clone())).unwrap();
+        h.app.add_catalog_plugin(&reverb, &module_path, master);
+        let ext = h.app.project.mixer_channel(master).unwrap().inserts[0].clone();
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        // the document saves the plugin's state
+        let saved: serde_json::Value = serde_json::from_slice(&h.app.other_mirrors[&ext.id].save_state()).unwrap();
+        h.app.apply(rawdawg_project::Command::SetInstanceState { instance_id: ext.id, state_version: 1, state: saved });
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        let at = |h: &Harness, p| h.app.other_mirrors.get(&ext.id).and_then(|m| m.param(p)).unwrap();
+        let mut autosave = h.app.project.clone();
+        if autosave_differs {
+            autosave.mixer.channels.iter_mut().find(|c| c.id == master).unwrap().inserts[0].state = other_size.clone();
+        }
+        // an edit the instance holds and the project does not have yet
+        h.app.other_mirrors.get_mut(&ext.id).unwrap().load_state(&unsaved).unwrap();
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        assert!((at(&h, decay) - 0.9).abs() < 1e-3, "{}", what("the instance holds the edit"));
+        h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+        h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave, changes: vec![], listen_autosave: false });
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(
+            h.drawn_texts().iter().any(|t| t.contains("Third-party plugins your project has play the autosave with their settings in your project now")),
+            "{}",
+            what("said before listening")
+        );
+        h.app.listen_to_autosave(true);
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        assert!((at(&h, size) - default_size).abs() < 1e-3, "{}: {}", what("the autosave's plugin state is not loaded into the live instance"), at(&h, size));
+        assert!((at(&h, decay) - 0.9).abs() < 1e-3, "{}: {}", what("the edit stays while the autosave plays"), at(&h, decay));
+        h.app.listen_to_autosave(false);
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        assert!((at(&h, size) - default_size).abs() < 1e-3, "{}: {}", what("the document's Size after the comparison"), at(&h, size));
+        assert!((at(&h, decay) - 0.9).abs() < 1e-3, "{}: {}", what("the edit stays after the comparison"), at(&h, decay));
+    }
+}
+
 #[test]
 fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_draft() {
     use rawdawg_audio_io::stream::ActualConfig;

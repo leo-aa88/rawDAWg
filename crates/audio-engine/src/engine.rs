@@ -563,6 +563,11 @@ impl EventStage {
     fn has_room(&self, channel: usize) -> bool {
         self.events.get(channel).is_some_and(|v| v.len() < v.capacity())
     }
+    /// Whether `channel`'s stage has room for one more event once [`Self::purge_channel`] of
+    /// `source` dropped what it drops (bounded by the stage's capacity).
+    fn has_room_after_purge(&self, channel: usize, source: Option<EventSource>) -> bool {
+        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source)).count() < v.capacity())
+    }
     /// Push without growing; returns false when full.
     #[inline]
     fn push(&mut self, channel: usize, ev: TimedEvent) -> bool {
@@ -682,7 +687,10 @@ pub struct Engine {
     /// Pedal lifts a full stage refused, with the channel they were for (by id: a plan swap
     /// may move it): staged first in the next block, and their source's events wait in the
     /// hold until they are. Preallocated, bounded ([`OWED_PEDAL_LIFTS`]).
-    owed_pedal_lifts: Vec<(rawdawg_types::ChannelId, TimedEvent)>,
+    /// Also a channel's all-notes-off with no room in its block (it ends that channel's notes
+    /// only). Each keeps its place in the command stream: delivered only to the processor it was
+    /// sent to ([`Self::deliver_owed_pedal_lifts`]).
+    owed_pedal_lifts: Vec<(rawdawg_types::ChannelId, TimedEvent, u64)>,
     /// Live events and releases staged in this block for the recorder, with their channel
     /// index: purged with the stage, sent once the block's input is settled. Preallocated.
     echo: Vec<(usize, TimedEvent)>,
@@ -1184,12 +1192,12 @@ impl Engine {
         // a pedal lift owed from an earlier block stays, as a release does (a Reset All
         // Controllers of the cancelled source as the pedal-up it owes, not a reset of the other
         // controllers after the cancellation)
-        for (_, e) in self.owed_pedal_lifts.iter_mut() {
+        for (_, e, _) in self.owed_pedal_lifts.iter_mut() {
             if source.is_none_or(|s| s == e.source) && matches!(e.kind, EventKind::Control { cc: 121, .. }) {
                 e.kind = EventKind::Control { cc: 64, value: 0.0 };
             }
         }
-        self.owed_pedal_lifts.retain(|(_, e)| survives_cancel(e, source));
+        self.owed_pedal_lifts.retain(|(_, e, _)| survives_cancel(e, source));
         self.echo.retain(|(_, e)| survives_cancel(e, source));
         if source.is_none() {
             self.active.clear();
@@ -1254,33 +1262,48 @@ impl Engine {
         self.owed_releases.len() < OWED_RELEASES
     }
 
-    fn owes_release(&self, source: EventSource) -> bool {
-        self.owed_releases.iter().any(|o| o.is_none_or(|s| s == source)) || self.owed_pedal_lifts.iter().any(|(_, e)| e.source == source)
+    /// Whether an event of `source` for `channel` waits for a release owed before it: its
+    /// source's, or an all-notes-off owed to its channel that ends its notes.
+    fn owes_release(&self, source: EventSource, channel: rawdawg_types::ChannelId) -> bool {
+        self.owed_releases.iter().any(|o| o.is_none_or(|s| s == source))
+            || self
+                .owed_pedal_lifts
+                .iter()
+                .any(|(c, e, _)| e.source == source || (*c == channel && matches!(e.kind, EventKind::AllNotesOff { source: s } if s.is_none_or(|s| s == source))))
     }
 
-    /// Owe a pedal lift (a sustain pedal-up or a Reset All Controllers) a full stage refused to
-    /// `channel`: a held pedal must not keep its notes sounding. Beyond [`OWED_PEDAL_LIFTS`] the
-    /// source's release is owed instead (it ends the notes the pedal holds).
-    fn owe_pedal_lift(&mut self, channel: rawdawg_types::ChannelId, ev: TimedEvent) {
+    /// Owe a pedal lift (a sustain pedal-up or a Reset All Controllers), or a channel's
+    /// all-notes-off, a full stage refused to `channel`, with its place in the command stream
+    /// (`seq`): a held pedal must not keep its notes sounding, and a channel's release must end
+    /// that channel's notes only (review 6186630301: owed as its source's release, it cut the
+    /// source's notes on every other channel too). Beyond [`OWED_PEDAL_LIFTS`] the source's
+    /// release is owed instead (it ends the notes the pedal holds, and the channel's).
+    fn owe_pedal_lift(&mut self, channel: rawdawg_types::ChannelId, ev: TimedEvent, seq: u64) {
         if self.owed_pedal_lifts.len() < OWED_PEDAL_LIFTS {
-            self.owed_pedal_lifts.push((channel, ev));
+            self.owed_pedal_lifts.push((channel, ev, seq));
+        } else if let EventKind::AllNotesOff { source } = ev.kind {
+            self.owe_release(source);
         } else {
             self.owe_release(Some(ev.source));
         }
     }
 
-    /// Stage the pedal lifts owed from the last block, at its start, in the order they were
-    /// owed; one whose channel's stage is still full stays owed, one whose channel is gone is
-    /// dropped (counted). Call after [`Self::deliver_owed_releases`].
+    /// Stage the pedal lifts (and channel releases) owed from the last block, at its start, in
+    /// the order they were owed; one whose channel's stage is still full stays owed, one whose
+    /// channel is gone is dropped (counted). One whose processor the project rebuilt since it
+    /// was sent is dropped: the pedal and the voices it would end went with the old processor,
+    /// and its source's later events waited behind it, so the new one holds none it should end.
+    /// Call after [`Self::deliver_owed_releases`].
     fn deliver_owed_pedal_lifts(&mut self) {
         let mut keep = 0;
         for i in 0..self.owed_pedal_lifts.len() {
-            let (channel, mut ev) = self.owed_pedal_lifts[i];
+            let (channel, mut ev, seq) = self.owed_pedal_lifts[i];
             ev.frame = 0;
             match self.plan.channel_index(channel) {
+                Some(ci) if seq < self.plan.built_at(ci) => {}
                 Some(ci) if self.stage.push(ci, ev) => self.echo_event(ci, ev),
                 Some(_) => {
-                    self.owed_pedal_lifts[keep] = (channel, ev);
+                    self.owed_pedal_lifts[keep] = (channel, ev, seq);
                     keep += 1;
                 }
                 None => self.status.dropped_events.incr(),
@@ -1440,7 +1463,7 @@ impl Engine {
         // the source's release is owed (it did not fit in this block): what it sends after
         // waits for the next block, where the release comes first. A parameter change ends no
         // note: it does not wait (or a later change could overtake it)
-        if !param && self.owes_release(event.source) {
+        if !param && self.owes_release(event.source, channel) {
             let next_block = self.rendered + self.block_frames as u64;
             return self.hold_live(channel, event, next_block, seq, sent);
         }
@@ -1474,10 +1497,14 @@ impl Engine {
         // to its channel before it: those still waiting for a later block, or they would start
         // after it, and those staged earlier in this block (the release sorts to the block
         // start, so a staged note-on would sound after it). Only once it is admitted, and only
-        // there: staged, or for an all-notes-off with no room, owed as its source's release
-        // (never dropped). A reset with no room is dropped and changes nothing (reviews
-        // 6185392784, 6186277358). A panic of the whole graph is a command of its own
-        let fits = self.stage.has_room(ci);
+        // there: staged (its room counted after the notes it cancels there, review 6186630301),
+        // or for an all-notes-off with no room, owed to its channel (never dropped). A reset with
+        // no room is dropped and changes nothing (reviews 6185392784, 6186277358). A panic of
+        // the whole graph is a command of its own
+        let fits = match ev.kind {
+            EventKind::AllNotesOff { source } => self.stage.has_room_after_purge(ci, source),
+            _ => self.stage.has_room(ci),
+        };
         match ev.kind {
             EventKind::AllNotesOff { source } => {
                 self.purge_pending_before(channel, source, seq);
@@ -1503,9 +1530,10 @@ impl Engine {
             EventKind::NoteOff { .. } | EventKind::Control { cc: 123, .. } => self.owe_release(Some(ev.source)),
             // a pedal lift that does not fit must not leave the pedal holding its notes: owed to
             // its channel, first in the next block (review 6163823108)
-            EventKind::Control { cc: 64, value } if value < 0.5 => self.owe_pedal_lift(channel, ev),
-            EventKind::Control { cc: 121, .. } => self.owe_pedal_lift(channel, ev),
-            EventKind::AllNotesOff { source } => self.owe_release(source),
+            EventKind::Control { cc: 64, value } if value < 0.5 => self.owe_pedal_lift(channel, ev, sent.seq),
+            EventKind::Control { cc: 121, .. } => self.owe_pedal_lift(channel, ev, sent.seq),
+            // an all-notes-off ends its channel's notes: owed to that channel (review 6186630301)
+            EventKind::AllNotesOff { .. } => self.owe_pedal_lift(channel, ev, sent.seq),
             _ => {}
         }
     }
