@@ -2,10 +2,12 @@
 //! real-time thread; the output stream callback only pulls prepared f32 frames
 //! from a [`RenderSource`] and converts sample formats at the edge.
 
+pub mod buffer;
 pub mod capture;
 pub mod capture_writer;
 pub mod devices;
 pub mod stream;
 
-pub use devices::{AudioBackend, DeviceInfo, DeviceSnapshot, HostInfo, SupportedRange, enumerate};
-pub use stream::{OutputStream, RenderSource, StreamConfigRequest, StreamError, StreamStatus};
+pub use buffer::{BufferPlan, BufferRange, BufferReport, buffer_choices, plan_buffer};
+pub use devices::{AudioBackend, DeviceInfo, DeviceSnapshot, HostInfo, SupportedRange, compiled_backends, enumerate, enumerate_for};
+pub use stream::{OutputStream, PreparedOutput, RenderSource, StreamConfigRequest, StreamError, StreamStatus};

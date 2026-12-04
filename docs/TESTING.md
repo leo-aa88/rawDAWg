@@ -72,6 +72,50 @@ Reference target selected for acceptance: 64-bit desktop/laptop with ≥4 modern
 
 For each platform store device names, OS exact version, CPU, sample rate requested/actual, buffer requested/actual, observed xruns, test duration, driver/API and logs. Use a real audio interface (Focusrite Scarlett Solo or comparable; owner hardware not assumed available to agent), physical MIDI keyboard if available, headphones/safe monitoring and loopback for measured latency. Test 44.1/48/96/192 kHz on hardware where supported; other supported rates headless and device only where offered. Verify Windows WASAPI (shared, exclusive if supported), ASIO-capable build with actual ASIO device/SDK terms; Ubuntu ALSA and PipeWire, JACK compatibility with actual server/backend. Record unsupported configurations explicitly. On Ubuntu test X11 and Wayland/XWayland as supported by plugin editor; on Windows DX12/Vulkan as supported. At least one independent host per plugin format per OS and independent instrument/effect per format/OS; validators all exported types. Third-party GUI/host limitations documented. Screenshots of native UI at scales in UI_UX.md, manual workflow results and audio artifacts. If environment is headless, no Windows, lacks device/hosts, mark those gates BLOCKED/NOT RUN and provide exact manual commands/steps for owner; do not claim release pass.
 
+### 6.1 Low-latency audio on Windows (gate HW-02)
+
+Automated tests cover the negotiation logic, the fallback messages, the diagnostics text, the
+callback meter, error classification and the MIDI route with synthetic devices and timings. They
+cannot open an ASIO driver, and CI runners have no audio hardware. The following is therefore a
+manual gate, run on the owner's machine (Focusrite Scarlett Solo, Focusrite ASIO driver, Korg
+microKEY2) with a Windows package produced by CI. Record each result in
+`docs/verification/hardware.md` with the driver version and the Windows build.
+
+1. `rawdawg.exe --audio-backends` prints `WASAPI` and `ASIO`.
+2. `rawdawg.exe --list-audio-devices` lists `asio:Focusrite USB ASIO` (its exact name may
+   differ) with its sample rates, buffer range and sample format, next to the WASAPI devices.
+3. Settings › Audio: **Audio system** offers WASAPI and ASIO (on a first start on WASAPI no
+   ASIO driver has been loaded yet; choosing ASIO lists them, which may take a moment). Under
+   ASIO the device list holds ASIO drivers only. Choose the Focusrite driver, Apply. The
+   summary line names ASIO. With the interface unplugged, choosing ASIO says "No ASIO driver
+   found" and changes nothing.
+4. Audio diagnostics: note *Buffer requested*, *Buffer negotiated*, *Callback size* and *Output
+   latency* for the driver's control panel set to 64 and to 128 frames at 48 kHz. Target (not a
+   pass/fail constant; it depends on the driver's safety buffers): reported output latency under
+   5–10 ms.
+5. Choose a buffer in Settings that the driver refuses (or differs from its control panel):
+   the line under Apply names the refused size and quotes the driver's reason; audio runs.
+6. Play for ten minutes with the microKEY2 at 64 and at 128 frames: *Xruns* and *late
+   callbacks* stay at 0 (or note the counts), *Load* peak, "late MIDI" in the status bar.
+7. Close and reopen rawDAWg: it opens the ASIO driver again. Unplug the interface and start:
+   "Audio unavailable" names the missing ASIO device; it does not start on WASAPI.
+8. Tick *Open an input device* and choose the same ASIO driver: nothing reopens until Apply.
+   Apply: audio starts with the input open and does not hang (the input starts capturing
+   after the output runs), and a take records. Then choose another ASIO driver for the input
+   and Apply: the input reports "one driver at a time", the output runs.
+9. Press Rescan while ASIO runs: the ASIO drivers stay in the list. With the output on
+   WASAPI and an ASIO input saved but switched off, restart rawDAWg (ASIO is not listed at
+   start), tick the input and Apply (it opens by its saved name), then choose Audio system
+   ASIO: the status line says its drivers cannot be listed while an ASIO device is open, and
+   nothing changes.
+10. Back on WASAPI with **System default**: the sample rates, the buffer list (one size) and
+    the hint (shared mode) are the Windows device's, not the ASIO driver's; audio runs.
+11. `rawdawg.exe --audio-smoke --device "asio:Focusrite USB ASIO"`: exit code 0; copy its two
+    lines (buffers, callback size, latency, glitch counts).
+
+Not available in the pinned CPAL (0.18.2) and therefore not testable: WASAPI exclusive mode and
+`IAudioClient3` low-latency shared streams. Record them as unsupported, not as failed.
+
 ## 7. Release gate
 
 All specification IDs mapped to evidence, all automated tests pass on both targets, required hardware and independent-host manual gates pass, actual packages install/uninstall, native project portability verified, dependency/SDK licensing and assets audited, no critical unresolved bugs or fake features, docs and help match implementation. The rawDAWg brand is fixed; name clearance, legal publisher identity, license, ASIO distribution terms, signing and publication require owner review; unsigned local builds permitted, not represented as public-ready. `PROGRESS.md` must list every remaining gate explicitly. Release candidate can be generated with open manual gates only if labeled unverified; full v1 completion cannot be claimed.

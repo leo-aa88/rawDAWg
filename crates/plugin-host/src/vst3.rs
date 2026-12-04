@@ -1577,7 +1577,7 @@ impl Vst3Processor {
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
-                    ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: i16::from(pitch), tuning: 0.0, velocity, length: 0, noteId: vst3_note_id(note_id) };
+                    ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: i16::from(pitch), tuning: 0.0, velocity, length: 0, noteId: vst3_note_id(e.source, note_id) };
                     list.push(ev);
                 }
                 EventKind::NoteOff { note_id, pitch } if self.layout.event_input => {
@@ -1590,7 +1590,7 @@ impl Vst3Processor {
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
-                    ev.__field0.noteOff = NoteOffEvent { channel: ch, pitch: i16::from(pitch), velocity: 0.0, noteId: vst3_note_id(note_id), tuning: 0.0 };
+                    ev.__field0.noteOff = NoteOffEvent { channel: ch, pitch: i16::from(pitch), velocity: 0.0, noteId: vst3_note_id(e.source, note_id), tuning: 0.0 };
                     list.push(ev);
                 }
                 EventKind::NotePressure { note_id, value } | EventKind::NoteExpression { note_id, expression: NoteExpression::Pressure, value } if self.layout.event_input => {
@@ -1605,7 +1605,7 @@ impl Vst3Processor {
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kPolyPressureEvent as u16;
-                    ev.__field0.polyPressure = PolyPressureEvent { channel: ch, pitch, pressure: value.clamp(0.0, 1.0), noteId: vst3_note_id(note_id) };
+                    ev.__field0.polyPressure = PolyPressureEvent { channel: ch, pitch, pressure: value.clamp(0.0, 1.0), noteId: vst3_note_id(e.source, note_id) };
                     list.push(ev);
                 }
                 // VST3 addresses note expressions by note id only
@@ -1620,7 +1620,8 @@ impl Vst3Processor {
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as u16;
-                    ev.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: type_id, noteId: (note_id & 0x7FFF_FFFF) as i32, value: normalized };
+                    ev.__field0.noteExpressionValue =
+                        NoteExpressionValueEvent { typeId: type_id, noteId: rawdawg_types::events::host_note_id(e.source, note_id) as i32, value: normalized };
                     list.push(ev);
                 }
                 EventKind::Param { id, value } => {
@@ -1793,8 +1794,9 @@ impl Drop for Vst3Processor {
 }
 
 /// A rawDAWg note id as a VST3 note id: −1 (none) for notes known only by their pitch.
-fn vst3_note_id(note_id: u32) -> i32 {
-    if note_id & PITCH_NOTE_ID != 0 { -1 } else { (note_id & 0x7FFF_FFFF) as i32 }
+/// A note's VST3 id: one per source (`host_note_id`), or -1 for a note without an id.
+fn vst3_note_id(source: rawdawg_types::events::EventSource, note_id: u32) -> i32 {
+    if note_id & PITCH_NOTE_ID != 0 { -1 } else { rawdawg_types::events::host_note_id(source, note_id) as i32 }
 }
 
 /// rawDAWg's note expression (CLAP ranges) as a VST3 type id and normalized value: volume

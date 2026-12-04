@@ -17,9 +17,15 @@ log = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
+# Windows builds always carry the ASIO host next to WASAPI (ADR 0010): the interface makers'
+# own drivers are the only low-latency path CPAL offers on Windows. Building it needs LLVM
+# (libclang, for bindgen) and the Steinberg ASIO SDK, see CONTRIBUTING.md. A contributor
+# without them can build a WASAPI-only binary with RUSTFLAGS="--cfg rawdawg_no_asio"; such a
+# binary is not an official build and `cargo xtask package` refuses to package it.
+[target.'cfg(all(windows, not(rawdawg_no_asio)))'.dependencies]
+cpal = { workspace = true, features = ["asio"] }
 
 [features]
 default = []
 jack = ["cpal/jack"]
 pipewire = ["cpal/pipewire"]
-asio = ["cpal/asio"]

@@ -951,7 +951,7 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
         index: None,
     });
     // a finished take: 1.5 s of a mock stereo input, started at project frame 96 000 (bar 2)
-    let (mut producer, queues) = CaptureProducer::new(2, InputChannels::Stereo(0, 1));
+    let (mut producer, queues) = CaptureProducer::new(2, InputChannels::Stereo(0, 1)).unwrap();
     let writer = CaptureWriter::start(&dir, queues.writer, 48_000, 96_000).unwrap();
     let data: Vec<f32> = (0..72_000)
         .flat_map(|i| {
@@ -981,7 +981,7 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
     h.key(egui::Key::Z, egui::Modifiers::CTRL);
     assert_eq!(h.app.project.clips.len(), clips);
     // a crashed take: journal unfinished, header never finalized → recovered on open
-    let (mut producer, queues) = CaptureProducer::new(1, InputChannels::Mono(0));
+    let (mut producer, queues) = CaptureProducer::new(1, InputChannels::Mono(0)).unwrap();
     let writer = CaptureWriter::start(&dir, queues.writer, 48_000, 48_000).unwrap();
     producer.push_interleaved(&vec![0.3f32; 24_000]);
     producer.flush_partial();
@@ -1952,13 +1952,22 @@ fn a_loopback_take_of_the_metronome_measures_the_recording_latency() {
             }
         }
     }
-    let (mut producer, queues) = CaptureProducer::new(2, InputChannels::Stereo(0, 1));
+    let (mut producer, queues) = CaptureProducer::new(2, InputChannels::Stereo(0, 1)).unwrap();
     let writer = CaptureWriter::start(&dir, queues.writer, 48_000, 96_000).unwrap();
-    // fed in blocks, as an input stream would (the queue is bounded)
+    // fed in blocks, as an input stream would (the queue is bounded), never faster than the
+    // writer drains it: an input stream delivers in real time, and the take is longer than the
+    // queue (192 000 frames, 131 072 queued at most), so a writer thread slowed by a loaded
+    // machine (Windows CI, run 47160621712) must not make the test lose frames
+    let mut pushed = 0u64;
     for chunk in mono.chunks(4800) {
         let data: Vec<f32> = chunk.iter().flat_map(|v| [*v, *v]).collect();
         producer.push_interleaved(&data);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        pushed += chunk.len() as u64;
+        let waited = std::time::Instant::now();
+        while writer.frames_written() + 64 * (rawdawg_audio_io::capture::BLOCK_FRAMES as u64) < pushed {
+            assert!(waited.elapsed() < std::time::Duration::from_secs(10), "the writer stopped draining");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     producer.flush_partial();
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -6748,6 +6757,503 @@ fn edits_still_in_flight_wait_for_a_save_as_instead_of_being_lost() {
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
+// ---------------------------------------------------------------------------------------------
+// audio settings: audio systems, devices, buffer sizes, diagnostics (no device is opened)
+
+fn fake_output(backend: rawdawg_audio_io::AudioBackend, id: &str, name: &str, default: bool, buffer: Option<(u32, u32)>, format: (&str, u8)) -> rawdawg_audio_io::DeviceInfo {
+    rawdawg_audio_io::DeviceInfo {
+        backend,
+        id: id.into(),
+        name: name.into(),
+        is_default_output: default,
+        is_default_input: false,
+        output: [44_100u32, 48_000, 96_000]
+            .into_iter()
+            .map(|rate| rawdawg_audio_io::SupportedRange {
+                channels: 2,
+                min_rate_hz: rate,
+                max_rate_hz: rate,
+                sample_format: format.0.into(),
+                // WASAPI's one size is its 10 ms period in frames at each rate
+                buffer_min: buffer.map(|b| if b.0 == b.1 && backend == rawdawg_audio_io::AudioBackend::Wasapi { rate / 100 } else { b.0 }),
+                buffer_max: buffer.map(|b| if b.0 == b.1 && backend == rawdawg_audio_io::AudioBackend::Wasapi { rate / 100 } else { b.1 }),
+                format_rank: format.1,
+            })
+            .collect(),
+        input: vec![],
+        default_output_rate_hz: Some(48_000),
+        default_output_channels: Some(2),
+        default_input_rate_hz: None,
+        default_input_channels: None,
+    }
+}
+
+const SCARLETT_WASAPI: &str = "wasapi:{0.0.0.00000000}.{scarlett}";
+const SCARLETT_ASIO: &str = "asio:Focusrite USB ASIO";
+
+/// A Windows machine with a Scarlett: the interface once as a Windows (WASAPI) device and once
+/// as its maker's ASIO driver, the laptop speakers, and a second ASIO driver. As Windows lists
+/// them: CPAL asks the ASIO host before WASAPI, and ASIO, which has no default device, flags
+/// its first driver as its default (cpal 0.18.2, `platform/mod.rs`, `host/asio/mod.rs`).
+fn windows_with_a_scarlett() -> rawdawg_audio_io::DeviceSnapshot {
+    use rawdawg_audio_io::AudioBackend::{Asio, Wasapi};
+    rawdawg_audio_io::DeviceSnapshot {
+        hosts: vec![],
+        devices: vec![
+            fake_output(Asio, SCARLETT_ASIO, "Focusrite USB ASIO", true, Some((128, 128)), ("I32", 1)),
+            fake_output(Asio, "asio:ASIO4ALL v2", "ASIO4ALL v2", false, Some((64, 2048)), ("I32", 1)),
+            fake_output(Wasapi, "wasapi:{0.0.0.00000000}.{speakers}", "Speakers (Realtek Audio)", false, Some((480, 480)), ("F32", 0)),
+            fake_output(Wasapi, SCARLETT_WASAPI, "Speakers (Focusrite USB Audio)", true, Some((480, 480)), ("F32", 0)),
+        ],
+        default_backend: Some(Wasapi),
+        unscanned: vec![],
+    }
+}
+
+fn settings_on(devices: rawdawg_audio_io::DeviceSnapshot) -> Harness {
+    let mut h = Harness::new(None);
+    h.app.devices = devices;
+    h.app.settings = super::settings::SettingsState::default();
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h
+}
+
+/// The combo box in the settings row labelled `row`, which shows `shown`.
+fn combo_in_row(h: &mut Harness, row: &str, shown: &str) -> egui::Rect {
+    let nodes = h.drawn_nodes();
+    let label = nodes.iter().filter(|(t, _)| t == row).map(|(_, r)| *r).min_by(|a, b| a.width().total_cmp(&b.width())).unwrap_or_else(|| panic!("no row {row:?}"));
+    nodes
+        .iter()
+        .filter(|(t, r)| t == shown && (r.center().y - label.center().y).abs() < 12.0 && r.left() >= label.right() - 1.0)
+        .map(|(_, r)| *r)
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+        .unwrap_or_else(|| {
+            panic!(
+                "row {row:?} has no combo box showing {shown:?}: {:?}",
+                nodes.iter().filter(|(_, r)| (r.center().y - label.center().y).abs() < 12.0).map(|(t, _)| t).collect::<Vec<_>>()
+            )
+        })
+}
+
+/// Open the combo box of the settings row `row` (it shows `shown`); returns the entries of its
+/// list (what the click made appear), top to bottom, with where they are.
+fn open_list(h: &mut Harness, row: &str, shown: &str) -> Vec<(String, egui::Rect)> {
+    let key = |t: &str, r: &egui::Rect| (t.to_owned(), r.left().round() as i32, r.top().round() as i32);
+    h.frame(vec![]);
+    let before: std::collections::HashSet<_> = h.drawn_nodes().iter().map(|(t, r)| key(t, r)).collect();
+    let combo = combo_in_row(h, row, shown);
+    h.click_at(combo.center(), egui::PointerButton::Primary);
+    // a popup's first frame is an invisible sizing pass; let it take its place
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let mut entries: Vec<(String, egui::Rect)> = h.drawn_nodes().into_iter().filter(|(t, r)| !t.is_empty() && r.is_positive() && !before.contains(&key(t, r))).collect();
+    entries.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    entries
+}
+
+/// Pick `item` from the list of the settings row `row`, whose combo box shows `shown`.
+fn pick(h: &mut Harness, row: &str, shown: &str, item: &str) {
+    let entries = open_list(h, row, shown);
+    let entry =
+        entries.iter().find(|(t, _)| t == item).unwrap_or_else(|| panic!("{item:?} is not in the list of {row:?}: {:?}", entries.iter().map(|e| &e.0).collect::<Vec<_>>())).1;
+    h.click_at(entry.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+}
+
+/// The entries of the list of the settings row `row` (the list is closed again).
+fn list_of(h: &mut Harness, row: &str, shown: &str) -> Vec<String> {
+    let entries = open_list(h, row, shown);
+    // picking what is already chosen closes the list and changes nothing
+    let current =
+        entries.iter().find(|(t, _)| t == shown).unwrap_or_else(|| panic!("{shown:?} is not in the list of {row:?}: {:?}", entries.iter().map(|e| &e.0).collect::<Vec<_>>())).1;
+    h.click_at(current.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    entries.into_iter().map(|(t, _)| t).collect()
+}
+
+#[test]
+fn settings_keep_the_asio_driver_and_the_windows_device_of_one_interface_apart() {
+    use rawdawg_audio_io::AudioBackend::{Asio, Wasapi};
+    let mut h = settings_on(windows_with_a_scarlett());
+    // the audio system is named, and the device list holds that system's devices only
+    assert_eq!(h.app.settings.backend(&h.app.devices), Some(Wasapi));
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Audio system") && texts.iter().any(|t| t == "WASAPI"), "{texts:?}");
+    let wasapi_devices = list_of(&mut h, "Output device", "System default");
+    assert!(wasapi_devices.contains(&"Speakers (Focusrite USB Audio)".to_owned()) && wasapi_devices.contains(&"Speakers (Realtek Audio)".to_owned()), "{wasapi_devices:?}");
+    assert!(!wasapi_devices.iter().any(|d| d.contains("ASIO")), "no ASIO driver among the Windows devices: {wasapi_devices:?}");
+    // choosing ASIO takes its first driver and never leaves a WASAPI device selected under it
+    pick(&mut h, "Audio system", "WASAPI", "ASIO");
+    assert_eq!(h.app.settings.device_id.as_deref(), Some(SCARLETT_ASIO));
+    assert_eq!(h.app.settings.backend(&h.app.devices), Some(Asio));
+    let asio_devices = list_of(&mut h, "Output device", "Focusrite USB ASIO");
+    assert!(asio_devices.contains(&"ASIO4ALL v2".to_owned()), "{asio_devices:?}");
+    assert!(!asio_devices.iter().any(|d| d.contains("Speakers") || d == "System default"), "ASIO has no system default and no Windows devices: {asio_devices:?}");
+    // the driver's buffer is the driver's: one size, and where to change it
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t.contains("ASIO driver is set to 128 frames (2.7 ms)") && t.contains("control panel")), "{texts:?}");
+    assert_eq!(list_of(&mut h, "Buffer", "Device default"), vec!["Device default".to_owned(), "128 frames (2.7 ms)".to_owned()]);
+    // back to Windows audio: the system default again
+    pick(&mut h, "Audio system", "ASIO", "WASAPI");
+    assert_eq!(h.app.settings.device_id, None);
+    assert_eq!(h.app.settings.backend(&h.app.devices), Some(Wasapi));
+    // a machine with one audio system shows it, with nothing to choose
+    let mut linux = settings_on(rawdawg_audio_io::DeviceSnapshot {
+        hosts: vec![],
+        devices: vec![fake_output(rawdawg_audio_io::AudioBackend::Alsa, "alsa:default", "Default Audio Device", true, Some((32, 8192)), ("F32", 0))],
+        default_backend: Some(rawdawg_audio_io::AudioBackend::Alsa),
+        unscanned: vec![],
+    });
+    let texts = linux.drawn_texts();
+    assert!(texts.iter().any(|t| t == "ALSA"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "WASAPI" || t == "ASIO"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "device offers 32–8192 frames"), "{texts:?}");
+}
+
+#[test]
+fn system_default_shows_no_other_devices_capabilities_when_the_default_is_not_listed() {
+    use rawdawg_audio_io::AudioBackend::Wasapi;
+    // review 6181404888: "System default" opens the default audio system's default device
+    // (WASAPI's here) or nothing. With only the ASIO drivers listed (the Windows devices
+    // unplugged), Settings showed the first driver's one 128-frame buffer under it, and
+    // choosing it cleared a rate and a buffer by that driver's ranges
+    let mut snap = windows_with_a_scarlett();
+    snap.devices.retain(|d| d.backend != Wasapi);
+    let mut h = settings_on(snap);
+    assert_eq!((h.app.settings.device_id.clone(), h.app.settings.backend(&h.app.devices)), (None, Some(Wasapi)), "System default, of WASAPI");
+    let texts = h.drawn_texts();
+    assert!(!texts.iter().any(|t| t.contains("128 frames")), "no ASIO driver's buffer under System default: {texts:?}");
+    let buffers = list_of(&mut h, "Buffer", "Device default");
+    // unknown: the usual sizes, without milliseconds (its rate is unknown too)
+    assert!(buffers.contains(&"256 frames".to_owned()) && buffers.len() > 2, "its sizes are unknown, not the driver's: {buffers:?}");
+    // a draft rate and buffer stay when System default is chosen again
+    h.app.settings.sample_rate = Some(44_100);
+    h.app.settings.buffer = Some(256);
+    pick(&mut h, "Output device", "System default", "System default");
+    assert_eq!((h.app.settings.sample_rate, h.app.settings.buffer), (Some(44_100), Some(256)), "not cleared by another device's ranges");
+}
+
+#[test]
+fn an_input_control_in_settings_waits_for_apply_and_never_opens_the_unapplied_output() {
+    use rawdawg_audio_io::stream::StreamConfigRequest;
+    // independent review of 6180048666: only Apply changes the running stream (ADR 0010). The
+    // input controls reopened it at once, with whatever the output controls showed, applied or
+    // not, and saved that as the preference: here ASIO, chosen and not applied
+    let mut h = settings_on(windows_with_a_scarlett());
+    h.app.audio_opens = Some(Vec::new());
+    let saved = (h.app.prefs.audio_device_id.clone(), h.app.prefs.sample_rate_hz, h.app.prefs.buffer_frames);
+    pick(&mut h, "Audio system", "WASAPI", "ASIO");
+    assert_eq!(h.app.settings.device_id.as_deref(), Some(SCARLETT_ASIO), "the draft");
+    assert!(!h.app.prefs.input_enabled);
+    let input = h.node("Open an input device").expect("the input checkbox");
+    h.click_at(input.left_center() + egui::vec2(8.0, 0.0), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.app.prefs.input_enabled, "the choice is remembered");
+    assert_eq!(h.app.audio_opens.as_deref(), Some(&[][..]), "nothing was reopened");
+    assert_eq!((h.app.prefs.audio_device_id.clone(), h.app.prefs.sample_rate_hz, h.app.prefs.buffer_frames), saved, "the output preference is as it was");
+    // a reopen rawDAWg does by itself (Windows' default output changed) keeps the applied
+    // configuration: the system default, and no input (independent review: the input ticked
+    // and not applied was opened by it)
+    let running = rawdawg_audio_io::stream::ActualConfig {
+        device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(),
+        device_name: "Speakers".into(),
+        backend: rawdawg_audio_io::AudioBackend::Wasapi,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "f32".into(),
+        buffer: rawdawg_audio_io::BufferReport { requested_frames: None, asked_frames: None, negotiated_frames: Some(480), note: None },
+        system_default: true,
+    };
+    h.app.after_stream_failure("stream invalidated", &running, true);
+    assert_eq!(h.app.audio_opens.as_deref(), Some(&[StreamConfigRequest { device_id: None, sample_rate_hz: Some(48_000), buffer_frames: None }][..]));
+    assert_eq!(h.app.audio_input_opens, vec![None], "the input that was not applied is not opened");
+    // Apply opens what Settings shows, the input with it
+    let apply = h.node("Apply").expect("the Apply button");
+    h.click_at(apply.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert_eq!(
+        h.app.audio_opens.as_ref().and_then(|o| o.last().cloned()),
+        Some(StreamConfigRequest { device_id: Some(SCARLETT_ASIO.into()), sample_rate_hz: None, buffer_frames: None })
+    );
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(2));
+    assert!(h.app.audio_input_opens.last().is_some_and(|i| i.is_some()), "Apply opens the input");
+}
+
+#[test]
+fn a_device_note_that_found_no_engine_on_the_route_is_shown_and_not_played_a_frame_later() {
+    use rawdawg_midi::{MidiEvent, MidiTime};
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    // independent review of 6180048666: a key pressed while audio restarts finds no engine on
+    // the direct route. Left to the UI, it was played at the UI's next frame, by when the new
+    // engine was connected and had the key's release directly: the note-on came after its
+    // note-off and sounded for good. The device's tap now says it dealt with it, and the UI
+    // shows the key and plays nothing. Through the device thread's real tap, then the UI
+    let mut h = Harness::new(None);
+    let src = EventSource::MidiDevice(0);
+    let time = MidiTime { device_us: 5_000, arrival_us: 5_300 };
+    let on = TimedEvent::note_on(0, src, 0, 1, 60, 0.8);
+    h.app.live_route.set_destination(h.app.selected_channel, &crate::live_route::UiControls::default());
+    assert!(!h.app.live_route.is_connected(), "audio is restarting: no engine on the route");
+    let mut tap = h.app.live_route.tap("a keyboard");
+    let routed = tap(&on, time);
+    // the new engine is connected before the UI's next frame
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    h.app.live_route.connect(handle.take_live_input().unwrap(), 48_000);
+    h.app.test_engine = Some(handle);
+    h.app.midi_event(MidiEvent { event: on, time, routed });
+    assert_eq!(h.app.held_notes.pitches(), vec![60], "the key is shown");
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut peak = 0.0f32;
+    for _ in 0..20 {
+        engine.render_block(&mut l, &mut r);
+        peak = l.iter().fold(peak, |p, v| p.max(v.abs()));
+    }
+    assert!(peak < 1e-6, "the note that found no engine was played a frame later: {peak}");
+}
+
+#[test]
+fn asio_is_offered_before_its_drivers_were_listed_and_choosing_it_looks_for_them() {
+    use rawdawg_audio_io::AudioBackend::{Asio, Wasapi};
+    // a start on WASAPI: no ASIO driver was loaded, yet ASIO can be chosen
+    let mut devices = windows_with_a_scarlett();
+    devices.devices.retain(|d| d.backend == Wasapi);
+    devices.unscanned = vec![Asio];
+    let mut h = settings_on(devices);
+    assert_eq!(list_of(&mut h, "Audio system", "WASAPI"), vec!["WASAPI".to_owned(), "ASIO".to_owned()]);
+    pick(&mut h, "Audio system", "WASAPI", "ASIO");
+    match h.app.settings.device_id.clone() {
+        // this machine has no ASIO driver (every CI machine, every Linux one): nothing
+        // changes, the status line says what to do, and ASIO can be chosen again
+        None => {
+            assert!(h.app.status_line.contains("No ASIO driver found") && h.app.status_line.contains("choose ASIO again"), "{}", h.app.status_line);
+            assert_eq!(h.app.settings.backend(&h.app.devices), Some(Wasapi));
+            assert!(h.app.devices.selectable_backends().contains(&Asio));
+            assert!(h.app.devices.find(SCARLETT_WASAPI).is_some(), "the other devices are kept");
+        }
+        // a Windows machine with a real ASIO driver: its first driver was chosen
+        Some(id) => {
+            assert_eq!(rawdawg_audio_io::AudioBackend::of_device_id(&id), Some(Asio), "{id}");
+            assert!(h.app.devices.unscanned.is_empty());
+        }
+    }
+    // the headless test app itself never asked for ASIO devices
+    let h = Harness::new(None);
+    assert!(!h.app.devices.devices.iter().any(|d| d.backend == Asio));
+}
+
+#[test]
+fn the_buffer_list_offers_what_the_chosen_device_offers() {
+    let mut h = settings_on(windows_with_a_scarlett());
+    // WASAPI shared mode: its one size at this rate, and why 32 frames is not on offer
+    assert_eq!(list_of(&mut h, "Buffer", "Device default").into_iter().filter(|t| t.contains("frames")).collect::<Vec<_>>(), vec!["480 frames (10.0 ms)".to_owned()]);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t.contains("Windows runs this device at 480 frames (10.0 ms) in shared mode") && t.contains("ASIO driver")), "{texts:?}");
+    // the period is 10 ms at every rate: at 96 kHz the one size is 960 frames
+    h.app.settings.sample_rate = Some(96_000);
+    h.frame(vec![]);
+    assert_eq!(list_of(&mut h, "Buffer", "Device default").into_iter().filter(|t| t.contains("frames")).collect::<Vec<_>>(), vec!["960 frames (10.0 ms)".to_owned()]);
+    h.app.settings.sample_rate = None;
+    // a driver with a range offers the sizes inside it, with the range named
+    h.app.settings.choose_device(&h.app.devices.clone(), Some("asio:ASIO4ALL v2".into()));
+    h.frame(vec![]);
+    let sizes: Vec<String> = list_of(&mut h, "Buffer", "Device default").into_iter().filter(|t| t.contains("frames")).collect();
+    assert_eq!(sizes, ["64 frames (1.3 ms)", "128 frames (2.7 ms)", "256 frames (5.3 ms)", "512 frames (10.7 ms)", "1024 frames (21.3 ms)", "2048 frames (42.7 ms)"]);
+    assert!(h.drawn_texts().iter().any(|t| t == "device offers 64–2048 frames"));
+    // a chosen size the next device does not offer goes back to its default where it is seen
+    pick(&mut h, "Buffer", "Device default", "64 frames (1.3 ms)");
+    assert_eq!(h.app.settings.buffer, Some(64));
+    h.app.settings.choose_device(&h.app.devices.clone(), Some(SCARLETT_WASAPI.into()));
+    assert_eq!(h.app.settings.buffer, None, "64 frames is not a WASAPI size");
+    h.app.settings.buffer = Some(480);
+    h.app.settings.sample_rate = Some(96_000);
+    h.app.settings.choose_device(&h.app.devices.clone(), Some(SCARLETT_ASIO.into()));
+    assert_eq!((h.app.settings.buffer, h.app.settings.sample_rate), (None, Some(96_000)), "the rate is offered by the driver, the size is not");
+    // a size saved earlier that the device does not offer is shown as such, not as if it applied
+    h.app.settings.choose_device(&h.app.devices.clone(), None);
+    h.app.settings.sample_rate = None;
+    h.app.settings.buffer = Some(32);
+    h.frame(vec![]);
+    assert!(h.drawn_texts().iter().any(|t| t == "32 frames (not offered by device)"), "{:?}", h.drawn_texts());
+}
+
+#[test]
+fn a_saved_asio_device_comes_back_as_itself_after_a_restart_even_when_it_is_missing() {
+    let prefs = Preferences { audio_device_id: Some(SCARLETT_ASIO.into()), sample_rate_hz: Some(48_000), buffer_frames: Some(128), ..Preferences::default() };
+    // what is written is what is read
+    let json = serde_json::to_string(&prefs).unwrap();
+    let back: Preferences = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, prefs);
+    assert!(json.contains("asio:Focusrite USB ASIO"), "the audio system is part of the saved device: {json}");
+    // the next start asks for exactly that device (here with audio off: no device is touched)
+    let ctx = egui::Context::default();
+    let opts = |no_audio: bool| GuiOptions {
+        open: None,
+        safe_mode: false,
+        device: None,
+        buffer: None,
+        no_audio,
+        screenshot: None,
+        ui_preset: None,
+        catalog: None,
+        recovery_dir: Some(std::env::temp_dir().join(format!("rawdawg-test-asio-{}-{no_audio}", std::process::id()))),
+    };
+    let app = App::build(&ctx, opts(true), back.clone(), false);
+    assert_eq!(app.settings.request(), StreamConfigRequest { device_id: Some(SCARLETT_ASIO.into()), sample_rate_hz: Some(48_000), buffer_frames: Some(128) });
+    assert_eq!(app.settings.backend(&app.devices), Some(rawdawg_audio_io::AudioBackend::Asio), "also while the driver is not listed");
+    // started with audio on a machine without that driver: it fails by name. It is not opened
+    // through another audio system, and the saved choice is not overwritten
+    let app = App::build(&egui::Context::default(), opts(false), back.clone(), false);
+    match &app.audio {
+        AudioState::Failed(e) => assert!(e.to_ascii_lowercase().contains("asio"), "{e}"),
+        AudioState::Running(sys) => panic!("opened {} ({}) instead of the saved ASIO driver", sys.stream.config.device_name, sys.stream.config.backend.label()),
+        AudioState::Disabled => panic!("audio was asked for"),
+    }
+    assert_eq!(app.prefs.audio_device_id.as_deref(), Some(SCARLETT_ASIO));
+    assert_eq!(app.settings.device_id.as_deref(), Some(SCARLETT_ASIO));
+    // and the settings show the missing driver as missing, under its own audio system
+    let mut h = settings_on(windows_with_a_scarlett());
+    h.app.devices.devices.retain(|d| d.id != SCARLETT_ASIO);
+    h.app.settings.device_id = Some(SCARLETT_ASIO.into());
+    h.frame(vec![]);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Focusrite USB ASIO (not found)"), "{texts:?}");
+    assert_eq!(h.app.settings.backend(&h.app.devices), Some(rawdawg_audio_io::AudioBackend::Asio));
+}
+
+#[test]
+fn diagnostics_keep_requested_negotiated_and_observed_buffers_apart() {
+    use rawdawg_audio_io::stream::ActualConfig;
+    use rawdawg_audio_io::{AudioBackend, BufferReport, StreamStatus};
+    use std::sync::atomic::Ordering::Relaxed;
+    let row = |rows: &[(&'static str, String)], label: &str| rows.iter().find(|(l, _)| *l == label).unwrap_or_else(|| panic!("no {label} row")).1.clone();
+    // the report that started this: WASAPI, 32 frames requested, 480 delivered, 42.6 ms latency
+    let wasapi = ActualConfig {
+        device_id: SCARLETT_WASAPI.into(),
+        device_name: "Speakers (Focusrite USB Audio)".into(),
+        backend: AudioBackend::Wasapi,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "F32".into(),
+        buffer: BufferReport {
+            requested_frames: Some(32),
+            asked_frames: Some(480),
+            negotiated_frames: Some(480),
+            note: Some("This device runs at 480 frames only, so the requested 32 frames is not available; using 480 frames".into()),
+        },
+        system_default: false,
+    };
+    let st = StreamStatus::default();
+    st.last_callback_frames.store(480, Relaxed);
+    st.min_callback_frames.store(480, Relaxed);
+    st.max_callback_frames.store(480, Relaxed);
+    st.last_callback_ns.store(1_250_000, Relaxed);
+    st.max_callback_ns.store(3_400_000, Relaxed);
+    st.last_load.store(0.125);
+    st.max_load.store(0.34);
+    st.output_latency_s.store(0.0426);
+    st.output_latency_reported.store(true, Relaxed);
+    let rows = super::settings::diagnostics(&wasapi, &st);
+    assert_eq!(row(&rows, "Audio system"), "WASAPI");
+    assert_eq!(row(&rows, "Device"), "Speakers (Focusrite USB Audio)");
+    assert_eq!(row(&rows, "Sample rate"), "48000 Hz");
+    assert_eq!(row(&rows, "Sample format"), "F32");
+    assert_eq!(row(&rows, "Channels"), "2");
+    assert_eq!(row(&rows, "Buffer requested"), "32 frames (0.7 ms)", "what was asked, not what runs");
+    assert_eq!(row(&rows, "Buffer negotiated"), "480 frames (10.0 ms)");
+    assert_eq!(row(&rows, "Callback size"), "480 frames (10.0 ms)");
+    assert_eq!(row(&rows, "Output latency"), "42.6 ms, as reported by the audio system");
+    assert_eq!(row(&rows, "Callback time"), "last 1.25 ms · max 3.40 ms");
+    assert_eq!(row(&rows, "Load"), "12% of the callback's deadline · peak 34%");
+    assert_eq!(row(&rows, "Xruns"), "0 reported by the audio system · 0 late callbacks");
+    assert_eq!(row(&rows, "Stream errors"), "0");
+    assert_eq!(super::settings::running_summary(&wasapi, &st), "Running: WASAPI · Speakers (Focusrite USB Audio) · 48000 Hz · 480 frames (10.0 ms) · output latency 42.6 ms");
+    // callbacks of varying size, a backend that reports neither its buffer nor a latency, glitches
+    let pulse = ActualConfig { backend: AudioBackend::Alsa, device_name: "pulse".into(), buffer: BufferReport::default(), ..wasapi.clone() };
+    let st = StreamStatus::default();
+    st.last_callback_frames.store(441, Relaxed);
+    st.min_callback_frames.store(441, Relaxed);
+    st.max_callback_frames.store(882, Relaxed);
+    st.xruns.add(2);
+    st.late_callbacks.add(5);
+    st.realtime_denied.store(true, Relaxed);
+    let rows = super::settings::diagnostics(&pulse, &st);
+    assert_eq!(row(&rows, "Buffer requested"), "device default");
+    assert_eq!(row(&rows, "Buffer negotiated"), "not reported by this audio system");
+    assert_eq!(row(&rows, "Callback size"), "441–882 frames (9.2–18.4 ms), varies; last 441");
+    assert_eq!(row(&rows, "Output latency"), "not reported by this audio system", "never 0.0 ms");
+    assert_eq!(row(&rows, "Xruns"), "2 reported by the audio system · 5 late callbacks");
+    assert!(row(&rows, "Scheduling").contains("real-time priority was refused"));
+    assert!(super::settings::running_summary(&pulse, &st).ends_with("441 frames (9.2 ms) · latency not reported"));
+    // nothing has run yet
+    let rows = super::settings::diagnostics(&pulse, &StreamStatus::default());
+    assert_eq!(row(&rows, "Callback size"), "no callback yet");
+    // an ASIO driver's latency is the driver's word
+    let asio = ActualConfig { backend: AudioBackend::Asio, ..wasapi };
+    let st = StreamStatus::default();
+    st.output_latency_s.store(0.0041);
+    st.output_latency_reported.store(true, Relaxed);
+    assert_eq!(row(&super::settings::diagnostics(&asio, &st), "Output latency"), "4.1 ms, as reported by the driver");
+    // what the settings say about a size before anything is opened
+    use rawdawg_audio_io::BufferRange;
+    assert_eq!(super::settings::buffer_hint(Some(AudioBackend::Alsa), BufferRange::Range { min: 32, max: 8192 }, Some(48_000)), None, "nothing to explain");
+    assert!(super::settings::buffer_hint(Some(AudioBackend::Asio), BufferRange::Range { min: 64, max: 2048 }, Some(48_000)).unwrap().contains("control panel"));
+    assert!(super::settings::buffer_hint(Some(AudioBackend::Alsa), BufferRange::Range { min: 1024, max: 1024 }, None).unwrap().contains("1024 frames only"));
+}
+
+#[test]
+fn midi_the_device_thread_already_played_is_shown_and_not_played_again() {
+    use rawdawg_midi::{MidiEvent, MidiTime};
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let mut h = Harness::new(None);
+    let src = EventSource::MidiDevice(0);
+    let time = MidiTime { device_us: 5_000, arrival_us: 5_300 };
+    // a note the device's thread sent to the engine itself: the keys show it
+    h.app.midi_event(MidiEvent { event: TimedEvent::note_on(0, src, 0, 1, 60, 0.8), time, routed: true });
+    assert_eq!(h.app.held_notes.pitches(), vec![60], "shown as held");
+    h.app.midi_event(MidiEvent { event: TimedEvent::note_off(0, src, 0, 1, 60), time, routed: true });
+    assert!(h.app.held_notes.pitches().is_empty());
+    // an unplugged device: rawDAWg's own (untimed) releases end the source in the engine, on
+    // the queue its notes went through, and the keys go dark
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let (_engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    h.app.live_route.connect(handle.take_live_input().unwrap(), 48_000);
+    assert!(h.app.selected_channel.is_some());
+    h.app.live_route.set_destination(h.app.selected_channel, &crate::live_route::UiControls::default());
+    h.app.midi_event(MidiEvent { event: TimedEvent::note_on(0, src, 0, 2, 62, 0.8), time, routed: true });
+    h.app.midi_event(MidiEvent { event: TimedEvent::note_off(0, src, 0, 2, 62), time: MidiTime::UNTIMED, routed: false });
+    assert_eq!(h.app.live_route.queued(), 0, "a per-note release waits for the device's end");
+    h.app.midi_event(MidiEvent { event: TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }), time: MidiTime::UNTIMED, routed: false });
+    assert_eq!(h.app.live_route.queued(), 2, "the held note's release (what a hosted plugin understands), then the device's cancellation, after its notes");
+    assert!(h.app.held_notes.pitches().is_empty(), "the unplugged device's keys are let go");
+    h.app.live_route.disconnect();
+    // the route follows the UI: the selected channel, and the controllers the UI keeps
+    h.app.sync_live_route();
+    let (channel, controls) = h.app.live_route.destination();
+    assert_eq!(channel, h.app.selected_channel);
+    assert_eq!(controls, crate::live_route::UiControls::default(), "no mapped controller: every CC travels with the notes");
+    assert!(!h.app.live_route.is_connected(), "audio is off in this test: nothing to route to");
+    // a controller mapped to a parameter stays with the UI, and only that one
+    let mut h = Harness::with_preset(Some("../../fixtures/demo-song.rawdawg"), Some(&format!("effect:{}", rawdawg_effects::reverb::TYPE_ID)));
+    let iid = h.app.effect_editor.expect("the preset opened a fresh insert");
+    super::effect_panel::ensure_mirror(&mut h.app, iid).unwrap();
+    h.app.arm_midi_learn(iid, rawdawg_effects::reverb::P_DECAY);
+    h.app.sync_live_route();
+    assert!(h.app.live_route.destination().1.takes(Some("any device"), 9, 1), "while learning, the next controller is the UI's whichever it is");
+    let cc = TimedEvent::new(0, src, 0, EventKind::Control { cc: 74, value: 0.3 });
+    h.app.midi_event(MidiEvent { event: cc, time, routed: false });
+    assert_eq!(h.app.midi_mapping_for(iid, rawdawg_effects::reverb::P_DECAY).map(|m| m.cc), Some(74), "the UI learned it");
+    h.app.sync_live_route();
+    let controls = h.app.live_route.destination().1;
+    assert!(!controls.learn && controls.takes(Some("any device"), 0, 74), "CC 74 moves a parameter now");
+    assert!(!controls.takes(Some("any device"), 0, 64) && !controls.takes(Some("any device"), 0, 1), "the pedal and the wheel go straight to the engine");
+}
+
 #[test]
 fn saving_a_project_whose_folder_is_gone_says_so_and_never_makes_it_again() {
     let root = std::env::temp_dir().join(format!("rawdawg-ui-gone-{}", std::process::id()));
@@ -6992,7 +7498,7 @@ fn project_switches_wait_while_a_take_is_recorded() {
     let tempo = h.app.project.tempo_map().unwrap();
     h.app.record.take = Some(rawdawg_audio_engine::record::Take::new(pid, cid, 3840, 0, false, tempo, h.app.project.sample_rate_hz, 0.0));
     h.app.request_open(music.join("Old.rawdawg"));
-    assert!(h.app.status_line.starts_with("Stop recording first"), "{}", h.app.status_line);
+    assert!(h.app.status_line.starts_with("Recording… stop recording first"), "{}", h.app.status_line);
     assert!(!h.app.open_project_checked(music.join("Old.rawdawg")));
     h.app.new_project();
     assert_eq!(h.app.project_path.as_deref(), Some(current.as_path()), "still the project being recorded into");
@@ -7099,4 +7605,1786 @@ fn save_as_rescues_the_edits_of_a_project_opened_through_a_link_whose_folder_wen
     assert_eq!(saved.patterns[0].lanes[0].notes.len(), notes, "the edits are in the rescued project");
     assert!(!h.app.history.is_dirty());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_draft() {
+    use rawdawg_audio_io::stream::ActualConfig;
+    use rawdawg_audio_io::{AudioBackend, BufferReport};
+    // a stream ran on one audio system with a fixed buffer; another system's device is chosen
+    // in Settings but not applied. The automatic reopening used to take the draft. JACK is
+    // part of neither platform's build: opening it touches no device and loads no driver
+    let mut h = Harness::new(None);
+    h.app.settings.device_id = Some("wasapi:{0.0.0.00000000}.{scarlett-solo}".into());
+    h.app.settings.sample_rate = Some(44_100);
+    let applied = ActualConfig {
+        device_id: "jack:system".into(),
+        device_name: "system".into(),
+        backend: AudioBackend::Jack,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "f32".into(),
+        buffer: BufferReport { requested_frames: Some(64), asked_frames: Some(64), negotiated_frames: Some(64), note: None },
+        system_default: false,
+    };
+    let req = crate::audio::automatic_recovery(&applied).expect("a stream with an id is reopened");
+    assert_eq!(
+        (req.device_id.as_deref(), req.sample_rate_hz, req.buffer_frames),
+        (Some("jack:system"), Some(48_000), None),
+        "the applied device and rate, with the device's own buffer"
+    );
+    h.app.after_stream_failure("the driver reset the stream", &applied, false);
+    let status = h.app.status_line.clone();
+    assert!(status.contains("jack:system") && status.contains("JACK"), "the stream's own system was tried: {status}");
+    assert!(!status.to_lowercase().contains("wasapi"), "the unapplied draft was opened: {status}");
+    assert!(status.contains("the driver reset the stream"), "the backend's own error is kept: {status}");
+    assert!(matches!(h.app.audio, super::AudioState::Failed(_)));
+    assert_eq!(h.app.settings.device_id.as_deref(), Some("wasapi:{0.0.0.00000000}.{scarlett-solo}"), "the draft stays a draft");
+    // one attempt only; the next failure just says so
+    h.app.after_stream_failure("again", &applied, false);
+    assert!(h.app.status_line.starts_with("Audio stream lost (again)"), "{}", h.app.status_line);
+    // a stream applied as "System default" reopens the system default (owner decision
+    // 2026-12-01: it follows Windows' default device), never the draft's device
+    let default = ActualConfig { device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(), backend: AudioBackend::Wasapi, system_default: true, ..applied.clone() };
+    let req = crate::audio::automatic_recovery(&default).expect("the system default is reopened");
+    assert_eq!((req.device_id, req.sample_rate_hz, req.buffer_frames), (None, Some(48_000), None));
+    // a stream whose device has no id to open it by is not replaced by anything
+    let mut h = Harness::new(None);
+    assert!(crate::audio::automatic_recovery(&ActualConfig { device_id: String::new(), ..applied.clone() }).is_none());
+    h.app.after_stream_failure("lost", &ActualConfig { device_id: String::new(), ..applied }, false);
+    assert!(h.app.status_line.starts_with("Audio stream lost (lost)"), "{}", h.app.status_line);
+}
+
+#[test]
+fn a_system_default_stream_follows_every_change_of_the_systems_default_output() {
+    use rawdawg_audio_io::stream::{ActualConfig, StreamConfigRequest};
+    use rawdawg_audio_io::{AudioBackend, BufferReport};
+    // WASAPI never moves a running stream: when Windows' default output changes it ends a
+    // default-device stream (StreamInvalidated). The handler only retried a fixed buffer once,
+    // so with "Device default" (the usual WASAPI setting) switching from speakers to headphones
+    // left audio off until Retry audio. No device is opened here: the test records the requests
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    h.app.settings.device_id = Some("wasapi:{0.0.0.00000000}.{draft}".into());
+    let speakers = ActualConfig {
+        device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(),
+        device_name: "Speakers".into(),
+        backend: AudioBackend::Wasapi,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "f32".into(),
+        buffer: BufferReport { requested_frames: None, asked_frames: None, negotiated_frames: Some(480), note: None },
+        system_default: true,
+    };
+    let default_again = StreamConfigRequest { device_id: None, sample_rate_hz: Some(48_000), buffer_frames: None };
+    h.app.after_stream_failure("stream invalidated", &speakers, true);
+    assert_eq!(h.app.audio_opens.as_deref(), Some(&[default_again.clone()][..]), "the system default reopened, not the endpoint it had, not the draft");
+    assert!(h.app.status_line.contains("default output changed"), "{}", h.app.status_line);
+    // the next change is followed too: no one-shot limit, and the buffer retry is untouched
+    let headphones = ActualConfig { device_id: "wasapi:{0.0.0.00000000}.{headphones}".into(), device_name: "Headphones".into(), ..speakers.clone() };
+    h.app.after_stream_failure("stream invalidated", &headphones, true);
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(2), "the second change of the default is followed as well");
+    // a fixed buffer request goes along unchanged (moving to the new default is not a buffer retry)
+    let fixed = ActualConfig { buffer: BufferReport { requested_frames: Some(256), asked_frames: Some(256), negotiated_frames: Some(256), note: None }, ..speakers.clone() };
+    h.app.after_stream_failure("stream invalidated", &fixed, true);
+    assert_eq!(h.app.audio_opens.as_ref().and_then(|o| o.last().cloned()), Some(StreamConfigRequest { buffer_frames: Some(256), ..default_again.clone() }));
+    // a system default stream that failed otherwise, with the device's own buffer: nothing to try
+    h.app.after_stream_failure("device lost", &speakers, false);
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(3));
+    assert!(h.app.status_line.starts_with("Audio stream lost (device lost)"), "{}", h.app.status_line);
+    // a chosen device is never moved to another: invalidated with the device's own buffer, it
+    // waits for Retry audio
+    let chosen = ActualConfig { system_default: false, ..speakers };
+    h.app.after_stream_failure("stream invalidated", &chosen, true);
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(3), "a chosen device is not replaced by the default");
+}
+
+#[test]
+fn following_the_default_waits_for_an_output_and_gives_way_to_the_users_choice() {
+    use rawdawg_audio_io::stream::{ActualConfig, StreamConfigRequest};
+    use rawdawg_audio_io::{AudioBackend, BufferReport};
+    // the review's case: the only output is unplugged (WASAPI ends the default stream with no
+    // default left), another is connected later. Nothing told rawDAWg, which stayed off until
+    // Retry audio. No device is opened here: the test records the requests
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    let speakers = ActualConfig {
+        device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(),
+        device_name: "Speakers".into(),
+        backend: AudioBackend::Wasapi,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "f32".into(),
+        buffer: BufferReport::default(),
+        system_default: true,
+    };
+    let opens = |h: &Harness| h.app.audio_opens.as_ref().map_or(0, Vec::len);
+    h.app.after_stream_failure("no default output", &speakers, true);
+    assert_eq!(opens(&h), 1, "the system default tried at once");
+    assert!(h.app.follow_default.is_some(), "no output yet: rawDAWg waits for one");
+    assert!(h.app.status_line.contains("opens the next one"), "{}", h.app.status_line);
+    let start = std::time::Instant::now();
+    h.app.poll_default_follow(start + std::time::Duration::from_millis(500));
+    assert_eq!(opens(&h), 1, "not more often than every two seconds");
+    h.app.poll_default_follow(start + std::time::Duration::from_secs(3));
+    assert_eq!(opens(&h), 2, "tried again: an output that appears is opened");
+    assert_eq!(h.app.audio_opens.as_ref().unwrap()[1], StreamConfigRequest { device_id: None, sample_rate_hz: Some(48_000), buffer_frames: None });
+    h.app.poll_default_follow(start + std::time::Duration::from_secs(6));
+    assert_eq!(opens(&h), 3, "and keeps trying while there is none");
+    // the user's own choice (Apply, Retry audio, Start audio) ends the wait
+    let chosen = StreamConfigRequest { device_id: Some("wasapi:{0.0.0.00000000}.{headphones}".into()), sample_rate_hz: None, buffer_frames: None };
+    h.app.restart_audio(&chosen);
+    assert!(h.app.follow_default.is_none());
+    h.app.poll_default_follow(start + std::time::Duration::from_secs(60));
+    assert_eq!(opens(&h), 4, "only the user's open; the default is not tried over it");
+    // a chosen device that went away is not replaced by the default, and not waited for
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    h.app.after_stream_failure("device gone", &ActualConfig { system_default: false, ..speakers }, true);
+    assert_eq!(opens(&h), 0);
+    assert!(h.app.follow_default.is_none());
+}
+
+#[test]
+fn reopening_audio_finishes_the_audio_take_while_its_input_still_exists() {
+    // a take records from the input of the stream being replaced. It used to finish only once
+    // the new engine reported stopped, and then handed the old capture queue to the new input,
+    // whose own queue was lost: the next take read nothing
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    let dir = std::env::temp_dir().join(format!("rawdawg-take-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_producer, queue) = rawdawg_rt::ControlQueue::create::<rawdawg_audio_io::capture::CaptureBlock>(64);
+    let writer = rawdawg_audio_io::capture_writer::CaptureWriter::start(&dir, queue, 48_000, 0).expect("writer");
+    let track = rawdawg_types::TrackId::new(); // nothing is captured: nothing is placed
+    h.app.record.audio = Some(super::recording::AudioTake { writer, track, start_frame: 0, sample_rate: 48_000 });
+    h.app.restart_audio(&rawdawg_audio_io::stream::StreamConfigRequest::default());
+    assert!(h.app.record.audio.is_none(), "the take ended with its stream, before the new one was opened");
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_engine_gets_the_controls_the_old_one_had() {
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    // a reopened engine starts in Pattern mode, stopped, without metronome or record arm: the
+    // toolbar showed Song while the engine played the pattern
+    let mut h = Harness::new(None);
+    assert_eq!(
+        h.app.engine_controls().iter().filter(|c| matches!(c, EngineCommand::SetLoopEnabled(_))).count(),
+        0,
+        "the Loop toggle untouched: the schedule's own setting, as at start"
+    );
+    h.app.transport_mode = TransportMode::Song;
+    h.app.record.armed = true;
+    h.app.loop_enabled = false;
+    h.app.loop_set_by_user = true;
+    // the metronome as the toolbar sets it (kept by the app, not read back from an engine that
+    // may be gone by the time the new one opens)
+    h.frame(vec![]);
+    let metronome = h.node("Metronome").expect("the toolbar's metronome toggle");
+    h.click_at(metronome.center(), egui::PointerButton::Primary);
+    assert!(h.app.metronome);
+    let cmds = h.app.engine_controls();
+    assert!(cmds.contains(&EngineCommand::SetLoopEnabled(false)));
+    // applied to a real engine, it plays as the old one did
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    for cmd in cmds {
+        handle.send(cmd).unwrap();
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    engine.render_block(&mut l, &mut r);
+    let st = &handle.status;
+    assert_eq!(st.mode.load(std::sync::atomic::Ordering::Relaxed), TransportMode::Song as u8, "Song, as the toolbar shows");
+    assert!(st.metronome.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(st.recording.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
+fn a_stream_that_ends_finishes_the_midi_take_where_it_ended_and_keeps_the_metronome() {
+    use rawdawg_audio_engine::RecordedEvent;
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_audio_io::stream::ActualConfig;
+    use rawdawg_audio_io::{AudioBackend, BufferReport};
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    // the review's case: a note held in an armed take, then the only default output is
+    // unplugged and the first reopen fails. The take was left open and finished by a later
+    // poll at frame 0: a note held for a beat was saved as one tick. And the metronome was read
+    // back from the dropped engine, so the reopened one always had it off
+    let mut h = Harness::new(None);
+    h.app.audio_opens = Some(Vec::new());
+    h.app.metronome = true;
+    let pattern = h.app.project.patterns[0].id;
+    let channel = h.app.selected_channel.expect("a channel");
+    let len = h.app.project.patterns[0].length_ticks.0;
+    // 120 BPM at 48 kHz: 24 000 frames are one beat, 960 ticks
+    h.app.record.take = Some(rawdawg_audio_engine::Take::new(
+        pattern,
+        channel,
+        len,
+        0,
+        true,
+        rawdawg_transport::TempoMap::constant(rawdawg_types::units::UsPerQuarter(500_000)),
+        rawdawg_types::units::SampleRate(48_000),
+        0.0,
+    ));
+    let before = h.app.project.patterns[0].lanes.iter().map(|l| l.notes.len()).sum::<usize>();
+    let on = RecordedEvent { frame: 0, clock: 0, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9) };
+    let applied = ActualConfig {
+        device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(),
+        device_name: "Speakers".into(),
+        backend: AudioBackend::Wasapi,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        sample_format: "f32".into(),
+        buffer: BufferReport::default(),
+        system_default: true,
+    };
+    h.app.stream_ended(super::EndedStream {
+        msg: "no default output".into(),
+        applied,
+        device_changed: true,
+        playhead_tick: 960,
+        clock: 24_000,
+        recorded: vec![rawdawg_audio_engine::Recorded::Event(on)],
+    });
+    assert!(h.app.record.take.is_none(), "the take ended with its engine");
+    assert_eq!(h.app.audio_opens.as_ref().map(Vec::len), Some(1), "the first reopen was tried (and failed: no output)");
+    let notes: Vec<_> = h.app.project.patterns[0].lanes.iter().flat_map(|l| l.notes.iter()).cloned().collect();
+    assert_eq!(notes.len(), before + 1, "the held note is in the take");
+    let note = notes.iter().find(|n| n.pitch == 60).expect("the held note");
+    assert_eq!(note.duration_ticks.0, 960, "held for a beat, saved as a beat (not one tick)");
+    // a later poll with no engine finds nothing left to cut short
+    h.app.poll_record();
+    assert_eq!(h.app.project.patterns[0].lanes.iter().map(|l| l.notes.len()).sum::<usize>(), before + 1);
+    // the metronome survives for the engine that opens later
+    assert!(h.app.engine_controls().contains(&EngineCommand::SetMetronome(true)));
+}
+
+#[test]
+fn a_song_take_keeps_what_was_played_after_the_loop_wrapped_back_before_its_start_bar() {
+    use rawdawg_audio_engine::Engine;
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    use rawdawg_project::ClipContent;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    use rawdawg_types::limits::EngineLimits;
+    use rawdawg_types::units::SampleRate;
+    // the review's case: a Song loop over bars 2–3 (ticks 3 840–11 520), recording started in
+    // bar 3 (tick 7 680), a note played after the wrap at tick 3 900. The take made ticks
+    // relative to bar 3 and clamped what came before it to 0: the note was saved in bar 3
+    let mut h = Harness::new(None);
+    h.app.project.r#loop = Some(rawdawg_project::LoopRange { start_tick: Tick(3840), end_tick: Tick(11_520), enabled: true });
+    h.app.transport_mode = TransportMode::Song;
+    let ch = h.app.selected_channel.expect("a channel");
+    let patterns_before = h.app.project.patterns.len();
+    // 120 BPM at 48 kHz: 25 frames per tick. The playhead starts at tick 11 400 (frame 285 000):
+    // the engine's start of the recording opens the take in bar 3 (tick 7 680)
+    let limits = EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    for cmd in [EngineCommand::SetMode(TransportMode::Song), EngineCommand::SetRecording(true), EngineCommand::SeekTick(11_400), EngineCommand::Play] {
+        handle.send(cmd).unwrap();
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    engine.render_block(&mut l, &mut r);
+    // a CC at tick 11 450 (before the wrap at stream frame 3 000), then a note from tick 3 900
+    // to 4 320 after it
+    let src = EventSource::MidiDevice(0);
+    assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: 74, value: 0.5 }), 1_250));
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 4_500));
+    assert!(live.send_event(ch, TimedEvent::note_off(0, src, 0, 1, 60), 15_000));
+    for _ in 0..80 {
+        engine.render_block(&mut l, &mut r);
+    }
+    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
+    let clock = handle.status.transport_clock.load(std::sync::atomic::Ordering::Relaxed);
+    h.app.end_midi_take(recorded, clock, SampleRate(48_000));
+    assert_eq!(h.app.project.patterns.len(), patterns_before + 1, "the take is a new pattern");
+    let take = h.app.project.patterns.last().expect("the take");
+    let clip = h.app.project.clips.iter().find(|c| matches!(c.content, ClipContent::Pattern { pattern_id, .. } if pattern_id == take.id)).expect("its clip");
+    assert_eq!(clip.start_tick.0, 3840, "the clip starts at bar 2, where the earliest event is");
+    let lane = &take.lanes[0];
+    assert_eq!(lane.notes.iter().map(|n| (clip.start_tick.0 + n.tick.0, n.duration_ticks.0)).collect::<Vec<_>>(), [(3900, 420)], "the note where it sounded");
+    assert_eq!(lane.controllers.iter().map(|c| clip.start_tick.0 + c.tick.0).collect::<Vec<_>>(), [11_450], "the CC where it sounded");
+    assert!(clip.start_tick.0 + clip.length_ticks.0 >= 11_520, "the clip covers the CC: {clip:?}");
+}
+
+#[test]
+fn switching_rec_off_while_a_block_records_ends_the_take_where_the_engine_stopped_recording() {
+    use rawdawg_audio_engine::Engine;
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    use rawdawg_types::limits::EngineLimits;
+    use rawdawg_types::units::SampleRate;
+    // the review's case (6143723061): Rec switched off while the block in flight records a
+    // note; the app read the queue before or after that block's echo. The take used to end at
+    // the status the app had read: one tick, or the note lost. The test drives a real engine
+    // as the stream would, in the racing order: the block in flight has taken its commands, so
+    // the switch reaches the engine after it. `poll` is what `App::poll_record` does
+    for read_before_the_echo in [false, true] {
+        let mut h = Harness::new(None);
+        let ch = h.app.selected_channel.expect("a channel");
+        let pattern = h.app.project.patterns[0].id;
+        let limits = EngineLimits::DEFAULT;
+        let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        let mut live = handle.take_live_input().expect("one live input");
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let rate = SampleRate(48_000);
+        let read = |h: &mut Harness, handle: &mut rawdawg_audio_engine::EngineHandle| {
+            let recorded = std::iter::from_fn(|| handle.poll_record()).collect();
+            h.app.record_poll(recorded, rate);
+        };
+        let poll = |h: &mut Harness, handle: &mut rawdawg_audio_engine::EngineHandle| {
+            h.app.record.deliver_pending(handle);
+            read(h, handle);
+        };
+        h.app.set_record_armed(true);
+        handle.send(EngineCommand::Play).unwrap();
+        poll(&mut h, &mut handle);
+        for _ in 0..187 {
+            engine.render_block(&mut l, &mut r);
+        }
+        poll(&mut h, &mut handle);
+        assert!(h.app.record.take.is_some(), "recording");
+        // block 188 starts at clock 47 872: a held note at its offset 50 (clock 47 922)
+        assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9), 187 * 256 + 50));
+        if read_before_the_echo {
+            h.app.set_record_armed(false);
+            read(&mut h, &mut handle);
+            engine.render_block(&mut l, &mut r);
+        } else {
+            engine.render_block(&mut l, &mut r);
+            h.app.set_record_armed(false);
+            read(&mut h, &mut handle);
+        }
+        assert!(h.app.record.take.is_some(), "the take waits for the engine to stop recording");
+        // the switch reaches the engine; the next block ends the recording at clock 48 128,
+        // the end of block 188
+        h.app.record.deliver_pending(&mut handle);
+        engine.render_block(&mut l, &mut r);
+        poll(&mut h, &mut handle);
+        assert!(h.app.record.take.is_none(), "the take ended where the engine stopped recording");
+        let notes: Vec<_> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).filter(|n| n.pitch == 60).cloned().collect();
+        let on = 187 * 256 + 50;
+        let end = 188 * 256;
+        assert_eq!(notes.len(), 1, "the note is in the take (read before its echo: {read_before_the_echo})");
+        assert_eq!(notes[0].tick.0, on / 25);
+        assert_eq!(notes[0].duration_ticks.0, end / 25 - on / 25, "held until the engine stopped recording, not one tick");
+        // Rec on again: the engine starts the next recording, and the app a new take
+        engine.render_block(&mut l, &mut r);
+        poll(&mut h, &mut handle);
+        assert!(h.app.record.take.is_none());
+        h.app.set_record_armed(true);
+        poll(&mut h, &mut handle);
+        engine.render_block(&mut l, &mut r);
+        poll(&mut h, &mut handle);
+        assert!(h.app.record.take.is_some(), "a new take");
+    }
+}
+
+#[test]
+fn a_take_the_engine_recorded_is_kept_when_rec_went_off_before_the_app_read_any_of_it() {
+    use rawdawg_audio_engine::Engine;
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    use rawdawg_types::limits::EngineLimits;
+    use rawdawg_types::units::SampleRate;
+    // the review's case (6144078607): Play with Rec on, the app polls before the first block
+    // records anything; that block records a note; Rec goes off before the next poll, which
+    // then reads the note and the end at once. With Rec already off the note opened no take
+    // and was dropped. `poll` is what `App::poll_record` does
+    let mut h = Harness::new(None);
+    let ch = h.app.selected_channel.expect("a channel");
+    let pattern = h.app.project.patterns[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let rate = SampleRate(48_000);
+    let poll = |h: &mut Harness, handle: &mut rawdawg_audio_engine::EngineHandle| {
+        h.app.record.deliver_pending(handle);
+        let recorded = std::iter::from_fn(|| handle.poll_record()).collect();
+        h.app.record_poll(recorded, rate);
+    };
+    h.app.set_record_armed(true);
+    handle.send(EngineCommand::Play).unwrap();
+    poll(&mut h, &mut handle);
+    assert!(h.app.record.take.is_none(), "nothing recorded yet");
+    assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9), 50));
+    engine.render_block(&mut l, &mut r);
+    // Rec off before the app reads; the engine ends the recording at clock 256
+    h.app.set_record_armed(false);
+    h.app.record.deliver_pending(&mut handle);
+    engine.render_block(&mut l, &mut r);
+    poll(&mut h, &mut handle);
+    assert!(h.app.record.take.is_none(), "the take ended");
+    let notes: Vec<_> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).map(|n| (n.pitch, n.tick.0, n.duration_ticks.0)).collect();
+    assert_eq!(notes, [(60, 50 / 25, 256 / 25 - 50 / 25)], "the note the engine recorded is kept");
+}
+
+#[test]
+fn a_rec_switch_the_engine_refused_is_delivered_without_a_second_click() {
+    use rawdawg_audio_engine::Engine;
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    use rawdawg_types::limits::EngineLimits;
+    use rawdawg_types::units::SampleRate;
+    // the review's cases: the command queue is full when Rec goes off (6143872357: the switch
+    // was lost, the engine went on recording into the take), and Rec goes on again before the
+    // off is taken (6144078607: the on replaced the off, so the two performances became one
+    // take). `poll` is what `App::poll_record` does
+    for then_on_again in [false, true] {
+        let mut h = Harness::new(None);
+        let ch = h.app.selected_channel.expect("a channel");
+        let pattern = h.app.project.patterns[0].id;
+        let limits = EngineLimits { max_control_messages_per_queue: 48, ..EngineLimits::DEFAULT };
+        let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        let mut live = handle.take_live_input().expect("one live input");
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let rate = SampleRate(48_000);
+        let poll = |h: &mut Harness, handle: &mut rawdawg_audio_engine::EngineHandle| {
+            h.app.record.deliver_pending(handle);
+            let recorded = std::iter::from_fn(|| handle.poll_record()).collect();
+            h.app.record_poll(recorded, rate);
+        };
+        h.app.set_record_armed(true);
+        handle.send(EngineCommand::Play).unwrap();
+        poll(&mut h, &mut handle);
+        engine.render_block(&mut l, &mut r);
+        poll(&mut h, &mut handle);
+        assert!(h.app.record.take.is_some(), "recording");
+        let src = EventSource::MidiDevice(0);
+        assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 10));
+        // a full command queue, then Rec off (and on again)
+        while handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+        h.app.set_record_armed(false);
+        h.app.record.deliver_pending(&mut handle);
+        assert_eq!(h.app.record.pending.commands(), [EngineCommand::SetRecording(false)], "refused: kept");
+        if then_on_again {
+            h.app.set_record_armed(true);
+            h.app.record.deliver_pending(&mut handle);
+            assert_eq!(h.app.record.pending.commands(), [EngineCommand::SetRecording(false), EngineCommand::SetRecording(true)], "the on waits behind the off");
+        }
+        // the engine takes the queue (still recording, to clock 512); the next poll delivers;
+        // the block after it ends the recording at its start, clock 512
+        engine.render_block(&mut l, &mut r);
+        poll(&mut h, &mut handle);
+        assert!(h.app.record.pending.is_empty(), "delivered");
+        assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 2, 64, 0.9), 512 + 10));
+        for _ in 0..3 {
+            engine.render_block(&mut l, &mut r);
+            poll(&mut h, &mut handle);
+        }
+        let notes = |h: &Harness| {
+            let mut n: Vec<_> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).map(|n| (n.pitch, n.tick.0, n.duration_ticks.0)).collect();
+            n.sort();
+            n
+        };
+        let first = (60, 266 / 25, 512 / 25 - 266 / 25);
+        if !then_on_again {
+            assert!(h.app.record.take.is_none(), "the take ended");
+            assert_eq!(notes(&h), [first], "the note before Rec off, held to it; none after");
+        } else {
+            // the first take ended at the off; the second started there and records the next note
+            assert!(h.app.record.take.is_some(), "the second take");
+            assert_eq!(notes(&h), [first], "the first take ends at the off, not with the second");
+            h.app.set_record_armed(false);
+            poll(&mut h, &mut handle);
+            engine.render_block(&mut l, &mut r);
+            poll(&mut h, &mut handle);
+            assert_eq!(notes(&h), [first, (64, 522 / 25, 1280 / 25 - 522 / 25)]);
+        }
+    }
+}
+
+#[test]
+fn a_stream_retired_with_an_end_of_recording_waiting_for_room_still_ends_the_take_there() {
+    use rawdawg_audio_engine::Engine;
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    use rawdawg_types::limits::EngineLimits;
+    use rawdawg_types::units::SampleRate;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case: a held note, a full record queue, Rec off while playing (the end
+    // waits for room), the transport goes on one more block, then the stream is retired. The
+    // end was lost with the engine: the take ended a block later, at the engine's last clock
+    let mut h = Harness::new(None);
+    let ch = h.app.selected_channel.expect("a channel");
+    let pattern = h.app.project.patterns[0].id;
+    let limits = EngineLimits { max_control_messages_per_queue: 48, ..EngineLimits::DEFAULT };
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let mut live = handle.take_live_input().expect("one live input");
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let rate = SampleRate(48_000);
+    h.app.record.armed = true;
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    engine.render_block(&mut l, &mut r);
+    let src = EventSource::MidiDevice(0);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), 256 + 10));
+    // the start, the note and 50 CCs over five blocks fill the 48 slots (the app does not read
+    // meanwhile)
+    for block in 1..6u64 {
+        for i in 0..10u64 {
+            assert!(live.send_event(ch, TimedEvent::new(0, src, 0, EventKind::Control { cc: i as u8, value: 0.5 }), block * 256 + 20 + i));
+        }
+        engine.render_block(&mut l, &mut r);
+    }
+    // Rec off at clock 1536; the transport plays on to 1792
+    h.app.record.armed = false;
+    handle.send(EngineCommand::SetRecording(false)).unwrap();
+    engine.render_block(&mut l, &mut r);
+    assert_eq!(handle.status.pending_record_end.load(Relaxed), 1536, "the end waits for room");
+    let end = crate::audio::stop_and_read(engine, &mut handle);
+    assert_eq!(end.clock, 1792);
+    h.app.end_midi_take(end.recorded, end.clock, rate);
+    let notes: Vec<_> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).map(|n| (n.pitch, n.tick.0, n.duration_ticks.0)).collect();
+    assert_eq!(notes, [(60, 266 / 25, 1536 / 25 - 266 / 25)], "held to Rec off, not to the engine's last block");
+}
+
+/// A real engine the test renders itself, handed to the app as its engine (`App::test_engine`):
+/// the app's own handlers send to it and read its record queue.
+struct RecordRig {
+    engine: rawdawg_audio_engine::Engine,
+    live: rawdawg_audio_engine::LiveInputSender,
+    channel: rawdawg_types::ChannelId,
+    pattern: rawdawg_types::PatternId,
+}
+
+impl RecordRig {
+    /// The app's project compiled as plan revision 1, whose tempo the app remembers as its
+    /// `recompile` does.
+    fn new(h: &mut Harness) -> Self {
+        let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+        let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        h.app.record.plan_tempos.remember(1, h.app.project.tempo_map().unwrap());
+        let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        let live = handle.take_live_input().expect("one live input");
+        h.app.test_engine = Some(handle);
+        Self { engine, live, channel: h.app.selected_channel.expect("a channel"), pattern: h.app.project.patterns[0].id }
+    }
+    fn render(&mut self, blocks: usize) {
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        for _ in 0..blocks {
+            self.engine.render_block(&mut l, &mut r);
+        }
+    }
+    fn note(&mut self, id: u32, pitch: u8, on: bool, stream_frame: u64) {
+        let src = rawdawg_types::events::EventSource::MidiDevice(0);
+        let ev = if on { rawdawg_types::events::TimedEvent::note_on(0, src, 0, id, pitch, 0.9) } else { rawdawg_types::events::TimedEvent::note_off(0, src, 0, id, pitch) };
+        assert!(self.live.send_event(self.channel, ev, stream_frame));
+    }
+    fn notes(&self, h: &Harness) -> Vec<(u8, i64, i64)> {
+        let mut n: Vec<_> = h.app.project.pattern(self.pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter()).map(|n| (n.pitch, n.tick.0, n.duration_ticks.0)).collect();
+        n.sort();
+        n
+    }
+}
+
+#[test]
+fn project_persistence_waits_for_a_recording_session_until_its_take_is_committed() {
+    // owner decision 2026-12-02: project persistence and recording sessions are exclusive.
+    // During a recording or its count-in, Save, Save As, Open, New and Close are refused by
+    // their handlers, until the engine ended the recording and the take is committed; stopping
+    // the recording is always taken
+    let dir = save_as_fixture("recording-session");
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    let other = dir.join("Other.rawdawg");
+    rawdawg_project::save_project_dir(&other, &rawdawg_project::Project::new_default("Other", serde_json::json!({}))).unwrap();
+    let project = h.app.project.project_id;
+    let refused = |h: &mut Harness, what: &str| {
+        assert!(h.app.status_line.starts_with("Recording…"), "{what} was not refused: {}", h.app.status_line);
+        assert_eq!(h.app.project.project_id, project, "{what} left the project");
+        assert!(h.app.files.save_job.is_none(), "{what} started a save");
+        h.app.status_line.clear();
+    };
+    let try_everything = |h: &mut Harness, rig: &mut RecordRig| {
+        h.app.save_project_checked();
+        refused(h, "Save");
+        h.app.start_save(dir.join("Copy.rawdawg"), None);
+        refused(h, "Save As");
+        assert!(!dir.join("Copy.rawdawg").exists());
+        h.app.request_open(other.clone());
+        refused(h, "Open");
+        assert!(h.app.files.open_prompt.is_none());
+        h.app.open_project(other.clone());
+        refused(h, "Open (after a save)");
+        h.app.new_project();
+        refused(h, "New");
+        let _ = h.take_commands(egui::ViewportId::ROOT);
+        h.close_main_window();
+        assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "Close went on");
+        assert!(!h.app.files.closing && !h.app.files.close_prompt);
+        let _ = rig;
+    };
+    // Play with Rec on and a one-bar count-in: refused before the engine even reports it
+    h.app.prefs.count_in_bars = 1;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    try_everything(&mut h, &mut rig);
+    // during the count-in (four beats, 375 blocks), and once recording
+    rig.render(10);
+    try_everything(&mut h, &mut rig);
+    rig.render(370);
+    rig.note(1, 60, true, 380 * 256 + 10);
+    rig.render(1);
+    h.app.poll_record();
+    assert!(h.app.record.take.is_some(), "recording");
+    try_everything(&mut h, &mut rig);
+    // Rec off is taken; the engine ends the recording at its next block; then persistence goes
+    // on, and the take is committed first (the check takes up what the engine recorded)
+    h.app.set_record_armed(false);
+    assert!(!h.app.status_line.starts_with("Saving"));
+    try_everything(&mut h, &mut rig);
+    rig.render(1);
+    assert!(!h.app.recording_session(), "the take is in");
+    assert_eq!(rig.notes(&h).len(), 1, "committed before anything else");
+    h.app.new_project();
+    assert_ne!(h.app.project.project_id, project, "New goes on once the take is in");
+}
+
+#[test]
+fn a_recording_does_not_start_while_the_project_is_being_saved() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // owner decision 2026-12-02: while a save holds the project (as Save As does until its
+    // worker is done), Rec on and Play with Rec on are refused by their handlers. This is
+    // what the review's Save-and-Open case needs: no recording can begin inside the save
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.history.hold().expect("the save holds the project");
+    h.app.set_record_armed(true);
+    assert!(!h.app.record.armed, "Rec on waits for the save");
+    assert!(h.app.status_line.starts_with("Saving…"));
+    h.app.history.release();
+    h.app.set_record_armed(true);
+    assert!(h.app.record.armed);
+    h.app.history.hold().expect("the save holds the project");
+    h.app.play_pressed();
+    rig.render(2);
+    assert!(!h.app.test_engine.as_ref().unwrap().status.playing.load(Relaxed), "Play with Rec on waits for the save");
+    h.app.poll_record();
+    assert!(h.app.record.take.is_none() && !h.app.record.start_sent);
+    // Rec off is always taken
+    h.app.set_record_armed(false);
+    assert!(!h.app.record.armed);
+    h.app.history.release();
+}
+
+#[test]
+fn a_take_keeps_the_mode_it_was_recorded_in_when_the_toolbar_switches_before_it_is_read() {
+    use rawdawg_audio_engine::commands::TransportMode;
+    // the review's case (6144251366): the first block records a note in Pattern mode; the
+    // toolbar switches to Song before the app reads it. The take used the toolbar's mode and
+    // made a Song take (a new pattern and clip) of a Pattern recording
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    let patterns = h.app.project.patterns.len();
+    let clips = h.app.project.clips.len();
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.note(1, 60, true, 50);
+    rig.note(1, 60, false, 200);
+    rig.render(1);
+    h.app.transport_mode = TransportMode::Song;
+    h.app.poll_record();
+    assert!(h.app.record.take.as_ref().is_some_and(|t| t.wrap), "a Pattern take (it wraps in the pattern)");
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert!(h.app.record.take.is_none());
+    assert_eq!((h.app.project.patterns.len(), h.app.project.clips.len()), (patterns, clips), "no Song take pattern or clip");
+    assert_eq!(rig.notes(&h), [(60, 2, 6)], "the note in the selected pattern, where it played");
+}
+
+#[test]
+fn a_take_is_read_with_the_tempo_its_recording_started_under() {
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    use rawdawg_project::ClipContent;
+    // the review's case (6144336559): a Song recording at 120 BPM records a note at frame
+    // 24 000 (tick 960); the tempo is changed to 60 BPM before the app reads the start. The
+    // take used the project's tempo then and saved the note at tick 480
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.transport_mode = TransportMode::Song;
+    h.app.send(EngineCommand::SetMode(TransportMode::Song));
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.note(1, 60, true, 24_000);
+    rig.note(1, 60, false, 36_000);
+    rig.render(150);
+    // the edit: the project at 60 BPM, compiled as revision 2 (the engine still plays 1)
+    h.app.project.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter(1_000_000);
+    h.app.record.plan_tempos.remember(2, h.app.project.tempo_map().unwrap());
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    let take = h.app.project.patterns.last().expect("the take");
+    let clip = h.app.project.clips.iter().find(|c| matches!(c.content, ClipContent::Pattern { pattern_id, .. } if pattern_id == take.id)).expect("its clip");
+    let notes: Vec<_> = take.lanes[0].notes.iter().map(|n| (clip.start_tick.0 + n.tick.0, n.duration_ticks.0)).collect();
+    assert_eq!(notes, [(960, 480)], "at 120 BPM, as it was recorded");
+}
+
+#[test]
+fn a_save_waits_until_the_engine_applied_a_rec_off_sent_before_its_recording_reached_the_app() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    // the review's case (6145160539): Play with Rec on, a note, then Rec off before the engine
+    // published anything. The app saw no take, an empty record queue, no pending switch and no
+    // playing status, and admitted Save As, while an engine whose callback had already taken
+    // Play went on recording that block; the start it queued was read during the save and its
+    // note lost. Until the engine reports it applied the Rec off (published after the block's
+    // recording is queued, engine test `applied_commands_are_published_after_what_their_block_recorded`),
+    // and what it recorded by then is read, the session holds
+    let dir = save_as_fixture("rec-off-in-flight");
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.note(1, 60, true, 10);
+    h.app.set_record_armed(false);
+    let engine = h.app.test_engine.as_ref().unwrap();
+    assert!(!engine.status.playing.load(std::sync::atomic::Ordering::Relaxed) && engine.applied() == 0, "nothing published yet");
+    assert!(h.app.record.take.is_none() && !h.app.record.start_sent && h.app.record.pending.is_empty());
+    h.app.start_save(dir.join("Copy.rawdawg"), None);
+    assert!(h.app.status_line.starts_with("Recording…"), "Save As before the engine applied Rec off: {}", h.app.status_line);
+    assert!(h.app.files.save_job.is_none() && !h.app.history.is_held(), "the save holds nothing");
+    // the engine applies Play and Rec off in one block (nothing recorded): then Save As goes on
+    rig.render(1);
+    assert!(!h.app.recording_session(), "the engine applied everything sent");
+    h.app.start_save(dir.join("Copy.rawdawg"), None);
+    assert!(h.app.files.save_job.is_some(), "Save As goes on: {}", h.app.status_line);
+    h.settle_trash();
+    assert!(dir.join("Copy.rawdawg").exists());
+    // Play with Rec on, then Stop, neither applied yet: the same (Stop is no Rec switch)
+    h.app.send(EngineCommand::Stop);
+    h.app.set_record_armed(true);
+    rig.render(1);
+    assert!(!h.app.recording_session(), "armed, stopped and applied: no session");
+    h.app.play_pressed();
+    h.app.send(EngineCommand::Stop);
+    assert!(!h.app.record.start_sent);
+    h.app.start_save(dir.join("Copy3.rawdawg"), None);
+    assert!(h.app.status_line.starts_with("Recording…"), "Save As before the engine applied Stop: {}", h.app.status_line);
+    rig.render(1);
+    h.app.set_record_armed(false);
+    rig.render(1);
+    assert!(!h.app.recording_session());
+    // the same with the engine's block done before Rec off: the take is committed first
+    h.app.status_line.clear();
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.render(1);
+    rig.note(2, 62, true, rig.engine.status().block_start_frame.load(std::sync::atomic::Ordering::Relaxed) + 300);
+    rig.render(1);
+    h.app.set_record_armed(false);
+    h.app.start_save(dir.join("Copy2.rawdawg"), None);
+    assert!(h.app.status_line.starts_with("Recording…"), "the take is open: {}", h.app.status_line);
+    rig.render(1);
+    assert!(!h.app.recording_session());
+    assert_eq!(rig.notes(&h).iter().map(|n| n.0).collect::<Vec<_>>(), [62], "the note recorded before Rec off is committed");
+}
+
+#[test]
+fn a_close_prompt_answered_during_a_count_in_discards_and_saves_nothing() {
+    // the review's case (6145421552): the close prompt opened while idle; Play with Rec on and a
+    // count-in started while it was open; Discard and close removed the session's autosaves and
+    // the never-saved project's folder and marked the edits saved, before the close was refused
+    let base = std::env::temp_dir().join(format!("rawdawg-ui-close-count-in-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut h = Harness::with_recovery_dir(None, None, base.join("unsaved"));
+    let mut rig = RecordRig::new(&mut h);
+    add_note(&mut h, 0);
+    h.frame(vec![]);
+    let folder = h.app.unsaved_dir().unwrap();
+    assert!(folder.join("recovery/autosave").is_dir());
+    h.close_main_window();
+    assert!(h.app.files.close_prompt);
+    h.app.prefs.count_in_bars = 1;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.render(10);
+    for answer in ["Discard and close", "Save and close"] {
+        h.app.files.prompt_note = None;
+        click(&mut h, answer);
+        assert!(folder.join("recovery/autosave").is_dir(), "{answer}: the work's folder is kept");
+        assert!(h.app.history.is_dirty(), "{answer}: the edits are still unsaved");
+        assert!(!h.app.files.closing && h.app.files.close_prompt, "{answer}: the prompt stays");
+        assert!(h.app.files.prompt_note.as_deref().is_some_and(|n| n.starts_with("Recording…")), "{answer}: says why");
+        assert!(h.app.files.dialog.is_none() && h.app.files.save_job.is_none(), "{answer}: no save");
+    }
+    // once stopped (Space, during the count-in), Discard and close goes on
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    rig.render(1);
+    h.app.set_record_armed(false);
+    rig.render(1);
+    click(&mut h, "Discard and close");
+    assert!(h.app.files.closing, "{}", h.app.status_line);
+    assert!(!folder.exists(), "the discarded work's folder goes");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stop_during_a_count_in_cancels_the_recording_and_lets_persistence_go_on() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6145421552): Stop was disabled during a count-in (it looked only at
+    // playing), Space pressed Play again, and the engine kept counting: at the end of the four
+    // beats it played and recorded, and persistence stayed refused
+    let dir = save_as_fixture("stop-count-in");
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 1;
+    h.app.set_record_armed(true);
+    h.frame(vec![]);
+    h.app.play_pressed();
+    rig.render(10);
+    let engine = |h: &Harness| h.app.test_engine.as_ref().unwrap().status.clone();
+    assert!(engine(&h).count_in_frames.load(Relaxed) > 0, "counting in");
+    click(&mut h, "Stop");
+    rig.render(1);
+    assert_eq!(engine(&h).count_in_frames.load(Relaxed), 0, "the toolbar's Stop ends the count-in");
+    rig.render(400);
+    assert!(!engine(&h).playing.load(Relaxed), "nothing plays after the count-in's end");
+    h.frame(vec![]);
+    assert!(h.app.record.take.is_none(), "nothing recorded");
+    assert!(!h.app.recording_session(), "Rec stays armed, nothing records");
+    h.app.start_save(dir.join("Copy.rawdawg"), None);
+    assert!(h.app.files.save_job.is_some(), "Save As goes on: {}", h.app.status_line);
+    h.settle_trash();
+    // Space stops a count-in too
+    h.app.play_pressed();
+    rig.render(10);
+    h.frame(vec![]);
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    rig.render(400);
+    assert!(!engine(&h).playing.load(Relaxed) && engine(&h).count_in_frames.load(Relaxed) == 0, "Space stopped it");
+    h.frame(vec![]);
+    assert!(!h.app.recording_session());
+}
+
+#[test]
+fn a_stop_the_full_command_queue_refused_still_cancels_the_count_in_without_a_second_click() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6145569530): an armed count-in, the engine's command queue full, one
+    // click on Stop. The refused Stop was dropped: the count-in ran out, playback and recording
+    // started, and persistence stayed refused
+    let dir = save_as_fixture("stop-queue-full");
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 1;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.render(10);
+    h.frame(vec![]);
+    let fill = |h: &mut Harness| {
+        let engine = h.app.test_engine.as_mut().unwrap();
+        while engine.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    };
+    fill(&mut h);
+    click(&mut h, "Stop");
+    assert_eq!(h.app.record.pending.commands(), [EngineCommand::Stop], "refused: kept");
+    // the engine takes its queue; the next frames send the Stop; past the count-in's end
+    // nothing plays or records, and Save As goes on
+    for _ in 0..20 {
+        rig.render(20);
+        h.frame(vec![]);
+    }
+    assert!(h.app.record.pending.is_empty(), "delivered");
+    let status = h.app.test_engine.as_ref().unwrap().status.clone();
+    assert!(!status.playing.load(Relaxed) && status.count_in_frames.load(Relaxed) == 0, "the count-in was stopped");
+    assert!(h.app.record.take.is_none() && !h.app.recording_session(), "nothing recorded, no session");
+    h.app.start_save(dir.join("Copy.rawdawg"), None);
+    assert!(h.app.files.save_job.is_some(), "Save As goes on: {}", h.app.status_line);
+    h.settle_trash();
+    // in order: Stop then Play, both refused, reach the engine as clicked (a new count-in, not
+    // a stopped one)
+    h.app.play_pressed();
+    rig.render(10);
+    h.frame(vec![]);
+    fill(&mut h);
+    click(&mut h, "Stop");
+    h.app.play_pressed();
+    assert_eq!(h.app.record.pending.commands(), [EngineCommand::Stop, EngineCommand::PlayWithCountInBars { bars: 1 }]);
+    for _ in 0..4 {
+        rig.render(10);
+        h.frame(vec![]);
+    }
+    assert!(h.app.record.pending.is_empty());
+    let left = status.count_in_frames.load(Relaxed);
+    assert!(left > 96_000 - 40 * 256, "a new count-in, started after the Stop: {left}");
+    // Rec on and Play both refused, the engine still taking nothing: the recording waits to
+    // start, and Save As waits for it
+    h.app.send(EngineCommand::Stop);
+    h.app.set_record_armed(false);
+    rig.render(2);
+    h.frame(vec![]);
+    assert!(!h.app.recording_session());
+    fill(&mut h);
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.app.status_line.clear();
+    h.app.start_save(dir.join("Copy2.rawdawg"), None);
+    assert!(h.app.status_line.starts_with("Recording…"), "a recording waiting to start: {}", h.app.status_line);
+    // bounded: while the engine takes nothing, clicks past the limit are refused and say so
+    while h.app.record.pending.commands().len() < super::recording::PendingTransport::MAX {
+        assert!(h.app.send(EngineCommand::Pause));
+    }
+    assert!(!h.app.send(EngineCommand::Stop), "one too many");
+    assert!(h.app.status_line.starts_with("The audio engine is not taking commands"));
+}
+
+#[test]
+fn a_seek_after_a_stop_the_busy_engine_refused_is_not_undone_by_it() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6145736034): playing, the command queue full, Stop clicked (it waits);
+    // a block frees room, and a ruler click's seek went straight in ahead of the waiting Stop,
+    // which then set the playhead back to 0
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.play_pressed();
+    rig.render(4);
+    h.frame(vec![]);
+    let status = h.app.test_engine.as_ref().unwrap().status.clone();
+    assert!(status.playing.load(Relaxed));
+    let engine = h.app.test_engine.as_mut().unwrap();
+    while engine.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    click(&mut h, "Stop");
+    assert_eq!(h.app.record.pending.commands(), [EngineCommand::Stop], "refused: waits");
+    // the callback frees room before the app retries; the ruler click comes then (its seek
+    // follows the Stop into the engine, never ahead of it)
+    rig.render(1);
+    h.app.seek(960);
+    for _ in 0..40 {
+        rig.render(1);
+        h.frame(vec![]);
+    }
+    assert!(h.app.record.pending.is_empty());
+    assert!(!status.playing.load(Relaxed), "stopped");
+    assert_eq!(status.position_tick.load(Relaxed), 960, "the playhead where it was clicked, after the Stop");
+    // a ruler drag while the engine is busy waits as one seek, to where it ended
+    let engine = h.app.test_engine.as_mut().unwrap();
+    while engine.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    for t in [100, 200, 300] {
+        h.app.seek(t);
+    }
+    assert_eq!(h.app.record.pending.commands(), [EngineCommand::SeekTick(300)]);
+}
+
+#[test]
+fn a_mode_click_the_busy_engine_refused_leaves_the_toolbar_in_the_engines_mode() {
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6145736034): the backlog full, a click on the mode toggle was
+    // refused, yet the toolbar showed Song while the engine stayed in Pattern (and recorded
+    // Pattern takes under a toolbar saying Song)
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.frame(vec![]);
+    let engine = h.app.test_engine.as_mut().unwrap();
+    while engine.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    while h.app.record.pending.commands().len() < super::recording::PendingTransport::MAX {
+        assert!(h.app.send(EngineCommand::Pause));
+    }
+    // the toolbar's mode toggle (the leftmost "Pattern": the editor's tabs say it too)
+    let toggle = |h: &mut Harness| {
+        h.frame(vec![]);
+        let r = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Pattern" || t == "Song").map(|(_, r)| r).min_by(|a, b| a.left().total_cmp(&b.left())).expect("the mode toggle");
+        h.click_at(r.center(), egui::PointerButton::Primary);
+    };
+    toggle(&mut h);
+    assert!(h.app.status_line.starts_with("The audio engine is not taking commands"), "{}", h.app.status_line);
+    assert_eq!(h.app.transport_mode, TransportMode::Pattern, "the refused click changed nothing");
+    let status = h.app.test_engine.as_ref().unwrap().status.clone();
+    for _ in 0..40 {
+        rig.render(1);
+        h.frame(vec![]);
+    }
+    assert!(h.app.record.pending.is_empty());
+    assert_eq!(status.mode.load(Relaxed), TransportMode::Pattern as u8, "the engine in the toolbar's mode");
+    // once the engine takes commands again, the click switches both
+    toggle(&mut h);
+    rig.render(1);
+    h.frame(vec![]);
+    assert_eq!(h.app.transport_mode, TransportMode::Song);
+    assert_eq!(status.mode.load(Relaxed), TransportMode::Song as u8);
+}
+
+#[test]
+fn a_pattern_take_after_a_seek_lands_where_the_pattern_played_despite_a_song_tempo_change() {
+    // the review's case (6146045732): 120 BPM from tick 0 and 60 BPM from tick 960; in Pattern
+    // mode a seek to tick 1 920 took the engine to frame 72 000 (the song's map), where the
+    // Pattern take, read at the tempo of tick 0, saw tick 2 880: a note played on the first
+    // frame was saved there
+    let mut h = Harness::new(None);
+    h.app.project.tempo.push(rawdawg_project::TempoPoint { tick: rawdawg_types::units::Tick(960), us_per_quarter: rawdawg_types::units::UsPerQuarter(1_000_000) });
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.seek(1920);
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.note(1, 60, true, 0);
+    rig.note(1, 60, false, 2400);
+    rig.render(20);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert_eq!(rig.notes(&h), [(60, 1920, 96)], "on the tick the pattern played, at 120 BPM");
+}
+
+#[test]
+fn a_one_bar_count_in_after_a_meter_change_is_one_bar_of_the_meter_where_playback_starts() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // the review's case (6154311609): a bar of 7/8 then 4/4 from tick 3 360; seek to the 4/4
+    // downbeat, a one-bar count-in, Rec on, Play. The app sent seven beats (the first meter's
+    // numerator) and the engine counted seven quarters: 3.5 s instead of 2 at 120 BPM
+    let mut h = Harness::new(None);
+    h.app.project.patterns[0].length_ticks = rawdawg_types::units::Tick(3840 * 4);
+    h.app.project.meter = vec![
+        rawdawg_project::MeterPoint { tick: rawdawg_types::units::Tick(0), numerator: 7, denominator: 8 },
+        rawdawg_project::MeterPoint { tick: rawdawg_types::units::Tick(3360), numerator: 4, denominator: 4 },
+    ];
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 1;
+    h.app.seek(3360);
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let status = h.app.test_engine.as_ref().unwrap().status.clone();
+    // four quarters: 96 000 frames, 375 blocks; playback starts with the last one's end
+    rig.render(374);
+    assert!(status.count_in_frames.load(Relaxed) > 0 && !status.playing.load(Relaxed), "still counting in");
+    rig.render(1);
+    assert!(status.playing.load(Relaxed), "the count-in was one bar of 4/4");
+    assert_eq!(status.count_in_frames.load(Relaxed), 0);
+    h.app.set_record_armed(false);
+}
+
+/// A processor that keeps the note and controller events it was given, with the project
+/// frame each played on.
+struct EventSpy(std::sync::Arc<std::sync::Mutex<Vec<(i64, rawdawg_types::events::EventKind)>>>);
+
+impl rawdawg_dsp::processor::Processor for EventSpy {
+    fn type_id(&self) -> &'static str {
+        "test.event_spy"
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn descriptors(&self) -> &'static [rawdawg_types::params::ParamDescriptor] {
+        &[]
+    }
+    fn prepare(&mut self, _spec: &rawdawg_dsp::processor::PrepareSpec) -> Result<(), rawdawg_dsp::processor::PrepareError> {
+        Ok(())
+    }
+    fn process(&mut self, ctx: &mut rawdawg_dsp::processor::ProcessContext<'_>) {
+        use rawdawg_types::events::EventKind;
+        let mut seen = self.0.lock().unwrap();
+        for e in ctx.events.iter() {
+            if matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::PitchBend { .. }) {
+                seen.push((ctx.transport.block_start_frame + i64::from(e.frame), e.kind));
+            }
+        }
+    }
+    fn reset(&mut self) {}
+    fn param(&self, _id: rawdawg_types::ParamId) -> Option<f32> {
+        None
+    }
+    fn set_param(&mut self, _id: rawdawg_types::ParamId, _normalized: f32) -> bool {
+        false
+    }
+    fn save_state(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn all_notes_off_from_one_device_ends_only_its_notes_in_the_take_and_its_playback() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review 6163609630: two devices hold notes on one rack channel and MIDI channel; device A
+    // sends All Notes Off (CC 123). Live it ends A's note only. The take ended A's note there
+    // but also kept the CC 123, which replays with the one playback source and ended B's note
+    // too. Recorded, committed, played back: B's note lasts to its own note-off
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::note_on(0, a, 0, 1, 60, 0.9), 2_500));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::note_on(0, b, 0, 1, 64, 0.9), 2_500));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 }), 12_500));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::note_off(0, a, 0, 1, 60), 25_000));
+    assert!(rig.live.send_event(rig.channel, TimedEvent::note_off(0, b, 0, 1, 64), 25_000));
+    rig.render(110);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert_eq!(rig.notes(&h), vec![(60, 100, 400), (64, 100, 900)], "A's note ends at the CC 123, B's at its key");
+    let lane = h.app.project.pattern(rig.pattern).unwrap().lanes.iter().find(|l| !l.notes.is_empty()).expect("the take");
+    assert!(lane.controllers.is_empty(), "no unscoped CC 123 kept: {:?}", lane.controllers);
+    // played back
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let ci = h.app.project.channels.iter().position(|c| c.id == rig.channel).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
+    engine.plan_mut().channels[ci].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..110 {
+        engine.render_block(&mut l, &mut r);
+    }
+    let events: Vec<(i64, String)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(f, k)| {
+            (
+                *f,
+                match k {
+                    EventKind::NoteOn { pitch, .. } => format!("on {pitch}"),
+                    EventKind::NoteOff { pitch, .. } => format!("off {pitch}"),
+                    other => format!("{other:?}"),
+                },
+            )
+        })
+        .collect();
+    let want: Vec<(i64, String)> = [(2_500, "on 60"), (2_500, "on 64"), (12_500, "off 60"), (25_000, "off 64")].iter().map(|(f, s)| (*f, s.to_string())).collect();
+    assert_eq!(events, want, "B's note plays to its key");
+}
+
+#[test]
+fn a_take_keeps_the_pedal_lift_of_a_cancelled_device_and_replays_its_next_note_unheld() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review 6164276117: a device pressed the sustain pedal, then was cancelled (unplugged and
+    // plugged back, a flood) without a pedal-up. The engine's cancellation lifts its pedal in
+    // the instrument, so its next note ends at its key; the take kept the pedal-down alone and
+    // replay held that note. Recorded, committed, replayed on the native synth
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let src = EventSource::MidiDevice(0);
+    assert!(rig.live.send_event(rig.channel, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 }), 2_500));
+    rig.note(1, 60, true, 2_500);
+    rig.note(1, 60, false, 5_000);
+    rig.render(30);
+    assert!(rig.live.send_cancel(src));
+    rig.render(10);
+    rig.note(2, 64, true, 12_500);
+    rig.note(2, 64, false, 15_000);
+    rig.render(170);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    let lane = h.app.project.pattern(rig.pattern).unwrap().lanes.iter().find(|l| !l.notes.is_empty()).expect("the take");
+    let pedal: Vec<f32> = lane.controllers.iter().filter_map(|c| if let rawdawg_project::ControllerKind::Cc { cc: 64, value } = c.kind { Some(value) } else { None }).collect();
+    assert_eq!(pedal, vec![1.0, 0.0], "the cancellation's lift is kept");
+    // replayed on the native synth: the second note ends at its key (plus the release), not held
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    handle.send(EngineCommand::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut peaks = Vec::new();
+    for _ in 0..170 {
+        engine.render_block(&mut l, &mut r);
+        peaks.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    }
+    // blocks 52..58 hold frames 13 312..15 104: the second note sounds; from block 120 (frame
+    // 30 720, more than 15 000 plus the release) it is silent
+    assert!(peaks[52..58].iter().any(|p| *p > 0.01), "the second note sounds");
+    assert!(peaks[120..].iter().all(|p| *p < 1e-4), "the second note was held past its key: {:?}", &peaks[120..125]);
+}
+
+/// Record live events (each at its stream frame; a `None` event cancels the device then) into
+/// the app's pattern with the native synth, commit the take, and return the block peaks heard
+/// live while recording and those of the committed pattern played back from its start.
+fn record_and_replay(h: &mut Harness, events: &[(Option<rawdawg_types::events::TimedEvent>, rawdawg_types::events::EventSource, u64)], blocks: usize) -> (Vec<f32>, Vec<f32>) {
+    record_and_replay_after(h, events, blocks, 0)
+}
+
+/// [`record_and_replay`] after a count-in of `count_in_blocks` blocks (one bar at 120 BPM is
+/// 375): the events' frames count from the count-in's start, the live peaks returned from the
+/// recording's start, where the replay starts.
+fn record_and_replay_after(
+    h: &mut Harness,
+    events: &[(Option<rawdawg_types::events::TimedEvent>, rawdawg_types::events::EventSource, u64)],
+    blocks: usize,
+    count_in_blocks: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    let mut rig = RecordRig::new(h);
+    h.app.prefs.count_in_bars = (count_in_blocks / 375) as u32;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut live = Vec::new();
+    let mut sent = 0;
+    for block in 0..count_in_blocks + blocks {
+        let end = (block as u64 + 1) * 256;
+        while sent < events.len() && events[sent].2 < end + 256 {
+            match events[sent].0 {
+                Some(ev) => assert!(rig.live.send_event(rig.channel, ev, events[sent].2)),
+                None => assert!(rig.live.send_cancel(events[sent].1)),
+            }
+            sent += 1;
+        }
+        rig.engine.render_block(&mut l, &mut r);
+        if block >= count_in_blocks {
+            live.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+        }
+    }
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    handle.send(EngineCommand::Play).unwrap();
+    let mut replay = Vec::new();
+    for _ in 0..blocks {
+        engine.render_block(&mut l, &mut r);
+        replay.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    }
+    (live, replay)
+}
+
+/// The blocks where something sounds (a peak above -60 dB).
+fn sounding(peaks: &[f32]) -> Vec<bool> {
+    peaks.iter().map(|p| *p > 1e-3).collect()
+}
+
+#[test]
+fn a_take_replays_the_sustain_pedal_as_it_was_heard_live() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // ADR 0012 (owner decision on reviews 6164028285..6164523843): one sustain pedal per MIDI
+    // channel, whoever presses it, live and in replay, so a take replays as it was heard. At
+    // 120 BPM a tick is 25 frames
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let pedal = |src, value| Some(TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value }));
+    let on = |src, id, pitch| Some(TimedEvent::note_on(0, src, 0, id, pitch, 0.9));
+    let off = |src, id, pitch| Some(TimedEvent::note_off(0, src, 0, id, pitch));
+    let ctl = |tick: i64, value| rawdawg_project::ControllerEvent {
+        id: rawdawg_types::ControllerEventId::new(),
+        tick: rawdawg_types::units::Tick(tick),
+        channel: 0,
+        kind: rawdawg_project::ControllerKind::Cc { cc: 64, value },
+    };
+    let compare = |what: &str, live: &[f32], replay: &[f32]| {
+        assert!(live.iter().any(|p| *p > 0.01), "{what}: something was played");
+        let (l, r) = (sounding(live), sounding(replay));
+        let differ: Vec<usize> = (0..l.len()).filter(|i| l[*i] != r[*i]).collect();
+        assert!(differ.is_empty(), "{what}: replay differs from what was heard in blocks {differ:?}");
+    };
+
+    // two devices on one channel, only A pedals; B's key comes up before A lifts the pedal:
+    // the one pedal holds B's note too, live and in replay
+    let mut h = Harness::new(None);
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(pedal(a, 1.0), a, 2_500), (on(a, 1, 60), a, 2_500), (on(b, 1, 64), b, 2_500), (off(a, 1, 60), a, 7_500), (off(b, 1, 64), b, 12_500), (pedal(a, 0.0), a, 25_000)],
+        160,
+    );
+    compare("one pedal, two devices", &live, &replay);
+    assert!(sounding(&live)[90], "the pedal holds both notes to its lift (block 90, frame 23 040)");
+
+    // review 6164523843: an overdub onto a pattern whose pedal is down from tick 100 to 900. B
+    // presses and lifts (ticks 120, 150), A presses (190), plays a note (240 to 300) and lifts
+    // (500). Replay matches what was heard
+    let mut h = Harness::new(None);
+    let channel = h.app.selected_channel.expect("a channel");
+    h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).expect("its lane").controllers = vec![ctl(100, 1.0), ctl(900, 0.0)];
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(pedal(b, 1.0), b, 3_000), (pedal(b, 0.0), b, 3_750), (pedal(a, 1.0), a, 4_750), (on(a, 1, 60), a, 6_000), (off(a, 1, 60), a, 7_500), (pedal(a, 0.0), a, 12_500)],
+        160,
+    );
+    compare("overdub onto a pattern's pedal", &live, &replay);
+
+    // two devices press the pedal, A plays, B is cancelled (unplugged) while A's pedal is down
+    // (review 6164383209): A pressed it last, it holds A's note to A's lift, live and in replay
+    let mut h = Harness::new(None);
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(pedal(b, 1.0), b, 2_500), (pedal(a, 1.0), a, 5_000), (on(a, 1, 60), a, 7_500), (off(a, 1, 60), a, 10_000), (None, b, 12_800), (pedal(a, 0.0), a, 25_000)],
+        160,
+    );
+    compare("another device cancelled", &live, &replay);
+    assert!(sounding(&replay)[90], "held to A's lift");
+
+    // review 6165370230: B presses the pedal, A and B each play and release a note, A is
+    // cancelled while B's pedal is down, B lifts it later. The cancellation is a note off for
+    // A's notes, so B's pedal holds them as it holds B's, live and in replay
+    let mut h = Harness::new(None);
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[
+            (pedal(b, 1.0), b, 2_500),
+            (on(a, 1, 60), a, 5_000),
+            (on(b, 1, 64), b, 5_000),
+            (off(a, 1, 60), a, 7_500),
+            (off(b, 1, 64), b, 7_500),
+            (None, a, 12_800),
+            (pedal(b, 0.0), b, 25_000),
+        ],
+        160,
+    );
+    compare("the cancelled device's notes under another device's pedal", &live, &replay);
+    assert!(sounding(&live)[90], "held to B's lift");
+
+    // review 6177186418: in one block A's pedal-down is queued for offset 192, then B's for
+    // offset 32. B presses first, A last: A's cancellation in the next block lifts the pedal,
+    // and B's note after it ends at its key. The take took the events as queued (B last) and
+    // kept the pedal down in replay
+    let mut h = Harness::new(None);
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(pedal(a, 1.0), a, 10 * 256 + 192), (pedal(b, 1.0), b, 10 * 256 + 32), (None, a, 12 * 256), (on(b, 1, 64), b, 14_000), (off(b, 1, 64), b, 16_000)],
+        160,
+    );
+    compare("pedals pressed in one block out of arrival order", &live, &replay);
+    assert!(!sounding(&live)[110], "B's note ends at its key once A's cancellation lifted the pedal");
+}
+
+#[test]
+fn a_take_holds_the_events_played_while_recording_not_a_pedal_held_from_before() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // the recorder captures events, not inferred state (owner decision on review 6180048666,
+    // ADR 0012). The pedal is pressed during the count-in and held as recording starts; then a
+    // note, its key-up and the pedal's lift. The take is what was played while recording: the
+    // note and the lift, no pedal-down made up for its start (reviews 6177186418 to 6180048666
+    // each found a case where a made-up one was wrong). In replay the note ends at its key
+    let a = EventSource::MidiDevice(0);
+    let pedal = |value| Some(TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value }));
+    let mut h = Harness::new(None);
+    let channel = h.app.selected_channel.expect("a channel");
+    let (live, replay) = record_and_replay_after(
+        &mut h,
+        &[
+            (pedal(1.0), a, 5_000),
+            (Some(TimedEvent::note_on(0, a, 0, 1, 60, 0.9)), a, 96_000 + 5_000),
+            (Some(TimedEvent::note_off(0, a, 0, 1, 60)), a, 96_000 + 7_500),
+            (pedal(0.0), a, 96_000 + 25_000),
+        ],
+        160,
+        375,
+    );
+    let lane = h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).expect("its lane");
+    let pedals: Vec<(i64, f32)> = lane
+        .controllers
+        .iter()
+        .filter_map(|c| match c.kind {
+            rawdawg_project::ControllerKind::Cc { cc: 64, value } => Some((c.tick.0, value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pedals, vec![(1_000, 0.0)], "the lift played at frame 25 000 of the take (tick 1 000), and no other pedal event");
+    assert_eq!(lane.notes.iter().map(|n| (n.tick.0, n.duration_ticks.0, n.pitch)).collect::<Vec<_>>(), vec![(200, 100, 60)], "the note as played");
+    assert!(sounding(&live)[90], "live: the pedal held from the count-in holds the note to its lift");
+    assert!(sounding(&replay)[25] && !sounding(&replay)[90], "replayed: the note sounds and ends at its key");
+}
+
+#[test]
+fn an_overdub_across_a_loop_wrap_adds_only_what_was_played_to_a_pattern_that_lifts_its_pedal() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review 6180048666: a 3 840-tick pattern (96 000 frames, 375 blocks of 256: the loop wraps
+    // on a block's end) with its own pedal-up at tick 0. The live pedal goes down late in the
+    // pattern, Rec is armed before the wrap; after it a note plays at tick 100, its key comes up
+    // at 200 and the pedal lifts at 700. The pattern's pedal-up at tick 0 lifted the pedal live,
+    // so the note ended at its key. The take used to add a pedal-down at tick 0 (sampled at the
+    // wrap, before the pattern's lift played), which held the note in replay. It adds only what
+    // was played: the note and the pedal's lift
+    let mut h = Harness::new(None);
+    let a = EventSource::MidiDevice(0);
+    let channel = h.app.selected_channel.expect("a channel");
+    h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).expect("its lane").controllers = vec![rawdawg_project::ControllerEvent {
+        id: rawdawg_types::ControllerEventId::new(),
+        tick: rawdawg_types::units::Tick(0),
+        channel: 0,
+        kind: rawdawg_project::ControllerKind::Cc { cc: 64, value: 0.0 },
+    }];
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    let pedal = |value| TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value });
+    let lane_pedals = |h: &Harness| -> Vec<(i64, f32)> {
+        let lane = h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).expect("its lane");
+        let mut pedals: Vec<(i64, f32)> = lane
+            .controllers
+            .iter()
+            .filter_map(|c| match c.kind {
+                rawdawg_project::ControllerKind::Cc { cc: 64, value } => Some((c.tick.0, value)),
+                _ => None,
+            })
+            .collect();
+        pedals.sort_by_key(|x| x.0);
+        pedals
+    };
+    h.app.play_pressed();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut live = Vec::new();
+    let mut block = |rig: &mut RecordRig, live: &mut Vec<f32>| {
+        rig.engine.render_block(&mut l, &mut r);
+        live.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    };
+    for _ in 0..340 {
+        block(&mut rig, &mut live);
+    }
+    assert!(rig.live.send_event(rig.channel, pedal(1.0), 88_000));
+    for _ in 340..361 {
+        block(&mut rig, &mut live);
+    }
+    h.app.set_record_armed(true);
+    let wrap = 96_000;
+    rig.note(1, 60, true, wrap + 2_500);
+    rig.note(1, 60, false, wrap + 5_000);
+    assert!(rig.live.send_event(rig.channel, pedal(0.0), wrap + 17_500));
+    for _ in 0..134 {
+        block(&mut rig, &mut live);
+    }
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert_eq!(lane_pedals(&h), vec![(0, 0.0), (700, 0.0)], "the pattern's own pedal-up and the lift that was played: no pedal-down made up");
+    let after_wrap = &live[375..];
+    assert!(sounding(after_wrap)[15] && !sounding(after_wrap)[70], "live: the pattern lifted the pedal at tick 0, the note ends at its key");
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    handle.send(EngineCommand::Play).unwrap();
+    let mut replay = Vec::new();
+    for _ in 0..after_wrap.len() {
+        engine.render_block(&mut l, &mut r);
+        replay.push(l.iter().fold(0.0f32, |p, v| p.max(v.abs())));
+    }
+    let (heard, replayed) = (sounding(after_wrap), sounding(&replay));
+    let differ: Vec<usize> = (0..heard.len()).filter(|i| heard[*i] != replayed[*i]).collect();
+    assert!(differ.is_empty(), "replayed from tick 0, the pass after the wrap differs from what was heard in blocks {differ:?}");
+}
+
+#[test]
+fn a_recorded_pitch_bend_is_committed_and_played_back_with_its_note() {
+    use rawdawg_audio_engine::commands::EngineCommand;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // the review's case (6155028980): a held note bent halfway while recorded; the take kept
+    // the bend in the pattern's expression lane, but playback never sent it: the note replayed
+    // unbent. Recorded at 120 BPM, 48 kHz (25 frames a tick), committed, compiled, played back
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    let src = EventSource::MidiDevice(0);
+    rig.note(1, 60, true, 2_500);
+    assert!(rig.live.send_event(rig.channel, TimedEvent::new(0, src, 0, EventKind::PitchBend { value: 0.5 }), 12_500));
+    rig.note(1, 60, false, 25_000);
+    rig.render(110);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    let lane = h.app.project.pattern(rig.pattern).unwrap().lanes.iter().find(|l| !l.notes.is_empty()).expect("the take");
+    assert_eq!((lane.notes[0].tick.0, lane.controllers.iter().map(|c| c.tick.0).collect::<Vec<_>>()), (100, vec![500]), "committed");
+    // played back: the note, the bend between its on and off, at the frames they were played
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let ci = h.app.project.channels.iter().position(|c| c.id == rig.channel).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(1024)));
+    engine.plan_mut().channels[ci].processor = Box::new(EventSpy(seen.clone()));
+    handle.send(EngineCommand::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..110 {
+        engine.render_block(&mut l, &mut r);
+    }
+    let events: Vec<(i64, &str)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(f, k)| {
+            (
+                *f,
+                match k {
+                    EventKind::NoteOn { .. } => "on",
+                    EventKind::NoteOff { .. } => "off",
+                    _ => "bend",
+                },
+            )
+        })
+        .collect();
+    assert_eq!(events, [(2_500, "on"), (12_500, "bend"), (25_000, "off")], "replayed with its bend");
+    assert!(seen.lock().unwrap().iter().any(|(_, k)| *k == EventKind::PitchBend { value: 0.5 }));
+}
+
+#[test]
+fn splitting_a_clip_keeps_which_of_two_clips_bends_at_one_frame_wins() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use rawdawg_types::units::{SampleRate, Tick};
+    // review 6159616101: two clips on one instrument bend at the same tick (600), A to 0.2 and
+    // B to 0.8, with a note there. The value heard followed the project's clip order (the last
+    // placed won), and Split appends the right half: [A, B] became [A-left, B, A-right] and A's
+    // bend won after the split. Which wins is now the clips' tracks (the lower one) and, on one
+    // track, the place of the clip a piece was split from: a split changes nothing
+    for (a_track, b_track, winner) in [(0usize, 1usize, 0.8f32), (1, 0, 0.2)] {
+        let mut h = Harness::new(None);
+        let channel = h.app.selected_channel.expect("a channel");
+        let ctl = |value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(600), channel: 0, kind: ControllerKind::PitchBend { value } };
+        let mut a = h.app.project.patterns[0].clone();
+        a.length_ticks = Tick(1000);
+        a.lanes = vec![rawdawg_project::Lane { channel_id: channel, notes: vec![], controllers: vec![ctl(0.2)] }];
+        let mut b = a.clone();
+        b.id = rawdawg_types::PatternId::new();
+        b.lanes[0].controllers = vec![ctl(0.8)];
+        let (a_id, b_id) = (a.id, b.id);
+        h.app.project.patterns = vec![a, b];
+        let tracks: Vec<_> = (0..2).map(|_| rawdawg_types::TrackId::new()).collect();
+        h.app.project.tracks = tracks.iter().map(|id| Track { id: *id, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }).collect();
+        let clip = |track, pattern_id| Clip {
+            id: rawdawg_types::ClipId::new(),
+            track_id: track,
+            start_tick: Tick(0),
+            length_ticks: Tick(1000),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(0), looped: false },
+        };
+        let clip_a = clip(tracks[a_track], a_id);
+        h.app.project.clips = vec![clip_a.clone(), clip(tracks[b_track], b_id)];
+        let heard = |h: &Harness| {
+            let song = rawdawg_audio_engine::schedule::Schedule::for_song(&h.app.project, &h.app.project.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+            let at: Vec<_> = song.controllers.iter().filter(|c| c.frame == 600 * 25).map(|c| c.kind).collect();
+            assert_eq!(at.len(), 1, "one bend kept at the frame: {at:?}");
+            at[0]
+        };
+        assert_eq!(heard(&h), ControllerKind::PitchBend { value: winner }, "before the split");
+        // the playlist's own Split at 480
+        let mut cmds = Vec::new();
+        super::playlist::split_clips_at(&mut h.app, &mut cmds, &[clip_a], 480);
+        assert!(!cmds.is_empty());
+        for cmd in cmds {
+            h.app.apply(cmd);
+        }
+        assert_eq!(h.app.project.clips.len(), 3, "split: the right half appended");
+        assert_eq!(heard(&h), ControllerKind::PitchBend { value: winner }, "after the split (A on track {a_track}, B on track {b_track})");
+    }
+}
+
+#[test]
+fn a_split_on_one_track_keeps_its_place_against_a_clip_ending_at_the_same_point() {
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Track};
+    use rawdawg_types::units::{SampleRate, Tick};
+    // review 6160233863: precedence followed the clip a piece was traced back to by where clips
+    // stop, and another clip stopping at the same point could stand in for it. Clips [D, B, A]:
+    // A and B on one track bend at 600 (0.2 and 0.8; A, later in the list, wins), D on another
+    // track plays A's pattern up to 480. Split A at 480: A-left ends where D does, and A-right
+    // took D's place before B: B won. The right half now goes just after the left in the list
+    // and with B after A ([D, A, B]: B wins), where appending the right half would put it last
+    for a_last in [true, false] {
+        let mut h = Harness::new(None);
+        let channel = h.app.selected_channel.expect("a channel");
+        let ctl = |value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(600), channel: 0, kind: ControllerKind::PitchBend { value } };
+        let mut a = h.app.project.patterns[0].clone();
+        a.length_ticks = Tick(1000);
+        a.lanes = vec![rawdawg_project::Lane { channel_id: channel, notes: vec![], controllers: vec![ctl(0.2)] }];
+        let mut b = a.clone();
+        b.id = rawdawg_types::PatternId::new();
+        b.lanes[0].controllers = vec![ctl(0.8)];
+        let (a_id, b_id) = (a.id, b.id);
+        h.app.project.patterns = vec![a, b];
+        let tracks: Vec<_> = (0..2).map(|_| rawdawg_types::TrackId::new()).collect();
+        h.app.project.tracks = tracks.iter().map(|id| Track { id: *id, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }).collect();
+        let clip = |track, pattern_id, len: i64| Clip {
+            id: rawdawg_types::ClipId::new(),
+            track_id: track,
+            start_tick: Tick(0),
+            length_ticks: Tick(len),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(0), looped: false },
+        };
+        let clip_a = clip(tracks[0], a_id, 1000);
+        let clip_b = clip(tracks[0], b_id, 1000);
+        h.app.project.clips = if a_last { vec![clip(tracks[1], a_id, 480), clip_b, clip_a.clone()] } else { vec![clip(tracks[1], a_id, 480), clip_a.clone(), clip_b] };
+        let winner = ControllerKind::PitchBend { value: if a_last { 0.2 } else { 0.8 } };
+        let heard = |h: &Harness| {
+            let song = rawdawg_audio_engine::schedule::Schedule::for_song(&h.app.project, &h.app.project.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+            let at: Vec<_> = song.controllers.iter().filter(|c| c.frame == 600 * 25).map(|c| c.kind).collect();
+            assert_eq!(at.len(), 1, "one bend kept at the frame: {at:?}");
+            at[0]
+        };
+        assert_eq!(heard(&h), winner, "before the split (A last: {a_last})");
+        let mut cmds = Vec::new();
+        super::playlist::split_clips_at(&mut h.app, &mut cmds, &[clip_a], 480);
+        for cmd in cmds {
+            h.app.apply(cmd);
+        }
+        assert_eq!(h.app.project.clips.len(), 4);
+        assert_eq!(heard(&h), winner, "after the split (A last: {a_last})");
+        // undone, the clips are as they were
+        h.app.undo();
+        assert_eq!(h.app.project.clips.len(), 3);
+        assert_eq!(heard(&h), winner);
+        // a clip removed and brought back by undo returns to its place in the list (not the end,
+        // where it would now win)
+        let order = |h: &Harness| h.app.project.clips.iter().map(|c| c.id).collect::<Vec<_>>();
+        let before = order(&h);
+        let removed = h.app.project.clips[1].id;
+        h.app.apply(rawdawg_project::Command::RemoveClip { id: removed });
+        h.app.undo();
+        assert_eq!(order(&h), before, "back in its place");
+        assert_eq!(heard(&h), winner, "the same clip wins");
+    }
+}
+
+#[test]
+fn deleting_a_channel_and_undoing_it_brings_back_its_recorded_expression() {
+    use rawdawg_project::{ControllerEvent, ControllerKind, Note};
+    use rawdawg_types::units::{SampleRate, Tick};
+    // review 6161024506: Delete channel (undoable) restored the channel's notes but not its
+    // lanes' recorded controllers: undone, the note came back without its bend and pedal
+    let mut h = Harness::new(None);
+    let channel = h.app.selected_channel.expect("a channel");
+    let pid = h.app.project.patterns[0].id;
+    let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).expect("its lane");
+    lane.notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.9, channel: 0 }];
+    let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    lane.controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(200, ControllerKind::Cc { cc: 64, value: 1.0 })];
+    let before = lane.clone();
+    let scheduled = |h: &Harness| {
+        rawdawg_audio_engine::schedule::Schedule::for_pattern(&h.app.project, pid, &h.app.project.tempo_map().unwrap(), SampleRate(48_000))
+            .controllers
+            .iter()
+            .map(|c| (c.frame, c.kind))
+            .collect::<Vec<_>>()
+    };
+    let played = scheduled(&h);
+    assert_eq!(played.len(), 2);
+    // the rack's own Delete channel (undoable), then Undo
+    let (cmd, _) = rawdawg_project::routing::remove_channel(&h.app.project, channel);
+    h.app.apply(cmd);
+    assert!(h.app.project.channel(channel).is_none(), "deleted");
+    h.app.undo();
+    let lane = h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).expect("its lane back");
+    assert_eq!((lane.notes.clone(), lane.controllers.clone()), (before.notes, before.controllers), "notes and recorded expression back");
+    assert_eq!(scheduled(&h), played, "and played as before");
+}
+
+#[test]
+fn a_channel_whose_shortened_pattern_kept_a_bend_is_deleted_undone_and_duplicated() {
+    use rawdawg_project::{Command, ControllerEvent, ControllerKind};
+    use rawdawg_types::units::Tick;
+    // review 6163174319: a bend recorded in bar 2 of a pattern then shortened to bar 1 stays in
+    // the lane; undoing Delete channel re-added it as a new recording, refused past the
+    // pattern's end, and lost the undo. Duplicate channel (with notes) copied it the same way
+    // and was refused as a whole
+    let mut h = Harness::new(None);
+    let channel = h.app.selected_channel.expect("a channel");
+    let pid = h.app.project.patterns[0].id;
+    let length = h.app.project.patterns[0].length_ticks;
+    let (steps, step_ticks) = (h.app.project.patterns[0].steps, h.app.project.patterns[0].step_ticks);
+    h.app.apply(Command::SetPatternLength { id: pid, length_ticks: Tick(length.0 * 2), steps: steps * 2, step_ticks });
+    let bend = ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(length.0 + 480), channel: 0, kind: ControllerKind::PitchBend { value: 0.5 } };
+    h.app.apply(Command::AddControllerEvents { pattern_id: pid, channel_id: channel, events: vec![bend] });
+    h.app.apply(Command::SetPatternLength { id: pid, length_ticks: length, steps, step_ticks });
+    let lane_of = |h: &Harness, c| h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == c).map(|l| l.controllers.clone());
+    assert_eq!(lane_of(&h, channel), Some(vec![bend]), "kept past the end");
+    let (cmd, _) = rawdawg_project::routing::remove_channel(&h.app.project, channel);
+    h.app.apply(cmd);
+    assert!(h.app.project.channel(channel).is_none(), "deleted");
+    h.app.undo();
+    assert_eq!(lane_of(&h, channel), Some(vec![bend]), "undone: the channel and its bend are back");
+    let (cmd, copy) = crate::ui::channels::duplicate_channel(&h.app.project, channel, true).expect("a copy");
+    h.app.apply(cmd);
+    let copied = lane_of(&h, copy).expect("the copy has a lane");
+    assert_eq!(copied.iter().map(|c| (c.tick, c.kind)).collect::<Vec<_>>(), vec![(bend.tick, bend.kind)], "the copy has the bend");
+}
+
+#[test]
+fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plans() {
+    use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+    use rawdawg_project::ClipContent;
+    // the review's case (6145160539): the handoff's slots hold plans at 120 BPM while the
+    // callback is late; 32 more at 60 BPM are refused. Every compile was remembered and the
+    // 32 refused ones pushed the 120 BPM tempos out: the engine then took a 120 BPM plan,
+    // recorded a note at frame 24 000 with it, and the take read it at 60 BPM (tick 480, not 960)
+    let mut h = Harness::new(None);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+    let compile = |project: &rawdawg_project::Project, revision: u64| {
+        rawdawg_audio_engine::plan::compile(project, revision, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan
+    };
+    let mut revision = 1;
+    let mut accepted = Vec::new();
+    loop {
+        revision += 1;
+        let plan = compile(&h.app.project, revision);
+        let tempo = h.app.project.tempo_map().ok();
+        match h.app.record.publish_plan(h.app.test_engine.as_mut().unwrap(), plan, tempo) {
+            Ok(_) => accepted.push(revision),
+            Err(_) => break,
+        }
+    }
+    assert!(!accepted.is_empty());
+    // the edit: the project at 60 BPM, compiled 40 times while the handoff is full
+    h.app.project.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter(1_000_000);
+    for _ in 0..40 {
+        revision += 1;
+        let tempo = h.app.project.tempo_map().ok();
+        let refused = h.app.record.publish_plan(h.app.test_engine.as_mut().unwrap(), compile(&h.app.project, revision), tempo);
+        assert!(refused.is_err(), "the handoff is full");
+        h.app.poll_record();
+    }
+    // the callback goes on: Song, Rec on, Play, a note at frame 24 000
+    h.app.transport_mode = TransportMode::Song;
+    h.app.send(EngineCommand::SetMode(TransportMode::Song));
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.note(1, 60, true, 24_000);
+    rig.note(1, 60, false, 36_000);
+    rig.render(150);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    let take = h.app.project.patterns.last().expect("the take");
+    let clip = h.app.project.clips.iter().find(|c| matches!(c.content, ClipContent::Pattern { pattern_id, .. } if pattern_id == take.id)).expect("its clip");
+    let notes: Vec<_> = take.lanes[0].notes.iter().map(|n| (clip.start_tick.0 + n.tick.0, n.duration_ticks.0)).collect();
+    assert_eq!(notes, [(960, 480)], "at 120 BPM, the tempo of the plan it was recorded with");
+    // what is kept is the plan the engine plays: the earlier ones and the refused ones are gone
+    assert_eq!(h.app.record.plan_tempos.len(), 1, "only the plan playing is kept");
 }

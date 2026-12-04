@@ -1,7 +1,7 @@
 //! Real-time engine core. Owns the live plan; renders blocks; applies commands
 //! at block boundaries; publishes status through atomics.
 
-use crate::commands::{EngineCommand, RecordedEvent, TransportMode};
+use crate::commands::{EngineCommand, LiveInput, PanicEpoch, Recorded, RecordedEvent, TransportMode};
 use crate::plan::Plan;
 use crate::schedule::{Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
@@ -11,7 +11,8 @@ use rawdawg_dsp::processor::{ProcessContext, TransportView};
 use rawdawg_rt::handoff::{Handoff, HandoffConsumer, HandoffProducer};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_rt::shared::{AtomicF32, AtomicF64, Counter};
-use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events};
+use rawdawg_types::ChannelId;
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events_with};
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::units::SampleRate;
 use std::sync::Arc;
@@ -25,6 +26,9 @@ pub struct EngineStatus {
     /// Playhead position in project frames.
     pub position_frame: AtomicI64,
     pub position_tick: AtomicI64,
+    /// Frames the transport has played since the engine began, never set back by a loop wrap
+    /// or a seek (published with the position): the clock recorded durations are measured on.
+    pub transport_clock: AtomicI64,
     pub plan_revision: AtomicU64,
     pub blocks: Counter,
     pub frames: AtomicU64,
@@ -42,6 +46,15 @@ pub struct EngineStatus {
     pub metronome: AtomicBool,
     pub recording: AtomicBool,
     pub record_overflows: Counter,
+    /// The clock of an end of recording ([`Recorded::End`]) that waits for room in the record
+    /// queue, [`NO_RECORD_END`] when none does: read after the engine stopped, so a reader that
+    /// drains the queue then still gets the end ([`EngineHandle::poll_record_after_stop`]).
+    pub pending_record_end: AtomicI64,
+    /// Commands the engine has taken from its command queue, published (Release) at the end of
+    /// the block that took them, after what that block recorded is in the record queue: a
+    /// reader that loads it (Acquire) and then drains the queue has read everything the engine
+    /// recorded before and while it applied them ([`EngineHandle::applied`]).
+    pub commands_applied: AtomicU64,
     /// Latency from sources to the master output, frames.
     pub output_latency: std::sync::atomic::AtomicU32,
     /// Per processor slot meter (effects: gain reduction / correlation), −1000 = none.
@@ -61,8 +74,15 @@ pub struct EngineStatus {
     pub block_wall_us: AtomicU64,
     /// Length of the last block (frames), for [`crate::timing`].
     pub block_frames: std::sync::atomic::AtomicU32,
+    /// Odd while the three stamp fields above are being written (see [`Self::block_stamp`]).
+    pub stamp_seq: std::sync::atomic::AtomicU32,
     /// Timed live events whose frame had already passed (played at the next block start).
     pub late_events: Counter,
+    /// Live input events (the direct MIDI route) refused because their queue was full.
+    pub live_input_overflows: Counter,
+    /// Number of the last panic of every source sent ([`EngineCommand::GlobalPanic`]): live
+    /// input carries the number current when it was queued.
+    pub panic_epoch: AtomicU64,
     /// Master output (mono sum) for the live scope.
     pub scope: rawdawg_rt::ScopeBuffer,
 }
@@ -74,7 +94,9 @@ impl Default for EngineStatus {
             mode: AtomicU8::new(0),
             position_frame: AtomicI64::new(0),
             position_tick: AtomicI64::new(0),
+            transport_clock: AtomicI64::new(0),
             plan_revision: AtomicU64::new(0),
+            commands_applied: AtomicU64::new(0),
             blocks: Counter::new(),
             frames: AtomicU64::new(0),
             master_peak_l: AtomicF32::new(0.0),
@@ -90,6 +112,7 @@ impl Default for EngineStatus {
             tempo_bpm: AtomicF64::new(120.0),
             recording: AtomicBool::new(false),
             record_overflows: Counter::new(),
+            pending_record_end: AtomicI64::new(NO_RECORD_END),
             output_latency: std::sync::atomic::AtomicU32::new(0),
             slot_meters: (0..512).map(|_| AtomicF32::new(-1000.0)).collect(),
             mixer_peak_l: (0..128).map(|_| AtomicF32::new(0.0)).collect(),
@@ -100,33 +123,255 @@ impl Default for EngineStatus {
             block_start_frame: AtomicU64::new(0),
             block_wall_us: AtomicU64::new(0),
             block_frames: std::sync::atomic::AtomicU32::new(0),
+            stamp_seq: std::sync::atomic::AtomicU32::new(0),
             late_events: Counter::new(),
+            live_input_overflows: Counter::new(),
+            panic_epoch: AtomicU64::new(0),
             metronome: AtomicBool::new(false),
             scope: rawdawg_rt::ScopeBuffer::new(4096),
         }
     }
 }
 
+/// The start of the block the engine is rendering: its stream frame, the process-clock time it
+/// began at, and its length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct BlockStamp {
+    pub start_frame: u64,
+    pub wall_us: u64,
+    pub frames: u32,
+}
+
+impl EngineStatus {
+    /// The last block's stamp, read as one consistent value from any thread but the audio
+    /// thread, or `None` when no consistent value could be read.
+    ///
+    /// The audio thread never waits: it marks the three fields as "being written" with an odd
+    /// sequence number. A read counts only when the number was even before and unchanged after
+    /// it; a reader that keeps colliding gives up and says so rather than mixing two blocks.
+    /// `None` is also the answer before the engine rendered its first block.
+    pub fn block_stamp(&self) -> Option<BlockStamp> {
+        for _ in 0..STAMP_READ_TRIES {
+            let before = self.stamp_seq.load(Ordering::Acquire);
+            if before.is_multiple_of(2) {
+                let stamp = BlockStamp {
+                    start_frame: self.block_start_frame.load(Ordering::Acquire),
+                    wall_us: self.block_wall_us.load(Ordering::Acquire),
+                    frames: self.block_frames.load(Ordering::Acquire),
+                };
+                if self.stamp_seq.load(Ordering::Acquire) == before {
+                    return (before > 0 && stamp.frames > 0).then_some(stamp);
+                }
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+}
+
+/// Tries a reader makes at a consistent block stamp (the writer holds it odd for a few stores).
+const STAMP_READ_TRIES: u32 = 64;
+
+/// Slots of the live input queue kept free for cancellations: an event is refused while only
+/// these are left, a cancellation is not, so a source can always be cancelled after its queue
+/// overflowed.
+pub const LIVE_CANCEL_RESERVE: usize = 32;
+
+/// Live inputs and commands the engine takes per block at most; the rest wait for the next
+/// block (timed events then play as soon as possible and count as late). Bounds the work of a
+/// callback even while producers keep refilling the queues.
+pub const MAX_INPUTS_PER_BLOCK: usize = 1024;
+
+/// [`EngineStatus::pending_record_end`] when no end of recording waits.
+pub const NO_RECORD_END: i64 = i64::MIN;
+
 /// Non-RT handle: sends commands and plans, reads status.
 pub struct EngineHandle {
     commands: QueueProducer<EngineCommand>,
     plans: HandoffProducer<Plan>,
-    record: QueueConsumer<RecordedEvent>,
+    record: QueueConsumer<Recorded>,
+    live_input: Option<LiveInputSender>,
+    /// Panics owed because a live event or panic did not fit in the command queue
+    /// (`Panic { source: Some(_) }` or `GlobalPanic`), at the queue position after everything
+    /// their sources sent; until one is queued its sources' live events are dropped, so nothing
+    /// of theirs can come before it. Off the audio thread.
+    owed_panics: Vec<EngineCommand>,
+    /// Commands queued so far (the count [`EngineStatus::commands_applied`] reaches once the
+    /// engine applied them all).
+    sent: u64,
     pub status: Arc<EngineStatus>,
 }
 
+/// The sending end of an engine's live input queue: timed events placed on the stream by the
+/// thread that received them (a MIDI device thread), without passing through the UI thread.
+/// One sender per engine; several device threads share it behind their own lock (they are not
+/// real-time threads, the engine's end is lock-free).
+pub struct LiveInputSender {
+    queue: QueueProducer<QueuedLive>,
+    status: Arc<EngineStatus>,
+}
+
+impl LiveInputSender {
+    /// Queue a timed event. `false` when only the cancellation reserve is left (counted as an
+    /// overflow): the event is dropped, and the caller must cancel its source before sending it
+    /// more, or a release could be lost while its note plays on.
+    pub fn send_event(&mut self, channel: ChannelId, event: TimedEvent, stream_frame: u64) -> bool {
+        if self.queue.free_slots() <= LIVE_CANCEL_RESERVE {
+            self.status.live_input_overflows.incr();
+            return false;
+        }
+        let epoch = self.epoch();
+        self.queue.push(QueuedLive { epoch, input: LiveInput::Event { channel, event, stream_frame } }).is_ok()
+    }
+
+    /// Queue the cancellation of everything from `source` sent before it: an exact position
+    /// in the stream (it may use the reserve). `false` only when the queue is completely full;
+    /// the caller then keeps the cancellation, sends none of the source's events until it is
+    /// queued, and tries again (`crate::engine` docs on ordering).
+    pub fn send_cancel(&mut self, source: EventSource) -> bool {
+        let epoch = self.epoch();
+        self.queue.push(QueuedLive { epoch, input: LiveInput::Cancel { source } }).is_ok()
+    }
+    /// The panic number this input is sent under. Read just before queueing (by the one
+    /// thread holding the sender), so the numbers on the queue never go down.
+    fn epoch(&self) -> u64 {
+        self.status.panic_epoch.load(Ordering::Acquire)
+    }
+    pub fn status(&self) -> &Arc<EngineStatus> {
+        &self.status
+    }
+    /// Free slots of the queue (including the cancellation reserve).
+    pub fn free_slots(&self) -> usize {
+        self.queue.free_slots()
+    }
+    pub fn capacity(&self) -> usize {
+        self.queue.capacity()
+    }
+}
+
 impl EngineHandle {
-    /// Next recorded live event (UI thread), if any.
-    pub fn poll_recorded(&mut self) -> Option<RecordedEvent> {
+    /// Take the live input sender (once): hand it to whatever receives timed input.
+    pub fn take_live_input(&mut self) -> Option<LiveInputSender> {
+        self.live_input.take()
+    }
+
+    /// What the engine recorded next (UI thread), if anything: an event, or the end of a
+    /// recording ([`Recorded::End`]), in the engine's order. What ends a take reads this.
+    pub fn poll_record(&mut self) -> Option<Recorded> {
         self.record.pop()
     }
 
-    pub fn send(&mut self, cmd: EngineCommand) -> Result<(), EngineCommand> {
-        let r = self.commands.push(cmd);
-        if r.is_err() {
-            self.status.command_overflows.incr();
+    /// Everything the engine recorded, once it stopped for good (its stream dropped): the
+    /// record queue, then the end of a recording that was still waiting for room in it (no
+    /// event after that end was queued, so it goes last).
+    pub fn poll_record_after_stop(&mut self) -> Vec<Recorded> {
+        let mut recorded: Vec<Recorded> = std::iter::from_fn(|| self.record.pop()).collect();
+        let pending = self.status.pending_record_end.swap(NO_RECORD_END, Ordering::AcqRel);
+        if pending != NO_RECORD_END {
+            recorded.push(Recorded::End { clock: pending });
         }
-        r
+        recorded
+    }
+
+    /// Next recorded live event, skipping the starts and ends of recordings: for readers that
+    /// keep no take.
+    pub fn poll_recorded(&mut self) -> Option<RecordedEvent> {
+        loop {
+            match self.record.pop()? {
+                Recorded::Event(ev) => return Some(ev),
+                Recorded::Start { .. } | Recorded::End { .. } => {}
+            }
+        }
+    }
+
+    /// Queue a command. On a full queue it is returned (counted), except a panic: a panic is
+    /// never returned, it is kept and queued (by a later call or [`Self::flush_panics`]) as
+    /// soon as there is room, so a caller has nothing to retry and no panic is queued twice. A
+    /// lost live event makes a panic of its source owed the same way, after everything the
+    /// source sent before; its live events in between are dropped (counted), so no note of it
+    /// is left sounding because its release was the one that did not fit, and none sent after
+    /// the panic is cut by it.
+    ///
+    /// A panic of every source is numbered here ([`EngineCommand::GlobalPanic`]), before it is
+    /// queued: live input queued from then on carries its number, and the engine applies the
+    /// panic to exactly the live input queued before it, whichever queue it drains first.
+    pub fn send(&mut self, cmd: EngineCommand) -> Result<(), EngineCommand> {
+        let cmd = match cmd {
+            EngineCommand::Panic { source: None } => EngineCommand::GlobalPanic(PanicEpoch(self.status.panic_epoch.fetch_add(1, Ordering::AcqRel) + 1)),
+            other => other,
+        };
+        self.flush_panics();
+        let source = match &cmd {
+            EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => Some(event.source),
+            _ => None,
+        };
+        if let Some(src) = source
+            && self.owes_panic(src)
+        {
+            self.status.command_overflows.incr();
+            return Err(cmd);
+        }
+        let lost = match self.commands.push(cmd) {
+            Ok(()) => {
+                self.sent += 1;
+                return Ok(());
+            }
+            Err(lost) => lost,
+        };
+        self.status.command_overflows.incr();
+        match lost {
+            EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => {
+                self.owe_panic(EngineCommand::Panic { source: Some(event.source) });
+                Err(lost)
+            }
+            // kept, not returned: a returned panic retried by the caller would be queued twice
+            EngineCommand::Panic { .. } | EngineCommand::GlobalPanic(_) => {
+                self.owe_panic(lost);
+                Ok(())
+            }
+            other => Err(other),
+        }
+    }
+
+    fn owes_panic(&self, source: EventSource) -> bool {
+        self.owed_panics.iter().any(|o| match o {
+            EngineCommand::Panic { source: Some(s) } => *s == source,
+            _ => true,
+        })
+    }
+
+    fn owe_panic(&mut self, panic: EngineCommand) {
+        if !self.owed_panics.contains(&panic) {
+            self.owed_panics.push(panic);
+        }
+    }
+
+    /// Queue the panics owed for lost live events, in order, as far as there is room. Call it
+    /// regularly (the UI does each frame): a source that sends nothing more still gets its own.
+    pub fn flush_panics(&mut self) {
+        while let Some(panic) = self.owed_panics.first() {
+            if self.commands.push(panic.clone()).is_err() {
+                return;
+            }
+            self.sent += 1;
+            self.owed_panics.remove(0);
+        }
+    }
+    /// The number of commands queued so far: once [`Self::applied`] reaches it, the engine has
+    /// applied every command sent before, and what it recorded until then is in the record queue.
+    pub fn commands_sent(&self) -> u64 {
+        self.sent
+    }
+    /// The number of queued commands the engine has applied, published after the record queue
+    /// holds what it recorded meanwhile (drain the queue after reading this).
+    pub fn applied(&self) -> u64 {
+        self.status.commands_applied.load(Ordering::Acquire)
+    }
+    /// The revision of the plan the engine plays, published after the record queue holds what
+    /// it recorded with earlier plans: once the queue is drained after reading this, no
+    /// recording start still to come refers to an older revision.
+    pub fn plan_in_use(&self) -> u64 {
+        self.status.plan_revision.load(Ordering::Acquire)
     }
     /// Publish a new plan; returns it back (boxed) if the handoff is full (retry later).
     pub fn publish_plan(&mut self, plan: Plan) -> Result<u64, Box<Plan>> {
@@ -141,25 +386,125 @@ impl EngineHandle {
     }
 }
 
+/// Sort the echo (channel, event) stably into the order the processors apply events (frame,
+/// then kind, then arrival), without allocating: runs of 16 by insertion, then merged through
+/// `scratch` (preallocated at the echo's capacity; by insertion alone if it is smaller).
+fn sort_echo(echo: &mut [(usize, TimedEvent)], scratch: &mut Vec<(usize, TimedEvent)>) {
+    let before = |a: &(usize, TimedEvent), b: &(usize, TimedEvent)| a.1.schedule_cmp(&b.1) == std::cmp::Ordering::Greater;
+    let insertion = |run: &mut [(usize, TimedEvent)]| {
+        for i in 1..run.len() {
+            let mut j = i;
+            while j > 0 && before(&run[j - 1], &run[j]) {
+                run.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    };
+    const RUN: usize = 16;
+    let n = echo.len();
+    for run in echo.chunks_mut(RUN) {
+        insertion(run);
+    }
+    if n <= RUN {
+        return;
+    }
+    if scratch.capacity() < n {
+        insertion(echo);
+        return;
+    }
+    let mut width = RUN;
+    while width < n {
+        let mut start = 0;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + 2 * width).min(n);
+            if mid < end {
+                scratch.clear();
+                let (mut i, mut j) = (start, mid);
+                while i < mid && j < end {
+                    // the left one first unless the right one sorts strictly before it
+                    if before(&echo[i], &echo[j]) {
+                        scratch.push(echo[j]);
+                        j += 1;
+                    } else {
+                        scratch.push(echo[i]);
+                        i += 1;
+                    }
+                }
+                scratch.extend_from_slice(&echo[i..mid]);
+                scratch.extend_from_slice(&echo[j..end]);
+                echo[start..end].copy_from_slice(scratch);
+            }
+            start = end;
+        }
+        width *= 2;
+    }
+}
+
+/// Whether `ev` stays when everything from `source` (all when `None`) is cancelled: events of
+/// other sources, note-offs and sustain pedal-ups. A cancellation stops notes from starting and
+/// ends them; it never takes a release away. A hosted plugin cannot be told which source a note
+/// came from (the adapters pass on no per-source all-notes-off), so a device's note-offs and
+/// pedal-up queued before its cancellation are what ends its notes there and lifts its pedal
+/// (review 6163823108: a dropped pedal-up left the pedal down); a release held for a later
+/// block may end a note that already started. A parameter write is no note: it stays (a knob
+/// moved in the block of a panic was dropped uncounted, and the processor kept the old value
+/// under the new one shown).
+fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
+    source.is_some_and(|s| ev.source != s)
+        || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. })
+        || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
+}
+
 /// Bounded per-channel event staging.
 struct EventStage {
     events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (capacity fixed)
     capacity: usize,
+    /// Recorded controllers staged this block per channel, restored and played: each kind has a
+    /// quarter of the channel's room, so a restore never takes the room of the controllers due
+    /// in the block, and neither takes the half kept for notes.
+    restored: Vec<usize>,
+    played: Vec<usize>,
+    /// Merge space for sorting one channel's events without allocating (capacity fixed).
+    scratch: Vec<TimedEvent>,
 }
 
 impl EventStage {
     fn new(channels: usize, capacity: usize) -> Self {
-        Self { events: (0..channels).map(|_| Vec::with_capacity(capacity)).collect(), capacity }
+        Self {
+            events: (0..channels).map(|_| Vec::with_capacity(capacity)).collect(),
+            capacity,
+            restored: vec![0; channels],
+            played: vec![0; channels],
+            scratch: Vec::with_capacity(capacity),
+        }
     }
     fn ensure_channels(&mut self, channels: usize) {
         // Called off-RT (on plan compile); RT path only uses existing Vecs.
         while self.events.len() < channels {
             self.events.push(Vec::with_capacity(self.capacity));
         }
+        self.restored.resize(self.events.len(), 0);
+        self.played.resize(self.events.len(), 0);
     }
     fn clear(&mut self) {
         for e in &mut self.events {
             e.clear();
+        }
+        self.restored.fill(0);
+        self.played.fill(0);
+    }
+    /// Drop the staged events of `source` (all when `None`) on every channel, its note-offs
+    /// excepted ([`survives_cancel`]). In place.
+    fn purge(&mut self, source: Option<EventSource>) {
+        for e in &mut self.events {
+            e.retain(|ev| survives_cancel(ev, source));
+        }
+    }
+    /// [`Self::purge`] on one channel.
+    fn purge_channel(&mut self, channel: usize, source: Option<EventSource>) {
+        if let Some(e) = self.events.get_mut(channel) {
+            e.retain(|ev| survives_cancel(ev, source));
         }
     }
     /// Push without growing; returns false when full.
@@ -168,6 +513,22 @@ impl EventStage {
         match self.events.get_mut(channel) {
             Some(v) if v.len() < v.capacity() => {
                 v.push(ev);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Stage a recorded controller, `restored` (a catch-up) or played (due in the block), within
+    /// its quarter of the channel's room: the two kinds never take each other's room, and
+    /// together leave half of it to notes.
+    fn push_controller(&mut self, channel: usize, ev: TimedEvent, restored: bool) -> bool {
+        let quarter = (self.capacity / 4).max(1);
+        let count = if restored { self.restored.get_mut(channel) } else { self.played.get_mut(channel) };
+        match (self.events.get_mut(channel), count) {
+            (Some(v), Some(n)) if *n < quarter && v.len() < v.capacity() => {
+                v.push(ev);
+                *n += 1;
                 true
             }
             _ => false,
@@ -182,37 +543,147 @@ const MAX_ACTIVE_SCHEDULED: usize = 2048;
 /// plays); beyond this they play at once and count as late.
 pub const MAX_PENDING_LIVE: usize = 256;
 
+/// A held live event: channel, event, stream frame it is due at, arrival number.
+type HeldLive = (rawdawg_types::ChannelId, TimedEvent, u64, u64);
+
+/// Sources whose live events are ordered separately within a block.
+const LIVE_ORDER_SOURCES: usize = 32;
+
+/// Sources an engine keeps a release owed for at once (their release did not fit in a full
+/// block). While that many are owed the engine takes no more input in the block: each input
+/// owes at most one release, so the list never overflows and every owed release keeps its
+/// source; the rest of the input waits in its queue for the next block.
+pub const OWED_RELEASES: usize = 64;
+
+/// Pedal lifts (a sustain pedal-up, a Reset All Controllers) an engine keeps owed at once,
+/// each to the channel whose full stage refused it: staged first in the next block, with the
+/// source's later events waiting behind it. Beyond it the source's release is owed instead.
+pub const OWED_PEDAL_LIFTS: usize = 64;
+
+/// Room in the owed releases kept for the UI's commands: live input stops this much short of a
+/// full list, so the command queue (Stop, Play, a panic) is never starved by MIDI traffic, and
+/// takes at least this many commands that could owe a release per block (any number that
+/// cannot).
+pub const COMMAND_OWED_RESERVE: usize = 16;
+
+/// Live events (and releases) one block can place: the bound of its recorder echo.
+const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_RELEASES + OWED_PEDAL_LIFTS;
+
+/// The channel of an echoed release staged on every channel.
+const ECHO_ALL_CHANNELS: usize = usize::MAX;
+
+/// What travels on the live input queue: the input and the panic number it was sent under.
+#[derive(Clone, Copy, Debug)]
+struct QueuedLive {
+    epoch: u64,
+    input: LiveInput,
+}
+
 pub struct Engine {
     plan: Plan,
     commands: QueueConsumer<EngineCommand>,
+    /// Timed live events sent straight from the threads that received them.
+    live_in: QueueConsumer<QueuedLive>,
+    /// Number of the last panic of every source applied: live input sent before it is dropped
+    /// (the panic ended it), live input sent after a later one waits until that one is applied.
+    epoch_seen: u64,
+    /// Sources whose release did not fit in its block (`None`: every source): staged first in
+    /// the next block, and their events wait in the hold until it is. Preallocated, bounded.
+    owed_releases: Vec<Option<EventSource>>,
+    /// Pedal lifts a full stage refused, with the channel they were for (by id: a plan swap
+    /// may move it): staged first in the next block, and their source's events wait in the
+    /// hold until they are. Preallocated, bounded ([`OWED_PEDAL_LIFTS`]).
+    owed_pedal_lifts: Vec<(rawdawg_types::ChannelId, TimedEvent)>,
+    /// Live events and releases staged in this block for the recorder, with their channel
+    /// index: purged with the stage, sent once the block's input is settled. Preallocated.
+    echo: Vec<(usize, TimedEvent)>,
+    /// Live events of this block the echo list had no room for.
+    echo_lost: usize,
+    /// Scratch for sorting the echo into the order the processors apply it (frame, then kind)
+    /// without allocating. Preallocated ([`ECHO_CAPACITY`]).
+    echo_scratch: Vec<(usize, TimedEvent)>,
+    /// Per source, the last offset a live event got in this block: a source's events take
+    /// strictly increasing offsets, so a release never sorts before its note (events of one
+    /// frame are ordered by kind, releases first). Reset each block; bounded.
+    live_order: [(EventSource, u32); LIVE_ORDER_SOURCES],
+    live_order_len: usize,
+    /// Last offset of the sources that did not fit in `live_order` (treated as one source).
+    live_order_rest: Option<u32>,
+    /// Held events due in this block, in arrival order (preallocated, for the FIFO drain).
+    due_live: Vec<HeldLive>,
     plans: HandoffConsumer<Plan>,
     status: Arc<EngineStatus>,
     stage: EventStage,
     /// Scheduled notes currently sounding: (note, channel) for note-off generation.
     active: Vec<ScheduledNote>,
+    /// Scheduled notes whose release did not fit in its block's stage: staged first in the
+    /// next block, before anything else can take the room. Preallocated, bounded.
+    releasing: Vec<ScheduledNote>,
     cursor: usize,
     param_cursor: usize,
+    /// Next recorded controller of the schedule to play.
+    ctrl_cursor: usize,
+    /// Index entries the last controller catch-up read ([`Engine::last_chase_reads`]).
+    chase_reads: usize,
+    /// Restore each recorded controller's latest value before the playhead (at a start, seek or
+    /// loop, or after controllers were skipped past the block's budget).
+    ctrl_chase: bool,
+    /// Recorded controllers this block may still play ([`MAX_CONTROLLERS_PER_BLOCK`]).
+    ctrl_budget: usize,
+    /// The controllers (by their index in the schedule's chase keys, at most
+    /// `MAX_CHASED_CONTROLLERS`) still to restore: all after a seek, a loop or a skip, one whose
+    /// value due in a block found no room. Each is cleared when its state is written.
+    chase_pending: [u64; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
+    /// For each pending reset of all controllers whose defaults did not all fit: the default it
+    /// goes on from (0 for any other controller).
+    chase_from: [u8; crate::schedule::MAX_CHASED_CONTROLLERS],
+    /// Where the next restore's walk starts: the controller the last one stopped at when the
+    /// block's writes ran out (fair progress round the controllers).
+    chase_start: usize,
+    /// This block has restored the recorded controllers once (a restore asked for again in the
+    /// same block, at another loop wrap, waits for the next): its own bound, apart from the
+    /// controllers played, so a restore never takes their room.
+    ctrl_chased: bool,
     /// Emit the automation values in force at the playhead on the next block (after seek/start/swap).
     chase_params: bool,
     playing: bool,
     mode: TransportMode,
     position: i64,
     loop_enabled_override: Option<bool>,
-    pending_seek: Option<i64>,
     pending_stop_release: bool,
+    /// Controllers whose pending restore comes from a plan swap (an edit while playing), one
+    /// bit each as `chase_pending`: such a restore leaves the sustain pedal as it is. A pedal is
+    /// one per MIDI channel (ADR 0012), and an edit is no musical event: restoring the
+    /// pattern's pedal would cut the sustain a live player holds. Play, seeks and loop wraps
+    /// restore it, and so does the restore of a refused pedal event.
+    chase_keep_pedal: [u64; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
     /// Frames rendered so far (the stream clock timed live events are placed on).
     rendered: u64,
+    /// Frames the transport has played (see [`EngineStatus::transport_clock`]).
+    transport_clock: i64,
     /// Length of the block being rendered.
     block_frames: usize,
     /// Timed live events due in a later block (bounded; capacity reserved in `new`).
-    pending_live: Vec<(rawdawg_types::ChannelId, TimedEvent, u64)>,
+    /// Live events held for later blocks: (channel, event, stream frame, arrival number), in
+    /// arrival order, so a source's events leave the hold in the order they came.
+    pending_live: Vec<HeldLive>,
+    /// Arrival number of the next live event.
+    live_seq: u64,
     sample_rate: SampleRate,
     max_frames: usize,
     metronome_enabled: bool,
     metronome: rawdawg_dsp::oscillator::SineOscillator,
     metronome_env: f32,
     recording: bool,
-    record: QueueProducer<RecordedEvent>,
+    record: QueueProducer<Recorded>,
+    /// The end of a recording the record queue had no room for (its clock): sent before any
+    /// later event, retried every block.
+    record_end: Option<i64>,
+    /// A recording's `Start` is on the record queue and its `End` is not: what ends recording
+    /// then ends it on the queue.
+    recording_open: bool,
+    /// Commands taken from the command queue so far ([`EngineStatus::commands_applied`]).
+    commands_applied: u64,
     /// Count-in: frames left and the beat length; playback starts when it reaches zero.
     count_in_left: i64,
     count_in_total: i64,
@@ -221,6 +692,10 @@ pub struct Engine {
     /// At most one loop wrap per block is expected; more spans are dropped (counted).
     spans: [(i64, usize, usize); MAX_SPANS],
     span_count: usize,
+    /// Where this block's transport went, for any block offset (unlike `spans`, which keeps
+    /// at most `MAX_SPANS`): the first span (project start frame, length), then, when the block
+    /// wrapped the loop, passes of the loop (start frame, length; 0: no wrap) one after another.
+    block_map: BlockMap,
     /// Post-fader copies of every mixer channel's block (offline stem export only; `None` live).
     stems: Option<Vec<AudioBuffer>>,
     /// Live input monitoring: the capture stream's monitor queue and a bounded ring that
@@ -275,6 +750,53 @@ const MONITOR_RING: usize = 8192;
 
 const MAX_SPANS: usize = 8;
 
+/// `slice.partition_point(pred)`, counting the elements it reads into `reads` (a binary
+/// search: about log2 of the length).
+fn partition_point_counted(slice: &[u32], pred: impl Fn(u32) -> bool, reads: &mut usize) -> usize {
+    let (mut lo, mut hi) = (0usize, slice.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        *reads += 1;
+        if pred(slice[mid]) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// What became of one restored controller value ([`Engine::stage_restored`]).
+enum Restored {
+    Written,
+    /// Its channel's room for restored values is used up this block: the others go on.
+    NoRoom,
+    /// The block's restore writes are used up: the rest waits for the next block.
+    BlockFull,
+}
+
+/// Recorded controllers one block plays at most. A restore (at most
+/// [`crate::schedule::MAX_CHASED_CONTROLLERS`], once a block) has its own bound, so a block
+/// stages at most both: the event stage keeps the rest of its room (4 096 per channel by
+/// default) for notes, and the callback reads no more of them.
+pub const MAX_CONTROLLERS_PER_BLOCK: usize = 256;
+
+/// See `Engine::block_map`.
+#[derive(Clone, Copy, Debug, Default)]
+struct BlockMap {
+    first_start: i64,
+    first_len: usize,
+    loop_start: i64,
+    loop_len: usize,
+}
+
+impl BlockMap {
+    /// The project frame the playhead was on at block offset `at`.
+    fn frame_at(&self, at: usize) -> i64 {
+        if at < self.first_len || self.loop_len == 0 { self.first_start + at as i64 } else { self.loop_start + ((at - self.first_len) % self.loop_len) as i64 }
+    }
+}
+
 impl Engine {
     /// Create an engine with an empty plan. Non-RT.
     pub fn new(rate: SampleRate, max_frames: usize, limits: &EngineLimits) -> (Engine, EngineHandle) {
@@ -282,27 +804,50 @@ impl Engine {
         rawdawg_rt::clock::init();
         let (cmd_p, cmd_c) = ControlQueue::create::<EngineCommand>(limits.max_control_messages_per_queue as usize);
         let (plan_p, plan_c) = Handoff::create::<Plan>(4);
-        let (rec_p, rec_c) = ControlQueue::create::<RecordedEvent>(limits.max_control_messages_per_queue as usize);
+        let (rec_p, rec_c) = ControlQueue::create::<Recorded>(limits.max_control_messages_per_queue as usize);
+        let (live_p, live_c) = ControlQueue::create::<QueuedLive>(limits.max_control_messages_per_queue as usize);
         let status = Arc::new(EngineStatus::default());
         let engine = Engine {
             plan: Plan::empty(rate, max_frames),
             commands: cmd_c,
+            live_in: live_c,
+            epoch_seen: 0,
+            owed_releases: Vec::with_capacity(OWED_RELEASES),
+            owed_pedal_lifts: Vec::with_capacity(OWED_PEDAL_LIFTS),
+            echo: Vec::with_capacity(ECHO_CAPACITY),
+            echo_lost: 0,
+            echo_scratch: Vec::with_capacity(ECHO_CAPACITY),
             plans: plan_c,
             status: status.clone(),
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
             active: Vec::with_capacity(MAX_ACTIVE_SCHEDULED),
+            releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
             cursor: 0,
             param_cursor: 0,
+            ctrl_cursor: 0,
+            chase_reads: 0,
+            ctrl_chase: false,
+            ctrl_budget: MAX_CONTROLLERS_PER_BLOCK,
+            ctrl_chased: false,
+            chase_pending: [0; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
+            chase_from: [0; crate::schedule::MAX_CHASED_CONTROLLERS],
+            chase_start: 0,
             chase_params: false,
             playing: false,
             mode: TransportMode::Pattern,
             position: 0,
             loop_enabled_override: None,
-            pending_seek: None,
             pending_stop_release: false,
+            chase_keep_pedal: [0; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
             rendered: 0,
+            transport_clock: 0,
             block_frames: 0,
             pending_live: Vec::with_capacity(MAX_PENDING_LIVE),
+            live_seq: 0,
+            live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
+            live_order_len: 0,
+            live_order_rest: None,
+            due_live: Vec::with_capacity(MAX_PENDING_LIVE),
             sample_rate: rate,
             max_frames,
             metronome_enabled: false,
@@ -310,11 +855,15 @@ impl Engine {
             metronome_env: 0.0,
             recording: false,
             record: rec_p,
+            record_end: None,
+            recording_open: false,
+            commands_applied: 0,
             count_in_left: 0,
             count_in_total: 0,
             count_in_beat_frames: 1,
             spans: [(0, 0, 0); MAX_SPANS],
             span_count: 0,
+            block_map: BlockMap::default(),
             stems: None,
             monitor: None,
             monitor_target: None,
@@ -324,7 +873,8 @@ impl Engine {
             monitor_write: 0,
             monitor_fill: 0,
         };
-        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, status })
+        let live_input = Some(LiveInputSender { queue: live_p, status: status.clone() });
+        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, live_input, owed_panics: Vec::new(), sent: 0, status })
     }
 
     pub fn status(&self) -> &Arc<EngineStatus> {
@@ -347,13 +897,25 @@ impl Engine {
     }
 
     fn on_plan_changed(&mut self) {
-        self.status.plan_revision.store(self.plan.revision, Ordering::Relaxed);
+        // Release: a recording start of an earlier plan was queued before this (see plan_in_use)
+        self.status.plan_revision.store(self.plan.revision, Ordering::Release);
         self.status.output_latency.store(self.plan.output_latency, Ordering::Relaxed);
-        self.status.tempo_bpm.store(self.plan.tempo.tempo_at(rawdawg_types::units::Tick(self.current_tick())).bpm().0);
+        self.publish_tempo();
         // Keep playing and keep the list of sounding scheduled notes: carried-over
         // processors still hold those voices and need their note-offs. Channels that
         // were rebuilt start silent and simply ignore the eventual note-off.
+        // a restore a Play, seek or loop wrap left pending goes on writing the pedal; otherwise
+        // this swap's restore leaves it
+        let musical_pending = self.ctrl_chase && self.chase_keep_pedal.iter().all(|w| *w == 0);
         self.reseek_cursor();
+        if !musical_pending {
+            self.chase_keep_pedal = self.chase_pending;
+        }
+    }
+
+    /// The tempo at the playhead, in the current mode, for the UI.
+    fn publish_tempo(&self) {
+        self.status.tempo_bpm.store(self.plan.tempo_for(self.mode).tempo_at(rawdawg_types::units::Tick(self.current_tick())).bpm().0);
     }
 
     fn schedule(&self) -> &Schedule {
@@ -369,24 +931,331 @@ impl Engine {
 
     fn reseek_cursor(&mut self) {
         self.param_cursor = self.schedule().params.partition_point(|p| p.frame < self.position);
+        self.ctrl_cursor = self.schedule().controllers.partition_point(|c| c.frame < self.position);
+        self.restore_all_controllers();
         self.chase_params = true;
         let pos = self.position;
         let sched = self.schedule();
         self.cursor = sched.notes.partition_point(|n| n.on_frame < pos);
     }
 
+    /// Restore every recorded controller (a seek, a loop, a skip of the block's controllers).
+    fn restore_all_controllers(&mut self) {
+        // one bit per controller there is: a bit past them would never be cleared, and the
+        // restore would run again every block (and a loop wrap's restore wait for the next)
+        let n = self.schedule().controller_chase.len().min(crate::schedule::MAX_CHASED_CONTROLLERS);
+        for (w, word) in self.chase_pending.iter_mut().enumerate() {
+            let bits = n.saturating_sub(w * 64).min(64);
+            *word = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        }
+        self.chase_from = [0; crate::schedule::MAX_CHASED_CONTROLLERS];
+        self.ctrl_chase = true;
+        self.chase_keep_pedal = [0; crate::schedule::MAX_CHASED_CONTROLLERS / 64];
+    }
+
+    /// Restore one recorded controller at the next block (its value due in a block found no
+    /// room). A controller past the index (`MAX_CHASED_CONTROLLERS`) cannot be: it was counted.
+    fn restore_controller(&mut self, key: (u16, u8, u8)) {
+        if let Ok(k) = self.schedule().controller_chase_keys.binary_search(&key) {
+            self.chase_pending[k / 64] |= 1 << (k % 64);
+            // a refused pedal event is restored, whatever restore was under way
+            self.chase_keep_pedal[k / 64] &= !(1 << (k % 64));
+            self.chase_from[k] = 0;
+            self.ctrl_chase = true;
+        }
+    }
+
+    /// Stage one restored controller value at `block_offset`: at most
+    /// [`crate::schedule::MAX_CHASED_CONTROLLERS`] in one block (`writes`), and only into the
+    /// restore's quarter of its channel's stage. What does not fit is restored at a later block.
+    fn stage_restored(&mut self, c: crate::schedule::ScheduledController, block_offset: usize, writes: &mut usize) -> Restored {
+        if *writes >= crate::schedule::MAX_CHASED_CONTROLLERS {
+            return Restored::BlockFull;
+        }
+        if !self.stage.push_controller(c.channel_index as usize, c.event(block_offset as u32), true) {
+            return Restored::NoRoom;
+        }
+        *writes += 1;
+        Restored::Written
+    }
+
+    /// The playhead's tick on the schedule's sample-rounded timeline (a seek to a tick reads
+    /// back as that tick, also when its frame was rounded down): what the count-in's meter, the
+    /// reported playhead and a mode switch go by.
     fn current_tick(&self) -> i64 {
-        self.plan.tempo.frame_to_tick_floor(self.position, self.sample_rate).0
+        self.plan.tempo_for(self.mode).tick_at_frame(self.position, self.sample_rate).0
     }
 
     /// Deliver a live event to a channel's instrument at `offset` frames into this block (and
     /// echo it to the recorder with the project frame it lands on).
     /// Drop held timed events from `source` (all when `None`); bounded, no allocation.
     fn purge_pending(&mut self, source: Option<EventSource>) {
-        self.pending_live.retain(|(_, e, _)| source.is_some_and(|s| e.source != s));
+        self.pending_live.retain(|(_, e, _, _)| survives_cancel(e, source));
     }
 
-    fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32) {
+    /// End everything from `source` (all when `None`) on every channel: its events held for
+    /// later blocks and those already staged in this one are dropped, so none of its notes can
+    /// start after this, and its sounding notes are released. Bounded, no allocation.
+    fn cancel(&mut self, source: Option<EventSource>) {
+        self.purge_pending(source);
+        self.stage.purge(source);
+        // a pedal lift owed from an earlier block stays, as a release does (a Reset All
+        // Controllers of the cancelled source as the pedal-up it owes, not a reset of the other
+        // controllers after the cancellation)
+        for (_, e) in self.owed_pedal_lifts.iter_mut() {
+            if source.is_none_or(|s| s == e.source) && matches!(e.kind, EventKind::Control { cc: 121, .. }) {
+                e.kind = EventKind::Control { cc: 64, value: 0.0 };
+            }
+        }
+        self.owed_pedal_lifts.retain(|(_, e)| survives_cancel(e, source));
+        self.echo.retain(|(_, e)| survives_cancel(e, source));
+        if source.is_none() {
+            self.active.clear();
+            self.releasing.clear();
+        }
+        self.release(source);
+    }
+
+    /// Stage the release of `source`'s notes (all when `None`) at the start of this block on
+    /// every channel, and echo it to the recorder. When a channel's stage is full the release
+    /// is owed instead: staged first in the next block (whose stage is still empty then), with
+    /// the source's later events waiting in the hold behind it (`place_live`). Never dropped.
+    fn release(&mut self, source: Option<EventSource>) {
+        let ev = TimedEvent::new(0, source.unwrap_or(EventSource::Transport), 0, EventKind::AllNotesOff { source });
+        let mut staged = true;
+        // the channels the stage has room for: one beyond it is staged nothing at all (counted
+        // where its events are refused; issue #60), this release included, and counting it as
+        // "full" owed the release again every block, for good, cutting every other channel's
+        // notes each block (independent review of 6180048666; more racks than the stage)
+        for ci in 0..self.plan.channels.len().min(self.stage.events.len()) {
+            staged &= self.stage.push(ci, ev);
+        }
+        if !staged {
+            return self.owe_release(source);
+        }
+        match source {
+            None => self.owed_releases.clear(),
+            Some(_) => self.owed_releases.retain(|o| *o != source),
+        }
+        self.echo_event(ECHO_ALL_CHANNELS, ev);
+    }
+
+    /// Owe the release of `source` (every source when `None`). Never more than
+    /// [`OWED_RELEASES`]: the callers take no input while the list is full
+    /// ([`Self::takes_live_input`], [`Self::takes_command`]), and one input owes at most one release.
+    fn owe_release(&mut self, source: Option<EventSource>) {
+        if self.owed_releases.iter().any(|o| o.is_none() || *o == source) {
+            return;
+        }
+        if source.is_none() {
+            self.owed_releases.clear();
+        }
+        debug_assert!(self.owed_releases.len() < OWED_RELEASES, "input taken while the owed releases were full");
+        if self.owed_releases.len() < OWED_RELEASES {
+            self.owed_releases.push(source);
+        } else {
+            self.status.dropped_events.incr();
+        }
+    }
+
+    /// Whether the engine can take another live input (direct or held) in this block: not
+    /// within [`COMMAND_OWED_RESERVE`] of a full list of owed releases (it could owe one more).
+    fn takes_live_input(&self) -> bool {
+        self.owed_releases.len() < OWED_RELEASES - COMMAND_OWED_RESERVE
+    }
+
+    /// Whether the engine can take another command in this block: not while the list of owed
+    /// releases is full (it could owe one more). Only commands fill the last
+    /// [`COMMAND_OWED_RESERVE`] entries, and every block begins by staging owed releases into
+    /// an empty stage, so MIDI traffic cannot keep the commands waiting.
+    fn takes_command(&self) -> bool {
+        self.owed_releases.len() < OWED_RELEASES
+    }
+
+    fn owes_release(&self, source: EventSource) -> bool {
+        self.owed_releases.iter().any(|o| o.is_none_or(|s| s == source)) || self.owed_pedal_lifts.iter().any(|(_, e)| e.source == source)
+    }
+
+    /// Owe a pedal lift (a sustain pedal-up or a Reset All Controllers) a full stage refused to
+    /// `channel`: a held pedal must not keep its notes sounding. Beyond [`OWED_PEDAL_LIFTS`] the
+    /// source's release is owed instead (it ends the notes the pedal holds).
+    fn owe_pedal_lift(&mut self, channel: rawdawg_types::ChannelId, ev: TimedEvent) {
+        if self.owed_pedal_lifts.len() < OWED_PEDAL_LIFTS {
+            self.owed_pedal_lifts.push((channel, ev));
+        } else {
+            self.owe_release(Some(ev.source));
+        }
+    }
+
+    /// Stage the pedal lifts owed from the last block, at its start, in the order they were
+    /// owed; one whose channel's stage is still full stays owed, one whose channel is gone is
+    /// dropped (counted). Call after [`Self::deliver_owed_releases`].
+    fn deliver_owed_pedal_lifts(&mut self) {
+        let mut keep = 0;
+        for i in 0..self.owed_pedal_lifts.len() {
+            let (channel, mut ev) = self.owed_pedal_lifts[i];
+            ev.frame = 0;
+            match self.plan.channel_index(channel) {
+                Some(ci) if self.stage.push(ci, ev) => self.echo_event(ci, ev),
+                Some(_) => {
+                    self.owed_pedal_lifts[keep] = (channel, ev);
+                    keep += 1;
+                }
+                None => self.status.dropped_events.incr(),
+            }
+        }
+        self.owed_pedal_lifts.truncate(keep);
+    }
+
+    /// Stage the releases owed from the last block. Call first in a block: its stage is empty.
+    fn deliver_owed_releases(&mut self) {
+        let n = self.owed_releases.len();
+        if n == 0 {
+            return;
+        }
+        let mut owed = [None; OWED_RELEASES];
+        owed[..n].copy_from_slice(&self.owed_releases);
+        self.owed_releases.clear();
+        for source in owed.into_iter().take(n) {
+            self.release(source);
+        }
+    }
+
+    /// Keep a staged live event for the recorder, whatever the recording state when it was
+    /// staged: the block's state is known once all its commands were taken, and
+    /// [`Self::send_echo`] decides then. Bounded; what does not fit is counted there, when the
+    /// block records.
+    fn echo_event(&mut self, channel: usize, ev: TimedEvent) {
+        if self.echo.len() < self.echo.capacity() {
+            self.echo.push((channel, ev));
+        } else {
+            self.echo_lost += 1;
+        }
+    }
+
+    /// Send this block's echo to the recorder, with the project frames its events land on: only
+    /// what is still staged once every input of the block was taken (a cancellation drops its
+    /// source's events from both), and the releases cancellations staged. Called after
+    /// [`Self::schedule_block`] scheduled the block's `frames`: an event's offset is mapped to a
+    /// project frame through where the block's transport went (`block_map`, every loop wrap of
+    /// the block included), so an event after a wrap lands inside the loop, not past its end;
+    /// its clock is the block's first clock frame plus the offset.
+    fn send_echo(&mut self, frames: usize) {
+        self.flush_record_end();
+        // in the order the processors apply them, not the order they were staged in (review
+        // 6177186418: a pedal pressed earlier in the block but staged later took the pedal
+        // from the one that pressed it last)
+        sort_echo(&mut self.echo, &mut self.echo_scratch);
+        // one recording state for the whole block: the one its commands left
+        if self.recording && self.playing {
+            let block_clock = self.transport_clock - frames as i64;
+            // an end still waiting for room goes first: nothing of a later recording overtakes
+            // it; then the recording's start, before its first event
+            if self.record_end.is_none()
+                && !self.recording_open
+                && self.record.push(Recorded::Start { frame: self.block_map.frame_at(0), clock: block_clock, mode: self.mode, revision: self.plan.revision }).is_ok()
+            {
+                self.recording_open = true;
+            }
+            if self.recording_open {
+                self.status.record_overflows.add(self.echo_lost as u64);
+                for i in 0..self.echo.len() {
+                    let ev = self.echo[i].1;
+                    let at = ev.frame as usize;
+                    let frame = self.block_map.frame_at(at);
+                    if self.record.push(Recorded::Event(RecordedEvent { frame, clock: block_clock + at as i64, event: ev })).is_err() {
+                        self.status.record_overflows.incr();
+                    }
+                }
+            } else {
+                // no room for the start (or an end still waits): the block is not recorded
+                self.status.record_overflows.add((self.echo.len() + self.echo_lost) as u64);
+            }
+        }
+        self.echo.clear();
+        self.echo_lost = 0;
+    }
+
+    /// The offset a live event of `source` asked for at `requested`, moved after the source's
+    /// previous event in this block; `None` when that is past the block's end.
+    fn ordered_offset(&mut self, source: EventSource, requested: u32) -> Option<u32> {
+        let slot = self.live_order[..self.live_order_len].iter().position(|(s, _)| *s == source);
+        let last = match slot {
+            Some(i) => Some(self.live_order[i].1),
+            None => self.live_order_rest,
+        };
+        let offset = last.map_or(requested, |l| requested.max(l + 1));
+        if offset as usize >= self.block_frames.max(1) {
+            return None;
+        }
+        match slot {
+            Some(i) => self.live_order[i].1 = offset,
+            None if self.live_order_len < LIVE_ORDER_SOURCES => {
+                self.live_order[self.live_order_len] = (source, offset);
+                self.live_order_len += 1;
+            }
+            None => self.live_order_rest = Some(offset),
+        }
+        Some(offset)
+    }
+
+    /// Recording stops here (Rec off, Stop, Pause; handled at the start of a block, so the
+    /// clock is the end of the last block recorded): when a recording is open on the record
+    /// queue, its `End` follows every event already sent. When the queue is full it waits
+    /// ([`Self::flush_record_end`]), and nothing is queued before it.
+    fn end_recording(&mut self) {
+        if !self.recording_open {
+            return; // nothing recorded since the last end (or ever): no take to end
+        }
+        self.recording_open = false;
+        if self.record_end.is_none() {
+            self.record_end = Some(self.transport_clock);
+            self.status.pending_record_end.store(self.transport_clock, Ordering::Release);
+        }
+        self.flush_record_end();
+    }
+
+    /// Send the end of a recording that waits for room in the record queue. While it waits it
+    /// is published ([`EngineStatus::pending_record_end`]): a stream retired before the next
+    /// block still hands it over.
+    fn flush_record_end(&mut self) {
+        if let Some(clock) = self.record_end
+            && self.record.push(Recorded::End { clock }).is_ok()
+        {
+            self.record_end = None;
+            self.status.pending_record_end.store(NO_RECORD_END, Ordering::Release);
+        }
+    }
+
+    /// Hold a live event for a later block, at its place by arrival: an event held a second
+    /// time (it did not fit in its block) goes back before the later events of its source, not
+    /// behind them. When the hold is full the event is dropped and its source cancelled here,
+    /// at this point of its stream (both counted): playing it at once instead could put a
+    /// release before the note it ends, which the hold still has.
+    fn hold_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64, seq: u64) {
+        if self.pending_live.len() < MAX_PENDING_LIVE {
+            let at = self.pending_live.partition_point(|h| h.3 < seq);
+            self.pending_live.insert(at, (channel, event, stream_frame, seq));
+        } else {
+            self.status.late_events.incr();
+            self.status.dropped_events.incr();
+            self.cancel(Some(event.source));
+        }
+    }
+
+    /// The arrival number of a live event entering the engine now.
+    fn next_seq(&mut self) -> u64 {
+        self.live_seq += 1;
+        self.live_seq
+    }
+
+    fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32, seq: u64) {
+        // the source's release is owed (it did not fit in this block): what it sends after
+        // waits for the next block, where the release comes first
+        if self.owes_release(event.source) {
+            let next_block = self.rendered + self.block_frames as u64;
+            return self.hold_live(channel, event, next_block, seq);
+        }
         // an all-notes-off (a disconnected device's release, focus loss) also cancels that
         // source's notes still waiting for a later block, or they would start after it
         if let EventKind::AllNotesOff { source } = event.kind {
@@ -398,12 +1267,51 @@ impl Engine {
             self.status.dropped_events.incr();
             return;
         };
+        // ...and its notes already staged earlier in this block on this channel (the release
+        // sorts to the block start, so a staged note-on would sound after it)
+        if let EventKind::AllNotesOff { source } = event.kind {
+            self.stage.purge_channel(ci, source);
+            self.echo.retain(|(c, e)| *c != ci || survives_cancel(e, source));
+        }
+        // after the source's previous event in this block, or the next block when it is full
+        let Some(offset) = self.ordered_offset(event.source, offset) else {
+            let next_block = self.rendered + self.block_frames as u64;
+            return self.hold_live(channel, event, next_block, seq);
+        };
         let mut ev = event;
-        ev.frame = offset.min(self.block_frames.saturating_sub(1) as u32);
-        if !self.stage.push(ci, ev) {
-            self.status.dropped_events.incr();
-        } else if self.recording && self.playing && self.record.push(RecordedEvent { frame: self.position + i64::from(ev.frame), event: ev }).is_err() {
-            self.status.record_overflows.incr();
+        ev.frame = offset;
+        if self.stage.push(ci, ev) {
+            self.echo_event(ci, ev);
+            return;
+        }
+        self.status.dropped_events.incr();
+        // a release that does not fit must not leave its note sounding: the source's release
+        // is owed to the next block instead (all of its notes end there). All Notes Off
+        // (CC 123) is a release too, a note off for each note of its channel (MIDI 1.0)
+        match ev.kind {
+            EventKind::NoteOff { .. } | EventKind::Control { cc: 123, .. } => self.owe_release(Some(ev.source)),
+            // a pedal lift that does not fit must not leave the pedal holding its notes: owed to
+            // its channel, first in the next block (review 6163823108)
+            EventKind::Control { cc: 64, value } if value < 0.5 => self.owe_pedal_lift(channel, ev),
+            EventKind::Control { cc: 121, .. } => self.owe_pedal_lift(channel, ev),
+            EventKind::AllNotesOff { source } => self.owe_release(source),
+            _ => {}
+        }
+    }
+
+    /// A live event due at `stream_frame`: inside this block at its frame, held when it is due
+    /// later, played at once and counted as late when its frame has passed.
+    fn place_timed(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64) {
+        let start = self.rendered;
+        let seq = self.next_seq();
+        if stream_frame < start {
+            // already past: as soon as possible, and counted
+            self.status.late_events.incr();
+            self.place_live(channel, event, 0, seq);
+        } else if stream_frame < start + self.block_frames as u64 {
+            self.place_live(channel, event, (stream_frame - start) as u32, seq);
+        } else {
+            self.hold_live(channel, event, stream_frame, seq);
         }
     }
 
@@ -416,22 +1324,36 @@ impl Engine {
                 }
             }
             EngineCommand::Stop => {
+                self.end_recording();
+                // a count-in under way is stopped too: it would start playing (and recording)
+                self.count_in_left = 0;
                 self.playing = false;
                 self.pending_stop_release = true;
                 self.position = 0;
                 self.reseek_cursor();
             }
             EngineCommand::Pause => {
+                self.end_recording();
+                self.count_in_left = 0;
                 self.playing = false;
                 self.pending_stop_release = true;
             }
             EngineCommand::SeekTick(t) => {
-                let f = self.plan.tempo.tick_to_frame(rawdawg_types::units::Tick(t.max(0)), self.sample_rate);
-                self.pending_seek = Some(f);
+                // the playhead moves now, in command order: a Stop after it returns to the start,
+                // a count-in after it is timed at the new position. Only the release of the
+                // scheduled notes waits for the end of the commands, as for Stop
+                self.position = self.plan.tempo_for(self.mode).tick_to_frame(rawdawg_types::units::Tick(t.max(0)), self.sample_rate);
+                self.pending_stop_release = true;
+                self.reseek_cursor();
             }
             EngineCommand::SetMode(m) => {
                 if m != self.mode {
+                    // the playhead keeps its tick: the modes convert ticks and frames with their
+                    // own tempo maps (Plan::tempo_for)
+                    let tick = rawdawg_types::units::Tick(self.current_tick());
                     self.mode = m;
+                    self.position = self.plan.tempo_for(m).tick_to_frame(tick, self.sample_rate);
+                    self.publish_tempo();
                     self.pending_stop_release = true;
                     self.reseek_cursor();
                 }
@@ -448,15 +1370,23 @@ impl Engine {
                 }
             }
             EngineCommand::SetRecording(b) => {
+                if !b {
+                    self.end_recording();
+                }
                 self.recording = b;
                 self.status.recording.store(b, Ordering::Relaxed);
+            }
+            EngineCommand::PlayWithCountInBars { bars } => {
+                // the bars of the meter where playback will start, as the ruler shows it there
+                let meter = self.plan.meter.meter_at(rawdawg_types::units::Tick(self.current_tick()));
+                self.handle_command(EngineCommand::PlayWithCountIn { beats: bars.saturating_mul(u32::from(meter.numerator)) });
             }
             EngineCommand::PlayWithCountIn { beats } => {
                 if !self.playing && self.count_in_left <= 0 {
                     let tick = rawdawg_types::units::Tick(self.current_tick());
                     let beat_ticks = self.plan.meter.meter_at(tick).beat_ticks();
-                    let f0 = self.plan.tempo.tick_to_frame(tick, self.sample_rate);
-                    let f1 = self.plan.tempo.tick_to_frame(rawdawg_types::units::Tick(tick.0 + beat_ticks.0), self.sample_rate);
+                    let f0 = self.plan.tempo_for(self.mode).tick_to_frame(tick, self.sample_rate);
+                    let f1 = self.plan.tempo_for(self.mode).tick_to_frame(rawdawg_types::units::Tick(tick.0 + beat_ticks.0), self.sample_rate);
                     self.count_in_beat_frames = (f1 - f0).max(1);
                     self.count_in_total = self.count_in_beat_frames * i64::from(beats.min(64));
                     self.count_in_left = self.count_in_total;
@@ -466,35 +1396,18 @@ impl Engine {
                     }
                 }
             }
-            EngineCommand::Live { channel, event } => self.place_live(channel, event, 0),
-            EngineCommand::LiveAt { channel, event, stream_frame } => {
-                let start = self.rendered;
-                if stream_frame < start {
-                    // already past: as soon as possible, and counted
-                    self.status.late_events.incr();
-                    self.place_live(channel, event, 0);
-                } else if stream_frame < start + self.block_frames as u64 {
-                    self.place_live(channel, event, (stream_frame - start) as u32);
-                } else if self.pending_live.len() < MAX_PENDING_LIVE {
-                    self.pending_live.push((channel, event, stream_frame));
-                } else {
-                    self.status.late_events.incr();
-                    self.place_live(channel, event, 0);
-                }
+            EngineCommand::Live { channel, event } => {
+                let seq = self.next_seq();
+                self.place_live(channel, event, 0, seq)
             }
-            EngineCommand::Panic { source } => {
-                // held timed events of that source must not start notes after the panic
-                self.purge_pending(source);
-                for ci in 0..self.plan.channels.len() {
-                    let ev = TimedEvent::new(0, source.unwrap_or(EventSource::Transport), 0, EventKind::AllNotesOff { source });
-                    if !self.stage.push(ci, ev) {
-                        self.status.dropped_events.incr();
-                    }
-                }
-                if source.is_none() {
-                    self.active.clear();
-                }
+            EngineCommand::LiveAt { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame),
+            EngineCommand::Panic { source } => self.cancel(source),
+            // each number applies once: a second copy would cut the live input sent after it
+            EngineCommand::GlobalPanic(PanicEpoch(epoch)) if epoch > self.epoch_seen => {
+                self.cancel(None);
+                self.epoch_seen = epoch;
             }
+            EngineCommand::GlobalPanic(_) => {}
             EngineCommand::SetMasterProtection(b) => self.plan.master_protection = b,
             EngineCommand::SetMonitor(target) => {
                 self.monitor_target = target;
@@ -523,20 +1436,53 @@ impl Engine {
     fn release_all_scheduled(&mut self) {
         // note-offs for every active scheduled note at frame 0
         while let Some(n) = self.active.pop() {
+            self.release_scheduled(n, 0);
+        }
+    }
+
+    /// Stage a scheduled note's release at `at`. When its channel's stage is full the note is
+    /// kept (`releasing`) and its release staged first in the next block, where the stage is
+    /// still empty: a transport note is never left sounding for lack of room.
+    fn release_scheduled(&mut self, n: ScheduledNote, at: u32) {
+        let ev = TimedEvent::note_off(at, EventSource::Transport, n.midi_channel, n.id, n.pitch);
+        if self.stage.push(n.channel_index as usize, ev) {
+            return;
+        }
+        if self.releasing.len() < self.releasing.capacity() {
+            self.releasing.push(n);
+        } else {
+            self.status.dropped_events.incr();
+        }
+    }
+
+    /// Stage the releases kept from the last block. Call first in a block.
+    fn retry_scheduled_releases(&mut self) {
+        let mut keep = 0;
+        for i in 0..self.releasing.len() {
+            let n = self.releasing[i];
             let ev = TimedEvent::note_off(0, EventSource::Transport, n.midi_channel, n.id, n.pitch);
             if !self.stage.push(n.channel_index as usize, ev) {
-                self.status.dropped_events.incr();
+                self.releasing[keep] = n;
+                keep += 1;
             }
         }
+        self.releasing.truncate(keep);
     }
 
     /// Schedule transport note events for `[self.position, self.position + frames)`.
     /// Handles loop wrap inside the block (notes crossing the end are truncated).
     fn schedule_block(&mut self, frames: usize) {
         self.span_count = 0;
+        self.ctrl_budget = MAX_CONTROLLERS_PER_BLOCK;
+        self.ctrl_chased = false;
+        // a block the transport does not play (stopped, counting in) plays no span: its start is
+        // the playhead, but nothing of the song sounds in it (the metronome clicks none of its
+        // beats, also when a count-in ends inside it and playback starts with the next block)
+        self.block_map = BlockMap { first_start: self.position, first_len: if self.playing { frames } else { 0 }, loop_start: 0, loop_len: 0 };
         if !self.playing {
             return;
         }
+        self.transport_clock += frames as i64;
         let mut block_offset = 0usize;
         let mut remaining = frames;
         while remaining > 0 {
@@ -551,10 +1497,7 @@ impl Engine {
                 let n = self.active[i];
                 if n.off_frame < end {
                     let off_at = (n.off_frame - start).max(0) as u32 + block_offset as u32;
-                    let ev = TimedEvent::note_off(off_at, EventSource::Transport, n.midi_channel, n.id, n.pitch);
-                    if !self.stage.push(n.channel_index as usize, ev) {
-                        self.status.dropped_events.incr();
-                    }
+                    self.release_scheduled(n, off_at);
                     self.active.swap_remove(i);
                 } else {
                     i += 1;
@@ -581,6 +1524,105 @@ impl Engine {
                     }
                 }
             }
+            // recorded controllers: the latest of each (channel, CC / bend / pressure) before the
+            // playhead, so a bend held there is in place when playback starts, seeks or loops
+            // back. One binary search per controller in the schedule's index (at most
+            // MAX_CHASED_CONTROLLERS of them), however long the recording before it; within the
+            // block's controller budget, the rest in the next block. One with none before it
+            // keeps its value
+            if self.ctrl_chase && !self.ctrl_chased {
+                self.ctrl_chase = false;
+                self.ctrl_chased = true;
+                self.chase_reads = 0;
+                // the latest of each key before the playhead (its position in the schedule, or
+                // none), by key: the keys are sorted, so a key's list is found by binary search
+                let n_keys = self.schedule().controller_chase.len();
+                let mut latest = [u32::MAX; crate::schedule::MAX_CHASED_CONTROLLERS];
+                for (k, slot) in latest.iter_mut().enumerate().take(n_keys) {
+                    let mut reads = 0usize;
+                    let list = &self.schedule().controller_chase[k];
+                    let n = partition_point_counted(list, |ix| (ix as usize) < self.ctrl_cursor, &mut reads);
+                    if n > 0 {
+                        *slot = list[n - 1];
+                    }
+                    self.chase_reads += reads;
+                }
+                // the state they leave, one write per controller still to restore (`chase_pending`:
+                // all of them after a seek, a loop or a skip, and any whose value due in a block
+                // found no room): a value, or its default when a reset of all controllers on its
+                // channel came after it; a reset writes the defaults of what it covers that has no
+                // value of its own here; the reset itself is never sent (its pedal-up would
+                // release notes a later pedal-down holds). Within the restore's quarter of each
+                // channel's stage and MAX_CHASED_CONTROLLERS writes a block, each a few binary
+                // searches; what does not fit stays to restore at the next block (worked out
+                // afresh there), a reset from the default it stopped at, so a restore always gets
+                // further
+                // A controller whose rack (channel) has no room left this block stays pending and the
+                // others go on: one busy rack never holds back another's restore. Only the block's
+                // write cap ends the walk
+                let mut writes = 0usize;
+                'keys: for step in 0..n_keys {
+                    // from where the last restore stopped at the block's cap, round: a controller
+                    // pending again and again early in the order never holds back the later ones
+                    let k = (self.chase_start + step) % n_keys;
+                    if self.chase_pending[k / 64] & (1 << (k % 64)) == 0 {
+                        continue;
+                    }
+                    let sustain = |c: &crate::schedule::ScheduledController| matches!(c.kind, rawdawg_project::ControllerKind::Cc { cc: 64, .. });
+                    let keep_pedal = self.chase_keep_pedal[k / 64] & (1 << (k % 64)) != 0;
+                    if latest[k] != u32::MAX {
+                        let c = self.schedule().controllers[latest[k] as usize];
+                        if keep_pedal && sustain(&c) {
+                            // a plan swap's restore leaves the pedal as it is
+                        } else if c.is_controller_reset() {
+                            let skip = usize::from(self.chase_from[k]);
+                            for (n, d) in c.reset_writes().into_iter().enumerate().skip(skip) {
+                                // a controller set after the reset keeps its value; one set before it
+                                // takes the default, written by its own restore when that is
+                                // pending, else here (a refused reset restored on its own)
+                                let own = self
+                                    .schedule()
+                                    .controller_chase_keys
+                                    .binary_search(&d.key())
+                                    .ok()
+                                    .is_some_and(|j| latest[j] != u32::MAX && (latest[j] > latest[k] || self.chase_pending[j / 64] & (1 << (j % 64)) != 0));
+                                if !own && !(keep_pedal && sustain(&d)) {
+                                    match self.stage_restored(d, block_offset, &mut writes) {
+                                        Restored::Written => {}
+                                        Restored::NoRoom => {
+                                            // this reset goes on from this default when its rack has room
+                                            self.chase_from[k] = n as u8;
+                                            continue 'keys;
+                                        }
+                                        Restored::BlockFull => {
+                                            self.chase_from[k] = n as u8;
+                                            self.chase_start = k;
+                                            break 'keys;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let reset_key = (c.channel_index, c.midi_channel, 121);
+                            let reset_after = c.reset_default().is_some()
+                                && self.schedule().controller_chase_keys.binary_search(&reset_key).ok().is_some_and(|j| latest[j] != u32::MAX && latest[j] > latest[k]);
+                            let c = if reset_after { c.reset_default().unwrap_or(c) } else { c };
+                            match self.stage_restored(c, block_offset, &mut writes) {
+                                Restored::Written => {}
+                                Restored::NoRoom => continue 'keys,
+                                Restored::BlockFull => {
+                                    self.chase_start = k;
+                                    break 'keys;
+                                }
+                            }
+                        }
+                    }
+                    self.chase_pending[k / 64] &= !(1 << (k % 64));
+                    self.chase_keep_pedal[k / 64] &= !(1 << (k % 64));
+                    self.chase_from[k] = 0;
+                }
+                self.ctrl_chase = self.chase_pending.iter().any(|w| *w != 0);
+            }
             // automation events in [start, end)
             while let Some(p) = self.schedule().params.get(self.param_cursor).copied() {
                 if p.frame >= end {
@@ -594,6 +1636,35 @@ impl Engine {
                 let ev = TimedEvent::new(at, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value });
                 if !self.stage.push(p.slot as usize, ev) {
                     self.status.dropped_events.incr();
+                }
+            }
+            // recorded controllers in [start, end), before the note-ons of the same frame (a bend
+            // recorded with a note is in place when it starts). At most the block's controller
+            // budget: past it the rest of the span is skipped in one step (counted), and the next
+            // block restores each controller's latest value, so the stage keeps room for notes
+            // and the callback's work stays bounded however dense the recording
+            while let Some(c) = self.schedule().controllers.get(self.ctrl_cursor).copied() {
+                if c.frame >= end {
+                    break;
+                }
+                if self.ctrl_budget == 0 {
+                    let skipped = self.schedule().controllers[self.ctrl_cursor..].partition_point(|c| c.frame < end);
+                    self.ctrl_cursor += skipped;
+                    self.status.dropped_events.add(skipped as u64);
+                    self.restore_all_controllers();
+                    break;
+                }
+                self.ctrl_cursor += 1;
+                if c.frame < start {
+                    continue;
+                }
+                self.ctrl_budget -= 1;
+                let at = (c.frame - start) as u32 + block_offset as u32;
+                if !self.stage.push_controller(c.channel_index as usize, c.event(at), false) {
+                    // no room for it: counted, and its controller restored at the next block
+                    // (whatever a restore under way has already passed)
+                    self.status.dropped_events.incr();
+                    self.restore_controller(c.key());
                 }
             }
             // note-ons in [start, end)
@@ -614,15 +1685,15 @@ impl Engine {
                 if n.off_frame < end {
                     // note ends within this span as well
                     let off_at = (n.off_frame - start) as u32 + block_offset as u32;
-                    let off = TimedEvent::note_off(off_at.max(on_at), EventSource::Transport, n.midi_channel, n.id, n.pitch);
-                    if !self.stage.push(n.channel_index as usize, off) {
-                        self.status.dropped_events.incr();
-                    }
+                    self.release_scheduled(n, off_at.max(on_at));
                 } else if self.active.len() < self.active.capacity() {
                     self.active.push(n);
                 } else {
                     self.status.dropped_events.incr();
                 }
+            }
+            if block_offset == 0 {
+                self.block_map.first_len = span_end;
             }
             if span_end > 0 {
                 if self.span_count < MAX_SPANS {
@@ -639,12 +1710,12 @@ impl Engine {
                 // loop boundary: truncate everything still active, wrap
                 let at = block_offset as u32;
                 while let Some(n) = self.active.pop() {
-                    let ev = TimedEvent::note_off(at.saturating_sub(1), EventSource::Transport, n.midi_channel, n.id, n.pitch);
-                    if !self.stage.push(n.channel_index as usize, ev) {
-                        self.status.dropped_events.incr();
-                    }
+                    self.release_scheduled(n, at.saturating_sub(1));
                 }
                 self.position = self.schedule().loop_start_frame;
+                // every later span of the block is a pass of the loop from its start
+                self.block_map.loop_start = self.position;
+                self.block_map.loop_len = (sched_end - self.position).max(1) as usize;
                 self.reseek_cursor();
                 if span_end == 0 {
                     break;
@@ -659,12 +1730,13 @@ impl Engine {
     pub fn streams_ready(&mut self, frames: usize) -> bool {
         // apply queued transport commands first so the position/mode are current
         while let Some(cmd) = self.commands.pop() {
+            self.commands_applied += 1;
             self.handle_command(cmd);
         }
         if !self.playing || self.mode != TransportMode::Song {
             return true;
         }
-        let pos = self.pending_seek.unwrap_or(self.position);
+        let pos = self.position;
         let (start, end) = (pos, pos + frames as i64);
         let mut ready = true;
         for clip in self.plan.audio_clips.iter_mut() {
@@ -926,7 +1998,18 @@ impl Engine {
                 self.reseek_cursor();
             }
         }
-        self.status.count_in_frames.store(self.count_in_left.max(0), Ordering::Relaxed);
+    }
+
+    /// Metronome sound for block offsets `from..to`: the click under way, decaying.
+    fn metronome_ring(&mut self, l: &mut [f32], r: &mut [f32], from: usize, to: usize, decay: f32) {
+        for i in from..to {
+            if self.metronome_env > 1e-4 {
+                let s = self.metronome.next() * self.metronome_env;
+                self.metronome_env *= decay;
+                l[i] += s;
+                r[i] += s;
+            }
+        }
     }
 
     fn metronome_block(&mut self, l: &mut [f32], r: &mut [f32]) {
@@ -935,46 +2018,43 @@ impl Engine {
             return;
         }
         let frames = l.len();
-        let start = self.position - frames as i64; // position already advanced
-        let beat_ticks = self.plan.meter.meter_at(rawdawg_types::units::Tick(self.current_tick())).beat_ticks();
-        let mut first_tick = self.plan.tempo.first_tick_at_or_after_frame(start, self.sample_rate);
-        // round up to beat boundary
-        let rem = first_tick.0.rem_euclid(beat_ticks.0);
-        if rem != 0 {
-            first_tick = rawdawg_types::units::Tick(first_tick.0 - rem + beat_ticks.0);
-        }
-        let mut click_frames: [i64; 8] = [i64::MAX; 8];
-        let mut n_clicks = 0;
-        let mut t = first_tick;
-        while n_clicks < 8 {
-            let f = self.plan.tempo.tick_to_frame(t, self.sample_rate);
-            if f >= start + frames as i64 {
+        let decay = (-1.0 / (0.03 * self.sample_rate.as_f64() as f32)).exp();
+        // the beats of the transport spans this block played: the first, then each pass of the
+        // loop after a wrap inside the block (BlockMap), so a beat before or after the wrap
+        // clicks where it was played. Each click is rendered as it is found: as many as the
+        // block holds (at most one a frame), none dropped
+        let map = self.block_map;
+        let mut done = 0usize;
+        let (mut span_start, mut offset, mut len) = (map.first_start, 0usize, map.first_len.min(frames));
+        loop {
+            if len > 0 {
+                // the ruler's beats: each meter's from where it starts (MeterMap::beat_at_or_after)
+                let first = self.plan.tempo_for(self.mode).first_tick_at_or_after_frame(span_start, self.sample_rate);
+                let mut t = self.plan.meter.beat_at_or_after(first);
+                loop {
+                    let f = self.plan.tempo_for(self.mode).tick_to_frame(t, self.sample_rate);
+                    if f >= span_start + len as i64 {
+                        break;
+                    }
+                    if f >= span_start {
+                        let at = offset + (f - span_start) as usize;
+                        self.metronome_ring(l, r, done, at, decay);
+                        done = at;
+                        let pos = self.plan.meter.position(t);
+                        self.metronome.set_frequency(if pos.beat == 0 && pos.tick == 0 { 1760.0 } else { 1320.0 });
+                        self.metronome.reset_phase(0.0);
+                        self.metronome_env = 0.5;
+                    }
+                    t = self.plan.meter.beat_at_or_after(rawdawg_types::units::Tick(t.0 + 1));
+                }
+            }
+            offset += len;
+            if offset >= frames || map.loop_len == 0 {
                 break;
             }
-            if f >= start {
-                click_frames[n_clicks] = f - start;
-                n_clicks += 1;
-            }
-            t = rawdawg_types::units::Tick(t.0 + beat_ticks.0);
+            (span_start, len) = (map.loop_start, map.loop_len.min(frames - offset));
         }
-        let decay = (-1.0 / (0.03 * self.sample_rate.as_f64() as f32)).exp();
-        let mut ci = 0;
-        for i in 0..frames {
-            if ci < n_clicks && click_frames[ci] as usize == i {
-                let tick_pos = self.plan.tempo.frame_to_tick_floor(start + i as i64, self.sample_rate);
-                let bar_start = self.plan.meter.position(tick_pos).beat == 0;
-                self.metronome.set_frequency(if bar_start { 1760.0 } else { 1320.0 });
-                self.metronome.reset_phase(0.0);
-                self.metronome_env = 0.5;
-                ci += 1;
-            }
-            if self.metronome_env > 1e-4 {
-                let s = self.metronome.next() * self.metronome_env;
-                self.metronome_env *= decay;
-                l[i] += s;
-                r[i] += s;
-            }
-        }
+        self.metronome_ring(l, r, done, frames, decay);
     }
 
     /// Render one block into `out_l`/`out_r` (already zeroed, equal length ≤ max_frames).
@@ -993,34 +2073,96 @@ impl Engine {
         // 2. commands (timed live events due in this block first)
         self.stage.clear();
         self.block_frames = frames;
-        self.status.block_wall_us.store(rawdawg_rt::clock::now_us(), Ordering::Relaxed);
-        self.status.block_frames.store(frames as u32, Ordering::Relaxed);
+        // the stamp timed input is placed with: odd sequence while its three fields change
+        self.status.stamp_seq.fetch_add(1, Ordering::AcqRel);
+        self.status.block_wall_us.store(rawdawg_rt::clock::now_us(), Ordering::Release);
+        self.status.block_frames.store(frames as u32, Ordering::Release);
         self.status.block_start_frame.store(self.rendered, Ordering::Release);
+        self.status.stamp_seq.fetch_add(1, Ordering::AcqRel);
         let block_end = self.rendered + frames as u64;
-        let mut i = 0;
-        while i < self.pending_live.len() {
-            if self.pending_live[i].2 < block_end {
-                let (channel, event, at) = self.pending_live.swap_remove(i);
-                let offset = at.saturating_sub(self.rendered) as u32;
-                self.place_live(channel, event, offset);
+        self.live_order_len = 0;
+        self.live_order_rest = None;
+        // held events due now, in the order they arrived (a source's order is its timing)
+        let mut keep = 0;
+        for i in 0..self.pending_live.len() {
+            let item = self.pending_live[i];
+            if item.2 < block_end {
+                self.due_live.push(item);
             } else {
-                i += 1;
+                self.pending_live[keep] = item;
+                keep += 1;
             }
         }
-        while let Some(cmd) = self.commands.pop() {
-            self.handle_command(cmd);
+        self.pending_live.truncate(keep);
+        // releases kept from the last block first (transport notes, then live sources), then
+        // what the live sources sent after theirs
+        self.retry_scheduled_releases();
+        self.deliver_owed_releases();
+        self.deliver_owed_pedal_lifts();
+        for i in 0..self.due_live.len() {
+            let (channel, event, at, seq) = self.due_live[i];
+            if !self.takes_live_input() {
+                // back into the hold at their place (they came from it: there is room)
+                self.hold_live(channel, event, at, seq);
+                continue;
+            }
+            let offset = at.saturating_sub(self.rendered) as u32;
+            self.place_live(channel, event, offset, seq);
+        }
+        self.due_live.clear();
+        // timed input sent by the threads that received it, then the UI's commands. A panic of
+        // every source is numbered, and so is the live input sent after it: live input sent
+        // before a panic already applied is dropped (it ended), and live input sent after one
+        // still queued waits until the commands reach it. Each queue gives at most what it held
+        // when the block began, and never more than MAX_INPUTS_PER_BLOCK: a producer refilling
+        // the slots this frees cannot keep the callback busy.
+        let mut live_budget = self.live_in.len().min(MAX_INPUTS_PER_BLOCK);
+        let mut command_budget = self.commands.len().min(MAX_INPUTS_PER_BLOCK);
+        loop {
+            while live_budget > 0 && self.takes_live_input() {
+                match self.live_in.peek() {
+                    Some(q) if q.epoch <= self.epoch_seen => {}
+                    _ => break,
+                }
+                let Some(q) = self.live_in.pop() else { break };
+                live_budget -= 1;
+                if q.epoch < self.epoch_seen {
+                    continue;
+                }
+                match q.input {
+                    LiveInput::Event { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame),
+                    LiveInput::Cancel { source } => self.cancel(Some(source)),
+                }
+            }
+            let epoch = self.epoch_seen;
+            while command_budget > 0 && self.takes_command() {
+                let Some(cmd) = self.commands.pop() else { break };
+                command_budget -= 1;
+                self.commands_applied += 1;
+                self.handle_command(cmd);
+                if self.epoch_seen != epoch {
+                    break;
+                }
+            }
+            if self.epoch_seen == epoch {
+                break;
+            }
         }
         if self.pending_stop_release {
             self.pending_stop_release = false;
             self.release_all_scheduled();
-        }
-        if let Some(f) = self.pending_seek.take() {
-            self.release_all_scheduled();
-            self.position = f;
-            self.reseek_cursor();
+            // stopped: the pedal the pattern pressed is lifted too, or it would hold the notes
+            // played live after (one pedal per MIDI channel, ADR 0012); Play restores it with
+            // the other controllers
+            if !self.playing {
+                self.release(Some(EventSource::Transport));
+            }
         }
         // 3. transport schedule
         self.schedule_block(frames);
+        // the recorder gets the live events this block plays, now that no input can drop them,
+        // placed on the transport spans the schedule played
+        self.send_echo(frames);
         // 4. channels → mixer buffers
         for m in &mut self.plan.mixer {
             m.buffer.clear(frames);
@@ -1034,20 +2176,28 @@ impl Engine {
         }
         // 4b. input monitoring (off by default): captured blocks → the chosen mixer channel
         self.render_monitor(frames);
+        // what processors (hosted plugins) are told: the playhead at the block's start (after a
+        // loop wrap too) and the tempo there, both on the tempo map this mode plays
+        let block_start = self.block_map.frame_at(0);
+        let tempo = self.plan.tempo_for(self.mode);
+        let start_ticks = tempo.frame_to_tick_f64(block_start, self.sample_rate);
+        let bpm = tempo.tempo_at(rawdawg_types::units::Tick(start_ticks.floor() as i64)).bpm().0;
+        self.status.tempo_bpm.store(bpm);
         let plan = &mut self.plan;
         let transport = TransportView {
             playing: self.playing,
-            block_start_frame: self.position - frames as i64,
-            tempo_bpm: self.status.tempo_bpm.load(),
-            position_quarters: (self.position - frames as i64) as f64 / plan.sample_rate.as_f64() * self.status.tempo_bpm.load() / 60.0,
+            block_start_frame: block_start,
+            tempo_bpm: bpm,
+            position_quarters: start_ticks / rawdawg_types::units::PPQ as f64,
             meter_numerator: 4,
             meter_denominator: 4,
             sample_rate: plan.sample_rate.as_f64(),
         };
         let mut voices = 0u64;
         for (ci, ch) in plan.channels.iter_mut().enumerate() {
-            let events = self.stage.events.get_mut(ci).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
-            sort_events(events);
+            let stage = &mut self.stage;
+            let events = stage.events.get_mut(ci).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
+            sort_events_with(events, &mut stage.scratch);
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             {
                 let mut outs: [&mut [f32]; 2] = [sl, sr];
@@ -1091,8 +2241,9 @@ impl Engine {
             // inserts
             for ii in 0..plan.mixer[mi].inserts.len() {
                 let slot = plan.mixer[mi].inserts[ii].slot;
-                let events = self.stage.events.get_mut(slot).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
-                sort_events(events);
+                let stage = &mut self.stage;
+                let events = stage.events.get_mut(slot).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
+                sort_events_with(events, &mut stage.scratch);
                 let (node, fx_in) = (&mut plan.mixer[mi], &mut plan.fx_in);
                 let ins = &mut node.inserts[ii];
                 let (bl, br) = node.buffer.stereo_mut(frames);
@@ -1261,9 +2412,16 @@ impl Engine {
         self.status.master_peak_r.fetch_max(rawdawg_dsp::math::peak(&out_r[..frames]));
         self.status.active_voices.store(voices, Ordering::Relaxed);
         self.status.playing.store(self.playing, Ordering::Relaxed);
+        // after `playing` (Release): a reader that loads this first (Acquire) and sees a count-in
+        // ended also sees the playing it ended in, never neither
+        self.status.count_in_frames.store(self.count_in_left.max(0), Ordering::Release);
         self.status.mode.store(self.mode as u8, Ordering::Relaxed);
         self.status.position_frame.store(self.position, Ordering::Relaxed);
         self.status.position_tick.store(self.current_tick(), Ordering::Relaxed);
+        self.status.transport_clock.store(self.transport_clock, Ordering::Relaxed);
+        // last of the block's transport state: a reader that sees these commands applied also
+        // sees what the block recorded and the transport it left (EngineHandle::applied)
+        self.status.commands_applied.store(self.commands_applied, Ordering::Release);
         self.status.blocks.incr();
         self.status.frames.fetch_add(frames as u64, Ordering::Relaxed);
         self.rendered += frames as u64;
@@ -1272,10 +2430,84 @@ impl Engine {
         self.status.max_block_ns.fetch_max(ns, Ordering::Relaxed);
     }
 
+    /// How many index entries the last catch-up of recorded controllers (at a start, seek or
+    /// loop) read: bounded by the controllers restored times the log of their events.
+    pub fn last_chase_reads(&self) -> usize {
+        self.chase_reads
+    }
+
     pub fn position_frame(&self) -> i64 {
         self.position
     }
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peak(engine: &mut Engine, blocks: usize) -> f32 {
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut peak = 0.0f32;
+        for _ in 0..blocks {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            peak = l.iter().chain(&r).fold(peak, |m, s| m.max(s.abs()));
+        }
+        peak
+    }
+
+    #[test]
+    fn a_numbered_panic_applies_once() {
+        let p = rawdawg_project::Project::new_default("t", serde_json::json!({}));
+        let ch = p.channels[0].id;
+        let limits = EngineLimits::DEFAULT;
+        let plan = crate::plan::compile(&p, 1, 256, &limits, &Default::default(), &crate::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        let mut live = handle.take_live_input().unwrap();
+        peak(&mut engine, 1);
+        handle.send(EngineCommand::Panic { source: None }).unwrap();
+        assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9), 256 + 10));
+        // a second copy of the same number (what a panic retried by its caller used to be):
+        // applied again it would cut the note sent after the first
+        assert!(handle.commands.push(EngineCommand::GlobalPanic(PanicEpoch(1))).is_ok());
+        assert!(peak(&mut engine, 40) > 0.01, "the copy of the panic erased the note sent after it");
+    }
+}
+
+#[cfg(test)]
+mod echo_order_tests {
+    use super::*;
+
+    #[test]
+    fn the_echo_is_sorted_by_frame_and_kind_keeping_the_arrival_order_of_equals() {
+        // the order the processors apply a block's events (`TimedEvent::schedule_cmp`: frame,
+        // kind, source, channel, …) and, among events equal in it, the order they came in,
+        // across the merge of several runs of 16: one device's pedal values at frames 50 and 10
+        // (equal but for the value, which the order does not look at), a note-on and a release
+        let dev = EventSource::MidiDevice(0);
+        let mut echo: Vec<(usize, TimedEvent)> = Vec::new();
+        for n in 0..40u16 {
+            let frame = if n % 2 == 0 { 50 } else { 10 };
+            echo.push((usize::from(n), TimedEvent::new(frame, dev, 0, EventKind::Control { cc: 64, value: f32::from(n) / 100.0 })));
+        }
+        echo.push((40, TimedEvent::note_on(10, dev, 0, 1, 60, 0.9)));
+        echo.push((41, TimedEvent::new(10, dev, 0, EventKind::AllNotesOff { source: Some(dev) })));
+        let mut scratch = Vec::with_capacity(echo.len());
+        let mut sorted = echo.clone();
+        sort_echo(&mut sorted, &mut scratch);
+        let mut want = vec![41];
+        want.extend((0..40).filter(|n| n % 2 == 1));
+        want.push(40);
+        want.extend((0..40).filter(|n| n % 2 == 0));
+        assert_eq!(sorted.iter().map(|(c, _)| *c).collect::<Vec<_>>(), want, "merged");
+        // the same without scratch room (by insertion only)
+        let mut sorted = echo.clone();
+        sort_echo(&mut sorted, &mut Vec::new());
+        assert_eq!(sorted.iter().map(|(c, _)| *c).collect::<Vec<_>>(), want, "by insertion");
     }
 }
