@@ -244,7 +244,10 @@ contains the selected channels, and a device without them is refused with what i
   of its own, CPAL lists ASIO before WASAPI and ASIO flags its first driver, so by the flag
   alone the rates, buffer sizes and hint shown for "System default" were the ASIO driver's
   while the stream opened was Windows' (independent review of 6180048666; the test fixture
-  now lists devices as Windows does).
+  now lists devices as Windows does). Only that system's default-flagged device describes it:
+  a stream without a device id opens it or nothing, so when it is not listed (unplugged, no
+  default audio system known) "System default" shows its rates and buffer sizes as unknown,
+  never another device's, and choosing it clears no draft rate or buffer (review 6181404888).
 - *ASIO's one-driver rule holds*: devices are resolved before any stream opens, drivers are
   listed only on request, and nothing is listed while an ASIO stream runs, output or input
   (Rescan, and choosing ASIO in Settings for the first time: `App::single_driver_backends_in_use`,

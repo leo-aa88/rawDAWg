@@ -6914,6 +6914,29 @@ fn settings_keep_the_asio_driver_and_the_windows_device_of_one_interface_apart()
 }
 
 #[test]
+fn system_default_shows_no_other_devices_capabilities_when_the_default_is_not_listed() {
+    use rawdawg_audio_io::AudioBackend::Wasapi;
+    // review 6181404888: "System default" opens the default audio system's default device
+    // (WASAPI's here) or nothing. With only the ASIO drivers listed (the Windows devices
+    // unplugged), Settings showed the first driver's one 128-frame buffer under it, and
+    // choosing it cleared a rate and a buffer by that driver's ranges
+    let mut snap = windows_with_a_scarlett();
+    snap.devices.retain(|d| d.backend != Wasapi);
+    let mut h = settings_on(snap);
+    assert_eq!((h.app.settings.device_id.clone(), h.app.settings.backend(&h.app.devices)), (None, Some(Wasapi)), "System default, of WASAPI");
+    let texts = h.drawn_texts();
+    assert!(!texts.iter().any(|t| t.contains("128 frames")), "no ASIO driver's buffer under System default: {texts:?}");
+    let buffers = list_of(&mut h, "Buffer", "Device default");
+    // unknown: the usual sizes, without milliseconds (its rate is unknown too)
+    assert!(buffers.contains(&"256 frames".to_owned()) && buffers.len() > 2, "its sizes are unknown, not the driver's: {buffers:?}");
+    // a draft rate and buffer stay when System default is chosen again
+    h.app.settings.sample_rate = Some(44_100);
+    h.app.settings.buffer = Some(256);
+    pick(&mut h, "Output device", "System default", "System default");
+    assert_eq!((h.app.settings.sample_rate, h.app.settings.buffer), (Some(44_100), Some(256)), "not cleared by another device's ranges");
+}
+
+#[test]
 fn an_input_control_in_settings_waits_for_apply_and_never_opens_the_unapplied_output() {
     use rawdawg_audio_io::stream::StreamConfigRequest;
     // independent review of 6180048666: only Apply changes the running stream (ADR 0010). The

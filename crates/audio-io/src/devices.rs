@@ -186,20 +186,19 @@ pub struct DeviceSnapshot {
 
 impl DeviceSnapshot {
     /// The output "System default" means: the default output of the system's own audio system
-    /// ([`Self::default_backend`]). Every host flags a default of its own (ASIO, which has
-    /// none, its first driver, and CPAL lists ASIO before WASAPI), so the flag alone would name
-    /// an ASIO driver as the system default on Windows. Without a default backend or an output
-    /// in it: any flagged output, else the first.
+    /// ([`Self::default_backend`]), the one a stream without a device id opens
+    /// (`cpal::default_host().default_output_device()`). Every host flags a default of its own
+    /// (ASIO, which has none, its first driver, and CPAL lists ASIO before WASAPI), so the flag
+    /// alone would name an ASIO driver as the system default on Windows. With no default audio
+    /// system known, or its default output not listed, there is none here: what it can do is
+    /// unknown, not another device's (review 6181404888).
     pub fn default_output(&self) -> Option<&DeviceInfo> {
-        self.default_backend
-            .and_then(|b| self.first_output_of(b))
-            .or_else(|| self.devices.iter().find(|d| d.is_default_output && d.supports_output()))
-            .or_else(|| self.devices.iter().find(|d| d.supports_output()))
+        self.devices.iter().find(|d| self.default_backend == Some(d.backend) && d.is_default_output && d.supports_output())
     }
-    /// The input "System default" means, as [`Self::default_output`].
+    /// The input "System default" means, as [`Self::default_output`]: the default audio
+    /// system's default input, which the input opener opens, or none.
     pub fn default_input(&self) -> Option<&DeviceInfo> {
-        let flagged = |d: &&DeviceInfo| d.is_default_input && d.supports_input();
-        self.devices.iter().filter(|d| Some(d.backend) == self.default_backend).find(flagged).or_else(|| self.devices.iter().find(flagged))
+        self.devices.iter().find(|d| self.default_backend == Some(d.backend) && d.is_default_input && d.supports_input())
     }
     pub fn find(&self, id: &str) -> Option<&DeviceInfo> {
         self.devices.iter().find(|d| d.id == id)
@@ -429,12 +428,18 @@ mod tests {
         };
         assert_eq!(snap.default_output().map(|d| d.id.as_str()), Some("wasapi:scarlett"));
         assert_eq!(snap.default_input().map(|d| d.id.as_str()), Some("wasapi:scarlett"));
-        // no default audio system known, or none of its devices listed: the flagged one
+        // review 6181404888: a stream without a device id opens the default audio system's
+        // default device or nothing, so with no default audio system known, with none of its
+        // devices listed, or with its default missing (unplugged), "System default" describes
+        // no other device: its rates and buffer sizes are unknown
         let unknown = DeviceSnapshot { default_backend: None, ..snap.clone() };
-        assert_eq!(unknown.default_output().map(|d| d.id.as_str()), Some("asio:Focusrite USB ASIO"));
-        let only_asio = DeviceSnapshot { devices: snap.devices[..1].to_vec(), ..snap };
-        assert_eq!(only_asio.default_output().map(|d| d.id.as_str()), Some("asio:Focusrite USB ASIO"));
-        assert_eq!(only_asio.default_input().map(|d| d.id.as_str()), Some("asio:Focusrite USB ASIO"));
+        assert_eq!((unknown.default_output(), unknown.default_input()), (None, None), "no default audio system");
+        let only_asio = DeviceSnapshot { devices: snap.devices[..1].to_vec(), ..snap.clone() };
+        assert_eq!((only_asio.default_output(), only_asio.default_input()), (None, None), "only another system's driver");
+        let unplugged = DeviceSnapshot { devices: snap.devices[..2].to_vec(), ..snap.clone() };
+        assert_eq!((unplugged.default_output(), unplugged.default_input()), (None, None), "its default unplugged, another of its devices left");
+        // a backend chosen explicitly still starts with its first device when it flags none
+        assert_eq!(unplugged.first_output_of(AudioBackend::Wasapi).map(|d| d.id.as_str()), Some("wasapi:speakers"));
     }
 
     #[test]
