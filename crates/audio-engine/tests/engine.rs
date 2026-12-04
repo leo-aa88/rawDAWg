@@ -5813,3 +5813,89 @@ fn merged_panic_boundaries_still_wait_for_every_release_they_kept() {
     let out: Vec<f32> = (0..30).map(|_| block(&mut engine)).collect();
     assert!(out[20..].iter().all(|&x| x > 0.02), "the mouse note plays on past both releases: {:?}", &out[20..]);
 }
+
+/// Issue 38, review 6197817574: a source's panic fences releases for any number of distinct
+/// channels within its bound, without allocating or unwinding on the audio thread. The hold is
+/// filled with releases of every source for `MAX_PENDING_LIVE` channels the plan does not have,
+/// one more is staged for the synth's channel, and the mouse panics: the block allocates nothing,
+/// and the engine plays on.
+#[test]
+fn a_panic_fencing_more_channels_than_fence_slots_allocates_nothing() {
+    use rawdawg_audio_engine::engine::MAX_PENDING_LIVE;
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..4 {
+        engine.render_block(&mut l, &mut r);
+    }
+    let ends = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::AllNotesOff { source: None });
+    let start = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 256;
+    for _ in 0..MAX_PENDING_LIVE {
+        assert!(handle.send(EngineCommand::LiveAt { channel: rawdawg_types::ChannelId::new(), event: ends, stream_frame: start + 8 * 256 }).is_ok());
+    }
+    engine.render_block(&mut l, &mut r);
+    // in the next block: one staged for the synth, then the panic
+    assert!(handle.send(EngineCommand::LiveAt { channel: key, event: ends, stream_frame: start + 256 + 100 }).is_ok());
+    assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::Mouse) }).is_ok());
+    let (_, allocs) = measure_rt(|| {
+        for _ in 0..12 {
+            engine.render_block(&mut l, &mut r);
+        }
+    });
+    assert_eq!(allocs, 0, "the audio thread allocated");
+    // and plays on: a new note sounds once the held releases have played
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 72, 0.9) }).is_ok());
+    let out: Vec<f32> = (0..20)
+        .map(|_| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            rms(&l)
+        })
+        .collect();
+    assert!(out[10..].iter().all(|&x| x > 0.02), "a later note sounds: {:?}", &out[10..]);
+}
+
+/// Issue 38, review 6197817574: a merged boundary does not hold back a release it waits for.
+/// R1 (due late) is held for A and a device panics; R2 (due early, from another sender) is held
+/// for A after that; panics of other devices fill the table and merge it. The typing note on A
+/// ends at R2, not at R1.
+#[test]
+fn a_merged_boundary_keeps_the_time_of_a_release_sent_between_its_boundaries() {
+    use rawdawg_audio_engine::engine::MAX_PENDING_LIVE;
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 48, 0.9) }).is_ok());
+    for _ in 0..10 {
+        block(&mut engine);
+    }
+    let start = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 256;
+    let release = |from| TimedEvent::new(0, from, 0, EventKind::AllNotesOff { source: None });
+    let device = |n: usize| EngineCommand::Panic { source: Some(EventSource::MidiDevice(n as u16)) };
+    assert!(handle.send(EngineCommand::LiveAt { channel: key, event: release(EventSource::Mouse), stream_frame: start + 24 * 256 }).is_ok());
+    assert!(handle.send(device(1000)).is_ok());
+    block(&mut engine);
+    assert!(handle.send(EngineCommand::LiveAt { channel: key, event: release(EventSource::Preview), stream_frame: start + 6 * 256 }).is_ok());
+    for n in 0..MAX_PENDING_LIVE + 1 {
+        assert!(handle.send(device(n)).is_ok());
+    }
+    // blocks from `start + 256` on; R2 is due in the fifth of them, R1 in the twenty-third
+    let out: Vec<f32> = (0..22).map(|_| block(&mut engine)).collect();
+    assert!(out[..3].iter().all(|&x| x > 0.02), "the typing note sounds until R2: {:?}", &out[..3]);
+    assert!(out[12..].iter().all(|&x| x < 0.02) && out[20] < out[12], "it ended at R2, not at R1: {:?}", &out[12..]);
+}

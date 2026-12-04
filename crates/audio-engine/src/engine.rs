@@ -666,8 +666,9 @@ const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_
 /// The channel of an echoed release staged on every channel.
 const ECHO_ALL_CHANNELS: usize = usize::MAX;
 
-/// Panic boundaries an engine keeps at once ([`Engine::release_fences`]): more than the channels
-/// it stages, so after a merge (one per channel) there is always room.
+/// Panic boundaries an engine keeps at once ([`Engine::release_fences`]). When full, they merge
+/// per channel and, if that frees nothing (as many distinct channels as entries: held releases
+/// may name channels the plan does not have), into one for every channel: never more.
 const MAX_RELEASE_FENCES: usize = MAX_PENDING_LIVE;
 
 /// A cancellation's boundary on one channel ([`Engine::release_fences`]): while a release of
@@ -676,7 +677,8 @@ const MAX_RELEASE_FENCES: usize = MAX_PENDING_LIVE;
 /// waits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ReleaseFence {
-    channel: rawdawg_types::ChannelId,
+    /// `None`: every channel (fences merged when merging per channel freed no room).
+    channel: Option<rawdawg_types::ChannelId>,
     /// The cancelled source; `None` for every source (fences merged when the table was full:
     /// every source's input after the earliest boundary waits, which delays and never exposes).
     source: Option<EventSource>,
@@ -697,6 +699,10 @@ struct ReleaseFence {
 }
 
 impl ReleaseFence {
+    /// Whether the fence is for `channel`.
+    fn on(&self, channel: rawdawg_types::ChannelId) -> bool {
+        self.channel.is_none_or(|c| c == channel)
+    }
     /// Whether an event sent as `sent` (arrival number `arrival`) was sent before the earliest
     /// cancellation (it does not wait).
     fn before(&self, sent: Sent, arrival: u64) -> bool {
@@ -1199,14 +1205,20 @@ impl Engine {
     }
 
     /// Record the boundary of a cancellation of `source` on `channel` (see
-    /// [`Self::fence_held_releases`]); returns its fence's index.
+    /// [`Self::fence_held_releases`]); returns its fence's index. Never more than
+    /// [`MAX_RELEASE_FENCES`], never refused, no allocation: a full table merges first.
     fn add_fence(&mut self, channel: rawdawg_types::ChannelId, source: EventSource, after_cmd: u64, after_arrival: u64) -> usize {
-        // a fence for every source on the channel covers the source's input already: it waits
-        // for the releases sent before this cancellation too
-        // a later cancellation of the same source: its input after the earlier one was cancelled
-        // (or is a release or a parameter change, which do not need the wait), and the releases
-        // sent before either still wait
-        if let Some(i) = self.release_fences.iter().position(|f| f.channel == channel && f.source.is_none_or(|s| s == source)) {
+        // a later cancellation of the same source (or one a merged fence covers): its input after
+        // the earlier one was cancelled (or is a release or a parameter change, which do not need
+        // the wait), and the releases sent before either still wait
+        let covering = |f: &ReleaseFence| f.on(channel) && f.source.is_none_or(|s| s == source);
+        if !self.release_fences.iter().any(covering) && self.release_fences.len() >= MAX_RELEASE_FENCES {
+            self.merge_fences();
+            if !self.release_fences.iter().any(covering) && self.release_fences.len() >= MAX_RELEASE_FENCES {
+                self.merge_all_fences();
+            }
+        }
+        if let Some(i) = self.release_fences.iter().position(covering) {
             let f = &mut self.release_fences[i];
             if f.source.is_some() {
                 f.after_cmd = after_cmd;
@@ -1216,20 +1228,34 @@ impl Engine {
             f.older_arrival = f.older_arrival.max(after_arrival);
             return i;
         }
-        if self.release_fences.len() >= MAX_RELEASE_FENCES {
-            self.merge_fences();
-            if let Some(i) = self.release_fences.iter().position(|f| f.channel == channel) {
-                let f = &mut self.release_fences[i];
-                f.older_cmd = f.older_cmd.max(after_cmd);
-                f.older_arrival = f.older_arrival.max(after_arrival);
-                return i;
-            }
-        }
-        let f = ReleaseFence { channel, source: Some(source), after_cmd, after_arrival, older_cmd: after_cmd, older_arrival: after_arrival, played_at: None };
-        // there is room: merged, there is one fence per channel at most, fewer than the room
-        debug_assert!(self.release_fences.len() < MAX_RELEASE_FENCES);
-        self.release_fences.push(f);
+        // below the bound (merged above when full: into one fence at most, which covers every
+        // channel and source); the capacity is reserved in `new`, so this does not allocate
+        self.release_fences.push(ReleaseFence {
+            channel: Some(channel),
+            source: Some(source),
+            after_cmd,
+            after_arrival,
+            older_cmd: after_cmd,
+            older_arrival: after_arrival,
+            played_at: None,
+        });
         self.release_fences.len() - 1
+    }
+
+    /// Merge every fence into one for every channel and source (see [`Self::merge_fences`]).
+    fn merge_all_fences(&mut self) {
+        let Some(mut all) = self.release_fences.first().copied() else { return };
+        for f in &self.release_fences[1..] {
+            all.after_cmd = all.after_cmd.min(f.after_cmd);
+            all.after_arrival = all.after_arrival.min(f.after_arrival);
+            all.older_cmd = all.older_cmd.max(f.older_cmd);
+            all.older_arrival = all.older_arrival.max(f.older_arrival);
+            all.played_at = all.played_at.max(f.played_at);
+        }
+        all.channel = None;
+        all.source = None;
+        self.release_fences.clear();
+        self.release_fences.push(all);
     }
 
     /// Merge every channel's fences into one for every source: the input after the earliest
@@ -1268,7 +1294,7 @@ impl Engine {
         let next_block = self.rendered + self.block_frames as u64;
         let mut due = f.played_at.filter(|at| *at == self.rendered).map(|_| next_block);
         for h in &self.pending_live {
-            if h.0 == f.channel && matches!(h.1.kind, EventKind::AllNotesOff { source: None }) && f.older(h.4, h.3) {
+            if f.on(h.0) && matches!(h.1.kind, EventKind::AllNotesOff { source: None }) && f.older(h.4, h.3) {
                 due = due.max(Some(h.2));
             }
         }
@@ -1278,17 +1304,24 @@ impl Engine {
                 EngineCommand::LiveAt { channel, event, stream_frame } => (*channel, *event, *stream_frame),
                 _ => continue,
             };
-            if channel == f.channel && matches!(event.kind, EventKind::AllNotesOff { source: None }) && sent.seq < f.older_cmd {
+            if f.on(channel) && matches!(event.kind, EventKind::AllNotesOff { source: None }) && sent.seq < f.older_cmd {
                 due = due.max(Some(frame));
             }
         }
         due
     }
 
-    /// The stream frame `source`'s input for `channel` (numbered `seq` on arrival, sent as
-    /// `sent`) waits for, when it was sent after a cancellation that kept an older release.
-    fn release_fence_due(&self, channel: rawdawg_types::ChannelId, source: EventSource, seq: u64, sent: Sent) -> Option<u64> {
-        self.release_fences.iter().filter(|f| f.channel == channel && f.source.is_none_or(|s| s == source) && !f.before(sent, seq)).filter_map(|f| self.fence_due(f)).max()
+    /// The stream frame input `event` for `channel` (numbered `seq` on arrival, sent as `sent`)
+    /// waits for, when it was sent after a cancellation of its source that kept an older release.
+    /// A release a fence waits for never waits at it (review 6197817574: a merged fence held one
+    /// sent between its boundaries back until a later one).
+    fn release_fence_due(&self, channel: rawdawg_types::ChannelId, event: &TimedEvent, seq: u64, sent: Sent) -> Option<u64> {
+        let release = matches!(event.kind, EventKind::AllNotesOff { source: None });
+        self.release_fences
+            .iter()
+            .filter(|f| f.on(channel) && f.source.is_none_or(|s| s == event.source) && !f.before(sent, seq) && !(release && f.older(sent, seq)))
+            .filter_map(|f| self.fence_due(f))
+            .max()
     }
 
     /// A release of every source staged now on `channel` (sent as `sent`, arrival `arrival`):
@@ -1296,7 +1329,7 @@ impl Engine {
     fn release_staged(&mut self, channel: rawdawg_types::ChannelId, sent: Sent, arrival: u64) {
         let block = self.rendered;
         for f in self.release_fences.iter_mut() {
-            if f.channel == channel && f.older(sent, arrival) {
+            if f.on(channel) && f.older(sent, arrival) {
                 f.played_at = Some(block);
             }
         }
@@ -1676,7 +1709,7 @@ impl Engine {
         // (which does not end it)
         if !param
             && !self.release_fences.is_empty()
-            && let Some(due) = self.release_fence_due(channel, event.source, seq, sent)
+            && let Some(due) = self.release_fence_due(channel, &event, seq, sent)
         {
             let next_block = self.rendered + self.block_frames as u64;
             return self.hold_live(channel, event, due.max(next_block), seq, sent);
