@@ -247,7 +247,13 @@ impl Harness {
     /// A test app playing through the real engine, with no device: every UI frame is followed by
     /// the audio callbacks a device would make meanwhile, and [`Self::listen_loop`] records them.
     fn with_engine() -> Self {
+        Self::with_engine_limits(|_| {})
+    }
+
+    /// [`Self::with_engine`] with the app's limits, which the engine is built with, changed by `limits`.
+    fn with_engine_limits(limits: impl FnOnce(&mut rawdawg_types::limits::EngineLimits)) -> Self {
         let mut h = Self::new(None);
+        limits(&mut h.app.limits);
         let (sys, engine) = crate::audio::AudioSystem::without_device(rawdawg_types::units::SampleRate(48_000), &h.app.limits);
         h.app.audio = AudioState::Running(Box::new(sys));
         h.engine = Some(engine);
@@ -7785,7 +7791,11 @@ fn heard_and_exported(h: &mut Harness) -> (f32, f32) {
 
 /// A playing test engine with a note held for most of the bar.
 fn playing_note() -> Harness {
-    let mut h = Harness::with_engine();
+    playing_note_in(Harness::with_engine())
+}
+
+/// [`playing_note`] in the harness `h` (with an engine).
+fn playing_note_in(mut h: Harness) -> Harness {
     let pid = h.app.project.selected_pattern.unwrap();
     let cid = h.app.project.channels[0].id;
     let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
@@ -7901,10 +7911,12 @@ fn a_master_change_for_a_synth_whose_plan_is_still_queued_is_heard_once_it_plays
 
 /// Issue 38, third review: when held timed events and a burst of parameter changes overfill a
 /// channel's event stage for one block, the engine reports the changes it dropped and the app
-/// sends the final value again.
+/// sends the final value again. The stage is made small (64 events a channel): an engine takes
+/// fewer commands in a block than the default stage holds, and changes to apply at once are
+/// never held for a later block (review 6185093348), so only a small stage overflows.
 #[test]
 fn a_final_master_value_dropped_by_a_full_event_stage_is_sent_again() {
-    let mut h = playing_note();
+    let mut h = playing_note_in(Harness::with_engine_limits(|l| l.max_scheduled_events_per_block = 64));
     let ch = h.app.project.channels[0].id;
     let instance = h.app.project.channels[0].instrument.id;
     // two timed note events, held by the engine for a later block

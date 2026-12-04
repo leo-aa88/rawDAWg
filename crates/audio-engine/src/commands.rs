@@ -97,8 +97,10 @@ pub struct ParamReport {
 
 impl EngineCommand {
     /// Whether this command is addressed to processors (a live event or parameter change for a
-    /// channel or instance). It waits for the plans published before it, so it reaches the graph
-    /// that was current when it was sent; transport, panic and settings commands never wait.
+    /// channel or instance). It reaches the graph that was current when it was sent, or nothing:
+    /// it waits for the plans published before it, and it is dropped by a processor the project
+    /// rebuilt after it was sent (a plan installed before the engine read it). Transport, panic
+    /// and settings commands never wait.
     pub fn needs_graph(&self) -> bool {
         matches!(self, EngineCommand::Param { .. } | EngineCommand::Live { .. } | EngineCommand::LiveAt { .. })
     }

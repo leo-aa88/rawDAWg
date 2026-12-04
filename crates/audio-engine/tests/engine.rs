@@ -1744,9 +1744,10 @@ fn stop_and_panic_go_through_while_a_plan_waits_for_retirement() {
 }
 
 /// An engine playing `p` whose retirement slots are all taken (the app has not collected them),
-/// with a plan for `p` plus one more synth channel published but waiting. Returns the engine,
-/// its handle and the added channel.
-fn engine_with_a_waiting_plan_that_adds_a_channel(p: &Project) -> (Engine, rawdawg_audio_engine::engine::EngineHandle, rawdawg_types::ChannelId) {
+/// with a plan for `p` plus one more synth channel published but waiting (`before` is sent just
+/// before it, to the plan playing, which it carries over). Returns the engine, its handle and the
+/// added channel.
+fn engine_with_a_waiting_plan_that_adds_a_channel(p: &Project, before: Vec<EngineCommand>) -> (Engine, rawdawg_audio_engine::engine::EngineHandle, rawdawg_types::ChannelId) {
     let limits = EngineLimits::DEFAULT;
     let mut added = p.clone();
     let mut channel = p.channels[0].clone();
@@ -1764,6 +1765,9 @@ fn engine_with_a_waiting_plan_that_adds_a_channel(p: &Project) -> (Engine, rawda
         assert!(handle.publish_plan(compile(p, revision, 256, &limits, &fingerprints, &rawdawg_audio_engine::NoAssets).unwrap().plan).is_ok());
         engine.render_block(&mut l, &mut r);
     }
+    for cmd in before {
+        assert!(handle.send(cmd).is_ok());
+    }
     assert!(handle.publish_plan(compile(&added, 5, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap().plan).is_ok());
     engine.render_block(&mut l, &mut r);
     assert_eq!(engine.status().refused_swaps.get(), 1, "the added channel's plan waits");
@@ -1777,7 +1781,7 @@ fn engine_with_a_waiting_plan_that_adds_a_channel(p: &Project) -> (Engine, rawda
 #[test]
 fn a_key_for_a_channel_a_waiting_plan_adds_plays_on_it_while_stop_goes_through() {
     let p = project_with_notes(&[(0, 3600, 48)]);
-    let (mut engine, mut handle, added) = engine_with_a_waiting_plan_that_adds_a_channel(&p);
+    let (mut engine, mut handle, added) = engine_with_a_waiting_plan_that_adds_a_channel(&p, vec![]);
     assert!(handle.send(EngineCommand::Play).is_ok());
     let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     let mut block = |engine: &mut Engine| {
@@ -1806,7 +1810,7 @@ fn a_key_for_a_channel_a_waiting_plan_adds_plays_on_it_while_stop_goes_through()
 #[test]
 fn a_panic_cancels_keys_still_waiting_for_their_plan() {
     let p = project_with_notes(&[]);
-    let (mut engine, mut handle, added) = engine_with_a_waiting_plan_that_adds_a_channel(&p);
+    let (mut engine, mut handle, added) = engine_with_a_waiting_plan_that_adds_a_channel(&p, vec![]);
     let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     let mut block = |engine: &mut Engine| {
         l.fill(0.0);
@@ -1832,7 +1836,7 @@ fn a_panic_cancels_keys_still_waiting_for_their_plan() {
 #[test]
 fn a_command_waiting_for_its_plan_is_not_counted_as_applied() {
     let p = project_with_notes(&[]);
-    let (mut engine, mut handle, added) = engine_with_a_waiting_plan_that_adds_a_channel(&p);
+    let (mut engine, mut handle, added) = engine_with_a_waiting_plan_that_adds_a_channel(&p, vec![]);
     let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     assert!(handle.send(EngineCommand::Live { channel: added, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 72, 0.9) }).is_ok());
     assert!(handle.send(EngineCommand::SetMetronome(true)).is_ok());
@@ -4993,4 +4997,175 @@ fn stop_with_more_racks_than_the_stage_holds_does_not_cut_the_notes_of_every_lat
         }
     }
     assert_eq!(quiet, 0, "the first rack's note was cut after Stop: {quiet} silent blocks of 120");
+}
+
+/// Issue 38, review 6185093348: every parameter change the engine takes in one block reaches
+/// the processor in the order it was sent, whichever way it was sent. Changes of the synth's
+/// Master from the mouse (`Live`, as the synth panel sends them) and from a mapped controller or
+/// a retry (`Param`) are queued while the callback is late: the one sent last is what plays.
+#[test]
+fn parameter_changes_taken_in_one_block_apply_in_the_order_they_were_sent() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[(0, 3600, 48)]);
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+    let mouse =
+        |db: f64| EngineCommand::Live { channel: p.channels[0].id, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: master, value: d.to_normalized(db) }) };
+    let mapped = |db: f64| EngineCommand::Param { instance: p.channels[0].instrument.id, id: master, value: d.to_normalized(db) };
+    let level_after = |changes: Vec<EngineCommand>| {
+        let limits = EngineLimits::DEFAULT;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        assert!(handle.send(EngineCommand::Play).is_ok());
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut block = |engine: &mut Engine| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            l.clone()
+        };
+        for _ in 0..20 {
+            block(&mut engine);
+        }
+        // all taken by the next block
+        for cmd in changes {
+            assert!(handle.send(cmd).is_ok());
+        }
+        let out: Vec<f32> = (0..200).flat_map(|_| block(&mut engine)).collect();
+        rms(&out[100 * 256..])
+    };
+    let mapped_last = level_after(vec![mouse(-3.0), mouse(-6.0), mapped(-60.0)]);
+    assert!(mapped_last < 1e-3, "the mapped −60 dB, sent last, plays: {mapped_last}");
+    let mouse_last = level_after(vec![mouse(-3.0), mapped(-6.0), mouse(-60.0)]);
+    assert!(mouse_last < 1e-3, "the mouse's −60 dB, sent last, plays: {mouse_last}");
+    let loud_last = level_after(vec![mouse(-60.0), mouse(-60.0), mapped(-3.0)]);
+    assert!(loud_last > 0.02, "the mapped −3 dB, sent last, plays: {loud_last}");
+}
+
+/// Issue 38, review 6185093348: a key's release the engine has no room to keep while a plan
+/// waits does not leave the key sounding. With a plan that carries the synth over waiting for a
+/// retirement slot, the queue of commands waiting for it is filled, then the key is released:
+/// once the plan is in, the carried synth is silent.
+#[test]
+fn a_release_arriving_when_the_commands_waiting_for_a_plan_are_full_still_ends_the_key() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let on = EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.9) };
+    let (mut engine, mut handle, _) = engine_with_a_waiting_plan_that_adds_a_channel(&p, vec![on]);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    for _ in 0..10 {
+        block(&mut engine);
+    }
+    assert!(block(&mut engine) > 0.02, "the key sounds");
+    // parameter changes after the waiting plan, as many as can wait for it, then the release
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+    let change = EngineCommand::Live { channel: key, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: master, value: d.default_normalized }) };
+    let waiting = EngineLimits::DEFAULT.max_control_messages_per_queue as usize;
+    let batch = rawdawg_audio_engine::engine::MAX_INPUTS_PER_BLOCK;
+    for sent in (0..waiting).step_by(batch) {
+        for _ in sent..(sent + batch).min(waiting) {
+            assert!(handle.send(change.clone()).is_ok());
+        }
+        block(&mut engine);
+    }
+    assert_eq!(engine.status().dropped_events.get(), 0, "every change waits");
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 1, 60) }).is_ok());
+    block(&mut engine);
+    assert_eq!(engine.status().dropped_events.get(), 1, "the release had no room to wait (counted)");
+    assert!(handle.collect_retired() > 0);
+    let out: Vec<f32> = (0..100).map(|_| block(&mut engine)).collect();
+    assert!(out[90..].iter().all(|&x| x < 1e-4), "the key ended: {:?}", &out[90..]);
+}
+
+/// Issue 38, review 6185093348: a panic cancels the keys of its source still waiting for their
+/// plan, never their releases. A key's note-off waiting for a plan, then a panic of its source:
+/// the note-off still reaches the synth once the plan is in (a hosted plugin's note ends only by
+/// it; the recorder hears what the processors get).
+#[test]
+fn a_panic_keeps_the_releases_waiting_for_their_plan() {
+    use rawdawg_audio_engine::commands::Recorded;
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let before = vec![
+        EngineCommand::SetRecording(true),
+        EngineCommand::Play,
+        EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.9) },
+    ];
+    let (mut engine, mut handle, _) = engine_with_a_waiting_plan_that_adds_a_channel(&p, before);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 1, 60) }).is_ok());
+    assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::TypingKeyboard) }).is_ok());
+    engine.render_block(&mut l, &mut r);
+    assert!(handle.collect_retired() > 0);
+    for _ in 0..4 {
+        engine.render_block(&mut l, &mut r);
+    }
+    let kinds: Vec<EventKind> = std::iter::from_fn(|| handle.poll_record())
+        .filter_map(|r| match r {
+            Recorded::Event(e) => Some(e.event.kind),
+            _ => None,
+        })
+        .collect();
+    let off = kinds.iter().position(|k| matches!(k, EventKind::NoteOff { note_id: 1, .. }));
+    let panic = kinds.iter().position(|k| matches!(k, EventKind::AllNotesOff { .. }));
+    assert!(matches!((panic, off), (Some(a), Some(b)) if a < b), "the panic's release, then the waiting note-off: {kinds:?}");
+}
+
+/// Issue 38, review 6185093348: a live event reaches the graph that was current when it was
+/// sent, even when the engine reads it after a later plan: a key queued behind a full block of
+/// commands for a synth that the next plan replaces on its channel does not start on the
+/// replacement, while a release queued the same way still ends the key on a synth that plan
+/// carries over.
+#[test]
+fn a_key_read_after_a_later_plan_reaches_only_the_processor_it_was_sent_to() {
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let on = EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.9) };
+    let off = EngineCommand::Live { channel: key, event: TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 1, 60) };
+    // plan A, a full block of commands, `cmd`, then plan B (`next`): the engine installs A and
+    // takes the full block, then installs B before it reads `cmd`
+    let tail_after = |sounding: bool, cmd: EngineCommand, next: &Project| {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        let first = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+        let live = first.fingerprints.clone();
+        assert!(handle.publish_plan(first.plan).is_ok());
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut block = |engine: &mut Engine| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            rms(&l)
+        };
+        if sounding {
+            assert!(handle.send(on.clone()).is_ok());
+        }
+        for _ in 0..10 {
+            block(&mut engine);
+        }
+        assert!(handle.publish_plan(compile(&p, 2, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap().plan).is_ok());
+        for _ in 0..rawdawg_audio_engine::engine::MAX_INPUTS_PER_BLOCK {
+            assert!(handle.send(EngineCommand::SetMetronome(false)).is_ok());
+        }
+        assert!(handle.send(cmd).is_ok());
+        assert!(handle.publish_plan(compile(next, 3, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap().plan).is_ok());
+        let out: Vec<f32> = (0..100).map(|_| block(&mut engine)).collect();
+        assert_eq!(engine.plan().revision, 3);
+        out[90..].iter().copied().fold(0.0f32, f32::max)
+    };
+    let mut replaced = p.clone();
+    replaced.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { name: "replacement".into(), ..Default::default() }).unwrap();
+    let on_replacement = tail_after(false, on.clone(), &replaced);
+    assert!(on_replacement < 1e-4, "the replacement does not play the key sent to the synth it replaced: {on_replacement}");
+    let released = tail_after(true, off.clone(), &p);
+    assert!(released < 1e-4, "the carried synth's key ended: {released}");
 }

@@ -1094,15 +1094,15 @@ impl Engine {
         }
     }
 
-    /// Drop the note events (keys, expression) from `source` (all when `None`) that wait for
-    /// their plan, in order: a panic sent after them cancels them. Parameter changes keep waiting.
+    /// Drop the events from `source` (all when `None`) that wait for their plan and do not
+    /// survive a cancellation ([`survives_cancel`]): a panic sent after them cancels their keys
+    /// and expression. Their note-offs, pedal lifts and parameter changes keep waiting, as they
+    /// stay held and staged (review 6185093348: a hosted plugin's notes end only by them).
     fn purge_fenced(&mut self, source: Option<EventSource>) {
         let mut i = 0;
         while i < self.fenced.len() {
             let cancelled = match &self.fenced[i].0 {
-                EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => {
-                    !matches!(event.kind, EventKind::Param { .. }) && source.is_none_or(|s| event.source == s)
-                }
+                EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => !survives_cancel(event, source),
                 _ => false,
             };
             if cancelled {
@@ -1127,9 +1127,19 @@ impl Engine {
         if cmd.needs_graph() && (!self.fenced.is_empty() || self.waits_for_plan(sent.seq)) {
             if self.fenced.len() < self.fenced.capacity() {
                 self.fenced.push_back((cmd, sent));
-            } else {
-                self.status.dropped_events.incr();
-                self.report(sent.receipt.then_some(sent.seq), false);
+                return;
+            }
+            // no room: dropped (counted), and a live event's source cancelled here, as a full
+            // hold does: a release dropped here must not leave its note sounding (review
+            // 6185093348), and its keys still waiting must not start after it. The release
+            // reaches the processors playing now, which a carried-over plan takes along
+            self.status.dropped_events.incr();
+            match cmd {
+                EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } if !matches!(event.kind, EventKind::Param { .. }) => {
+                    self.purge_fenced(Some(event.source));
+                    self.cancel(Some(event.source));
+                }
+                _ => self.report(sent.receipt.then_some(sent.seq), false),
             }
             return;
         }
@@ -1408,12 +1418,14 @@ impl Engine {
     }
 
     /// Deliver a live event to a channel's instrument at `offset` frames into this block (and
-    /// echo it to the recorder). A parameter event is dropped when the channel's processor was
-    /// built from the project after it was sent, and reported when its sender asked.
+    /// echo it to the recorder). An event is dropped when the channel's processor was built
+    /// from the project after it was sent; a parameter change is reported when its sender asked.
     fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32, seq: u64, sent: Sent) {
+        let param = matches!(event.kind, EventKind::Param { .. });
         // the source's release is owed (it did not fit in this block): what it sends after
-        // waits for the next block, where the release comes first
-        if self.owes_release(event.source) {
+        // waits for the next block, where the release comes first. A parameter change ends no
+        // note: it does not wait (or a later change could overtake it)
+        if !param && self.owes_release(event.source) {
             let next_block = self.rendered + self.block_frames as u64;
             return self.hold_live(channel, event, next_block, seq, sent);
         }
@@ -1429,9 +1441,18 @@ impl Engine {
             self.report(sent.report_for(&event), false);
             return;
         };
-        // a processor built from the project after this parameter change was sent has its state
-        if matches!(event.kind, EventKind::Param { .. }) && sent.seq < self.plan.built_at(ci) {
+        // sent to a processor the project rebuilt (or replaced) since: it reaches the graph that
+        // was current when it was sent or nothing (review 6185093348). The new processor has
+        // the parameter's state, a key would start an old note on it, and a release or pedal
+        // lift has no voice there to end (the old processor took its voices when it was retired)
+        if sent.seq < self.plan.built_at(ci) {
             self.report(sent.report_for(&event), false);
+            return;
+        }
+        if param {
+            if let Some(ev) = self.stage_param(ci, event, offset, sent) {
+                self.echo_event(ci, ev);
+            }
             return;
         }
         // ...and its notes already staged earlier in this block on this channel (the release
@@ -1466,6 +1487,23 @@ impl Engine {
             EventKind::AllNotesOff { source } => self.owe_release(source),
             _ => {}
         }
+    }
+
+    /// Stage a parameter change on `slot` at `offset` frames into this block: 0 for one to
+    /// apply at once (from the UI, a mapped controller, a retry), its frame for a timed one.
+    /// The changes of a block reach the processor in the order the engine took them: those at
+    /// one frame keep it through the stable sort, and none is moved after its source's other
+    /// events, so an older change never lands after a newer one (review 6185093348: a mouse
+    /// change moved to frame 1 overtook a mapped controller's at frame 0). Counted when the
+    /// stage is full, reported when its sender asked; returns the staged event.
+    fn stage_param(&mut self, slot: usize, mut ev: TimedEvent, offset: u32, sent: Sent) -> Option<TimedEvent> {
+        ev.frame = offset;
+        let staged = self.stage.push(slot, ev);
+        if !staged {
+            self.status.dropped_events.incr();
+        }
+        self.report(sent.report_for(&ev), staged);
+        staged.then_some(ev)
     }
 
     /// A live event due at `stream_frame`: inside this block at its frame, held when it is due
@@ -1531,16 +1569,19 @@ impl Engine {
             }
             EngineCommand::SetLoopEnabled(b) => self.loop_enabled_override = Some(b),
             EngineCommand::Param { instance, id, value } => {
-                let applied = match self.plan.slot_of(instance) {
+                let ev = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id, value });
+                match self.plan.slot_of(instance) {
+                    // in order with the UI's live parameter events (one rule for every change)
+                    Some(slot) if sent.seq >= self.plan.built_at(slot) => {
+                        self.stage_param(slot, ev, 0, sent);
+                    }
                     // a processor built from the project after this was sent already has its state
-                    Some(slot) if sent.seq < self.plan.built_at(slot) => false,
-                    Some(slot) => self.stage.push(slot, TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id, value })),
-                    None => false,
-                };
-                if !applied {
-                    self.status.dropped_events.incr();
+                    Some(_) => self.report(sent.report_for(&ev), false),
+                    None => {
+                        self.status.dropped_events.incr();
+                        self.report(sent.report_for(&ev), false);
+                    }
                 }
-                self.report(sent.receipt.then_some(sent.seq), applied);
             }
             EngineCommand::SetRecording(b) => {
                 if !b {
