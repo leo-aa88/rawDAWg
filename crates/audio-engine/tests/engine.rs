@@ -5567,3 +5567,82 @@ fn a_release_kept_through_a_source_panic_ends_the_older_notes_but_not_the_source
     let with = tail_after(true);
     assert!(with.iter().all(|&x| x > 0.02), "the mouse note played after the panic sounds on: {with:?}");
 }
+
+/// Issue 38, review 6195474097: the boundary of a source's panic holds for a kept release still
+/// waiting for its plan too. A typing note sounds on A; a plan is waiting; a mouse-sent
+/// all-notes-off of every source for A (due a few blocks later) waits for it; a mouse panic
+/// follows, and (or not) a new mouse note. Once the plan is in, the release ends the typing note
+/// and the mouse note plays on.
+#[test]
+fn a_release_waiting_for_its_plan_through_a_source_panic_spares_the_sources_new_note() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let tail_after = |new_note: bool| {
+        let on = EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 48, 0.9) };
+        let (mut engine, mut handle, _) = engine_with_a_waiting_plan_that_adds_a_channel(&p, vec![on]);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut block = |engine: &mut Engine| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            rms(&l)
+        };
+        for _ in 0..4 {
+            block(&mut engine);
+        }
+        assert!(block(&mut engine) > 0.02, "the typing note sounds");
+        let due = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 8 * 256;
+        let ends = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None });
+        assert!(handle.send(EngineCommand::LiveAt { channel: key, event: ends, stream_frame: due }).is_ok());
+        assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::Mouse) }).is_ok());
+        if new_note {
+            assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 72, 0.9) }).is_ok());
+        }
+        block(&mut engine);
+        block(&mut engine);
+        assert!(handle.collect_retired() > 0, "the plan goes in");
+        let out: Vec<f32> = (0..40).map(|_| block(&mut engine)).collect();
+        out[30..].to_vec()
+    };
+    let without = tail_after(false);
+    assert!(without.iter().all(|&x| x < 1e-4), "the kept release ended the typing note: {without:?}");
+    let with = tail_after(true);
+    assert!(with.iter().all(|&x| x > 0.02), "the mouse note played after the panic sounds on: {with:?}");
+}
+
+/// Issue 38, review 6195474097: a source's panic does not move the releases it kept. Two
+/// mouse-sent all-notes-off of every source are held for A (in 4 and in 16 blocks), then a mouse
+/// panic: the typing note on A ends at the first one, not at the second.
+#[test]
+fn releases_kept_through_a_source_panic_keep_their_times() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let limits = EngineLimits::DEFAULT;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 48, 0.9) }).is_ok());
+    for _ in 0..10 {
+        block(&mut engine);
+    }
+    let start = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 256;
+    let ends = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None });
+    for at in [start + 4 * 256, start + 16 * 256] {
+        assert!(handle.send(EngineCommand::LiveAt { channel: key, event: ends, stream_frame: at }).is_ok());
+    }
+    block(&mut engine);
+    assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::Mouse) }).is_ok());
+    // blocks from `start + 256` on; the first release is due in the fourth of them
+    let out: Vec<f32> = (0..15).map(|_| block(&mut engine)).collect();
+    assert!(out[..2].iter().all(|&x| x > 0.02), "the typing note sounds until the first release: {:?}", &out[..2]);
+    // (released at the first: its release tail fades; held to the second, it would sound in full)
+    assert!(out[10..].iter().all(|&x| x < 0.02) && out[14] < out[10], "it ended at the first release, before the second is due: {:?}", &out[10..]);
+}
