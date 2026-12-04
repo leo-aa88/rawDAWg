@@ -14,7 +14,7 @@ use rawdawg_dsp::rng::DeterministicRng;
 use rawdawg_dsp::smooth::Smoother;
 use rawdawg_dsp::wavetable::MipTable;
 use rawdawg_types::ParamId;
-use rawdawg_types::events::{EventKind, PITCH_NOTE_ID, TimedEvent};
+use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent};
 
 /// Extra voice slots reserved so stolen voices can fade out instead of clicking.
 pub const SPARE_VOICES: usize = 8;
@@ -23,6 +23,7 @@ const CC_SUSTAIN: u8 = 64;
 /// MPE "timbre" / brightness.
 const CC_TIMBRE: u8 = 74;
 const CC_ALL_SOUND_OFF: u8 = 120;
+const CC_RESET_ALL_CONTROLLERS: u8 = 121;
 const CC_ALL_NOTES_OFF: u8 = 123;
 
 /// Does a per-note event for `note_id` (from `source` on `channel`) address the note `key`?
@@ -324,7 +325,7 @@ impl Synth {
     }
 
     fn handle_note_off(&mut self, key: NoteKey) {
-        let pedal = self.sustain.is_down(key.source, key.channel);
+        let pedal = self.sustain.is_down(key.channel);
         match self.patch.voice_mode {
             VoiceMode::Poly => {
                 for v in self.voices.iter_mut() {
@@ -358,17 +359,17 @@ impl Synth {
         }
     }
 
-    fn release_sustained(&mut self, source: u8, channel: u8) {
+    /// The pedal of `channel` lifted: the notes it held end, whoever played them (ADR 0012).
+    fn release_sustained(&mut self, channel: u8) {
         for v in self.voices.iter_mut() {
             if let Some(k) = v.key
                 && v.sustained
-                && k.source == source
                 && k.channel == channel
             {
                 v.note_off();
             }
         }
-        if self.mono_active.is_some_and(|k| k.source == source && k.channel == channel) && self.voices[0].sustained {
+        if self.mono_active.is_some_and(|k| k.channel == channel) && self.voices[0].sustained {
             self.voices[0].note_off();
             self.mono_active = None;
         }
@@ -387,6 +388,137 @@ impl Synth {
             None => self.held.clear(),
         }
         if self.mono_active.is_some_and(|k| source.is_none_or(|s| s == k.source)) {
+            self.mono_active = None;
+        }
+    }
+
+    /// A note off for every note of `source`, on every channel, the channel pedal holding them
+    /// (the engine's cancellation of a device). One pass; in a mono patch all its keys leave
+    /// the stack before a key of another source takes the voice back.
+    fn notes_off_source(&mut self, source: u8) {
+        match self.patch.voice_mode {
+            VoiceMode::Poly => {
+                for v in self.voices.iter_mut() {
+                    if let Some(k) = v.key
+                        && k.source == source
+                        && !v.released
+                    {
+                        if self.sustain.is_down(k.channel) {
+                            v.sustained = true;
+                        } else {
+                            v.note_off();
+                        }
+                    }
+                }
+                self.held.remove_source(source);
+            }
+            _ => {
+                self.held.remove_source(source);
+                if let Some(active) = self.mono_active.filter(|k| k.source == source) {
+                    match self.held.top() {
+                        Some((prev, vel)) => {
+                            let age = self.age;
+                            let target = self.target_pitch(prev.pitch);
+                            let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
+                            let layers = &self.layers;
+                            self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
+                            self.mono_active = Some(prev);
+                        }
+                        None if self.sustain.is_down(active.channel) => self.voices[0].sustained = true,
+                        None => {
+                            self.voices[0].note_off();
+                            self.mono_active = None;
+                        }
+                    }
+                }
+                // voices a poly patch left (a preset change carries them over) end as in poly
+                for v in self.voices.iter_mut() {
+                    if let Some(k) = v.key
+                        && k.source == source
+                        && !v.released
+                    {
+                        if self.sustain.is_down(k.channel) {
+                            v.sustained = true;
+                        } else {
+                            v.note_off();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
+    /// that channel, the other channels' play on. The sustain pedal holds them as it holds a
+    /// note off (MIDI 1.0, All Notes Off under the Hold pedal): with the pedal down they sound until it lifts. The
+    /// engine's own cancellation of a source is `EventKind::AllNotesOff`, every channel, pedal
+    /// or not.
+    fn all_notes_off_channel(&mut self, source: u8, channel: u8) {
+        let pedal = self.sustain.is_down(channel);
+        let addressed = |k: NoteKey| k.source == source && k.channel == channel;
+        match self.patch.voice_mode {
+            VoiceMode::Poly => {
+                for v in self.voices.iter_mut() {
+                    if v.key.is_some_and(addressed) && !v.released {
+                        if pedal {
+                            v.sustained = true;
+                        } else {
+                            v.note_off();
+                        }
+                    }
+                }
+                self.held.remove_source_channel(source, channel);
+            }
+            _ => {
+                // the addressed keys leave the stack together; if the sounding one was among
+                // them, the note off of the last of them decides what follows, as
+                // `handle_note_off` does: a key still held elsewhere takes the voice back, else
+                // the pedal holds it, else it ends
+                self.held.remove_source_channel(source, channel);
+                if self.mono_active.is_some_and(addressed) {
+                    match self.held.top() {
+                        Some((prev, vel)) => {
+                            let age = self.age;
+                            let target = self.target_pitch(prev.pitch);
+                            let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
+                            let layers = &self.layers;
+                            self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
+                            self.mono_active = Some(prev);
+                        }
+                        None if pedal => self.voices[0].sustained = true,
+                        None => {
+                            self.voices[0].note_off();
+                            self.mono_active = None;
+                        }
+                    }
+                }
+                // voices a poly patch left sounding (a preset change carries them over) end as
+                // they would in poly (the mono voice is settled above: released, held by the
+                // pedal, or playing a key this message does not address)
+                for v in self.voices.iter_mut() {
+                    if v.key.is_some_and(addressed) && !v.released {
+                        if pedal {
+                            v.sustained = true;
+                        } else {
+                            v.note_off();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// All sound off (CC 120) on MIDI `channel`: its voices stop at once, the other channels'
+    /// play on; the controllers (bend, mod wheel, pressure, pedal) keep their values, as MIDI
+    /// has it (Reset All Controllers is CC 121). The instrument-wide reset is `EventKind::Reset`.
+    fn all_sound_off(&mut self, channel: u8) {
+        for v in self.voices.iter_mut() {
+            if v.key.is_some_and(|k| k.channel == channel) {
+                v.kill();
+            }
+        }
+        self.held.remove_channel(channel);
+        if self.mono_active.is_some_and(|k| k.channel == channel) {
             self.mono_active = None;
         }
     }
@@ -433,7 +565,7 @@ impl Synth {
                     let down = value >= 0.5;
                     self.sustain.set(source, ev.channel, down);
                     if !down {
-                        self.release_sustained(source, ev.channel);
+                        self.release_sustained(ev.channel);
                     }
                 }
                 CC_TIMBRE if self.patch.cc74_brightness => {
@@ -444,8 +576,24 @@ impl Synth {
                         }
                     }
                 }
-                CC_ALL_NOTES_OFF => self.all_notes_off(Some(source)),
-                CC_ALL_SOUND_OFF => self.hard_reset(),
+                // a MIDI channel message: the notes of this source on this channel
+                CC_ALL_NOTES_OFF => self.all_notes_off_channel(source, ev.channel),
+                // MIDI separates silencing the voices from resetting the controllers
+                CC_ALL_SOUND_OFF => self.all_sound_off(ev.channel),
+                CC_RESET_ALL_CONTROLLERS => {
+                    // the defaults of MIDI's RP-015 for the controllers this synth keeps: bend
+                    // centre, mod wheel and pressure off, pedal up (the engine restores a reset
+                    // as these and the other RP-015 defaults a hosted plugin may keep,
+                    // `rawdawg_audio_engine::schedule::ScheduledController::reset_writes`)
+                    for kind in [
+                        EventKind::PitchBend { value: 0.0 },
+                        EventKind::ChannelPressure { value: 0.0 },
+                        EventKind::Control { cc: CC_MOD_WHEEL, value: 0.0 },
+                        EventKind::Control { cc: CC_SUSTAIN, value: 0.0 },
+                    ] {
+                        self.handle_event(&TimedEvent { kind, ..*ev });
+                    }
+                }
                 _ => {}
             },
             EventKind::ChannelPressure { value } => {
@@ -468,7 +616,29 @@ impl Synth {
                     }
                 }
             }
-            EventKind::AllNotesOff { source: src } => self.all_notes_off(src.map(source_slot)),
+            EventKind::AllNotesOff { source: src } => {
+                // the engine's cancellation of a source (a device gone or flooded, its panic)
+                // lifts the pedals it pressed: a pedal-up it sent before may not have come, and
+                // a pedal left down would hold the next notes (reviews 6163823108, 6164028285)
+                let lifted = self.sustain.cancel(src.map(source_slot));
+                for ch in 0..16u8 {
+                    if lifted & (1 << ch) != 0 {
+                        self.release_sustained(ch);
+                    }
+                }
+                let transport = source_slot(EventSource::Transport);
+                match src.map(source_slot) {
+                    // a panic of everything silences every voice, and the transport's
+                    // cancellation (Stop, Pause) its notes, whatever pedal is down
+                    None => self.all_notes_off(None),
+                    Some(s) if s == transport => self.all_notes_off(Some(s)),
+                    // a device's cancellation is a note off for each of its notes, as its All
+                    // Notes Off is: a pedal another input holds keeps them, as it keeps that
+                    // input's own, so a take replays it as it was heard (ADR 0012, review
+                    // 6165370230)
+                    Some(s) => self.notes_off_source(s),
+                }
+            }
             EventKind::Reset => self.hard_reset(),
             EventKind::Param { id, value } => {
                 self.apply_param(id, value);

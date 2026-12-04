@@ -233,3 +233,263 @@ fn sf2_unsupported_generators_and_malformed_files_are_surfaced() {
     assert!(sf.warnings()[0].contains("vibLfoToPitch"));
     assert!(sf2::parse(b"RIFF\x04\0\0\0junk").is_err());
 }
+
+#[test]
+fn all_sound_off_silences_only_the_channel_it_addresses_in_the_sampler_and_the_sf2_player() {
+    // review 6157979554: All Sound Off (CC 120) on MIDI channel 0 stopped every voice, a note
+    // on channel 1 too. A4 on channel 0 and A5 on channel 1, then CC 120 on channel 0: A5 plays on
+    let src = EventSource::TypingKeyboard;
+    let events = [
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (0, TimedEvent::note_on(0, src, 1, 2, 81, 1.0)),
+        (4_800, TimedEvent::new(0, src, 0, EventKind::Control { cc: 120, value: 0.0 })),
+    ];
+    // the half-second sample an octave up lasts about 12 000 frames: heard from 6 000 to 11 000
+    let mut s = sampler(SamplerPatch { root_pitch: 69, ..SamplerPatch::default() }, sine_asset());
+    let buf = run(&mut s, 19_200, 256, &events);
+    let after = &buf[6_000..11_000];
+    assert!(rms(after) > 0.05, "sampler: channel 1 still sounds");
+    assert!((dominant_frequency(after, SR) - 880.0).abs() < 5.0, "sampler: only its note: {}", dominant_frequency(after, SR));
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    let buf = run(&mut p, 19_200, 256, &events);
+    let after = &buf[6_000..19_200];
+    assert!(rms(after) > 0.05, "sf2: channel 1 still sounds");
+    assert!((fundamental_frequency(after, SR, 0.2) - 880.0).abs() < 5.0, "sf2: only its note: {}", fundamental_frequency(after, SR, 0.2));
+}
+
+#[test]
+fn all_notes_off_releases_only_the_channel_it_addresses_in_the_sampler_and_the_sf2_player() {
+    // review 6161024506: All Notes Off (CC 123) released every note of its source, whatever MIDI
+    // channel it addressed. A4 on channel 0 and A5 on channel 1 (one source), CC 123 on channel 0
+    let src = EventSource::Transport;
+    let events = [
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (0, TimedEvent::note_on(0, src, 1, 2, 81, 1.0)),
+        (1_000, TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 })),
+    ];
+    // the sampler's release is 80 ms: from 6 000 on only A5 plays (the half-second sample an
+    // octave up lasts about 12 000 frames)
+    let mut s = sampler(SamplerPatch { root_pitch: 69, ..SamplerPatch::default() }, sine_asset());
+    let buf = run(&mut s, 19_200, 256, &events);
+    let after = &buf[6_000..11_000];
+    assert!(rms(after) > 0.05, "sampler: channel 1 still sounds");
+    assert!((dominant_frequency(after, SR) - 880.0).abs() < 5.0, "sampler: only its note: {}", dominant_frequency(after, SR));
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    let buf = run(&mut p, 48_000, 256, &events);
+    let after = &buf[30_000..48_000];
+    assert!(rms(after) > 0.05, "sf2: channel 1 still sounds");
+    assert!((fundamental_frequency(after, SR, 0.2) - 880.0).abs() < 5.0, "sf2: only its note: {}", fundamental_frequency(after, SR, 0.2));
+}
+
+/// Amplitude of the `freq` component of `buf` (one Goertzel bin).
+fn tone(buf: &[f32], freq: f64) -> f64 {
+    let w = std::f64::consts::TAU * freq / SR;
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &x in buf {
+        let s = f64::from(x) + 2.0 * w.cos() * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    let power = s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2;
+    2.0 * power.max(0.0).sqrt() / buf.len() as f64
+}
+
+#[test]
+fn all_notes_off_waits_for_the_sustain_pedal_in_the_sampler_and_the_sf2_player() {
+    // review 6163174319: All Notes Off (CC 123) released the addressed channel's notes with its
+    // sustain pedal down; MIDI 1.0 (All Notes Off under the Hold pedal) has the pedal hold them. Pedal down on channel
+    // 0, A4 on 0 and A5 on 1 (looping), CC 123 on 0: both play on until the pedal lifts, then
+    // only A5
+    let src = EventSource::Transport;
+    let events = [
+        (0, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (0, TimedEvent::note_on(0, src, 1, 2, 81, 1.0)),
+        (1_000, TimedEvent::new(0, src, 0, EventKind::Control { cc: 123, value: 0.0 })),
+        (40_000, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 0.0 })),
+    ];
+    let looped = SamplerPatch {
+        root_pitch: 69,
+        loop_mode: rawdawg_sampler::sampler::LoopMode::Forward,
+        loop_start: 0.1,
+        loop_end: 0.9,
+        loop_crossfade_ms: 4.0,
+        env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.02 },
+        ..SamplerPatch::default()
+    };
+    let mut s = sampler(looped, sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    // the font's samples are 441 Hz and 882 Hz tones (periods of 100 and 50 at 44.1 kHz)
+    for (name, proc_, a4, a5) in [("sampler", &mut s as &mut dyn Processor, 440.0, 880.0), ("sf2", &mut p, 441.0, 882.0)] {
+        let buf = run(proc_, 96_000, 256, &events);
+        let held = &buf[20_000..38_000];
+        assert!(tone(held, a4) > 0.05, "{name}: the pedal holds channel 0's note: {}", tone(held, a4));
+        assert!(tone(held, a5) > 0.05, "{name}: channel 1 sounds: {}", tone(held, a5));
+        let after = &buf[70_000..96_000];
+        assert!(tone(after, a4) < 0.002, "{name}: pedal up releases it: {}", tone(after, a4));
+        assert!(tone(after, a5) > 0.05, "{name}: channel 1 still sounds: {}", tone(after, a5));
+    }
+}
+
+#[test]
+fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal() {
+    // review 6163823108: the engine's cancellation of a device released its notes but left its
+    // pedal down, so its next note, played with the pedal up, was held. Pedal down, cancel,
+    // then a note on and off from the same device: it ends
+    let src = EventSource::MidiDevice(0);
+    let events = [
+        (0, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (1_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) })),
+        (2_000, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (4_000, TimedEvent::note_off(0, src, 0, 1, 69)),
+    ];
+    let looped = SamplerPatch {
+        root_pitch: 69,
+        loop_mode: rawdawg_sampler::sampler::LoopMode::Forward,
+        loop_start: 0.1,
+        loop_end: 0.9,
+        loop_crossfade_ms: 4.0,
+        env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.02 },
+        ..SamplerPatch::default()
+    };
+    let mut s = sampler(looped.clone(), sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+        let buf = run(proc_, 96_000, 256, &events);
+        assert!(rms(&buf[2_500..3_500]) > 0.05, "{name}: the note sounds");
+        assert!(rms(&buf[60_000..96_000]) < 0.002, "{name}: and ends at its key, no pedal holding it");
+    }
+    // another input's note held by the cancelled device's pedal ends with the lift (one pedal
+    // per channel, ADR 0012)
+    let other = [
+        (0, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 69, 1.0)),
+        (1_000, TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 1, 69)),
+        (20_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) })),
+    ];
+    let mut s = sampler(looped.clone(), sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+        let buf = run(proc_, 96_000, 256, &other);
+        assert!(rms(&buf[10_000..19_000]) > 0.05, "{name}: held by the device's pedal");
+        assert!(rms(&buf[60_000..96_000]) < 0.002, "{name}: released when the cancellation lifts it");
+    }
+    // review 6165370230: the cancellation of a device is a note off for its notes, so another
+    // input's pedal holds them until it lifts; a panic of everything silences them
+    let other = EventSource::TypingKeyboard;
+    let held = [
+        (0, TimedEvent::new(0, other, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (1_000, TimedEvent::note_off(0, src, 0, 1, 69)),
+        (12_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) })),
+        (48_000, TimedEvent::new(0, other, 0, EventKind::Control { cc: 64, value: 0.0 })),
+    ];
+    // (the pattern's pedal: a panic leaves it down, the transport plays on)
+    let panic = [
+        (0, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+        (12_000, TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })),
+    ];
+    let mut s = sampler(looped.clone(), sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+        let buf = run(proc_, 96_000, 256, &held);
+        assert!(rms(&buf[30_000..47_000]) > 0.05, "{name}: the other input's pedal holds the cancelled device's note");
+        assert!(rms(&buf[70_000..96_000]) < 0.002, "{name}: its lift ends it");
+        proc_.reset();
+        let buf = run(proc_, 96_000, 256, &panic);
+        assert!(rms(&buf[30_000..96_000]) < 0.002, "{name}: a panic silences what a pedal holds");
+    }
+    // the transport's cancellation (Stop, Pause) silences its notes, a one-shot's and those a
+    // live pedal holds (independent review)
+    let t = EventSource::Transport;
+    let stop = [
+        (0, TimedEvent::new(0, other, 0, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::note_on(0, t, 0, 1, 69, 1.0)),
+        (1_000, TimedEvent::new(0, t, 0, EventKind::AllNotesOff { source: Some(t) })),
+    ];
+    let mut one_shot = sampler(SamplerPatch { one_shot: true, root_pitch: 69, ..SamplerPatch::default() }, sine_asset());
+    let buf = run(&mut one_shot, 24_000, 256, &stop);
+    assert!(rms(&buf[8_000..20_000]) < 0.002, "sampler: Stop let a one-shot play out");
+    // a device's cancellation lets its one-shot play out (as a note off does) unless it loops:
+    // nothing else would end a looping one (independent review)
+    let device_cancel = [(0, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)), (1_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }))];
+    let mut one_shot = sampler(SamplerPatch { one_shot: true, root_pitch: 69, ..SamplerPatch::default() }, sine_asset());
+    let buf = run(&mut one_shot, 24_000, 256, &device_cancel);
+    assert!(rms(&buf[8_000..20_000]) > 0.05, "sampler: a one-shot plays out");
+    let mut looping = sampler(SamplerPatch { one_shot: true, ..looped.clone() }, sine_asset());
+    let buf = run(&mut looping, 96_000, 256, &device_cancel);
+    assert!(rms(&buf[60_000..96_000]) < 0.002, "sampler: a looping one-shot ends with its device");
+    let mut s = sampler(looped.clone(), sine_asset());
+    let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+        let buf = run(proc_, 96_000, 256, &stop);
+        assert!(rms(&buf[60_000..96_000]) < 0.002, "{name}: Stop left the pattern's note to a live pedal");
+    }
+    // a panic of everything lifts the live inputs' pedals, not the one a playing pattern
+    // recorded (independent review)
+    for src in [EventSource::Transport, EventSource::MidiDevice(0)] {
+        let events = [
+            (0, TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 })),
+            (1_000, TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: None })),
+            (2_000, TimedEvent::note_on(0, src, 0, 1, 69, 1.0)),
+            (4_000, TimedEvent::note_off(0, src, 0, 1, 69)),
+        ];
+        let mut s = sampler(looped.clone(), sine_asset());
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        for (name, proc_) in [("sampler", &mut s as &mut dyn Processor), ("sf2", &mut p)] {
+            let held = rms(&run(proc_, 96_000, 256, &events)[60_000..96_000]) > 0.05;
+            assert_eq!(held, src == EventSource::Transport, "{name}: {src:?}'s pedal after a panic");
+        }
+    }
+}
+
+#[test]
+fn a_looping_one_shot_ends_at_its_note_end_live_and_in_replay() {
+    // review 6175852664: a one-shot ignores note-offs and plays its sample out; with a loop
+    // nothing ended it but a device's cancellation, which a take saves as a plain note end:
+    // replay looped on. A one-shot that loops is now released by any note end (a note-off, All
+    // Notes Off, a cancellation), so the live performance and the take's replay (the
+    // transport's note-off at the saved end) sound the same and stop there
+    let device = EventSource::MidiDevice(0);
+    let t = EventSource::Transport;
+    let looped = SamplerPatch {
+        one_shot: true,
+        root_pitch: 69,
+        loop_mode: rawdawg_sampler::sampler::LoopMode::Forward,
+        loop_start: 0.1,
+        loop_end: 0.9,
+        loop_crossfade_ms: 4.0,
+        env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.02 },
+        ..SamplerPatch::default()
+    };
+    let replay = [(0, TimedEvent::note_on(0, t, 0, 1, 69, 1.0)), (4_800, TimedEvent::note_off(0, t, 0, 1, 69))];
+    let ends = [
+        ("key-up", TimedEvent::note_off(0, device, 0, 1, 69)),
+        ("All Notes Off", TimedEvent::new(0, device, 0, EventKind::Control { cc: 123, value: 0.0 })),
+        ("cancellation", TimedEvent::new(0, device, 0, EventKind::AllNotesOff { source: Some(device) })),
+    ];
+    for (what, end) in ends {
+        let live = run(&mut sampler(looped.clone(), sine_asset()), 96_000, 256, &[(0, TimedEvent::note_on(0, device, 0, 1, 69, 1.0)), (4_800, end)]);
+        let played = run(&mut sampler(looped.clone(), sine_asset()), 96_000, 256, &replay);
+        assert!(rms(&live[1_000..4_000]) > 0.05, "{what}: it sounds");
+        assert!(rms(&live[20_000..]) < 0.002, "{what}: live, it ends at its note end");
+        assert!(rms(&played[20_000..]) < 0.002, "{what}: replayed, it ends at the saved note end");
+        assert_eq!(live, played, "{what}: replay sounds as it was heard");
+    }
+    // a one-shot that does not loop plays out, live and in replay alike
+    let plain = SamplerPatch { one_shot: true, root_pitch: 69, ..SamplerPatch::default() };
+    let live =
+        run(&mut sampler(plain.clone(), sine_asset()), 24_000, 256, &[(0, TimedEvent::note_on(0, device, 0, 1, 69, 1.0)), (1_000, TimedEvent::note_off(0, device, 0, 1, 69))]);
+    let played = run(&mut sampler(plain, sine_asset()), 24_000, 256, &[(0, TimedEvent::note_on(0, t, 0, 1, 69, 1.0)), (1_000, TimedEvent::note_off(0, t, 0, 1, 69))]);
+    assert!(rms(&live[8_000..20_000]) > 0.05, "a one-shot plays out");
+    assert_eq!(live, played);
+}

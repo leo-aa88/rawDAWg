@@ -50,7 +50,9 @@ pub fn demo_project() -> Project {
                 fixed_note(6, 1920, 960, 60, 0.7),
                 fixed_note(7, 2880, 960, 64, 0.8),
             ],
-            // a captured expression gesture: pitch bend dip, mod wheel rise, sustain on/off
+            // a captured expression gesture: pitch bend dip and back, mod wheel rise and back,
+            // sustain on/off (it plays back, so it ends where it started: the next pattern on
+            // this instrument is not left bent)
             controllers: (0..=8)
                 .map(|i| ControllerEvent {
                     id: rawdawg_types::ControllerEventId::from_u128(0xCE00_0100 + i),
@@ -67,6 +69,8 @@ pub fn demo_project() -> Project {
                 .chain([
                     ControllerEvent { id: rawdawg_types::ControllerEventId::from_u128(0xCE00_0301), tick: Tick(2880), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 1.0 } },
                     ControllerEvent { id: rawdawg_types::ControllerEventId::from_u128(0xCE00_0302), tick: Tick(3800), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 0.0 } },
+                    ControllerEvent { id: rawdawg_types::ControllerEventId::from_u128(0xCE00_0109), tick: Tick(2880), channel: 0, kind: ControllerKind::PitchBend { value: 0.0 } },
+                    ControllerEvent { id: rawdawg_types::ControllerEventId::from_u128(0xCE00_0205), tick: Tick(3800), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 0.0 } },
                 ])
                 .collect(),
         }],

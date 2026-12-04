@@ -1232,6 +1232,7 @@ fn split_selected(app: &mut App, cmds: &mut Vec<Command>) {
 /// Split `clips` at tick `at` (clips that do not span it are left alone; one undo step).
 pub(crate) fn split_clips_at(app: &mut App, cmds: &mut Vec<Command>, clips: &[Clip], at: i64) {
     let mut batch = Vec::new();
+    let mut halves = Vec::new();
     for c in clips.iter().cloned() {
         if at <= c.start_tick.0 || at >= c.end_tick().0 {
             continue;
@@ -1299,8 +1300,16 @@ pub(crate) fn split_clips_at(app: &mut App, cmds: &mut Vec<Command>, clips: &[Cl
             _ => (left, right),
         };
         app.playlist.selection.insert(right.id);
+        // the right half goes just after the left in the clip list, where the clip was: on its
+        // track the later clip's controller value plays at a shared moment, so a split keeps that
+        let at_index = app.project.clips.iter().position(|x| x.id == left.id).map_or(usize::MAX, |i| i + 1);
+        halves.push((at_index, left, right));
+    }
+    // inserted from the last place back, so each index is still the one computed above
+    halves.sort_by_key(|(i, _, _)| std::cmp::Reverse(*i));
+    for (index, left, right) in halves {
         batch.push(Command::UpdateClip { clip: left });
-        batch.push(Command::AddClip { clip: right });
+        batch.push(Command::InsertClip { clip: right, index });
     }
     if batch.is_empty() {
         app.status_line = "The playhead is not inside a selected clip".into();

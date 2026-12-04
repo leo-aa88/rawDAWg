@@ -41,7 +41,6 @@ directories = { workspace = true }
 default = []
 jack = ["rawdawg-audio-io/jack"]
 pipewire = ["rawdawg-audio-io/pipewire"]
-asio = ["rawdawg-audio-io/asio"]
 
 [dev-dependencies]
 rawdawg-fixtures = { path = "../fixtures" }

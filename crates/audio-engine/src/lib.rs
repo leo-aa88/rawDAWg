@@ -14,8 +14,8 @@ pub mod stream;
 pub mod timing;
 
 pub use assets::{AssetResolver, NoAssets, ProjectAssetCache};
-pub use commands::{EngineCommand, RecordedEvent, TransportMode};
-pub use engine::{Engine, EngineHandle, EngineStatus};
+pub use commands::{EngineCommand, LiveInput, Recorded, RecordedEvent, TransportMode};
+pub use engine::{BlockStamp, Engine, EngineHandle, EngineStatus, LiveInputSender};
 pub use externals::{ExternalPlugins, NoExternals, PluginRole};
 pub use offline::{OfflineOptions, RenderStats, render_project, render_project_to_wav};
 pub use plan::{CompileError, CompileOutput, Plan, compile, compile_with, fingerprint_state};

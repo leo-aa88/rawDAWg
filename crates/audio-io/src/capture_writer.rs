@@ -220,7 +220,7 @@ mod tests {
     fn writer_records_blocks_inserts_silence_for_lost_ranges_and_journals() {
         let dir = temp("writer");
         // 2 000 frames of a mono ramp through a real producer
-        let (mut p, q) = CaptureProducer::new(1, InputChannels::Mono(0));
+        let (mut p, q) = CaptureProducer::new(1, InputChannels::Mono(0)).unwrap();
         let w = CaptureWriter::start(&dir, q.writer, 48_000, 1234).unwrap();
         let ramp: Vec<f32> = (0..2000).map(|i| i as f32 / 2000.0).collect();
         p.push_interleaved(&ramp);
@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn unfinished_take_is_found_and_its_header_rebuilt_from_the_data() {
         let dir = temp("recover");
-        let (mut p, q) = CaptureProducer::new(2, InputChannels::Stereo(0, 1));
+        let (mut p, q) = CaptureProducer::new(2, InputChannels::Stereo(0, 1)).unwrap();
         let w = CaptureWriter::start(&dir, q.writer, 44_100, 99).unwrap();
         p.push_interleaved(&vec![0.5f32; 2 * 1000]);
         p.flush_partial();

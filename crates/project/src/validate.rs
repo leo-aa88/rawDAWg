@@ -44,6 +44,19 @@ fn tick_ok(t: rawdawg_types::units::Tick) -> bool {
     (0..=MAX_TICK).contains(&t.0)
 }
 
+/// A recorded controller event a saved project may hold: its tick, MIDI channel and value in
+/// range. Its position against the pattern's length is not checked: shortening a pattern keeps
+/// the controllers past its new end (they play again when it grows back).
+pub(crate) fn controller_event_ok(c: &ControllerEvent) -> bool {
+    tick_ok(c.tick)
+        && c.channel <= 15
+        && match c.kind {
+            ControllerKind::Cc { cc, value } => cc <= 127 && value.is_finite() && (0.0..=1.0).contains(&value),
+            ControllerKind::PitchBend { value } => value.is_finite() && (-1.0..=1.0).contains(&value),
+            ControllerKind::ChannelPressure { value } => value.is_finite() && (0.0..=1.0).contains(&value),
+        }
+}
+
 pub struct Limits {
     pub max_channels: usize,
     pub max_patterns: usize,
@@ -238,15 +251,7 @@ pub fn validate_with(p: &Project, lim: &Limits) -> Result<(), ValidationError> {
                 }
             }
             for c in &lane.controllers {
-                if !tick_ok(c.tick) || c.channel > 15 {
-                    return Err(ValidationError::InvalidValue(format!("controller event in pattern {}", pat.name)));
-                }
-                let ok = match c.kind {
-                    ControllerKind::Cc { cc, value } => cc <= 127 && value.is_finite() && (0.0..=1.0).contains(&value),
-                    ControllerKind::PitchBend { value } => value.is_finite() && (-1.0..=1.0).contains(&value),
-                    ControllerKind::ChannelPressure { value } => value.is_finite() && (0.0..=1.0).contains(&value),
-                };
-                if !ok {
+                if !controller_event_ok(c) {
                     return Err(ValidationError::InvalidValue(format!("controller event in pattern {}", pat.name)));
                 }
             }

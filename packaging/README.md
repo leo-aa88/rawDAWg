@@ -20,6 +20,13 @@ a `rawdawg(1)` man page generated from `rawdawg --help`, a Debian changelog, a m
 MSI installs the plugins into the common CLAP/VST3 folders and registers `.rawdawg` (the marker)
 and `.rawdawgpreset`. Artifacts follow the `rawdawg-<version>-<arch>` basename. Uninstall never touches user projects or preferences.
 
+**Windows packages carry native ASIO support** (ADR 0010). The build needs LLVM (libclang) and
+the Steinberg ASIO SDK, pinned by checksum in `windows/fetch-asio-sdk.sh`
+(`export CPAL_ASIO_DIR="$(packaging/windows/fetch-asio-sdk.sh)"`); the SDK is used under its
+GPLv3 option and is never committed. `cargo xtask package --format msi|portable` asks the built
+binary (`rawdawg.exe --audio-backends`) and refuses to package one without ASIO. The
+third-party license report names the SDK version, its licence and Steinberg's trademark notice.
+
 Not produced on purpose: AppImage, Snap, Flatpak (CLAUDE.md). Packages are unsigned; signing,
 legal publisher identity and name clearance are owner decisions. The `Maintainer` field carries the
 display brand only until the owner records a legal identity.

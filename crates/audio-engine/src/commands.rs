@@ -1,7 +1,7 @@
 //! Control messages from UI/MIDI threads to the real-time engine.
 
 use rawdawg_types::ChannelId;
-use rawdawg_types::events::TimedEvent;
+use rawdawg_types::events::{EventSource, TimedEvent};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -47,16 +47,31 @@ pub enum EngineCommand {
         event: TimedEvent,
         stream_frame: u64,
     },
-    /// Release everything from a source (focus loss, device disconnect) or all.
+    /// Release everything from a source (focus loss, device disconnect) or all: its notes
+    /// sounding on every channel, its events held for later blocks and those already staged in
+    /// the current one (so no note of the source starts after the panic).
+    /// `EngineHandle::send` turns `Panic { source: None }` into [`Self::GlobalPanic`].
     Panic {
         source: Option<rawdawg_types::events::EventSource>,
     },
+    /// A panic of every source, numbered: what [`crate::engine::EngineHandle::send`] makes of
+    /// `Panic { source: None }`. Only the handle can number one ([`PanicEpoch`] has no public
+    /// constructor); live input sent after it carries its number, so the engine orders the
+    /// panic against the live input queue as well as against the commands queued before it,
+    /// and applies each number once.
+    GlobalPanic(PanicEpoch),
     /// Enable/disable the master protection limiter (explicit user choice).
     SetMasterProtection(bool),
     SetMetronome(bool),
     /// Start playing after `beats` metronome clicks (count-in); no-op while playing.
     PlayWithCountIn {
         beats: u32,
+    },
+    /// Start playing after `bars` bars of metronome clicks, in the meter at the playhead when
+    /// the engine applies it (after any seek queued before it): one bar of 4/4 is four beats,
+    /// one of 7/8 seven eighths. No-op while playing.
+    PlayWithCountInBars {
+        bars: u32,
     },
     /// Echo applied live events with their project frame to the record queue.
     SetRecording(bool),
@@ -98,9 +113,51 @@ impl EngineCommand {
     }
 }
 
-/// A live event as the engine applied it, with the absolute project frame it landed on.
+/// The number of a panic of every source ([`EngineCommand::GlobalPanic`]). Made only by
+/// [`crate::engine::EngineHandle::send`], so a number on the command queue always matches the
+/// numbers live input was sent under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PanicEpoch(pub(crate) u64);
+
+/// What travels on the engine's live input queue ([`crate::engine::LiveInputSender`]). One
+/// queue carries a source's events and its cancellation, so a cancellation can never overtake
+/// the events sent before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LiveInput {
+    /// A timed live event: the same placement as [`EngineCommand::LiveAt`].
+    Event { channel: ChannelId, event: TimedEvent, stream_frame: u64 },
+    /// End everything from `source` on every channel: notes sounding, events held for a later
+    /// block and events already staged in this one (see [`EngineCommand::Panic`]).
+    Cancel { source: EventSource },
+}
+
+/// A live event as the engine applied it, with the project frame it landed on and the
+/// transport clock at that moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecordedEvent {
+    /// The playhead's project frame: where the event goes. It jumps back at a loop wrap (and a
+    /// seek), so two of them do not measure a duration.
     pub frame: i64,
+    /// Frames the transport has played, never set back ([`crate::EngineStatus::transport_clock`]):
+    /// durations are measured on it, also across loop wraps.
+    pub clock: i64,
     pub event: TimedEvent,
+}
+
+/// What travels on the engine's record queue, in the order the engine made it. A recording is
+/// a `Start`, its events, then an `End`: the reader opens and closes a take on these, so a take
+/// is exactly what the engine recorded, whatever the reader's own Rec switch says meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Recorded {
+    /// Recording started with the block that begins at this project frame and transport clock,
+    /// played in this transport mode with the plan of this revision (its tempo map): the first
+    /// block recorded after Rec on and Play (a count-in records nothing). The take is of this
+    /// mode and tempo, whatever the toolbar and the project say by the time the reader takes it.
+    Start { frame: i64, clock: i64, mode: TransportMode, revision: u64 },
+    /// A live event the engine applied while recording.
+    Event(RecordedEvent),
+    /// Recording stopped (Rec switched off, Stop or Pause) at this transport clock: no event
+    /// before it in the queue is later, none after it belongs to the take it ends. A take ends
+    /// here, where the engine stopped recording, not where the UI last looked.
+    End { clock: i64 },
 }

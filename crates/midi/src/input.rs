@@ -1,22 +1,53 @@
-//! midir-backed input manager. Callback threads push raw messages into a
-//! bounded queue; `poll` (coordinator thread) parses and returns engine events.
+//! midir-backed input manager. Each device's callback thread parses its messages and offers
+//! every event to a [`LiveTap`] (the direct route to the audio engine), then queues it for the
+//! coordinator thread, which shows it, maps controllers and plays whatever the tap did not.
+//!
+//! Notes therefore do not wait for the coordinator (the UI frame) to reach the engine.
 
 use crate::parser::MidiParser;
-use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
+use midir::{Ignore, MidiInput as MidirInput, MidiInputConnection, MidiInputPort};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Raw message as received from the device thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MidiMessage {
-    /// Device timestamp in microseconds (monotonic per device, origin unspecified).
-    pub timestamp_us: u64,
-    /// When the message reached rawDAWg, on the process clock (`rawdawg_rt::clock`).
-    pub arrival_us: u64,
-    pub len: u8,
-    pub bytes: [u8; 3],
+/// One parsed MIDI event as queued by a device thread for the coordinator.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiEvent {
+    pub event: TimedEvent,
+    pub time: MidiTime,
+    /// The device thread's [`LiveTap`] dealt with this event (delivered it, or found nothing
+    /// that could play it): show it, do not play it.
+    pub routed: bool,
+}
+
+/// Called on a device's thread for every event it receives, before the coordinator sees it.
+/// Returns whether it delivered the event (the coordinator then only displays it). It may
+/// lock and allocate (a device thread is not the audio thread) but should be quick.
+pub type LiveTap = Box<dyn FnMut(&TimedEvent, MidiTime) -> bool + Send>;
+
+/// Makes the tap of a device from its source index (`EventSource::MidiDevice(index)`) and its
+/// name (the port name, as in [`MidiDeviceInfo::name`]).
+pub type TapFactory = std::sync::Arc<dyn Fn(u16, &str) -> LiveTap + Send + Sync>;
+
+/// What a device's callback thread owns.
+struct DeviceThread {
+    producer: QueueProducer<MidiEvent>,
+    parser: MidiParser,
+    source: EventSource,
+    tap: Option<LiveTap>,
+}
+
+impl DeviceThread {
+    /// One message from the device: parse, offer each event to the tap, queue it.
+    fn receive(&mut self, timestamp_us: u64, bytes: &[u8]) {
+        let time = MidiTime { device_us: timestamp_us, arrival_us: rawdawg_rt::clock::now_us() };
+        for (channel, kind) in self.parser.feed(bytes) {
+            let event = TimedEvent::new(0, self.source, channel, kind);
+            let routed = self.tap.as_mut().is_some_and(|tap| tap(&event, time));
+            let _ = self.producer.push(MidiEvent { event, time, routed });
+        }
+    }
 }
 
 /// When a MIDI message happened: the device's timestamp and its arrival on the process clock.
@@ -76,11 +107,33 @@ pub struct MidiDeviceInfo {
     pub dropped: u64,
 }
 
+/// Notes a device holds, as the coordinator has seen them: (channel, pitch, note id).
+#[derive(Default)]
+struct HeldNotes(Vec<(u8, u8, u32)>);
+
+impl HeldNotes {
+    fn track(&mut self, event: &TimedEvent) {
+        match event.kind {
+            EventKind::NoteOn { note_id, pitch, .. } if self.0.len() < 1024 => self.0.push((event.channel, pitch, note_id)),
+            EventKind::NoteOff { note_id, .. } => self.0.retain(|h| h.2 != note_id),
+            _ => {}
+        }
+    }
+
+    /// Note-offs for everything still held (which is then held no more).
+    fn release_all(&mut self, source: EventSource) -> Vec<TimedEvent> {
+        std::mem::take(&mut self.0).into_iter().map(|(ch, pitch, note_id)| TimedEvent::new(0, source, ch, EventKind::NoteOff { note_id, pitch })).collect()
+    }
+}
+
 struct Connection {
-    _conn: MidiInputConnection<QueueProducer<MidiMessage>>,
-    consumer: QueueConsumer<MidiMessage>,
-    parser: MidiParser,
+    /// The open port; `None` while the device is unplugged (its thread stopped).
+    conn: Option<MidiInputConnection<DeviceThread>>,
+    consumer: QueueConsumer<MidiEvent>,
+    held: HeldNotes,
     info: MidiDeviceInfo,
+    /// Unplugged and stopped, its end not reported yet (by the next `poll`).
+    ended: bool,
 }
 
 /// Owns midir connections. All methods run on the coordinator/UI thread.
@@ -93,6 +146,7 @@ pub struct MidiInputManager {
     available: bool,
     last_error: Option<String>,
     queue_capacity: usize,
+    tap_factory: Option<TapFactory>,
 }
 
 impl Default for MidiInputManager {
@@ -105,14 +159,30 @@ impl MidiInputManager {
     pub fn new() -> Self {
         // the clock the arrival stamps use, fixed before any device thread runs
         rawdawg_rt::clock::init();
-        let mut m =
-            Self { connections: HashMap::new(), present: Vec::new(), next_source: 0, source_by_id: HashMap::new(), available: false, last_error: None, queue_capacity: 1024 };
+        let mut m = Self {
+            connections: HashMap::new(),
+            present: Vec::new(),
+            next_source: 0,
+            source_by_id: HashMap::new(),
+            available: false,
+            last_error: None,
+            queue_capacity: 1024,
+            tap_factory: None,
+        };
         m.rescan();
         m
     }
 
-    fn client() -> Result<MidiInput, String> {
-        let mut input = MidiInput::new("rawDAWg").map_err(|e| e.to_string())?;
+    /// A manager whose devices offer every event to a tap on their own thread (the direct
+    /// route to the audio engine). Applies to devices enabled afterwards.
+    pub fn with_tap(factory: TapFactory) -> Self {
+        let mut m = Self::new();
+        m.tap_factory = Some(factory);
+        m
+    }
+
+    fn client() -> Result<MidirInput, String> {
+        let mut input = MidirInput::new("rawDAWg").map_err(|e| e.to_string())?;
         input.ignore(Ignore::ActiveSense | Ignore::Time);
         Ok(input)
     }
@@ -125,7 +195,9 @@ impl MidiInputManager {
         self.last_error.as_deref()
     }
 
-    /// Enumerate ports; detects disconnects (connected flag cleared, notes released by `poll`).
+    /// Enumerate ports. An enabled device that is gone is stopped (its connection closed, so
+    /// nothing of it can follow) and its end is reported by the next [`Self::poll`]; one that
+    /// is back is connected again.
     pub fn rescan(&mut self) {
         match Self::client() {
             Ok(input) => {
@@ -140,9 +212,37 @@ impl MidiInputManager {
             }
         }
         let present_ids: Vec<String> = self.present.iter().map(|(id, _)| id.clone()).collect();
-        for (id, c) in self.connections.iter_mut() {
-            c.info.connected = present_ids.contains(id);
+        for id in self.apply_presence(&present_ids) {
+            if let Ok((conn, consumer, name)) = self.open_port(&id)
+                && let Some(c) = self.connections.get_mut(&id)
+            {
+                c.conn = Some(conn);
+                c.consumer = consumer;
+                c.info.name = name;
+                c.info.connected = true;
+            }
         }
+    }
+
+    /// The connection-lifetime transitions for the ports present now: an enabled device that
+    /// went away is stopped and marked ended (the same end as disabling it, whether or not
+    /// keys are down: a note held by the sustain pedal has no key down). Returns the enabled
+    /// devices that are back and can be connected again.
+    fn apply_presence(&mut self, present_ids: &[String]) -> Vec<String> {
+        let mut back = Vec::new();
+        for (id, c) in self.connections.iter_mut() {
+            let present = present_ids.contains(id);
+            if c.info.connected && !present {
+                if let Some(conn) = c.conn.take() {
+                    let _ = conn.close();
+                }
+                c.info.connected = false;
+                c.ended = true;
+            } else if !c.info.connected && present && !c.ended {
+                back.push(id.clone());
+            }
+        }
+        back
     }
 
     fn source_for(&mut self, id: &str) -> u16 {
@@ -182,79 +282,83 @@ impl MidiInputManager {
         out
     }
 
+    /// Open a port with a fresh device thread (and tap) and its queue.
+    fn open_port(&mut self, id: &str) -> Result<(MidiInputConnection<DeviceThread>, QueueConsumer<MidiEvent>, String), String> {
+        let input = Self::client()?;
+        let port: MidiInputPort = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
+        let name = input.port_name(&port).unwrap_or_else(|_| id.to_owned());
+        let (producer, consumer) = ControlQueue::create::<MidiEvent>(self.queue_capacity);
+        let source_index = self.source_for(id);
+        let thread = DeviceThread {
+            producer,
+            parser: MidiParser::new(),
+            source: EventSource::MidiDevice(source_index),
+            tap: self.tap_factory.as_ref().map(|make| make(source_index, &name)),
+        };
+        // Device thread: long messages (SysEx) are skipped by the parser.
+        let conn =
+            input.connect(&port, "rawDAWg input", move |timestamp_us, bytes, thread: &mut DeviceThread| thread.receive(timestamp_us, bytes), thread).map_err(|e| e.to_string())?;
+        Ok((conn, consumer, name))
+    }
+
     /// Enable (connect) a device by id.
     pub fn enable(&mut self, id: &str) -> Result<(), String> {
         if self.connections.contains_key(id) {
             return Ok(());
         }
-        let input = Self::client()?;
-        let port: MidiInputPort = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
-        let name = input.port_name(&port).unwrap_or_else(|_| id.to_owned());
-        let (producer, consumer) = ControlQueue::create::<MidiMessage>(self.queue_capacity);
-        let conn = input
-            .connect(
-                &port,
-                "rawDAWg input",
-                move |timestamp_us, bytes, producer: &mut QueueProducer<MidiMessage>| {
-                    // Device thread: copy bytes only. Long messages (SysEx) are split into
-                    // 3-byte chunks; the parser skips SysEx content anyway.
-                    let arrival_us = rawdawg_rt::clock::now_us();
-                    for chunk in bytes.chunks(3) {
-                        let mut b = [0u8; 3];
-                        b[..chunk.len()].copy_from_slice(chunk);
-                        let _ = producer.push(MidiMessage { timestamp_us, arrival_us, len: chunk.len() as u8, bytes: b });
-                    }
-                },
-                producer,
-            )
-            .map_err(|e| e.to_string())?;
+        let (conn, consumer, name) = self.open_port(id)?;
         let source_index = self.source_for(id);
         self.connections.insert(
             id.to_owned(),
             Connection {
-                _conn: conn,
+                conn: Some(conn),
                 consumer,
-                parser: MidiParser::new(),
+                held: HeldNotes::default(),
                 info: MidiDeviceInfo { id: id.to_owned(), name, connected: true, enabled: true, source_index, messages: 0, dropped: 0 },
+                ended: false,
             },
         );
         Ok(())
     }
 
-    /// Disable a device; returns note-off events for notes it still holds.
-    pub fn disable(&mut self, id: &str) -> Vec<TimedEvent> {
-        let Some(mut c) = self.connections.remove(id) else { return vec![] };
-        let src = EventSource::MidiDevice(c.info.source_index);
-        c.parser.release_all().into_iter().map(|(ch, k)| TimedEvent::new(0, src, ch, k)).collect()
+    /// Disable a device. Its thread is stopped first (midir's `close` returns only once no
+    /// callback can run any more), so nothing of it can reach the engine afterwards: the caller
+    /// then cancels the returned source wherever its events went (the direct route queues the
+    /// cancellation after all of them). Also returns note-offs for the notes it still held, for
+    /// the display. `None` for a device that was not enabled.
+    pub fn disable(&mut self, id: &str) -> Option<(EventSource, Vec<TimedEvent>)> {
+        let Connection { conn, mut consumer, mut held, info, .. } = self.connections.remove(id)?;
+        if let Some(conn) = conn {
+            let _ = conn.close();
+        }
+        // what its thread queued before it stopped still counts as held
+        while let Some(m) = consumer.pop() {
+            held.track(&m.event);
+        }
+        let source = EventSource::MidiDevice(info.source_index);
+        Some((source, held.release_all(source)))
     }
 
-    /// Drain all queues, parse, and return engine-ready events with their source and their
-    /// time: the device's own timestamp and the arrival on the process clock. Disconnected
-    /// devices release notes.
-    pub fn poll(&mut self) -> Vec<(TimedEvent, MidiTime)> {
+    /// Drain all queues and return the events with their source and their time: the device's
+    /// own timestamp and the arrival on the process clock. An event marked `routed` already
+    /// reached the engine from the device's thread. A device that was unplugged ends here, once,
+    /// after the last of its events: note-offs for the keys it held (for the display) and an
+    /// all-notes-off of its source, untimed and never routed (the coordinator cancels the
+    /// source in the engine, as for a disabled device).
+    pub fn poll(&mut self) -> Vec<MidiEvent> {
         let mut out = Vec::new();
-        let mut to_release = Vec::new();
-        for (id, c) in self.connections.iter_mut() {
-            let src = EventSource::MidiDevice(c.info.source_index);
+        for c in self.connections.values_mut() {
             while let Some(m) = c.consumer.pop() {
                 c.info.messages += 1;
-                for (ch, kind) in c.parser.feed(&m.bytes[..usize::from(m.len)]) {
-                    out.push((TimedEvent::new(0, src, ch, kind), MidiTime { device_us: m.timestamp_us, arrival_us: m.arrival_us }));
-                }
+                c.held.track(&m.event);
+                out.push(m);
             }
             c.info.dropped = c.consumer.stats().overflowed();
-            if !c.info.connected && c.parser.registry_mut().active_count() > 0 {
-                to_release.push(id.clone());
-            }
-        }
-        for id in to_release {
-            if let Some(c) = self.connections.get_mut(&id) {
+            if c.ended {
+                c.ended = false;
                 let src = EventSource::MidiDevice(c.info.source_index);
-                for (ch, k) in c.parser.release_all() {
-                    out.push((TimedEvent::new(0, src, ch, k), MidiTime::UNTIMED));
-                }
-                // also emit a source-scoped all-notes-off as a safety net
-                out.push((TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }), MidiTime::UNTIMED));
+                out.extend(c.held.release_all(src).into_iter().map(|event| MidiEvent { event, time: MidiTime::UNTIMED, routed: false }));
+                out.push(MidiEvent { event: TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }), time: MidiTime::UNTIMED, routed: false });
             }
         }
         out
@@ -286,7 +390,78 @@ mod tests {
         }
         assert!(m.enable("no-such-device").is_err());
         assert!(m.poll().is_empty());
-        assert!(m.disable("no-such-device").is_empty());
+        assert!(m.disable("no-such-device").is_none());
+    }
+
+    #[test]
+    fn the_device_thread_offers_every_event_to_the_tap_and_marks_what_it_took() {
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<Vec<TimedEvent>>> = Arc::default();
+        let log = seen.clone();
+        // a tap that takes notes and leaves controllers to the coordinator
+        let tap: LiveTap = Box::new(move |event, time| {
+            assert!(time.arrival_us > 0 || time.device_us > 0, "events carry their time");
+            log.lock().unwrap().push(*event);
+            !matches!(event.kind, EventKind::Control { .. })
+        });
+        let (producer, mut consumer) = ControlQueue::create::<MidiEvent>(16);
+        let mut thread = DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(3), tap: Some(tap) };
+        thread.receive(1_000, &[0x90, 60, 100]); // note on
+        thread.receive(2_000, &[0xB0, 64, 127]); // sustain pedal
+        thread.receive(3_000, &[0x80, 60, 0]); // note off
+        let queued: Vec<MidiEvent> = std::iter::from_fn(|| consumer.pop()).collect();
+        assert_eq!(queued.len(), 3);
+        assert_eq!(seen.lock().unwrap().len(), 3, "the tap sees every event, in order");
+        assert!(matches!(queued[0].event.kind, EventKind::NoteOn { pitch: 60, .. }) && queued[0].routed);
+        assert!(matches!(queued[1].event.kind, EventKind::Control { cc: 64, .. }) && !queued[1].routed, "left to the coordinator");
+        assert!(matches!(queued[2].event.kind, EventKind::NoteOff { pitch: 60, .. }) && queued[2].routed);
+        // one parser on one thread: the release carries the id of its note-on
+        let (EventKind::NoteOn { note_id: on, .. }, EventKind::NoteOff { note_id: off, .. }) = (queued[0].event.kind, queued[2].event.kind) else { panic!() };
+        assert_eq!(on, off);
+        assert!(queued.iter().all(|m| m.event.source == EventSource::MidiDevice(3) && m.time.device_us > 0));
+        // without a tap nothing is routed: the coordinator plays everything, as before
+        let (producer, mut consumer) = ControlQueue::create::<MidiEvent>(16);
+        let mut plain = DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), tap: None };
+        plain.receive(1_000, &[0x90, 60, 100]);
+        assert!(!consumer.pop().unwrap().routed);
+    }
+
+    #[test]
+    fn an_unplugged_device_ends_once_even_with_no_key_down() {
+        let mut m = MidiInputManager { available: true, ..MidiInputManager::new() };
+        // an enabled device, as `enable` leaves it, without a MIDI backend: no open port
+        let (mut producer, consumer) = ControlQueue::create::<MidiEvent>(16);
+        let src = EventSource::MidiDevice(4);
+        let info = MidiDeviceInfo { id: "keys".into(), name: "keys".into(), connected: true, enabled: true, source_index: 4, messages: 0, dropped: 0 };
+        m.connections.insert("keys".into(), Connection { conn: None, consumer, held: HeldNotes::default(), info, ended: false });
+        // a note played and its key released while the pedal holds it: no key is down
+        let t = MidiTime { device_us: 1, arrival_us: 1 };
+        for event in [TimedEvent::note_on(0, src, 0, 1, 60, 0.8), TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value: 1.0 }), TimedEvent::note_off(0, src, 0, 1, 60)] {
+            producer.push(MidiEvent { event, time: t, routed: true }).unwrap();
+        }
+        assert_eq!(m.poll().len(), 3);
+        // unplugged: stopped, and its end reported once, after its last events, held keys or not
+        assert!(m.apply_presence(&[]).is_empty());
+        assert!(!m.devices().iter().any(|d| d.connected), "shown as disconnected");
+        let end = m.poll();
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(end[0].event.kind, EventKind::AllNotesOff { source: Some(src) });
+        assert!(end[0].time.is_untimed() && !end[0].routed);
+        assert!(m.poll().is_empty(), "once");
+        // back: reported for reconnection (the port is opened by `rescan`)
+        assert_eq!(m.apply_presence(&["keys".to_owned()]), vec!["keys".to_owned()]);
+    }
+
+    #[test]
+    fn held_notes_are_tracked_from_the_queue_and_released_once() {
+        let mut held = HeldNotes::default();
+        let src = EventSource::MidiDevice(3);
+        held.track(&TimedEvent::note_on(0, src, 0, 7, 60, 0.8));
+        held.track(&TimedEvent::note_on(0, src, 1, 8, 64, 0.8));
+        held.track(&TimedEvent::note_off(0, src, 0, 7, 60));
+        let released = held.release_all(src);
+        assert_eq!(released, vec![TimedEvent::note_off(0, src, 1, 8, 64)]);
+        assert!(held.release_all(src).is_empty(), "released once");
     }
 }
 

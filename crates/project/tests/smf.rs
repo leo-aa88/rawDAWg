@@ -185,3 +185,37 @@ fn a_range_exports_only_what_starts_inside_it_from_tick_zero_at_the_tempo_in_for
     // it still exports as a file
     assert!(export_song(&view).is_ok());
 }
+
+#[test]
+fn all_notes_off_in_a_file_ends_the_notes_of_its_channel() {
+    // MIDI 1.0: All Notes Off (CC 123) is a note off for each note sounding on its channel.
+    // Imported, the notes ran on to their own note-offs. Channel 0 and 1 hold a note each,
+    // CC 123 on channel 0 a quarter later, both note-offs a quarter after that
+    let cc123 = midly::TrackEventKind::Midi {
+        channel: midly::num::u4::new(0),
+        message: midly::MidiMessage::Controller { controller: midly::num::u7::new(123), value: midly::num::u7::new(0) },
+    };
+    let bytes = file(
+        midly::Format::SingleTrack,
+        960,
+        vec![vec![(0, note_on(0, 60, 100)), (0, note_on(0, 62, 100)), (0, note_on(1, 64, 100)), (960, cc123), (960, note_off(0, 60)), (0, note_off(1, 64))]],
+    );
+    let imp = import(&bytes, "ano").unwrap();
+    let ch0 = imp.tracks.iter().find(|t| t.midi_channel == Some(0)).unwrap();
+    let ch1 = imp.tracks.iter().find(|t| t.midi_channel == Some(1)).unwrap();
+    assert_eq!(
+        ch0.notes.iter().map(|n| (n.pitch, n.duration_ticks)).collect::<Vec<_>>(),
+        vec![(60, Tick(960)), (62, Tick(960))],
+        "ended by CC 123, the late note-off finds nothing"
+    );
+    assert_eq!(ch1.notes.iter().map(|n| (n.pitch, n.duration_ticks)).collect::<Vec<_>>(), vec![(64, Tick(1920))], "another channel's note plays to its note-off");
+    assert!(matches!(ch0.controllers[..], [ControllerEvent { kind: ControllerKind::Cc { cc: 123, .. }, .. }]), "the message is kept");
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    // a note listed before a CC 123 on the same tick starts after it, as playback has it: the
+    // CC 123 does not end it
+    let bytes = file(midly::Format::SingleTrack, 960, vec![vec![(0, note_on(0, 60, 100)), (960, note_on(0, 62, 100)), (0, cc123), (960, note_off(0, 62)), (0, note_off(0, 60))]]);
+    let imp = import(&bytes, "same tick").unwrap();
+    let mut got: Vec<_> = imp.tracks[0].notes.iter().map(|n| (n.pitch, n.tick, n.duration_ticks)).collect();
+    got.sort();
+    assert_eq!(got, vec![(60, Tick(0), Tick(960)), (62, Tick(960), Tick(960))]);
+}

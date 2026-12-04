@@ -19,8 +19,11 @@ env:
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
   # no debug info in dev/test builds: with egui/wgpu it is most of target/, and the runners'
-  # disks filled up during the plugin suite (release builds keep their line tables)
+  # disks filled up during the plugin suite (release builds keep their line tables). Both are
+  # needed: Cargo.toml sets `debug` for the dev and the test profile, and the variable for one
+  # profile does not reach the other
   CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 # Actions are pinned to release commits (verified with `gh api repos/<owner>/<repo>/commits/<tag>`):
 #   actions/checkout v7.0.1, Swatinem/rust-cache v2.9.3, actions/upload-artifact v7.0.2,
@@ -59,6 +62,20 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2-dev libjack-jackd2-dev libudev-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgtk-3-dev lintian xvfb
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      # Windows builds carry the ASIO host (ADR 0010). Its SDK is pinned by checksum in
+      # packaging/windows/fetch-asio-sdk.sh (not whatever the asio-sys build script would
+      # download that day), and bindgen needs libclang from the runner's LLVM.
+      - name: Fetch the pinned ASIO SDK and locate libclang (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$(packaging/windows/fetch-asio-sdk.sh "$(cygpath -u "$RUNNER_TEMP")/asio-sdk")"
+          echo "ASIO SDK at $sdk"
+          echo "CPAL_ASIO_DIR=$sdk" >> "$GITHUB_ENV"
+          if [ ! -f "/c/Program Files/LLVM/bin/libclang.dll" ]; then choco install llvm -y --no-progress; fi
+          test -f "/c/Program Files/LLVM/bin/libclang.dll"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all -- --check
@@ -68,6 +85,23 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
       - name: Build release
         run: cargo build --workspace --release --locked
+      # the configuration that ships: the release binary itself lists the audio systems built
+      # into it (no device is touched; the packaging step refuses a binary without ASIO too)
+      - name: The Windows binary has native ASIO support
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/release/rawdawg.exe --audio-backends | tr -d '\r' | tee backends.txt
+          grep -qx 'ASIO' backends.txt
+          grep -qx 'WASAPI' backends.txt
+      - name: The Ubuntu binary keeps its audio systems
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          target/release/rawdawg --audio-backends | tee backends.txt
+          grep -qx 'ALSA' backends.txt
+          if grep -qx 'ASIO' backends.txt; then echo "ASIO in a Linux build"; exit 1; fi
       - name: Fixtures
         run: cargo xtask fixtures
       - name: Headless verification suite

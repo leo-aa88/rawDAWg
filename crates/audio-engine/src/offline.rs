@@ -147,9 +147,10 @@ pub fn render_project_with(
         TransportMode::Pattern => &plan.pattern_schedule,
         TransportMode::Song => &plan.song_schedule,
     };
-    let start_frame = plan.tempo.tick_to_frame(opts.start_tick, rate);
+    let tempo = plan.tempo_for(opts.mode);
+    let start_frame = tempo.tick_to_frame(opts.start_tick, rate);
     let end_frame = match opts.end_tick {
-        Some(t) => plan.tempo.tick_to_frame(t, rate),
+        Some(t) => tempo.tick_to_frame(t, rate),
         None => sched.loop_end_frame,
     };
     if end_frame <= start_frame {
