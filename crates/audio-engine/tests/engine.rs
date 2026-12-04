@@ -6008,3 +6008,49 @@ fn a_release_owed_to_one_channel_does_not_hold_back_anothers_release() {
     let level = strip_level(&engine, &two, 1);
     assert!(level < 1e-4, "the release for B ended the typing note: {level}");
 }
+
+/// Issue 38, review 6198378108: a release a panic of every source drops holds nothing back. With
+/// the hold full of later parameter changes, in one block a release of every source is staged
+/// for sample 100 on A, the mouse panics (a boundary waiting for it), every source panics
+/// (dropping it), and the mouse plays a new note on A: the note sounds. The same when the
+/// release is dropped by a later release of every source for A instead of the panic.
+#[test]
+fn a_release_dropped_by_a_panic_of_every_source_holds_no_later_note_back() {
+    for by_release in [false, true] {
+        use rawdawg_audio_engine::engine::MAX_PENDING_LIVE;
+        use rawdawg_types::events::EventKind;
+        let p = project_with_notes(&[]);
+        let key = p.channels[0].id;
+        let limits = EngineLimits::DEFAULT;
+        let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+        let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+        let change = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: master, value: d.default_normalized });
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut block = |engine: &mut Engine| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            rms(&l)
+        };
+        block(&mut engine);
+        let start = engine.status().block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 256;
+        for _ in 0..MAX_PENDING_LIVE {
+            assert!(handle.send(EngineCommand::LiveAt { channel: key, event: change, stream_frame: start + 200 * 256 }).is_ok());
+        }
+        block(&mut engine);
+        let ends = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::AllNotesOff { source: None });
+        assert!(handle.send(EngineCommand::LiveAt { channel: key, event: ends, stream_frame: start + 256 + 100 }).is_ok());
+        assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::Mouse) }).is_ok());
+        let drop_it = if by_release {
+            EngineCommand::Live { channel: key, event: TimedEvent::new(0, EventSource::Preview, 0, EventKind::AllNotesOff { source: None }) }
+        } else {
+            EngineCommand::Panic { source: None }
+        };
+        assert!(handle.send(drop_it).is_ok());
+        assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 72, 0.9) }).is_ok());
+        let out: Vec<f32> = (0..20).map(|_| block(&mut engine)).collect();
+        assert!(out[10..].iter().all(|&x| x > 0.02), "the note played after the panics sounds (dropped by a release: {by_release}): {:?}", &out[10..]);
+    }
+}

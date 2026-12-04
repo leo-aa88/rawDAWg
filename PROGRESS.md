@@ -1369,6 +1369,14 @@ Commands (2026-12-04): `cargo fmt --all -- --check` exit 0; `git diff --check` e
 - CI: `d85fcdd` (run 47444178768) success; the run on `19015be` (47442284282) was cancelled by the next push.
 - `cargo fmt --all -- --check`, `git diff --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` exited 0. `RUST_BACKTRACE=1 cargo test --workspace --locked` exited 0 (874 passed, 0 failed, 5 ignored). `cargo xtask verify --suite headless` exited 0 (17 PASS). `cargo xtask verify --suite plugins` exited 0 (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED). Not run: a real device or Windows (HW-01, GUI-01).
 
+### PR #42 twentieth review follow-up (2026-12-04, CORE-05, QUAL-02, issue #38)
+
+- The owner's review 6198378108 of `3b10328` found one gap, confirmed in the code (the new test fails on `3b10328`: the note is silent). The list of staged releases was cleared only with the stage at the next block: a panic of every source dropped a staged release from the stage (`stage.purge`) but left its entry, so a fence still waited for it, and the mouse's next note went to the full hold and was dropped.
+- Fix: the list follows the stage. A cancellation drops the entries its stage purge drops (`survives_cancel` for a release of every source: a cancellation of every source drops it, one of a single source keeps it), and an admitted all-notes-off of every source that clears its channel's stage drops that channel's entries.
+- Tests: engine `a_release_dropped_by_a_panic_of_every_source_holds_no_later_note_back` (the hold full of later parameter changes; a release of every source staged for sample 100 of A, a mouse panic, then a panic of every source, or a later release of every source for A; the mouse's new note sounds). Mutation checks (each exit 101 on its own case): no update on a cancellation (the note is silent), no update on the channel purge (the note is silent).
+- CI: the run on `3b10328` (47447391235) was still running when this was recorded.
+- `cargo fmt --all -- --check`, `git diff --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` exited 0. `RUST_BACKTRACE=1 cargo test --workspace --locked` exited 0 (875 passed, 0 failed, 5 ignored). `cargo xtask verify --suite headless` exited 0 (17 PASS). `cargo xtask verify --suite plugins` exited 0 (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED). Not run: a real device or Windows (HW-01, GUI-01).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

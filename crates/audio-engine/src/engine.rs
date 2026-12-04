@@ -1418,6 +1418,9 @@ impl Engine {
     /// start after this, and its sounding notes are released. Bounded, no allocation.
     fn cancel(&mut self, source: Option<EventSource>) {
         self.purge_pending(source);
+        // the staged releases the stage purge below drops leave the list with them (review
+        // 6198378108: a release a panic of every source dropped still held input back)
+        self.staged_releases.retain(|_| survives_cancel(&TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }), source));
         if let Some(s) = source {
             self.fence_held_releases(s);
         }
@@ -1756,6 +1759,10 @@ impl Engine {
                 self.purge_pending_before(channel, source, seq);
                 if fits {
                     self.stage.purge_channel(ci, source);
+                    // (the releases of every source it drops there leave the list too)
+                    if source.is_none() {
+                        self.staged_releases.retain(|(c, ..)| *c != channel);
+                    }
                     self.echo.retain(|(c, e)| *c != ci || survives_cancel(e, source));
                 }
             }
