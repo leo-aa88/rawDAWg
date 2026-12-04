@@ -773,6 +773,12 @@ pub struct Engine {
     /// Live events held for later blocks: (channel, event, stream frame, arrival number), in
     /// arrival order, so a source's events leave the hold in the order they came.
     pending_live: Vec<HeldLive>,
+    /// Channel, source and arrival number of a held all-notes-off of every source that a
+    /// cancellation of that source left in the hold (it still ends the other sources' notes):
+    /// that source's later input for the channel waits until the release has played, so the
+    /// release does not end it (review 6195053853). Bounded ([`MAX_PENDING_LIVE`]); dropped
+    /// with their release.
+    release_fences: Vec<(rawdawg_types::ChannelId, EventSource, u64)>,
     /// Arrival number of the next live event.
     live_seq: u64,
     sample_rate: SampleRate,
@@ -956,6 +962,7 @@ impl Engine {
             transport_clock: 0,
             block_frames: 0,
             pending_live: Vec::with_capacity(MAX_PENDING_LIVE),
+            release_fences: Vec::with_capacity(MAX_PENDING_LIVE),
             live_seq: 0,
             live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
             live_order_len: 0,
@@ -1110,6 +1117,30 @@ impl Engine {
         self.pending_live.retain(|(_, e, _, _, _)| survives_cancel(e, source));
     }
 
+    /// After a cancellation of `source`: a held all-notes-off of every source stays (it ends the
+    /// other sources' notes), but the cancellation already ended `source`'s, and what `source`
+    /// sends after it must not be ended by the older release (ADR 0011). Its later input for that
+    /// channel waits for the release instead ([`Self::release_fence_due`]). Bounded: with no room
+    /// left the fence is not recorded, counted.
+    fn fence_held_releases(&mut self, source: EventSource) {
+        for i in 0..self.pending_live.len() {
+            let (channel, ev, _, seq, _) = self.pending_live[i];
+            if !matches!(ev.kind, EventKind::AllNotesOff { source: None }) || self.release_fences.contains(&(channel, source, seq)) {
+                continue;
+            }
+            if self.release_fences.len() < self.release_fences.capacity() {
+                self.release_fences.push((channel, source, seq));
+            } else {
+                self.status.dropped_events.incr();
+            }
+        }
+    }
+
+    /// The stream frame of a held release that `source`'s input for `channel` waits for, if any.
+    fn release_fence_due(&self, channel: rawdawg_types::ChannelId, source: EventSource) -> Option<u64> {
+        self.release_fences.iter().filter(|(c, s, _)| *c == channel && *s == source).filter_map(|(_, _, r)| self.pending_live.iter().find(|h| h.3 == *r).map(|h| h.2)).max()
+    }
+
     /// Drop the held events for `channel` from `source` (all when `None`) that arrived before
     /// `seq` and do not survive a cancellation; bounded, no allocation.
     fn purge_pending_before(&mut self, channel: rawdawg_types::ChannelId, source: Option<EventSource>, seq: u64) {
@@ -1197,6 +1228,9 @@ impl Engine {
     /// start after this, and its sounding notes are released. Bounded, no allocation.
     fn cancel(&mut self, source: Option<EventSource>) {
         self.purge_pending(source);
+        if let Some(s) = source {
+            self.fence_held_releases(s);
+        }
         self.stage.purge(source);
         // a pedal lift owed from an earlier block stays, as a release does (a Reset All
         // Controllers of the cancelled source as the pedal-up it owes, not a reset of the other
@@ -1475,6 +1509,14 @@ impl Engine {
         if !param && self.owes_release(event.source, channel) {
             let next_block = self.rendered + self.block_frames as u64;
             return self.hold_live(channel, event, next_block, seq, sent);
+        }
+        // sent after its source's cancellation, which left an older release of every source
+        // held for this channel: it plays once that release has (which does not end it)
+        if !param
+            && !self.release_fences.is_empty()
+            && let Some(due) = self.release_fence_due(channel, event.source)
+        {
+            return self.hold_live(channel, event, due, seq, sent);
         }
         let Some(ci) = self.plan.channel_index(channel) else {
             self.status.dropped_events.incr();
@@ -2393,6 +2435,11 @@ impl Engine {
             self.place_live(channel, event, offset, seq, sent);
         }
         self.due_live.clear();
+        // fences whose release has played (or gone) end
+        if !self.release_fences.is_empty() {
+            let pending = &self.pending_live;
+            self.release_fences.retain(|(_, _, r)| pending.iter().any(|h| h.3 == *r));
+        }
         // timed input sent by the threads that received it, then the UI's commands. A panic of
         // every source is numbered, and so is the live input sent after it: live input sent
         // before a panic already applied is dropped (it ended), and live input sent after one
