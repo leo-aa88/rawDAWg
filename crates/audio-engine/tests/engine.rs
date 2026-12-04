@@ -5456,3 +5456,42 @@ fn a_release_owed_to_a_replaced_synth_is_not_delivered_to_its_replacement() {
     assert!(delivered(false), "owed to a synth the plan carries over, it is delivered");
     assert!(!delivered(true), "owed to a synth the plan replaced, it is not");
 }
+
+/// Issue 38, review 6187303019: a channel's all-notes-off of every source, owed because its
+/// stage is full, is not taken away by a later panic of the source that sent it: that panic
+/// releases only its own notes, and the owed release still ends the typing keyboard's note.
+#[test]
+fn a_source_panic_keeps_an_owed_all_notes_off_of_every_source() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let mut limits = EngineLimits::DEFAULT;
+    limits.max_scheduled_events_per_block = 64;
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.9) }).is_ok());
+    for _ in 0..10 {
+        block(&mut engine);
+    }
+    assert!(block(&mut engine) > 0.02, "the typing note sounds");
+    for _ in 0..64 {
+        assert!(
+            handle
+                .send(EngineCommand::Live { channel: key, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: master, value: d.default_normalized }) })
+                .is_ok()
+        );
+    }
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None }) }).is_ok());
+    assert!(handle.send(EngineCommand::Panic { source: Some(EventSource::Mouse) }).is_ok());
+    let out: Vec<f32> = (0..40).map(|_| block(&mut engine)).collect();
+    assert!(out[30..].iter().all(|&x| x < 1e-4), "the owed release ended the typing note: {:?}", &out[30..]);
+}

@@ -502,9 +502,13 @@ fn sort_echo(echo: &mut [(usize, TimedEvent)], scratch: &mut Vec<(usize, TimedEv
 /// block may end a note that already started. A parameter write is no note: it stays (a knob
 /// moved in the block of a panic was dropped uncounted, and the processor kept the old value
 /// under the new one shown).
+///
+/// An all-notes-off is a release too: it stays whoever sent it. The cancellation releases only
+/// its own source's notes, and the all-notes-off may end more (every source's on its channel:
+/// review 6187303019, a mouse panic dropped a typing note's owed release).
 fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
     source.is_some_and(|s| ev.source != s)
-        || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. })
+        || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. } | EventKind::AllNotesOff { .. })
         || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
 }
 

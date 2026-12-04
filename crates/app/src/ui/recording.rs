@@ -666,6 +666,10 @@ impl App {
             let v = if m.invert { m.max - (m.max - m.min) * value } else { m.min + (m.max - m.min) * value };
             let v = v.clamp(0.0, 1.0);
             let id = ParamId(m.target.param_id);
+            // the target's controls are made from the project when none exist yet (its editor
+            // never opened): the change is kept there, sent again with that value if the engine
+            // refuses it, and committed once the controller rests (review 6187303019)
+            self.ensure_controls(m.target.instance_id);
             if let Some(s) = self.synth_mirrors.get_mut(&m.target.instance_id) {
                 s.set_param(id, v);
             } else if let Some(o) = self.other_mirrors.get_mut(&m.target.instance_id) {
@@ -677,6 +681,33 @@ impl App {
             super::automation::capture_edit(self, m.target.instance_id, m.target.param_id, v, false, false);
         }
         true
+    }
+
+    /// Make the controls (mirror) of `instance` from the project when it has none: an effect's as
+    /// its editor makes them, an instrument other than the synth as its panel does.
+    pub(crate) fn ensure_controls(&mut self, instance: InstanceId) {
+        if self.synth_mirrors.contains_key(&instance) || self.other_mirrors.contains_key(&instance) {
+            return;
+        }
+        let Some(channel) = self.project.channels.iter().find(|c| c.instrument.id == instance).cloned() else {
+            // an insert
+            if let Err(e) = super::effect_panel::ensure_mirror(self, instance) {
+                log::warn!("controls for a mapped parameter not made: {e}");
+            }
+            return;
+        };
+        if channel.instrument.format != rawdawg_project::PluginFormat::Native {
+            if let Err(e) = crate::plugins::ensure_external_mirror(&mut self.plugin_host, &mut self.other_mirrors, &channel.instrument) {
+                log::warn!("controls for a mapped parameter not made: {e}");
+            }
+        } else if channel.instrument.type_id.as_str() != rawdawg_types::ids::native_types::SYNTH {
+            match rawdawg_audio_engine::plan::make_instrument(&channel.instrument, &channel.name, &self.assets) {
+                Ok((p, _)) => {
+                    self.other_mirrors.insert(instance, p);
+                }
+                Err(e) => log::warn!("controls for a mapped parameter not made: {e}"),
+            }
+        }
     }
 
     /// Commit MIDI-driven parameter changes once the controller has rested (one undo entry per burst).

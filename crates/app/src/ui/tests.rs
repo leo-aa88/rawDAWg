@@ -8364,6 +8364,67 @@ fn comparing_an_autosave_keeps_the_documents_plugins_as_they_are_and_says_so() {
     }
 }
 
+/// Issue 38, review 6187303019: a mapped change to an effect whose editor never opened is kept
+/// until it is heard and saved: refused by the engine's full queue, or made while a recovery
+/// autosave plays. A native Stereo insert's Gain is mapped to CC 21 and moved to −30 dB; once
+/// the engine takes it and the controller rests, it is heard and exported.
+#[test]
+fn a_mapped_change_to_an_effect_whose_editor_never_opened_is_heard_and_saved() {
+    use rawdawg_project::{AutomationTarget, Command, Instance, MidiMapping};
+    use rawdawg_types::events::EventKind;
+    for while_comparing in [false, true] {
+        let what = |s: &str| format!("{s} (while comparing an autosave: {while_comparing})");
+        let mut h = playing_note_in(Harness::with_engine_limits(|l| l.max_control_messages_per_queue = 16));
+        let strip = h.app.project.channels[0].mixer_id;
+        let stereo = Instance::native(rawdawg_effects::stereo::TYPE_ID, serde_json::Value::Null);
+        let id = stereo.id;
+        h.app.apply(Command::AddInsert { mixer_id: strip, instance: stereo, index: None });
+        let gain = rawdawg_effects::stereo::P_GAIN;
+        let target = AutomationTarget { instance_id: id, param_id: gain };
+        h.app.apply(Command::SetMidiMappings {
+            mappings: vec![MidiMapping { id: rawdawg_types::MappingId::new(), device: None, channel: None, cc: 21, target, min: 0.0, max: 1.0, invert: false }],
+        });
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        assert!(!h.app.other_mirrors.contains_key(&id), "{}", what("the effect's editor never opened"));
+        let before = rawdawg_dsp::math::rms(&h.listen_loop());
+        let d = *rawdawg_effects::make_effect(rawdawg_effects::stereo::TYPE_ID, None).unwrap().descriptors().iter().find(|d| d.id.0 == gain).unwrap();
+        if while_comparing {
+            h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+            h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave: h.app.project.clone(), changes: vec![], listen_autosave: false });
+            h.app.listen_to_autosave(true);
+        } else {
+            // the engine's callbacks are late and its command queue full
+            h.audio_held = true;
+            let AudioState::Running(sys) = &mut h.app.audio else { unreachable!() };
+            while sys.handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+        }
+        let cc = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 21, value: d.to_normalized(-30.0) });
+        assert!(h.app.handle_midi_control(&cc), "{}", what("the mapping took the controller"));
+        h.app.midi_dirty.insert(id, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        if while_comparing {
+            h.app.listen_to_autosave(false);
+        } else {
+            h.audio_held = false;
+        }
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        h.app.commit_midi_changes(true);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let (heard, exported) = heard_and_exported(&mut h);
+        assert_level(&what("a mapped effect change"), heard, exported);
+        assert!(exported < before * 0.1, "{}: {exported} against {before} before", what("the change is saved"));
+        assert!(h.app.params_in_flight.is_empty(), "{}", what("every change confirmed"));
+    }
+}
+
 #[test]
 fn audio_that_fails_while_running_is_reopened_as_applied_never_as_the_settings_draft() {
     use rawdawg_audio_io::stream::ActualConfig;

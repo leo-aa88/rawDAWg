@@ -238,6 +238,9 @@ pub(crate) struct App {
     /// fingerprints say), or a recovery autosave played meanwhile. That plan checks every
     /// remembered live edit against what it built, carried over or not ([`replays_for`]).
     pub replay_all_edits: bool,
+    /// The document session (`session`) the waiting changes and live edits were made in: they
+    /// are dropped once another document is open, or the same one reopened.
+    edits_session: u64,
     pub prefs: Preferences,
     pub typing_enabled: bool,
     /// Held typing notes: key → (note id, pitch) so release uses the original pitch.
@@ -419,6 +422,7 @@ impl App {
             params_in_flight: Vec::new(),
             live_edits: Default::default(),
             replay_all_edits: false,
+            edits_session: 0,
             typing_enabled: true,
             held: HashMap::new(),
             next_note_id: 1,
@@ -665,6 +669,7 @@ impl App {
     pub(crate) fn recompile(&mut self) {
         // a rebuild from the project as it is now supersedes any that is waiting
         self.recompile_pending = false;
+        self.forget_edits_of_other_documents();
         let auditioning = self.auditioning_autosave();
         let mut project = self.engine_project();
         // the assets of the project the engine plays (an autosave being compared may have more)
@@ -912,24 +917,23 @@ impl App {
                 }
             }
         }
-        // only a value a control shows now is sent again: with none (Undo, a preset or a reopened
-        // project rebuilt the controls from the project, which a native effect's control is then
-        // made from again), the project is what plays and the old value is not sent over it
-        // (review 6186630301: a refused effect edit came back after its Undo)
-        let (project, synths, others) = (&self.project, &self.synth_mirrors, &self.other_mirrors);
-        let shown = |p: &ParamInFlight| synths.get(&p.instance).and_then(|m| m.param(p.id)).or_else(|| others.get(&p.instance).and_then(|m| m.param(p.id)));
-        self.params_in_flight.retain(|p| project.instance(p.instance).is_some() && (p.seq.is_some() || shown(p).is_some()));
+        // a change is sent again with the value its control shows now, or its own when no control
+        // shows it (a mapped effect whose editor never opened). Undo, Redo and another document
+        // drop the changes they supersede explicitly (`drop_superseded`,
+        // `forget_edits_of_other_documents`; reviews 6186630301, 6187303019)
+        self.forget_edits_of_other_documents();
+        let project = &self.project;
+        self.params_in_flight.retain(|p| project.instance(p.instance).is_some());
         // the autosave being compared plays: the document's changes wait until it plays again
         if self.auditioning_autosave() {
             return;
         }
         for k in 0..self.params_in_flight.len() {
-            let ParamInFlight { instance, id, seq, .. } = self.params_in_flight[k];
+            let ParamInFlight { instance, id, value, seq } = self.params_in_flight[k];
             if seq.is_some() {
                 continue;
             }
-            // (none without a control is left: see above)
-            let Some(shown) = self.synth_mirrors.get(&instance).and_then(|m| m.param(id)).or_else(|| self.other_mirrors.get(&instance).and_then(|m| m.param(id))) else { continue };
+            let shown = self.synth_mirrors.get(&instance).and_then(|m| m.param(id)).or_else(|| self.other_mirrors.get(&instance).and_then(|m| m.param(id))).unwrap_or(value);
             let Some(engine) = engine_handle!(self) else { return };
             match engine.send_numbered(EngineCommand::Param { instance, id, value: shown }) {
                 Ok(n) => self.params_in_flight[k] = ParamInFlight { instance, id, value: shown, seq: Some(n) },
@@ -1202,8 +1206,40 @@ impl App {
         self.status_line = if problems.is_empty() { format!("Imported {}", path.display()) } else { problems.join("; ") };
     }
 
+    /// The project states of the instances that changes are waiting for or were made live on.
+    fn pending_states(&self) -> Vec<(rawdawg_types::InstanceId, Option<serde_json::Value>)> {
+        let mut ids: Vec<rawdawg_types::InstanceId> = self.params_in_flight.iter().map(|p| p.instance).chain(self.live_edits.iter().map(|(i, _)| *i)).collect();
+        ids.sort_unstable_by_key(|i| i.to_string());
+        ids.dedup();
+        ids.into_iter().map(|id| (id, self.project.instance(id).map(|i| i.state.clone()))).collect()
+    }
+
+    /// Undo or Redo changed the project under the changes waiting to be sent and the live edits:
+    /// those of an instance whose state the step replaced are superseded (the project says what
+    /// it plays now) and dropped, whether or not a control shows them (review 6187303019). Those
+    /// of other instances stay.
+    fn drop_superseded(&mut self, before: Vec<(rawdawg_types::InstanceId, Option<serde_json::Value>)>) {
+        let project = &self.project;
+        let replaced: Vec<rawdawg_types::InstanceId> =
+            before.into_iter().filter(|(id, state)| project.instance(*id).map(|i| &i.state) != state.as_ref()).map(|(id, _)| id).collect();
+        self.params_in_flight.retain(|p| !replaced.contains(&p.instance));
+        self.live_edits.retain(|(i, _)| !replaced.contains(i));
+    }
+
+    /// Changes waiting to be sent and live edits belong to the document they were made in:
+    /// dropped once another one is open (or the same one reopened, or a new one started).
+    fn forget_edits_of_other_documents(&mut self) {
+        if self.edits_session != self.session {
+            self.params_in_flight.clear();
+            self.live_edits.clear();
+            self.edits_session = self.session;
+        }
+    }
+
     pub(crate) fn undo(&mut self) {
+        let before = self.pending_states();
         if let Ok(label) = self.history.undo(&mut self.project) {
+            self.drop_superseded(before);
             self.status_line = format!("Undid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
@@ -1213,7 +1249,9 @@ impl App {
     }
 
     pub(crate) fn redo(&mut self) {
+        let before = self.pending_states();
         if let Ok(label) = self.history.redo(&mut self.project) {
+            self.drop_superseded(before);
             self.status_line = format!("Redid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
