@@ -1076,7 +1076,8 @@ impl Engine {
     /// plan that resolved its events to its processors (review 6198768576: a gain change for the
     /// first synth went to the synth a reordered plan put in its slot). The plan it replaces is
     /// then still in use, so an empty plan is returned; the replaced one is kept and dropped by
-    /// the next call (off the audio path).
+    /// the next call (off the audio path). The latest call wins: one made with no block prepared
+    /// drops a plan an earlier call deferred.
     pub fn install_plan(&mut self, mut plan: Plan) -> Plan {
         self.replaced_plan = None;
         self.stage.ensure_channels(plan.slots.len().max(1));
@@ -1085,6 +1086,9 @@ impl Engine {
             self.deferred_plan = Some(plan);
             return Plan::empty(self.plan.sample_rate, self.plan.max_frames);
         }
+        // the latest install wins: an older one still deferred is dropped here, off the audio path
+        // (review 6199423390: it replaced this one at the next block)
+        self.deferred_plan = None;
         plan.migrate_from(&mut self.plan);
         let old = std::mem::replace(&mut self.plan, plan);
         self.on_plan_changed();

@@ -6102,3 +6102,28 @@ fn a_plan_installed_after_the_preflight_does_not_move_its_prepared_events() {
     assert!(a_after < 1e-3, "A plays its −60 dB: {a_after}");
     assert!((b_after / b_before - 1.0).abs() < 0.2, "B plays as before: {b_after} against {b_before}");
 }
+
+/// Issue 38, review 6199423390: the latest direct install wins across the prepared block's
+/// boundary. On revision 1, `streams_ready` prepares a block and revision 2 is installed
+/// (deferred); the block renders; revision 3 is installed (at once): the blocks after play
+/// revision 3, not the deferred revision 2.
+#[test]
+fn the_latest_direct_install_wins_over_one_deferred_by_the_preflight() {
+    let p = project_with_notes(&[]);
+    let limits = EngineLimits::DEFAULT;
+    let plan = |revision| compile(&p, revision, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, _handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan(1));
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    engine.render_block(&mut l, &mut r);
+    assert!(engine.streams_ready(256));
+    engine.install_plan(plan(2));
+    assert_eq!(engine.plan().revision, 1, "deferred while the block is prepared");
+    engine.render_block(&mut l, &mut r);
+    engine.install_plan(plan(3));
+    assert_eq!(engine.plan().revision, 3, "installed at once");
+    for _ in 0..3 {
+        engine.render_block(&mut l, &mut r);
+        assert_eq!(engine.plan().revision, 3, "the blocks after play the latest install");
+    }
+}

@@ -1385,6 +1385,14 @@ Commands (2026-12-04): `cargo fmt --all -- --check` exit 0; `git diff --check` e
 - CI: `1142975` (run 47448845029) success; the run on `3b10328` (47447391235) was cancelled by the next push.
 - `cargo fmt --all -- --check`, `git diff --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` exited 0. `RUST_BACKTRACE=1 cargo test --workspace --locked` exited 0 (876 passed, 0 failed, 5 ignored). `cargo xtask verify --suite headless` exited 0 (17 PASS). `cargo xtask verify --suite plugins` exited 0 (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED). Not run: a real device or Windows (HW-01, GUI-01).
 
+### PR #42 twenty-second review follow-up (2026-12-04, CORE-05, QUAL-02, issue #38)
+
+- The owner's review 6199423390 of `b13fbcf` found one gap, confirmed in the code (the new test fails without the fix: the block after plays revision 2). The immediate branch of `install_plan` left an older deferred plan in place: revision 2 deferred while a block was prepared, the block rendered, then revision 3 installed at once was replaced by revision 2 at the next block.
+- Fix: the latest direct install wins; one made with no block prepared drops a plan an earlier call deferred (off the audio path) before it swaps.
+- Tests: engine `the_latest_direct_install_wins_over_one_deferred_by_the_preflight` (revision 2 deferred by a prepared block, the block rendered, revision 3 installed: the following blocks play revision 3). Mutation check (exit 101): the deferred plan kept (revision 2 plays).
+- CI: `b13fbcf` (run 47454701315) success.
+- `cargo fmt --all -- --check`, `git diff --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` exited 0. `RUST_BACKTRACE=1 cargo test --workspace --locked` exited 0 (877 passed, 0 failed, 5 ignored). `cargo xtask verify --suite headless` exited 0 (17 PASS). `cargo xtask verify --suite plugins` exited 0 (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED). Not run: a real device or Windows (HW-01, GUI-01).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
