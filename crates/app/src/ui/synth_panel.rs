@@ -171,7 +171,8 @@ fn desc(pid: u32) -> Option<&'static ParamDescriptor> {
     params::DESCRIPTORS.iter().find(|d| d.id.0 == pid)
 }
 
-/// A slider over a parameter shown in its own units (`to_normalized` maps them), with the
+/// A slider over a parameter shown in its own units (`to_normalized` maps them; `step` 0 is
+/// continuous, else the slider moves in steps of it), with the
 /// parameter menu and the usual gesture: live while dragging, one undo step on release.
 /// `label` names it for screen readers (and tests).
 #[allow(clippy::too_many_arguments)]
@@ -183,13 +184,14 @@ fn unit_slider(
     pid: u32,
     value: f32,
     range: std::ops::RangeInclusive<f32>,
+    step: f64,
     to_normalized: impl Fn(f32) -> f32,
     edits: &mut Vec<(ParamId, f32, bool, bool)>,
 ) -> egui::Response {
     let Some(d) = desc(pid) else { return ui.label("") };
     let current = app.synth_mirrors[&instance_id].param(d.id).unwrap_or(d.default_normalized);
     let mut v = value;
-    let resp = ui.add(rawdawg_ui::params::slider(ui, &mut v, range).show_value(false));
+    let resp = ui.add(rawdawg_ui::params::slider(ui, &mut v, range).show_value(false).step_by(step));
     let resp = rawdawg_ui::params::context_menu(&resp, |ui| param_menu(app, ui, instance_id, d, edits)).map(|r| r.response).unwrap_or(resp);
     resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(v), label));
     let n = to_normalized(v).clamp(0.0, 1.0);
@@ -298,7 +300,22 @@ fn percent_db(pct: f32) -> f32 {
     if pct <= 0.1 { -60.0 } else { (20.0 * (pct / 100.0).log10()).max(-60.0) }
 }
 
-/// Oscillators: quick starts, then one row per layer (on, waveform, octave, detune, level).
+/// The intervals within an octave, by size in semitones (1…11).
+const INTERVALS: [&str; 11] =
+    ["Minor second", "Major second", "Minor third", "Major third", "Perfect fourth", "Tritone", "Perfect fifth", "Minor sixth", "Major sixth", "Minor seventh", "Major seventh"];
+
+/// What a transposition of `semitones` (−11…+11) plays against the note, in a musician's words.
+pub(crate) fn interval_name(semitones: i32) -> String {
+    let n = semitones.unsigned_abs() as usize;
+    match n {
+        0 => "Unison: plays the note as it is".to_owned(),
+        1..=11 => format!("{} {} ({semitones:+} semitone{})", INTERVALS[n - 1], if semitones > 0 { "up" } else { "down" }, if n == 1 { "" } else { "s" }),
+        _ => format!("{semitones:+} semitones"),
+    }
+}
+
+/// Oscillators: quick starts, then one row per layer (on, waveform, octave, transpose, detune,
+/// level).
 fn oscillators(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, edits: &mut Vec<(ParamId, f32, bool, bool)>) {
     let patch = app.synth_mirrors[&instance_id].patch().clone();
     ui.label(egui::RichText::new("Oscillators").strong());
@@ -318,8 +335,8 @@ fn oscillators(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, edits:
         Some((pid, n, d.to_physical(n)))
     };
     let mut structural: Option<rawdawg_synthesizer::Patch> = None;
-    egui::Grid::new(("oscillators", instance_id)).num_columns(6).spacing([10.0, 4.0]).show(ui, |ui| {
-        for h in ["Oscillator", "Waveform", "Octave", "Detune", "Level", ""] {
+    egui::Grid::new(("oscillators", instance_id)).num_columns(7).spacing([10.0, 4.0]).show(ui, |ui| {
+        for h in ["Oscillator", "Waveform", "Octave", "Transpose", "Detune", "Level", ""] {
             ui.label(egui::RichText::new(h).color(theme::TEXT_SECONDARY));
         }
         ui.end_row();
@@ -381,13 +398,28 @@ fn oscillators(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, edits:
                     edits.push((ParamId(pid), d.to_normalized(f64::from(coarse + step + 48)), true, true));
                 }
             });
+            // transpose: semitones within the octave, a parameter of its own beside the octave's
+            // coarse tuning (ADR 0014), so neither control changes the other
+            ui.horizontal(|ui| {
+                let max = rawdawg_synthesizer::patch::MAX_TRANSPOSE;
+                let semis = param(app, i, params::L_TRANSPOSE).map_or(layer.transpose_semitones, |p| p.2.round() as i32 - max);
+                ui.spacing_mut().slider_width = 70.0;
+                let pid = params::layer_param(i as u32, params::L_TRANSPOSE);
+                let d = desc(pid);
+                let (range, label) = (-max as f32..=max as f32, format!("OSC {} Transpose", i + 1));
+                let to_normalized = |t: f32| d.map_or(0.5, |d| d.to_normalized(f64::from(t.round()) + f64::from(max)));
+                let tip = format!("{}\nTranspose in semitones (right-click: reset, automation, MIDI learn)", interval_name(semis));
+                unit_slider(app, ui, instance_id, &label, pid, semis as f32, range, 1.0, to_normalized, edits).on_hover_text(tip);
+                let text = if semis == 0 { "0 st".to_owned() } else { format!("{semis:+} st") };
+                ui.label(egui::RichText::new(format!("{text}{}", param_badges(app, instance_id, pid))).monospace()).on_hover_text(interval_name(semis));
+            });
             // detune in cents
             ui.horizontal(|ui| {
                 let cents = param(app, i, params::L_FINE).map_or(layer.fine_cents, |p| p.2 as f32);
                 ui.spacing_mut().slider_width = 90.0;
                 let pid = params::layer_param(i as u32, params::L_FINE);
                 let d = desc(pid);
-                unit_slider(app, ui, instance_id, &format!("OSC {} Detune", i + 1), pid, cents, -100.0..=100.0, |c| d.map_or(0.5, |d| d.to_normalized(f64::from(c))), edits)
+                unit_slider(app, ui, instance_id, &format!("OSC {} Detune", i + 1), pid, cents, -100.0..=100.0, 0.0, |c| d.map_or(0.5, |d| d.to_normalized(f64::from(c))), edits)
                     .on_hover_text("Fine detune in cents (right-click: reset, automation, MIDI learn)");
                 ui.label(egui::RichText::new(format!("{:+.0} cents{}", cents, param_badges(app, instance_id, pid))).monospace());
             });
@@ -406,7 +438,18 @@ fn oscillators(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, edits:
                 ui.spacing_mut().slider_width = 90.0;
                 let pid = params::layer_param(i as u32, params::L_LEVEL);
                 let d = desc(pid);
-                unit_slider(app, ui, instance_id, &format!("OSC {} Level", i + 1), pid, pct, 0.0..=top, |p| d.map_or(1.0, |d| d.to_normalized(f64::from(percent_db(p)))), edits);
+                unit_slider(
+                    app,
+                    ui,
+                    instance_id,
+                    &format!("OSC {} Level", i + 1),
+                    pid,
+                    pct,
+                    0.0..=top,
+                    0.0,
+                    |p| d.map_or(1.0, |d| d.to_normalized(f64::from(percent_db(p)))),
+                    edits,
+                );
                 ui.label(egui::RichText::new(format!("{pct:.0}%{}", param_badges(app, instance_id, pid))).monospace());
             });
             if patch.layers.len() > 1 && ui.small_button("×").on_hover_text("Remove this oscillator").clicked() {
@@ -495,7 +538,7 @@ fn envelope_section(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, e
                         });
                     });
                     ui.spacing_mut().slider_width = (ui.available_width() - 20.0).max(60.0);
-                    unit_slider(app, ui, instance_id, d.name, pid, n, 0.0..=1.0, |x| x, edits);
+                    unit_slider(app, ui, instance_id, d.name, pid, n, 0.0..=1.0, 0.0, |x| x, edits);
                 }
             })
         });

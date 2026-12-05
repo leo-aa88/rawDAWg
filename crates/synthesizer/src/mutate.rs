@@ -172,7 +172,8 @@ pub fn mutate_once(parent: &Patch, seed: u64, chaos: f32, locks: &Locks) -> Patc
             let kind = rng.below(6) as usize;
             let mut l = Layer::with_generator(Generator::default_of_kind(kind));
             l.level_db = -6.0;
-            l.coarse_semitones = [0, 0, 0, 12, -12, 7][rng.below(6) as usize];
+            // the octave in the coarse tuning, the fifth in the transposition (ADR 0014)
+            (l.coarse_semitones, l.transpose_semitones) = [(0, 0), (0, 0), (0, 0), (12, 0), (-12, 0), (0, 7)][rng.below(6) as usize];
             p.layers.push(l);
         }
         for l in &mut p.layers {
@@ -402,6 +403,35 @@ mod tests {
     use super::*;
     use crate::audition::{AuditionSpec, render_patch};
 
+    #[test]
+    fn a_new_layer_takes_its_fifth_as_a_transposition_and_its_octave_as_coarse_tuning() {
+        let parent = Patch::default();
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..400u64 {
+            let child = mutate_once(&parent, seed, 100.0, &Locks::default());
+            if let Some(l) = child.layers.get(1) {
+                assert_eq!(l.coarse_semitones % 12, 0, "seed {seed}");
+                seen.insert((l.coarse_semitones, l.transpose_semitones));
+            }
+        }
+        assert!(seen.contains(&(0, 7)) && seen.contains(&(12, 0)), "{seen:?}");
+    }
+
+    #[test]
+    fn with_pitch_unlocked_transposition_varies_within_its_range() {
+        let mut parent = Patch::default();
+        parent.layers[0].transpose_semitones = -4;
+        let mut locks = Locks::default();
+        locks.set_category(ParamCategory::Pitch, false);
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..60u64 {
+            let child = mutate_once(&parent, seed, 100.0, &locks);
+            assert!(child.validate().is_ok(), "seed {seed}: {:?}", child.validate());
+            seen.extend(child.layers.iter().map(|l| l.transpose_semitones));
+        }
+        assert!(seen.len() > 3, "transpositions seen: {seen:?}");
+    }
+
     fn spec(seed: u64, chaos: f32) -> MutationSpec {
         MutationSpec { seed, chaos, locks: Locks::default(), audition: None }
     }
@@ -421,7 +451,8 @@ mod tests {
 
     #[test]
     fn default_locks_preserve_root_pitch_safety_and_routing() {
-        let parent = Patch::default();
+        let mut parent = Patch::default();
+        parent.layers[0].transpose_semitones = 7;
         let mut locks = Locks::default();
         locks.set_param(params::FILTER_CUTOFF, true);
         for seed in 0..60u64 {
@@ -432,6 +463,7 @@ mod tests {
                 if let Some(pl) = parent.layers.get(i) {
                     assert_eq!(l.coarse_semitones, pl.coarse_semitones, "seed {seed} layer {i} coarse");
                     assert_eq!(l.fine_cents, pl.fine_cents, "seed {seed} layer {i} fine");
+                    assert_eq!(l.transpose_semitones, pl.transpose_semitones, "seed {seed} layer {i} transpose");
                 }
                 if let Generator::Fm(s) = &l.generator {
                     assert_eq!(s.operators[0].ratio, 1.0, "seed {seed}: carrier ratio is pitch-locked");

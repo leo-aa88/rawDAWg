@@ -1188,6 +1188,16 @@ Tests: audio-io `the_system_default_is_the_default_audio_systems_device_not_the_
 
 Commands (2026-12-04): `cargo fmt --all -- --check` exit 0; `git diff --check` exit 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc -- -D warnings` exit 0; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` exit 0 (823 passed, 0 failed, 5 ignored; before the reviewer's nits, the app test rerun after them); `cargo xtask verify --suite headless` exit 0; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` exit 0 (PL-03/04/05 BLOCKED as before); `cargo deny --locked check` exit 0.
 
+### Per-oscillator Transpose (2026-12-04, SYN-01, DATA-02, PLUG-01, issue #40, ADR 0014)
+
+- Branch `feat/oscillator-transpose` from `origin/main` `bf29e3f`. Plan `docs/plans/oscillator-transpose.md` (owner accepted its four defaults); decision `docs/adr/0014-oscillator-transpose.md`.
+- `Layer.transpose_semitones` (−11…+11, `#[serde(default)]`), parameter `layerN.transpose` (IDs 113/133/153/173, 23 steps, pitch category; descriptors 239 → 243), `Layer::pitch_offset_semitones` = `(coarse + transpose) + fine/100`. Oscillators grid: Transpose column between Octave and Detune (stepped slider, `+7 st` readout, interval name in the tooltip). Factory presets Hollow Choir and Stretched String and the randomizer's new layer hold their fifth as Transpose 7 (same pitch). `PATCH_VERSION` unchanged: 0.3.1 and earlier play a transposed sound untransposed (accepted limitation).
+- Tests (each mutation-checked: drop serde default, drop range check, wrong display offset, drop the term, add it after the division, write coarse instead, skip the voice refresh, other category, UI writes coarse, up/down swapped, header order, tooltip removed, preset or randomizer fifth back in coarse; all killed; the "after the division" mutant survives the render test and is killed by the unit test): `patch.rs`, `params.rs`, `tests/synth.rs`, `mutate.rs`, `morph.rs`, `presets.rs`, UI `transpose_moves_one_oscillator_by_whole_semitones_apart_from_its_octave_and_is_saved`, `the_transpose_tooltip_names_the_interval`, `every_transposition_has_an_interval_name`. `transpose_and_voices_show_and_take_their_real_values` now picks the instrument's Transpose by its `+0 st` row (the oscillator column header is also called Transpose).
+- Compatibility: a scratch test (not committed) rendered the default sound, every factory preset and each generator kind at six coarse/fine tunings (67 renders, 72 000 stereo frames each) to raw f32 on `bf29e3f` and on the change: deterministic run to run, and all 67 byte-identical before and after, the two rewritten presets included.
+- Commands: `cargo fmt --all -- --check` 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` 0; `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` 0; `cargo test --workspace --locked` 0 (836 passed); `cargo xtask verify --suite headless` 0; `cargo xtask verify --suite plugins` 0 (PL-03/04/05 BLOCKED as before); after the final formatting, `cargo test -p rawdawg --locked` 0 (232 + 7 passed).
+- Open: listening to intervals on a real device; the panel on real Windows 11 and Ubuntu desktops (GUI-01); the four new parameters in an independent host (PL-05).
+- Pushed `5cc0f7d` (owner approved 2026-12-04); PR #66 against `main`. CI run 47453852743: success (Dependency audit, Ubuntu 24.04, Windows 2022).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |
@@ -1867,6 +1877,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 - 0006 plugin editors: software-rendered egui in native child windows (X11, Win32), ticked by the host.
 - 0007 pattern automation (`pattern_id` on curves, plays with the pattern in both modes) and the `native.morph` morph rack instrument.
 - 0008 fade offsets on audio clips (a split inside a fade continues the ramp) and autosaves owned by the window that wrote them.
+- 0014 per-oscillator Transpose (issue #40): a parameter of its own beside Coarse, patch version unchanged.
 
 ## Open gates (not passed; do not mark as done)
 
@@ -1900,6 +1911,8 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 - WSLg's Wayland socket stopped answering during the 2026-11-25 session (the app blocks inside winit's registry roundtrip before any rawDAWg code runs); screenshots since then are captured with `WAYLAND_DISPLAY` unset (XWayland). Not a rawDAWg defect; a real desktop session is required for GUI-01 anyway.
 
 ## Next action
+
+Per-oscillator Transpose (issue #40, branch `feat/oscillator-transpose`, ADR 0014): PR #66, CI run 47453852743 green on Ubuntu 24.04 and Windows 2022; next: owner review and merge.
 
 Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, against `main`, ADR 0010/0011/0012): the Windows ASIO build passed CI (run 46349688879); the round for review 6180048666 (the recorder captures events, not inferred state; the fixes of the whole-change review) passed CI (run 47217888124); the fix for review 6181404888 ("System default" described only by the default audio system's default device) is pushed: check its CI run and the owner's re-review. A finding that a take lacks state from before it or from across a loop wrap is an accepted limitation (ADR 0012), as are those of issues #55 to #63. After merge: HW-02 on the owner's Scarlett Solo and microKEY2 with the first release built with this change (`docs/TESTING.md` §6.1), including an input and output on the one ASIO driver and choosing ASIO while an ASIO input is open; ASIO is not called validated before it passes. Owner review: ASIO licence terms (Open gates).
 

@@ -130,7 +130,7 @@ impl LayerEngine {
         let (l, r) = rawdawg_types::units::Pan(f64::from(layer.pan)).equal_power_gains();
         self.pan_l = l;
         self.pan_r = r;
-        self.semitone_offset = f64::from(layer.coarse_semitones) + f64::from(layer.fine_cents) / 100.0;
+        self.semitone_offset = layer.pitch_offset_semitones();
         self.reset_phase = layer.reset_phase;
         self.unison = usize::from(layer.unison).clamp(1, MAX_UNISON);
         self.unison_detune_cents = layer.unison_detune_cents;
