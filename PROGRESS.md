@@ -1377,6 +1377,14 @@ Commands (2026-12-04): `cargo fmt --all -- --check` exit 0; `git diff --check` e
 - CI: the run on `3b10328` (47447391235) was still running when this was recorded.
 - `cargo fmt --all -- --check`, `git diff --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` exited 0. `RUST_BACKTRACE=1 cargo test --workspace --locked` exited 0 (875 passed, 0 failed, 5 ignored). `cargo xtask verify --suite headless` exited 0 (17 PASS). `cargo xtask verify --suite plugins` exited 0 (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED). Not run: a real device or Windows (HW-01, GUI-01).
 
+### PR #42 twenty-first review follow-up (2026-12-04, CORE-05, QUAL-02, issue #38)
+
+- The owner's review 6198768576 of `1142975` found one gap in the offline engine API, confirmed in the code (the new test fails on `1142975`: A plays at 0.080, its −60 dB went to B). `streams_ready` prepares a block whose events are resolved to the current plan's slots; `install_plan` could replace the plan before `render_block` rendered that block, which then gave slot 0's events (A's Master change) to the synth the new plan put in slot 0 (B).
+- Fix: with a block prepared and not rendered, `Engine::install_plan` installs the plan at the start of the next block instead (`deferred_plan`), so the prepared block renders with the plan that resolved its events; it then returns an empty plan, since the one it replaces is still in use, and keeps the replaced plan (`replaced_plan`) until its next call, so no plan is dropped while rendering. Without a prepared block, nothing changes for its callers (the offline renderer, tests, benches).
+- Tests: engine `a_plan_installed_after_the_preflight_does_not_move_its_prepared_events` (synths A and B on strips of their own, each holding a note; A's Master to −60 dB taken by `streams_ready`; a plan with B first, both carried over, installed directly; A plays at −60 dB, B as before, the change reported applied). Mutation check (exit 101): installed at once (A at 0.080).
+- CI: `1142975` (run 47448845029) success; the run on `3b10328` (47447391235) was cancelled by the next push.
+- `cargo fmt --all -- --check`, `git diff --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` exited 0. `RUST_BACKTRACE=1 cargo test --workspace --locked` exited 0 (876 passed, 0 failed, 5 ignored). `cargo xtask verify --suite headless` exited 0 (17 PASS). `cargo xtask verify --suite plugins` exited 0 (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED). Not run: a real device or Windows (HW-01, GUI-01).
+
 ## Commands and results (this machine, 2026-11-24)
 
 | Command | Result |

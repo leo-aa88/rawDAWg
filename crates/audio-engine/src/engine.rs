@@ -728,6 +728,12 @@ pub struct Engine {
     /// The block `streams_ready` prepared (its frame count): `render_block` renders that one
     /// instead of preparing another, so both see the same plan, transport and events.
     prepared: Option<usize>,
+    /// A plan [`Self::install_plan`] was given while a block was prepared: installed at the start
+    /// of the next block. Offline and tests only.
+    deferred_plan: Option<Plan>,
+    /// The plan a deferred install replaced, kept so it is not dropped while rendering; dropped
+    /// by the next [`Self::install_plan`].
+    replaced_plan: Option<Plan>,
     /// What became of each numbered parameter command (one report each; see [`ParamReport`]).
     reports: QueueProducer<ParamReport>,
     /// Timed live events sent straight from the threads that received them.
@@ -978,6 +984,8 @@ impl Engine {
             commands: cmd_c,
             fenced: VecDeque::with_capacity(limits.max_control_messages_per_queue as usize),
             prepared: None,
+            deferred_plan: None,
+            replaced_plan: None,
             reports: rep_p,
             live_in: live_c,
             epoch_seen: 0,
@@ -1062,8 +1070,21 @@ impl Engine {
     }
     /// Install a plan directly (offline renderer / tests; not used by the RT path). Like the
     /// RT swap, carried-over nodes migrate their live state from the previous plan.
+    ///
+    /// With a block prepared by [`Self::streams_ready`] and not rendered yet, the plan is
+    /// installed at the start of the next block instead: the prepared block renders with the
+    /// plan that resolved its events to its processors (review 6198768576: a gain change for the
+    /// first synth went to the synth a reordered plan put in its slot). The plan it replaces is
+    /// then still in use, so an empty plan is returned; the replaced one is kept and dropped by
+    /// the next call (off the audio path).
     pub fn install_plan(&mut self, mut plan: Plan) -> Plan {
+        self.replaced_plan = None;
         self.stage.ensure_channels(plan.slots.len().max(1));
+        if self.prepared.is_some() {
+            // a plan deferred by an earlier call is superseded (dropped here, off the audio path)
+            self.deferred_plan = Some(plan);
+            return Plan::empty(self.plan.sample_rate, self.plan.max_frames);
+        }
         plan.migrate_from(&mut self.plan);
         let old = std::mem::replace(&mut self.plan, plan);
         self.on_plan_changed();
@@ -2597,6 +2618,12 @@ impl Engine {
     /// Steps 1–2 of a block: install a waiting plan, then take the held and queued input and the
     /// commands (transport, keys, parameter changes) and apply a stop's releases.
     fn prepare_block(&mut self, frames: usize) {
+        // 0. a plan installed directly while the last block was prepared (see `install_plan`)
+        if let Some(mut plan) = self.deferred_plan.take() {
+            plan.migrate_from(&mut self.plan);
+            self.replaced_plan = Some(std::mem::replace(&mut self.plan, plan));
+            self.on_plan_changed();
+        }
         // 1. plan swap at block boundary (refused when retirement is full)
         if self.plans.try_swap_with(&mut self.plan, |new, old| new.migrate_from(old)) {
             self.on_plan_changed();

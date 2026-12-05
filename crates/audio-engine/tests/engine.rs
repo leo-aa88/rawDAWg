@@ -6054,3 +6054,51 @@ fn a_release_dropped_by_a_panic_of_every_source_holds_no_later_note_back() {
         assert!(out[10..].iter().all(|&x| x > 0.02), "the note played after the panics sounds (dropped by a release: {by_release}): {:?}", &out[10..]);
     }
 }
+
+/// Issue 38, review 6198768576: a block the stream preflight prepared renders with the plan that
+/// resolved its events. Two synths, A then B, each hold a note on a strip of its own; a Master
+/// change to −60 dB for A is queued and taken by `streams_ready`; a plan with B first (both
+/// carried over) is installed directly; the next blocks play A at −60 dB and B as before.
+#[test]
+fn a_plan_installed_after_the_preflight_does_not_move_its_prepared_events() {
+    let two = project_with_two_strips();
+    let (a, b) = (two.channels[0].id, two.channels[1].id);
+    let limits = EngineLimits::DEFAULT;
+    let master = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id == master).unwrap();
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    let first = compile(&two, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+    let live = first.fingerprints.clone();
+    engine.install_plan(first.plan);
+    engine.enable_stems();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+    };
+    for (channel, pitch) in [(a, 48), (b, 55)] {
+        assert!(handle.send(EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, u32::from(pitch), pitch, 0.9) }).is_ok());
+    }
+    for _ in 0..10 {
+        block(&mut engine);
+    }
+    let b_before = strip_level(&engine, &two, 1);
+    assert!(strip_level(&engine, &two, 0) > 0.02 && b_before > 0.02, "both synths sound");
+    let seq = handle.send_numbered(EngineCommand::Param { instance: two.channels[0].instrument.id, id: master, value: d.to_normalized(-60.0) }).unwrap();
+    assert!(engine.streams_ready(256));
+    let mut reordered = two.clone();
+    reordered.channels.swap(0, 1);
+    rawdawg_project::validate(&reordered).unwrap();
+    let plan = compile(&reordered, 2, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    assert!(plan.channels.iter().all(|c| c.carry_over), "both synths carry over");
+    engine.install_plan(plan);
+    for _ in 0..40 {
+        block(&mut engine);
+    }
+    assert_eq!(engine.plan().revision, 2, "installed after the prepared block");
+    assert_eq!(handle.poll_param_report(), Some(rawdawg_audio_engine::commands::ParamReport { seq, applied: true }));
+    let (a_after, b_after) = (strip_level(&engine, &two, 0), strip_level(&engine, &two, 1));
+    assert!(a_after < 1e-3, "A plays its −60 dB: {a_after}");
+    assert!((b_after / b_before - 1.0).abs() < 0.2, "B plays as before: {b_after} against {b_before}");
+}
