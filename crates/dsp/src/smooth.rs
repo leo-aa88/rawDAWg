@@ -26,6 +26,12 @@ impl Smoother {
         self.current = f64::from(value);
         self.target = self.current;
     }
+    /// Take over from `prev`, the smoother this one replaces (a recompiled plan, a rebuilt
+    /// processor): continue from where `prev` is, toward this smoother's own target and at
+    /// its own time, so a replaced value glides to the new one instead of jumping or staying.
+    pub fn continue_from(&mut self, prev: &Smoother) {
+        self.current = prev.current;
+    }
     pub fn target(&self) -> f32 {
         self.target as f32
     }
@@ -134,6 +140,26 @@ mod tests {
         }
         b.skip(1000);
         assert!((a.current() - b.current()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn continue_from_keeps_the_new_target_and_glides_from_the_old_position() {
+        let sr = 48_000.0;
+        let mut old = Smoother::new(1.0, 0.010, sr);
+        old.set_target(0.0);
+        old.skip(100); // mid-glide, between two f32 values
+        let mut new = Smoother::new(0.25, 0.010, sr);
+        new.continue_from(&old);
+        assert_eq!(new.current(), old.current(), "starts where the old one was");
+        assert_eq!(new.target(), 0.25, "heads for its own value");
+        let first = new.next();
+        assert!((first - old.current()).abs() < 0.01, "no jump: {first}");
+        new.skip(48_000);
+        assert_eq!(new.current(), 0.25);
+        // nothing of the old target survives a second hand-over
+        let mut third = Smoother::new(0.25, 0.010, sr);
+        third.continue_from(&new);
+        assert!(third.is_settled());
     }
 
     #[test]

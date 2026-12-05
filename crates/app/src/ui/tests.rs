@@ -15,7 +15,15 @@ struct Harness {
     windows: std::rc::Rc<std::cell::RefCell<Windows>>,
     /// The trash this app uses (a folder of the test's own, never the user's).
     trash: std::sync::Arc<TestTrash>,
+    /// The engine the app plays through, rendered here as a device would ([`Harness::with_engine`]).
+    engine: Option<rawdawg_audio_engine::engine::Engine>,
+    /// The device stopped calling back (UI frames go on): nothing reaches or leaves the engine.
+    audio_held: bool,
 }
+
+/// Frames per audio callback of the test engine, and callbacks per UI frame (about 60 fps).
+const BLOCK: usize = 256;
+const BLOCKS_PER_FRAME: usize = 3;
 
 /// A trash folder of the test's own, or one that refuses, or holds a call until let go.
 struct TestTrash {
@@ -145,7 +153,17 @@ impl Harness {
             calls: Default::default(),
             waiting: Default::default(),
         });
-        let mut h = Self { ctx, app, pointer: egui::pos2(0.0, 0.0), parts: u8::MAX, size: egui::vec2(W, H), windows: Default::default(), trash: trash.clone() };
+        let mut h = Self {
+            ctx,
+            app,
+            pointer: egui::pos2(0.0, 0.0),
+            parts: u8::MAX,
+            size: egui::vec2(W, H),
+            windows: Default::default(),
+            trash: trash.clone(),
+            engine: None,
+            audio_held: false,
+        };
         h.app.files.trash = super::project_files::TrashHandle(trash);
         // fixed randomize seeds, so a test that randomizes can be reproduced (the app draws
         // them from launch entropy; `randomize_starts_from_a_different_seed_every_launch` checks that)
@@ -195,6 +213,7 @@ impl Harness {
             w.commands.entry(*id).or_default().extend(vo.commands.iter().cloned());
         }
         drop(w);
+        self.play_frame();
         out
     }
 
@@ -251,6 +270,71 @@ impl Harness {
     /// Commands the app sent to the main window since `take_commands` last took them, kept.
     fn root_commands(&self) -> Vec<egui::ViewportCommand> {
         self.windows.borrow().commands.get(&egui::ViewportId::ROOT).cloned().unwrap_or_default()
+    }
+
+    /// A test app playing through the real engine, with no device: every UI frame is followed by
+    /// the audio callbacks a device would make meanwhile, and [`Self::listen_loop`] records them.
+    fn with_engine() -> Self {
+        Self::with_engine_limits(|_| {})
+    }
+
+    /// [`Self::with_engine`] with the app's limits, which the engine is built with, changed by `limits`.
+    fn with_engine_limits(limits: impl FnOnce(&mut rawdawg_types::limits::EngineLimits)) -> Self {
+        let mut h = Self::new(None);
+        limits(&mut h.app.limits);
+        let (sys, engine) = crate::audio::AudioSystem::without_device(rawdawg_types::units::SampleRate(48_000), &h.app.limits);
+        h.app.audio = AudioState::Running(Box::new(sys));
+        h.engine = Some(engine);
+        h.app.recompile();
+        assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+        h.frame(vec![]);
+        h
+    }
+
+    /// Replace the engine as an audio restart does (a device or buffer change): a new deviceless
+    /// engine takes the old one's place and the app sets it up ([`App::engine_started`]).
+    fn restart_engine(&mut self) {
+        let (sys, engine) = crate::audio::AudioSystem::without_device(rawdawg_types::units::SampleRate(48_000), &self.app.limits);
+        self.app.audio = AudioState::Running(Box::new(sys));
+        self.engine = Some(engine);
+        self.app.engine_started();
+    }
+
+    /// Render `blocks` audio callbacks (left then right per block); nothing without an engine.
+    fn play_blocks(&mut self, blocks: usize) -> Vec<f32> {
+        let Some(engine) = self.engine.as_mut() else { return Vec::new() };
+        let mut out = Vec::with_capacity(blocks * 2 * BLOCK);
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        for _ in 0..blocks {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+            out.extend_from_slice(&r);
+        }
+        out
+    }
+
+    /// The audio callbacks that pass during one UI frame.
+    fn play_frame(&mut self) {
+        if !self.audio_held {
+            self.play_blocks(BLOCKS_PER_FRAME);
+        }
+    }
+
+    /// Play on to the next start of the pattern loop, then return one whole loop (left then
+    /// right per block), so every edit made before has settled.
+    fn listen_loop(&mut self) -> Vec<f32> {
+        assert!(self.app.is_playing(), "the transport plays");
+        let pattern = self.app.project.selected_pattern.and_then(|id| self.app.project.pattern(id)).expect("a pattern");
+        let tempo = self.app.project.tempo_map().unwrap();
+        let loop_frames = tempo.tick_to_frame(pattern.length_ticks, rawdawg_types::units::SampleRate(48_000)) as usize;
+        assert_eq!(loop_frames % BLOCK, 0, "loops start on a callback");
+        let position = |h: &Harness| h.engine.as_ref().unwrap().position_frame();
+        while position(self) != 0 {
+            self.play_blocks(1);
+        }
+        self.play_blocks(loop_frames / BLOCK)
     }
 
     /// The shapes one frame paints.
@@ -8457,6 +8541,784 @@ fn save_as_rescues_the_edits_of_a_project_opened_through_a_link_whose_folder_wen
     assert_eq!(saved.patterns[0].lanes[0].notes.len(), notes, "the edits are in the rescued project");
     assert!(!h.app.history.is_dirty());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The live level matches `want` within 1 %.
+fn assert_level(what: &str, got: f32, want: f32) {
+    assert!((got / want - 1.0).abs() < 0.01, "{what}: level {got:.5}, expected {want:.5} (ratio {:.4})", got / want);
+}
+
+/// Every slider drawn, with its bounds and value range.
+fn sliders(h: &mut Harness) -> Vec<(egui::Rect, f64, f64)> {
+    h.accessibility_nodes()
+        .iter()
+        .filter(|n| n.role() == egui::Role::Slider)
+        .filter_map(|n| Some((Harness::node_rect(n), n.min_numeric_value()?, n.max_numeric_value()?)))
+        .collect()
+}
+
+/// The slider in the grid row labelled `label` (between the label and its readout in dB).
+fn slider_in_row(h: &mut Harness, label: &str) -> Option<(egui::Rect, f64, f64)> {
+    let nodes = h.drawn_nodes();
+    let row = nodes.iter().filter(|(t, _)| t == label).find_map(|(_, l)| {
+        let readout =
+            nodes.iter().filter(|(t, r)| t != label && (r.center().y - l.center().y).abs() < 4.0 && r.left() > l.right()).min_by(|a, b| a.1.left().total_cmp(&b.1.left()))?;
+        readout.0.ends_with("dB").then(|| egui::Rect::from_min_max(egui::pos2(l.right(), l.top()), egui::pos2(readout.1.left(), l.bottom())))
+    })?;
+    sliders(h).into_iter().find(|(r, _, _)| row.contains(r.center()))
+}
+
+/// Drag a linear slider (bounds, range) to `value`: pressed anywhere, it follows the pointer.
+fn drag_slider_to(h: &mut Harness, (rect, min, max): (egui::Rect, f64, f64), value: f64, vertical: bool) {
+    let t = ((value - min) / (max - min)) as f32;
+    let to = if vertical { egui::pos2(rect.center().x, rect.bottom() - t * rect.height()) } else { egui::pos2(rect.left() + t * rect.width(), rect.center().y) };
+    h.drag(rect.center(), to, egui::PointerButton::Primary);
+}
+
+/// Issue 38: Master in the synth panel, the strip's fader in the Mixer and the channel volume
+/// in the rack, moved with the mouse while the pattern plays, are heard at once (not after a
+/// restart of the audio engine), and what is heard is what the export holds.
+#[test]
+fn volume_changes_made_while_playing_are_heard_at_once_and_exported_as_heard() {
+    use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let pid = h.app.project.selected_pattern.unwrap();
+    let ch = h.app.project.channels[0].clone();
+    // a note held for most of the bar: every loop starts and ends in silence
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch.id, notes: vec![note] });
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    let exported = |h: &Harness| {
+        let (l, r, _) = render_project(&h.app.project, &OfflineOptions { tail_seconds: 0.0, ..Default::default() }).unwrap();
+        rms(&[l, r].concat())
+    };
+    let base = rms(&h.listen_loop());
+    assert!(base > 0.01, "the note plays ({base})");
+    assert_level("before any edit, against the export", base, exported(&h));
+
+    // the synth's Master, dragged in the synth panel
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let master_db = |h: &Harness| serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap().master_db;
+    let db_before = master_db(&h);
+    h.scroll_into_view("Master", |h| slider_in_row(h, "Master").map(|s| s.0));
+    let slider = slider_in_row(&mut h, "Master").unwrap();
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    drag_slider_to(&mut h, slider, f64::from(d.to_normalized(f64::from(db_before) - 12.0)), false);
+    let db_after = master_db(&h);
+    assert!(db_after < db_before - 6.0, "Master moved down ({db_before} → {db_after} dB)");
+    let level = rms(&h.listen_loop());
+    assert_level("synth Master", level, base * 10f32.powf((db_after - db_before) / 20.0));
+    assert_level("synth Master, against the export", level, exported(&h));
+
+    // the channel's fader in the Mixer
+    let before = level;
+    h.key(egui::Key::F9, egui::Modifiers::NONE);
+    let strip = h.drawn_nodes().into_iter().filter(|(t, r)| t == "Insert 1" && h.app.editor_clip.contains(r.center())).map(|(_, r)| r).next().expect("the channel's strip");
+    let fader = sliders(&mut h)
+        .into_iter()
+        .filter(|(r, min, max)| (*min, *max) == (-60.0, 12.0) && r.height() > r.width())
+        .min_by(|a, b| (a.0.center().x - strip.center().x).abs().total_cmp(&(b.0.center().x - strip.center().x).abs()))
+        .expect("the channel's fader");
+    drag_slider_to(&mut h, fader, -10.0, true);
+    let fader_db = h.app.project.mixer_channel(ch.mixer_id).unwrap().gain_db.0 as f32;
+    assert!(fader_db < -4.0, "the fader moved down ({fader_db} dB)");
+    assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+    let level = rms(&h.listen_loop());
+    assert_level("mixer fader", level, before * 10f32.powf(fader_db / 20.0));
+    assert_level("mixer fader, against the export", level, exported(&h));
+
+    // the channel's volume in the rack
+    let before = level;
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    let clip = h.app.editor_clip;
+    let volume = sliders(&mut h).into_iter().find(|(r, min, max)| (*min, *max) == (-60.0, 12.0) && clip.contains(r.center())).expect("the channel's volume");
+    drag_slider_to(&mut h, volume, -8.0, false);
+    let volume_db = h.app.project.channels[0].gain_db.0 as f32;
+    assert!(volume_db < -4.0, "the volume moved down ({volume_db} dB)");
+    let level = rms(&h.listen_loop());
+    assert_level("channel volume", level, before * 10f32.powf(volume_db / 20.0));
+    assert_level("channel volume, against the export", level, exported(&h));
+}
+
+/// The level one loop plays now, against the export of the project as it stands.
+fn heard_and_exported(h: &mut Harness) -> (f32, f32) {
+    use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
+    let heard = rawdawg_dsp::math::rms(&h.listen_loop());
+    let (l, r, _) = render_project(&h.app.project, &OfflineOptions { tail_seconds: 0.0, ..Default::default() }).unwrap();
+    (heard, rawdawg_dsp::math::rms(&[l, r].concat()))
+}
+
+/// A playing test engine with a note held for most of the bar.
+fn playing_note() -> Harness {
+    playing_note_in(Harness::with_engine())
+}
+
+/// [`playing_note`] in the harness `h` (with an engine).
+fn playing_note_in(mut h: Harness) -> Harness {
+    let pid = h.app.project.selected_pattern.unwrap();
+    let cid = h.app.project.channels[0].id;
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    h.listen_loop();
+    h
+}
+
+/// Issue 38 review: fader edits faster than the audio thread takes plans fill the plan handoff
+/// (four plans); the refused last one is rebuilt once there is room, with no later edit needed.
+#[test]
+fn the_last_of_a_burst_of_fader_edits_is_heard_after_the_engine_catches_up() {
+    use rawdawg_project::Command;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    h.audio_held = true;
+    for db in [-1.0, -2.0, -3.0, -4.0, -30.0] {
+        h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(db) });
+    }
+    assert!(h.app.plan_error.is_some(), "the fifth plan did not fit");
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.audio_held = false;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("after a burst of fader edits", heard, exported);
+}
+
+/// Issue 38 review: a Master gesture whose final value found the engine's command queue full,
+/// after an earlier value was accepted, ends at the final value once the queue drains, on the
+/// synth that is playing: the sounding note goes on, only quieter.
+#[test]
+fn a_master_move_the_engine_refused_is_redelivered_without_cutting_the_note() {
+    let mut h = playing_note();
+    let reference = h.listen_loop(); // a whole loop at the patch's Master
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    h.scroll_into_view("Master", |h| slider_in_row(h, "Master").map(|s| s.0));
+    let slider = slider_in_row(&mut h, "Master").unwrap();
+    let position = |h: &Harness| h.engine.as_ref().unwrap().position_frame() as usize;
+    while position(&h) < 20_000 {
+        h.play_blocks(1);
+    }
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    let master = |db: f64| rawdawg_types::events::EventKind::Param { id: d.id, value: d.to_normalized(db) };
+    let ch = h.app.project.channels[0].id;
+    // the device stalls; an earlier Master value is queued, then the queue fills up
+    h.audio_held = true;
+    h.app.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, EventSource::Mouse, 0, master(-6.0)) });
+    let AudioState::Running(sys) = &mut h.app.audio else { unreachable!() };
+    while sys.handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    let overflows = |h: &Harness| match &h.app.audio {
+        AudioState::Running(sys) => sys.handle.status.command_overflows.get(),
+        _ => unreachable!(),
+    };
+    let refused = overflows(&h);
+    drag_slider_to(&mut h, slider, f64::from(d.to_normalized(-30.0)), false);
+    let patch = |h: &Harness| serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap();
+    let master_db = patch(&h).master_db;
+    assert!(master_db < -20.0, "Master was committed ({master_db} dB)");
+    assert!(overflows(&h) > refused, "the gesture's values were refused");
+    h.audio_held = false;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    // still inside the held note (it ends at frame 84 000)
+    let start = position(&h);
+    let after = h.play_blocks(60);
+    assert!(start + 60 * BLOCK < 84_000);
+    assert!(h.engine.as_ref().unwrap().status().active_voices.load(std::sync::atomic::Ordering::Relaxed) > 0, "the note still sounds");
+    let block = start / BLOCK;
+    let (now, then) = (rawdawg_dsp::math::rms(&after[30 * 2 * BLOCK..]), rawdawg_dsp::math::rms(&reference[(block + 30) * 2 * BLOCK..(block + 60) * 2 * BLOCK]));
+    let want = then * 10f32.powf((master_db + 10.0) / 20.0);
+    assert!((now / want - 1.0).abs() < 0.05, "the sounding note plays at the final Master: {now} against {want} ({then} before)");
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("Master after the queue drained", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Issue 38, third review: a Master change for a synth whose plan is still queued behind older
+/// plans reaches that synth once it plays (the engine reports the change dropped while the synth
+/// is absent, and the app sends it again), instead of being lost while the export has it.
+#[test]
+fn a_master_change_for_a_synth_whose_plan_is_still_queued_is_heard_once_it_plays() {
+    use rawdawg_project::Command;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    h.audio_held = true;
+    // two plans ahead of the new synth's
+    h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(-1.0) });
+    h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(-2.0) });
+    h.app.add_synth_channel();
+    let ch = h.app.selected_channel.unwrap();
+    let instance = h.app.project.channel(ch).unwrap().instrument.id;
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-30.0), true, true)]);
+    let pid = h.app.project.selected_pattern.unwrap();
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 60, velocity: 0.9, channel: 0 };
+    h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
+    assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+    h.audio_held = false;
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("the new synth's Master", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Issue 38, third review: when held timed events and a burst of parameter changes overfill a
+/// channel's event stage for one block, the engine reports the changes it dropped and the app
+/// sends the final value again. The stage is made small (64 events a channel): an engine takes
+/// fewer commands in a block than the default stage holds, and changes to apply at once are
+/// never held for a later block (review 6185093348), so only a small stage overflows.
+#[test]
+fn a_final_master_value_dropped_by_a_full_event_stage_is_sent_again() {
+    let mut h = playing_note_in(Harness::with_engine_limits(|l| l.max_scheduled_events_per_block = 64));
+    let ch = h.app.project.channels[0].id;
+    let instance = h.app.project.channels[0].instrument.id;
+    // two timed note events, held by the engine for a later block
+    let AudioState::Running(sys) = &h.app.audio else { unreachable!() };
+    // due in the block after the next: the next one holds them, the one after plays them with the burst
+    let due = sys.handle.status.block_start_frame.load(std::sync::atomic::Ordering::Acquire) + 2 * BLOCK as u64;
+    for (ev, at) in [(TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 77, 72, 0.5), due), (TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, 77, 72), due + 1)] {
+        h.app.send(EngineCommand::LiveAt { channel: ch, event: ev, stream_frame: at });
+    }
+    h.play_blocks(1);
+    // a full queue of Master changes, due with them: the stage overflows on the last two
+    h.audio_held = true;
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    let n = h.app.limits.max_control_messages_per_queue as usize;
+    let mut edits: Vec<_> = (0..n).map(|k| (d.id, d.to_normalized(if k + 2 < n { -6.0 } else { -30.0 }), k == 0, false)).collect();
+    edits.last_mut().unwrap().3 = true;
+    super::synth_panel::apply_edits(&mut h.app, instance, edits);
+    let dropped = h.engine.as_ref().unwrap().status().dropped_events.get();
+    h.audio_held = false;
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    assert!(h.engine.as_ref().unwrap().status().dropped_events.get() > dropped, "the stage overflowed");
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("Master after the stage overflowed", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Issue 38, third review: the engine's send budget is not a file format rule. A saved project
+/// with more sends opens and edits; it plays nothing (rather than the previous mix) and says
+/// why; adding another send is refused; once a send is removed it plays as exported.
+#[test]
+fn a_project_over_the_send_budget_opens_silent_and_plays_once_a_send_is_removed() {
+    use rawdawg_project::{Command, Send, SendTap};
+    let mut h = playing_note();
+    let mut p = h.app.project.clone();
+    let (strip, master) = (p.channels[0].mixer_id, p.mixer.master_id);
+    let send = Send { target_id: master, level_db: rawdawg_types::units::Db(-40.0), tap: SendTap::PreFader, sidechain: false };
+    p.mixer.channels.iter_mut().find(|m| m.id == strip).unwrap().sends = vec![send.clone(); 513];
+    let dir = std::env::temp_dir().join(format!("rawdawg-send-budget-{}.rawdawg", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    rawdawg_project::save_project_dir(&dir, &p).unwrap();
+    assert!(h.app.open_project(dir.clone()), "{}", h.app.status_line);
+    assert_eq!(h.app.project.mixer.channels.iter().map(|m| m.sends.len()).sum::<usize>(), 513, "opened as saved");
+    assert!(h.app.plan_error.as_deref().is_some_and(|e| e.contains("513 sends")), "{:?}", h.app.plan_error);
+    if !h.app.is_playing() {
+        h.key(egui::Key::Space, egui::Modifiers::NONE);
+    }
+    assert_eq!(rawdawg_dsp::math::rms(&h.listen_loop()), 0.0, "nothing plays, not even the previous project");
+    // one more is refused; one less plays
+    let sends = |n: usize| Command::SetMixerSends { id: strip, sends: vec![send.clone(); n] };
+    assert!(!h.app.try_apply(sends(514)));
+    assert!(h.app.status_line.contains("at most 512 sends"), "{}", h.app.status_line);
+    assert!(h.app.try_apply(sends(512)));
+    assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert!(heard > 0.01);
+    assert_level("within the send budget", heard, exported);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue 38, fourth review: a Master move made after a preset load, while the mixer edit and the
+/// preset's plan still wait for the audio thread, reaches the preset's new synth (it waits for
+/// that plan), not the outgoing synth the preset replaces.
+#[test]
+fn a_master_move_after_a_queued_preset_load_reaches_the_new_synth() {
+    use rawdawg_project::Command;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    let instance = h.app.project.channels[0].instrument.id;
+    h.audio_held = true;
+    h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(-1.0) });
+    super::synth_panel::commit_patch(&mut h.app, instance, rawdawg_synthesizer::Patch { name: "Preset".into(), ..Default::default() });
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-30.0), true, true)]);
+    let master_db = serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap().master_db;
+    assert!((master_db + 30.0).abs() < 0.1, "committed {master_db} dB");
+    h.audio_held = false;
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("Master after a queued preset load", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Issue 38, fifth review: a preset load the engine refused (the plan handoff was full) is rebuilt
+/// from the project even when a Master move is committed before the rebuild. The move confirms
+/// Master on the synth that plays; it does not make the preset that never reached it count as live.
+#[test]
+fn a_refused_preset_load_is_not_lost_to_a_master_move_before_its_rebuild() {
+    use rawdawg_project::Command;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    let instance = h.app.project.channels[0].instrument.id;
+    h.audio_held = true;
+    for db in [-1.0, -2.0, -3.0, -4.0] {
+        h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(db) });
+    }
+    // a preset 20 dB quieter than the sound that plays
+    let mut preset = h.app.synth_mirrors[&instance].patch().clone();
+    preset.name = "Quiet".into();
+    for layer in &mut preset.layers {
+        layer.level_db -= 20.0;
+    }
+    super::synth_panel::commit_patch(&mut h.app, instance, preset);
+    assert!(h.app.recompile_pending, "the preset's plan did not fit");
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-6.0), true, true)]);
+    h.audio_held = false;
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    assert!(!h.app.recompile_pending, "rebuilt once the engine had room");
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("a refused preset load, then a Master move", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Issue 38, review 6185392784: the opposite order. A Master change from a mapped MIDI control,
+/// made while a refused preset load waits for its rebuild, is applied by the synth that is
+/// about to be replaced, and the rebuild comes before the controller's change is committed (it
+/// rests for 300 ms first). The rebuilt synth still gets the change: the engine plays what the
+/// project exports once it is committed.
+#[test]
+fn a_mapped_master_change_applied_before_a_refused_preset_is_rebuilt_reaches_the_rebuilt_synth() {
+    use rawdawg_project::{AutomationTarget, Command, MidiMapping};
+    use rawdawg_types::events::EventKind;
+    let mut h = playing_note();
+    let strip = h.app.project.channels[0].mixer_id;
+    let instance = h.app.project.channels[0].instrument.id;
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    let target = AutomationTarget { instance_id: instance, param_id: d.id.0 };
+    h.app.apply(Command::SetMidiMappings {
+        mappings: vec![MidiMapping { id: rawdawg_types::MappingId::new(), device: None, channel: None, cc: 20, target, min: 0.0, max: 1.0, invert: false }],
+    });
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    h.audio_held = true;
+    for db in [-1.0, -2.0, -3.0, -4.0] {
+        h.app.apply(Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(db) });
+    }
+    // a preset 20 dB quieter than the sound that plays
+    let mut preset = h.app.synth_mirrors[&instance].patch().clone();
+    preset.name = "Quiet".into();
+    for layer in &mut preset.layers {
+        layer.level_db -= 20.0;
+    }
+    super::synth_panel::commit_patch(&mut h.app, instance, preset);
+    assert!(h.app.recompile_pending, "the preset's plan did not fit");
+    // the controller moves Master to −30 dB: sent to the synth that plays, committed after it rests
+    let cc = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 20, value: d.to_normalized(-30.0) });
+    assert!(h.app.handle_midi_control(&cc), "the mapping took the controller");
+    // still moving, however slowly the frames run here: committed only when the test says so
+    h.app.midi_dirty.insert(instance, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+    // the engine takes the fader plans and applies the change to the outgoing synth
+    h.audio_held = false;
+    h.play_blocks(8);
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    assert!(!h.app.recompile_pending, "rebuilt once the engine had room");
+    assert!(h.app.midi_dirty.contains_key(&instance), "the controller's change is not committed yet");
+    h.app.commit_midi_changes(true);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("a mapped Master change, then the refused preset's rebuild, then the commit", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+}
+
+/// Map CC 20 to the Master of the first synth and settle; returns the Master descriptor.
+fn map_cc20_to_master(h: &mut Harness) -> &'static rawdawg_types::params::ParamDescriptor {
+    use rawdawg_project::{AutomationTarget, Command, MidiMapping};
+    let instance = h.app.project.channels[0].instrument.id;
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
+    let target = AutomationTarget { instance_id: instance, param_id: d.id.0 };
+    h.app.apply(Command::SetMidiMappings {
+        mappings: vec![MidiMapping { id: rawdawg_types::MappingId::new(), device: None, channel: None, cc: 20, target, min: 0.0, max: 1.0, invert: false }],
+    });
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    d
+}
+
+/// Move the control mapped by [`map_cc20_to_master`] to `db`, and keep it moving (not committed)
+/// until the test commits it, however slowly the frames run here.
+fn move_cc20(h: &mut Harness, d: &rawdawg_types::params::ParamDescriptor, db: f64) {
+    use rawdawg_types::events::EventKind;
+    let cc = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 20, value: d.to_normalized(db) });
+    assert!(h.app.handle_midi_control(&cc), "the mapping took the controller");
+    let instance = h.app.project.channels[0].instrument.id;
+    h.app.midi_dirty.insert(instance, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+}
+
+/// Issue 38, review 6186277358: a mapped Master change the old engine applied is not lost to an
+/// audio restart (a device or buffer change) before the controller's change is committed. The
+/// new engine's synth is built from the project, which does not have it yet: it is sent again.
+/// A change still on its way to the old engine is sent to the new one too.
+#[test]
+fn a_mapped_master_change_the_old_engine_applied_reaches_the_new_engines_synth() {
+    let mut h = playing_note();
+    let d = map_cc20_to_master(&mut h);
+    move_cc20(&mut h, d, -30.0);
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.params_in_flight.is_empty(), "the old engine applied it");
+    let restart = |h: &mut Harness| {
+        h.restart_engine();
+        h.key(egui::Key::Space, egui::Modifiers::NONE);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        assert!(h.app.is_playing());
+    };
+    restart(&mut h);
+    h.app.commit_midi_changes(true);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("a mapped Master change, an audio restart, then the commit", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "every change confirmed");
+    // a committed change the old engine never took (its callbacks held): numbered by the old
+    // engine, it is sent to the new one (whose synth the project already gives it)
+    let instance = h.app.project.channels[0].instrument.id;
+    let glide = rawdawg_types::ParamId(rawdawg_synthesizer::params::PORTAMENTO);
+    h.audio_held = true;
+    super::synth_panel::apply_edits(&mut h.app, instance, vec![(glide, 0.3, true, true)]);
+    h.frame(vec![]);
+    assert!(matches!(h.app.params_in_flight[..], [super::ParamInFlight { seq: Some(_), .. }]), "{:?}", h.app.params_in_flight);
+    h.audio_held = false;
+    restart(&mut h);
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("a change on its way to the old engine, then an audio restart", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "the change on its way was sent to the new engine and confirmed");
+}
+
+/// Issue 38, review 6186277358: comparing a recovery autosave plays it as it was saved, not with
+/// the document's live edits, and the document plays with them again afterwards. The document
+/// has Master at −6 dB committed and a mapped control at −12 dB not committed yet, applied
+/// before the comparison and, in some cases, moved on to −20 dB while the autosave plays. The
+/// autosave has the same synth (same instance) at −30 dB, at −12 dB, or as the document was
+/// committed (its synth would carry over into the comparison and back); the control's change
+/// is committed after the comparison or while the autosave plays.
+#[test]
+fn comparing_an_autosave_plays_it_as_saved_and_the_document_keeps_its_live_edits() {
+    use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
+    let export = |p: &rawdawg_project::Project| rawdawg_dsp::math::rms(&render_project(p, &OfflineOptions { tail_seconds: 0.0, ..Default::default() }).unwrap().0);
+    let cases = [(Some(-30.0), true, false), (None, true, false), (None, false, true), (None, false, false), (Some(-12.0), false, false)];
+    for (autosave_db, move_while_comparing, commit_while_comparing) in cases {
+        let what = |s: &str| format!("{s} (autosave Master {autosave_db:?}, moved while comparing: {move_while_comparing}, committed while comparing: {commit_while_comparing})");
+        let mut h = playing_note();
+        let instance = h.app.project.channels[0].instrument.id;
+        let d = map_cc20_to_master(&mut h);
+        super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-6.0), true, true)]);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let mut autosave = h.app.project.clone();
+        if let Some(db) = autosave_db {
+            let mut synth = rawdawg_synthesizer::Synth::default();
+            synth.load_state(&serde_json::to_vec(&autosave.channels[0].instrument.state).unwrap()).unwrap();
+            synth.set_param(d.id, d.to_normalized(db));
+            autosave.channels[0].instrument.state = serde_json::from_slice(&synth.save_state()).unwrap();
+        }
+        move_cc20(&mut h, d, -12.0);
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        // the recovery offer, compared: listen to the autosave
+        h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+        h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave: autosave.clone(), changes: vec![], listen_autosave: false });
+        h.app.listen_to_autosave(true);
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        let saved = export(&autosave);
+        assert_level(&what("the autosave as saved"), rawdawg_dsp::math::rms(&h.listen_loop()), saved);
+        // the control moves on while the autosave plays: the document's change waits
+        if move_while_comparing {
+            move_cc20(&mut h, d, -20.0);
+        }
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        if commit_while_comparing {
+            h.app.commit_midi_changes(true);
+            for _ in 0..4 {
+                h.frame(vec![]);
+            }
+        }
+        assert_level(&what("the autosave, the control moved meanwhile"), rawdawg_dsp::math::rms(&h.listen_loop()), saved);
+        // back to the document: it plays with the control's change, committed then if not yet
+        h.app.listen_to_autosave(false);
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        h.app.commit_midi_changes(true);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let (heard, exported) = heard_and_exported(&mut h);
+        assert_level(&what("the document after the comparison"), heard, exported);
+        assert!(h.app.params_in_flight.is_empty(), "{}", what("every change confirmed"));
+    }
+}
+
+/// Issue 38, review 6186630301: an effect edit the engine's full queue refused is not sent
+/// after its Undo. A native Stereo insert's Gain goes from 0 to −30 dB while the command queue
+/// is full (the edit is committed, its send waits); the rack is shown and the edit undone, which
+/// rebuilds the controls from the project (the effect's go with its closed editor). Once the
+/// queue has room, the effect plays at 0 dB, as the project exports it.
+#[test]
+fn an_effect_edit_the_engine_refused_is_not_sent_after_its_undo() {
+    use rawdawg_project::{Command, Instance};
+    let mut h = playing_note_in(Harness::with_engine_limits(|l| l.max_control_messages_per_queue = 16));
+    let strip = h.app.project.channels[0].mixer_id;
+    let stereo = Instance::native(rawdawg_effects::stereo::TYPE_ID, serde_json::Value::Null);
+    let id = stereo.id;
+    h.app.apply(Command::AddInsert { mixer_id: strip, instance: stereo, index: None });
+    h.app.effect_editor = Some(id);
+    h.app.editor_view = EditorView::Effect;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let gain = rawdawg_types::ParamId(rawdawg_effects::stereo::P_GAIN);
+    let d = *h.app.other_mirrors.get(&id).expect("the effect's controls").descriptors().iter().find(|d| d.id == gain).unwrap();
+    // the engine's callbacks are late and its command queue full
+    h.audio_held = true;
+    {
+        let AudioState::Running(sys) = &mut h.app.audio else { unreachable!() };
+        while sys.handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+    }
+    super::effect_panel::apply_edits(&mut h.app, id, rawdawg_effects::stereo::TYPE_ID, vec![(gain, d.to_normalized(-30.0), true, true)]);
+    assert!(matches!(h.app.params_in_flight[..], [super::ParamInFlight { seq: None, .. }]), "refused, waiting: {:?}", h.app.params_in_flight);
+    // the rack, and Undo
+    h.app.effect_editor = None;
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    h.app.undo();
+    assert!(!h.app.other_mirrors.contains_key(&id), "the effect's controls went with the Undo");
+    h.audio_held = false;
+    for _ in 0..8 {
+        h.frame(vec![]);
+    }
+    let (heard, exported) = heard_and_exported(&mut h);
+    assert_level("an effect edit refused, then undone", heard, exported);
+    assert!(h.app.params_in_flight.is_empty(), "nothing left to send");
+}
+
+/// Issue 38, review 6186630301: while a recovery autosave is compared, the document's
+/// third-party plugins play with their settings in the document (one live instance serves both
+/// versions), and the Compare view says so before listening. The autosave's saved state is not
+/// loaded into the live instance, and when the document plays again its saved state is not
+/// loaded over what the instance holds and the project does not have yet (as a plugin window's
+/// edit before it is committed: here a Decay of 0.9). The autosave saves the plugin as the
+/// document does, or with another Size (0.6).
+#[test]
+fn comparing_an_autosave_keeps_the_documents_plugins_as_they_are_and_says_so() {
+    let lib = hosted_catalog();
+    let module_path = lib.path.clone();
+    let (size, decay) = (rawdawg_types::ParamId(rawdawg_effects::reverb::P_SIZE), rawdawg_types::ParamId(rawdawg_effects::reverb::P_DECAY));
+    // plugin states made on an instance that never plays (its values are set in the plugin)
+    let states = {
+        let mut aux = Harness::new(None);
+        aux.app.plugin_host.catalog.insert_library(lib.clone());
+        let (reverb, _) = aux.app.plugin_host.catalog.find(rawdawg_plugin_host::Format::Clap, "rawdawg.fx.reverb", None).map(|(l, p)| (p.clone(), l.path.clone())).unwrap();
+        let master = aux.app.project.mixer.master_id;
+        aux.app.add_catalog_plugin(&reverb, &module_path, master);
+        aux.frame(vec![]);
+        let id = aux.app.project.mixer_channel(master).unwrap().inserts[0].id;
+        let m = aux.app.other_mirrors.get_mut(&id).expect("an inactive instance");
+        let defaults = (m.param(size).unwrap(), m.param(decay).unwrap());
+        m.set_param(size, 0.6);
+        let other_size: serde_json::Value = serde_json::from_slice(&m.save_state()).unwrap();
+        m.set_param(size, defaults.0);
+        m.set_param(decay, 0.9);
+        let unsaved: Vec<u8> = m.save_state();
+        (defaults, other_size, unsaved)
+    };
+    let ((default_size, _), other_size, unsaved) = states;
+    for autosave_differs in [false, true] {
+        let what = |s: &str| format!("{s} (the autosave's plugin state differs: {autosave_differs})");
+        let mut h = playing_note();
+        h.app.plugin_host.catalog.insert_library(lib.clone());
+        let master = h.app.project.mixer.master_id;
+        let (reverb, _) = h.app.plugin_host.catalog.find(rawdawg_plugin_host::Format::Clap, "rawdawg.fx.reverb", None).map(|(l, p)| (p.clone(), l.path.clone())).unwrap();
+        h.app.add_catalog_plugin(&reverb, &module_path, master);
+        let ext = h.app.project.mixer_channel(master).unwrap().inserts[0].clone();
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        // the document saves the plugin's state
+        let saved: serde_json::Value = serde_json::from_slice(&h.app.other_mirrors[&ext.id].save_state()).unwrap();
+        h.app.apply(rawdawg_project::Command::SetInstanceState { instance_id: ext.id, state_version: 1, state: saved });
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        let at = |h: &Harness, p| h.app.other_mirrors.get(&ext.id).and_then(|m| m.param(p)).unwrap();
+        let mut autosave = h.app.project.clone();
+        if autosave_differs {
+            autosave.mixer.channels.iter_mut().find(|c| c.id == master).unwrap().inserts[0].state = other_size.clone();
+        }
+        // an edit the instance holds and the project does not have yet
+        h.app.other_mirrors.get_mut(&ext.id).unwrap().load_state(&unsaved).unwrap();
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        assert!((at(&h, decay) - 0.9).abs() < 1e-3, "{}", what("the instance holds the edit"));
+        h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+        h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave, changes: vec![], listen_autosave: false });
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(
+            h.drawn_texts().iter().any(|t| t.contains("Third-party plugins your project has play the autosave with their settings in your project now")),
+            "{}",
+            what("said before listening")
+        );
+        h.app.listen_to_autosave(true);
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        assert!((at(&h, size) - default_size).abs() < 1e-3, "{}: {}", what("the autosave's plugin state is not loaded into the live instance"), at(&h, size));
+        assert!((at(&h, decay) - 0.9).abs() < 1e-3, "{}: {}", what("the edit stays while the autosave plays"), at(&h, decay));
+        h.app.listen_to_autosave(false);
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        assert!((at(&h, size) - default_size).abs() < 1e-3, "{}: {}", what("the document's Size after the comparison"), at(&h, size));
+        assert!((at(&h, decay) - 0.9).abs() < 1e-3, "{}: {}", what("the edit stays after the comparison"), at(&h, decay));
+    }
+}
+
+/// Issue 38, review 6187303019: a mapped change to an effect whose editor never opened is kept
+/// until it is heard and saved: refused by the engine's full queue, or made while a recovery
+/// autosave plays. A native Stereo insert's Gain is mapped to CC 21 and moved to −30 dB; once
+/// the engine takes it and the controller rests, it is heard and exported.
+#[test]
+fn a_mapped_change_to_an_effect_whose_editor_never_opened_is_heard_and_saved() {
+    use rawdawg_project::{AutomationTarget, Command, Instance, MidiMapping};
+    use rawdawg_types::events::EventKind;
+    for while_comparing in [false, true] {
+        let what = |s: &str| format!("{s} (while comparing an autosave: {while_comparing})");
+        let mut h = playing_note_in(Harness::with_engine_limits(|l| l.max_control_messages_per_queue = 16));
+        let strip = h.app.project.channels[0].mixer_id;
+        let stereo = Instance::native(rawdawg_effects::stereo::TYPE_ID, serde_json::Value::Null);
+        let id = stereo.id;
+        h.app.apply(Command::AddInsert { mixer_id: strip, instance: stereo, index: None });
+        let gain = rawdawg_effects::stereo::P_GAIN;
+        let target = AutomationTarget { instance_id: id, param_id: gain };
+        h.app.apply(Command::SetMidiMappings {
+            mappings: vec![MidiMapping { id: rawdawg_types::MappingId::new(), device: None, channel: None, cc: 21, target, min: 0.0, max: 1.0, invert: false }],
+        });
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        assert!(!h.app.other_mirrors.contains_key(&id), "{}", what("the effect's editor never opened"));
+        let before = rawdawg_dsp::math::rms(&h.listen_loop());
+        let d = *rawdawg_effects::make_effect(rawdawg_effects::stereo::TYPE_ID, None).unwrap().descriptors().iter().find(|d| d.id.0 == gain).unwrap();
+        if while_comparing {
+            h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+            h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave: h.app.project.clone(), changes: vec![], listen_autosave: false });
+            h.app.listen_to_autosave(true);
+        } else {
+            // the engine's callbacks are late and its command queue full
+            h.audio_held = true;
+            let AudioState::Running(sys) = &mut h.app.audio else { unreachable!() };
+            while sys.handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+        }
+        let cc = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 21, value: d.to_normalized(-30.0) });
+        assert!(h.app.handle_midi_control(&cc), "{}", what("the mapping took the controller"));
+        h.app.midi_dirty.insert(id, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        if while_comparing {
+            h.app.listen_to_autosave(false);
+        } else {
+            h.audio_held = false;
+        }
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        h.app.commit_midi_changes(true);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let (heard, exported) = heard_and_exported(&mut h);
+        assert_level(&what("a mapped effect change"), heard, exported);
+        assert!(exported < before * 0.1, "{}: {exported} against {before} before", what("the change is saved"));
+        assert!(h.app.params_in_flight.is_empty(), "{}", what("every change confirmed"));
+    }
+}
+
+/// Issue 38, review 6194723090: Undo of a step that does not touch the synth keeps the synth's
+/// live value. A rename is undone between a mapped Master move to −30 dB and its commit (the
+/// controller has not rested yet): the move, applied by the engine or refused by its full
+/// queue, is heard and then saved, so playback and export agree.
+#[test]
+fn undoing_an_unrelated_step_keeps_a_mapped_change_waiting_to_be_committed() {
+    use rawdawg_project::Command;
+    for refused in [false, true] {
+        let what = |s: &str| format!("{s} (the engine refused the move: {refused})");
+        let mut h = playing_note_in(Harness::with_engine_limits(|l| l.max_control_messages_per_queue = 16));
+        let d = map_cc20_to_master(&mut h);
+        let before = rawdawg_dsp::math::rms(&h.listen_loop());
+        let ch = h.app.project.channels[0].id;
+        let name = h.app.project.channels[0].name.clone();
+        h.app.apply(Command::RenameChannel { id: ch, name: "Lead".into() });
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        if refused {
+            h.audio_held = true;
+            let AudioState::Running(sys) = &mut h.app.audio else { unreachable!() };
+            while sys.handle.send(EngineCommand::SetMetronome(false)).is_ok() {}
+        }
+        move_cc20(&mut h, d, -30.0);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        h.app.undo();
+        assert_eq!(h.app.project.channels[0].name, name, "{}", what("the rename was undone"));
+        h.audio_held = false;
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        h.app.commit_midi_changes(true);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let (heard, exported) = heard_and_exported(&mut h);
+        assert_level(&what("a mapped move, an unrelated Undo, then the commit"), heard, exported);
+        assert!(exported < before * 0.1, "{}: {exported} against {before} before", what("the move is saved"));
+        assert!(h.app.params_in_flight.is_empty(), "{}", what("every change confirmed"));
+    }
 }
 
 #[test]

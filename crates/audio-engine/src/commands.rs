@@ -83,6 +83,38 @@ pub enum EngineCommand {
     },
 }
 
+/// What became of a command that changes a parameter (`Param`, or `Live`/`LiveAt` carrying a
+/// parameter event) sent with [`crate::engine::EngineHandle::send_numbered`], by its number in the
+/// command stream. Plain [`crate::engine::EngineHandle::send`] asks for no report.
+/// `applied` is false when the engine dropped it: its processor is not in the playing plan, its
+/// block's event stage was full, it was superseded by a processor built after it, or a panic
+/// cancelled it while it waited for its frame. Every such command gets exactly one report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamReport {
+    pub seq: u64,
+    pub applied: bool,
+}
+
+impl EngineCommand {
+    /// Whether this command is addressed to processors (a live event or parameter change for a
+    /// channel or instance). It reaches the graph that was current when it was sent, or nothing:
+    /// it waits for the plans published before it, and it is dropped by a processor the project
+    /// rebuilt after it was sent (a plan installed before the engine read it). Transport, panic
+    /// and settings commands never wait.
+    pub fn needs_graph(&self) -> bool {
+        matches!(self, EngineCommand::Param { .. } | EngineCommand::Live { .. } | EngineCommand::LiveAt { .. })
+    }
+
+    /// Whether this command changes a parameter (a numbered send of it gets a [`ParamReport`]).
+    pub fn changes_param(&self) -> bool {
+        match self {
+            EngineCommand::Param { .. } => true,
+            EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => matches!(event.kind, rawdawg_types::events::EventKind::Param { .. }),
+            _ => false,
+        }
+    }
+}
+
 /// The number of a panic of every source ([`EngineCommand::GlobalPanic`]). Made only by
 /// [`crate::engine::EngineHandle::send`], so a number on the command queue always matches the
 /// numbers live input was sent under.

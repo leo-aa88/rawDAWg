@@ -161,6 +161,13 @@ pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, re
     SaveOutcome { result, leftovers }
 }
 
+/// Whether the autosave has third-party plugins the document has too: while it is compared they
+/// play with their settings in the document (see [`App::auditioning_autosave`]).
+pub(crate) fn keeps_live_plugins(document: &Project, autosave: &Project) -> bool {
+    let inserts = autosave.mixer.channels.iter().flat_map(|m| m.inserts.iter());
+    autosave.channels.iter().map(|c| &c.instrument).chain(inserts).any(|i| i.format != rawdawg_project::PluginFormat::Native && document.instance(i.id).is_some())
+}
+
 pub(crate) struct RecoveryCompare {
     pub autosave: Project,
     pub changes: Vec<String>,
@@ -1364,6 +1371,15 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         ui.label(egui::RichText::new("(Play/Stop as usual; nothing is changed until you choose)").small().color(theme::TEXT_SECONDARY));
                     });
+                    // said before listening: one live instance of a third-party plugin serves
+                    // both versions (review 6186630301)
+                    if keeps_live_plugins(&app.project, &cmp.autosave) {
+                        ui.label(
+                            egui::RichText::new("Third-party plugins your project has play the autosave with their settings in your project now, not with the autosave's.")
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
                     ui.separator();
                 }
             }

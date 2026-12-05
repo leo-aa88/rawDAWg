@@ -261,6 +261,11 @@ pub struct AppExternals<'a> {
     pub host: &'a mut PluginHost,
     pub mirrors: &'a mut HashMap<InstanceId, Box<dyn Processor>>,
     pub live_fingerprints: &'a HashMap<InstanceId, u64>,
+    /// Hosted instances that play the state they hold now, whatever the project being compiled
+    /// stores for them: while a recovery autosave is compared, the document's plugins (one live
+    /// instance serves both versions; loading the autosave's state would replace the document's
+    /// unsaved edits in it).
+    pub keep_live: Option<&'a std::collections::HashSet<InstanceId>>,
     /// Instances that could not be hosted this time, with the reason.
     pub unavailable: Vec<String>,
     /// Plugin ids that are live after this compile.
@@ -279,7 +284,8 @@ impl ExternalPlugins for AppExternals<'_> {
         };
         // the project's stored state changed underneath the live instance (undo, preset load)
         let fingerprint = rawdawg_audio_engine::fingerprint_state(inst.type_id.as_str(), &inst.state);
-        if !inst.state.is_null() && self.live_fingerprints.get(&inst.id) != Some(&fingerprint) && !inst.state.as_object().is_some_and(|o| o.is_empty()) {
+        let kept = self.keep_live.is_some_and(|k| k.contains(&inst.id));
+        if !kept && !inst.state.is_null() && self.live_fingerprints.get(&inst.id) != Some(&fingerprint) && !inst.state.as_object().is_some_and(|o| o.is_empty()) {
             let bytes = serde_json::to_vec(&inst.state).unwrap_or_default();
             if let Err(e) = live.load_state(&bytes) {
                 log::warn!("{name}: plugin state not applied: {e}");
