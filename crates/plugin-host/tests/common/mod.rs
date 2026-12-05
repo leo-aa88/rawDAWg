@@ -56,6 +56,27 @@ fn first_slider(name: &str, descs: Vec<ParamDescriptor>, values: Vec<f32>) -> (e
     (slider.expect("a slider is drawn"), first_continuous)
 }
 
+/// How long one step may take to show its effect. The X server can deliver events late (on
+/// WSLg it runs in another VM), so steps wait for what they cause, never for a fixed time.
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run the host's editor idle (which drives the plugin's timers and window events) until
+/// `done` holds, failing after [`STEP_TIMEOUT`] with `what`. Edits the host sees meanwhile
+/// are added to `edited`.
+fn idle_until(inst: &mut dyn HostedInstance, edited: &mut bool, what: &str, mut done: impl FnMut(&dyn HostedInstance, bool) -> bool) {
+    let t0 = Instant::now();
+    loop {
+        let r = inst.editor_idle();
+        assert!(r.open, "editor closed unexpectedly");
+        *edited |= r.edited;
+        if done(&*inst, *edited) {
+            return;
+        }
+        assert!(t0.elapsed() < STEP_TIMEOUT, "{what} (waited {STEP_TIMEOUT:?})");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn idle_for(inst: &mut dyn HostedInstance, ms: u64) -> bool {
     let mut edited = false;
     let t0 = Instant::now();
@@ -95,12 +116,15 @@ pub fn editor_scenario(inst: &mut dyn HostedInstance, clap_id: &str, title: &str
         assert!(t0.elapsed() < Duration::from_secs(10), "the plugin's editor window never appeared");
         std::thread::sleep(Duration::from_millis(10));
     };
-    idle_for(inst, 400);
     // the host window shows the plugin's editor (painted by the plugin from host timers)
-    let img = conn.get_image(ImageFormat::Z_PIXMAP, top, 0, 0, DEFAULT_SIZE.0 as u16, DEFAULT_SIZE.1 as u16, !0).unwrap().reply().unwrap();
     let panel = rawdawg_ui::theme::PANEL;
-    let panel_px = img.data.as_chunks::<4>().0.iter().filter(|p| p[2] == panel.r() && p[1] == panel.g() && p[0] == panel.b()).count();
-    assert!(panel_px > (DEFAULT_SIZE.0 * DEFAULT_SIZE.1 / 3) as usize, "the editor's panel fills the window ({panel_px} px)");
+    let capture = || conn.get_image(ImageFormat::Z_PIXMAP, top, 0, 0, DEFAULT_SIZE.0 as u16, DEFAULT_SIZE.1 as u16, !0).unwrap().reply().unwrap();
+    let panel_px =
+        |img: &x11rb::protocol::xproto::GetImageReply| img.data.as_chunks::<4>().0.iter().filter(|p| p[2] == panel.r() && p[1] == panel.g() && p[0] == panel.b()).count();
+    let filled = (DEFAULT_SIZE.0 * DEFAULT_SIZE.1 / 3) as usize;
+    let mut unused = false;
+    idle_until(inst, &mut unused, "the editor's panel fills the window", |_, _| panel_px(&capture()) > filled);
+    let img = capture();
     // evidence: RAWDAWG_EDITOR_SNAPSHOT=<file.ppm> saves what the X server shows
     if let Some(path) = std::env::var_os("RAWDAWG_EDITOR_SNAPSHOT") {
         let mut ppm = format!("P6 {} {} 255\n", DEFAULT_SIZE.0, DEFAULT_SIZE.1).into_bytes();
@@ -110,14 +134,15 @@ pub fn editor_scenario(inst: &mut dyn HostedInstance, clap_id: &str, title: &str
         std::fs::write(path, ppm).unwrap();
     }
 
-    // drag the slider with real X input events sent to the plugin's window
+    // drag the slider with real X input events sent to the plugin's window; each event is on
+    // the server before the test waits for its effect
     let send = |ev: [u8; 32], mask: EventMask| {
         conn.send_event(false, child, mask, ev).unwrap();
-        conn.flush().unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
     };
     let root = conn.setup().roots[0].root;
-    let (x, y) = (slider.center().x as i16, slider.center().y as i16);
-    let press = |kind: u8, x: i16, state: KeyButMask| ButtonPressEvent {
+    let y = slider.center().y as i16;
+    let event = |kind: u8, x: i16, state: KeyButMask| ButtonPressEvent {
         response_type: kind,
         detail: 1,
         sequence: 0,
@@ -132,32 +157,37 @@ pub fn editor_scenario(inst: &mut dyn HostedInstance, clap_id: &str, title: &str
         state,
         same_screen: true,
     };
-    send(press(BUTTON_PRESS_EVENT, x, KeyButMask::default()).into(), EventMask::BUTTON_PRESS);
-    idle_for(inst, 100);
+    let motion = |x: i16| MotionNotifyEvent {
+        response_type: MOTION_NOTIFY_EVENT,
+        detail: Motion::NORMAL,
+        sequence: 0,
+        time: 0,
+        root,
+        event: child,
+        child: x11rb::NONE,
+        root_x: x,
+        root_y: y,
+        event_x: x,
+        event_y: y,
+        state: KeyButMask::BUTTON1,
+        same_screen: true,
+    };
     let mut edited = false;
+    // 1. press near the left end: a slider jumps to where it is pressed, so the value drops
+    //    (the press is handled in a frame of its own before the drag moves)
+    assert!(before > 0.05, "the first slider starts away from its left end ({before})");
+    let (start, end) = (slider.left() as i16 + 2, slider.right() as i16 + 24);
+    send(event(BUTTON_PRESS_EVENT, start, KeyButMask::default()).into(), EventMask::BUTTON_PRESS);
+    idle_until(inst, &mut edited, "the press moved the slider to its left end", |i, _| i.param(param).unwrap() < before - 0.01);
+    // 2. drag right past the right end: the value rises above where it started
     for k in 1..=6 {
-        let m = MotionNotifyEvent {
-            response_type: MOTION_NOTIFY_EVENT,
-            detail: Motion::NORMAL,
-            sequence: 0,
-            time: 0,
-            root,
-            event: child,
-            child: x11rb::NONE,
-            root_x: x + 12 * k,
-            root_y: y,
-            event_x: x + 12 * k,
-            event_y: y,
-            state: KeyButMask::BUTTON1,
-            same_screen: true,
-        };
-        send(m.into(), EventMask::POINTER_MOTION);
-        edited |= idle_for(inst, 60);
+        send(motion(start + (end - start) * k / 6).into(), EventMask::POINTER_MOTION);
     }
-    send(press(BUTTON_RELEASE_EVENT, x + 72, KeyButMask::BUTTON1).into(), EventMask::BUTTON_RELEASE);
-    edited |= idle_for(inst, 300);
+    idle_until(inst, &mut edited, "dragging right raised the parameter", |i, _| i.param(param).unwrap() > before + 0.01);
+    // 3. release: the host has seen the editor's edit
+    send(event(BUTTON_RELEASE_EVENT, end, KeyButMask::BUTTON1).into(), EventMask::BUTTON_RELEASE);
+    idle_until(inst, &mut edited, "the host saw the editor's edit", |_, edited| edited);
     let after = inst.param(param).unwrap();
-    assert!(edited, "the host saw the editor's edit");
     assert!(after > before + 0.01, "dragging right raised the parameter: {before} -> {after}");
     assert!(!inst.save_state().is_empty(), "the edit is part of the plugin state the host saves");
 

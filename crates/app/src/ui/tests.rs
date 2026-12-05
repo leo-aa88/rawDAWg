@@ -125,6 +125,10 @@ impl Harness {
     /// A test app whose never-saved projects live in `recovery` (a crash test starts two apps on
     /// the same folder).
     fn with_recovery_dir(project_dir: Option<&str>, ui_preset: Option<&str>, recovery: PathBuf) -> Self {
+        // and a user preset folder of its own (created on the first save), never the user's
+        static NEXT_PRESETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT_PRESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let presets = std::env::temp_dir().join(format!("rawdawg-test-presets-{}-{n}", std::process::id()));
         let ctx = egui::Context::default();
         let opts = GuiOptions {
             open: project_dir.map(PathBuf::from),
@@ -136,6 +140,7 @@ impl Harness {
             ui_preset: ui_preset.map(str::to_owned),
             catalog: None,
             recovery_dir: Some(recovery.clone()),
+            presets_dir: Some(presets),
         };
         let app = App::build(&ctx, opts, Preferences::default(), false);
         // a backend with OS windows: the harness renders them (Harness::render_window)
@@ -171,7 +176,13 @@ impl Harness {
     }
 
     /// One main-window frame (input to the main window gives it the keyboard back).
-    fn run(&mut self, mut input: egui::RawInput) -> egui::FullOutput {
+    fn run(&mut self, input: egui::RawInput) -> egui::FullOutput {
+        self.run_split(input, |_| {})
+    }
+
+    /// One main-window frame as eframe runs it (`logic`, then the UI), with `between` run after
+    /// the logic and before the UI (something that happens while the frame is under way).
+    fn run_split(&mut self, mut input: egui::RawInput, between: impl FnOnce(&mut App)) -> egui::FullOutput {
         if !input.events.is_empty() && input.focused {
             let mut w = self.windows.borrow_mut();
             if let Some(other) = w.focus.take() {
@@ -187,8 +198,12 @@ impl Harness {
         egui::Context::set_immediate_viewport_renderer(move |ctx, vp| Self::render_window(&windows, ctx, vp));
         let app = &mut self.app;
         let parts = self.parts;
+        let mut between = Some(between);
         let mut out = self.ctx.run_ui(input, |ui| {
-            app.step(ui.ctx());
+            app.logic_pass(ui.ctx());
+            if let Some(f) = between.take() {
+                f(app);
+            }
             app.draw_parts(ui, parts);
         });
         // no renderer here: acknowledge the font texture deltas explicitly
@@ -242,6 +257,19 @@ impl Harness {
     fn frame(&mut self, events: Vec<egui::Event>) {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), events, ..Default::default() };
         self.run(input);
+    }
+
+    /// Exactly one frame in which the window system asks the main window to close (its close
+    /// button), with nothing after it (`close_main_window` adds a frame).
+    fn request_close(&mut self) {
+        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        self.run(input);
+    }
+
+    /// Commands the app sent to the main window since `take_commands` last took them, kept.
+    fn root_commands(&self) -> Vec<egui::ViewportCommand> {
+        self.windows.borrow().commands.get(&egui::ViewportId::ROOT).cloned().unwrap_or_default()
     }
 
     /// A test app playing through the real engine, with no device: every UI frame is followed by
@@ -1421,6 +1449,828 @@ fn open_accepts_preset_files_and_the_project_marker() {
     let marker = proj.join(rawdawg_project::persist::PROJECT_MARKER);
     let h = Harness::new(Some(marker.to_str().unwrap()));
     assert_eq!(h.app.project.project_id, p.project_id, "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The test app's user preset folder.
+fn user_preset_dir(h: &Harness) -> PathBuf {
+    h.app.synth_panel.presets.dir.clone().expect("test apps have a preset folder")
+}
+
+/// Every preset file in the user preset folder, sorted (not the folder's lock file).
+fn user_preset_files(h: &Harness) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(user_preset_dir(h))
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rawdawgpreset")).collect())
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+
+/// Put a synth preset named `name` into the user preset folder as `file`, the way a copied-in
+/// file (or one saved before names had to be unique) arrives.
+fn put_user_preset(h: &Harness, file: &str, name: &str) -> PathBuf {
+    let dir = user_preset_dir(h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch = rawdawg_synthesizer::presets::factory_presets()[3].patch.clone();
+    let path = dir.join(file);
+    rawdawg_project::preset::write_preset(&path, &rawdawg_project::preset::PresetManifest::new_synth(name, &patch, &["bass".to_owned()]), &[]).unwrap();
+    path
+}
+
+/// In the synth panel: open the save row (unless open), type `name` over the field's text,
+/// press the row's Save button and wait for the answer.
+fn save_preset_as(h: &mut Harness, name: &str) {
+    press_preset_save(h, name);
+    settle_presets(h);
+}
+
+/// `save_preset_as` without waiting for the answer.
+fn press_preset_save(h: &mut Harness, name: &str) {
+    if !h.app.synth_panel.presets.show_save {
+        let open = h.scroll_into_view("Save as preset…", |h| h.node("Save as preset…"));
+        h.click_at(open.center(), egui::PointerButton::Primary);
+    }
+    let field = h.scroll_into_view("the preset name field", |h| {
+        h.frame(vec![]);
+        h.ctx.read_response(super::presets::save_name_id()).map(|r| r.rect)
+    });
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text(name.into())]);
+    let save = preset_save_button(h);
+    h.click_at(save.center(), egui::PointerButton::Primary);
+}
+
+/// Run frames until the preset library thread has answered (a library read or a save).
+fn settle_presets(h: &mut Harness) {
+    for _ in 0..2000 {
+        h.frame(vec![]);
+        let st = &h.app.synth_panel.presets;
+        if st.scan_rx.is_none() && st.save.is_none() {
+            h.frame(vec![]);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the preset library thread never answered");
+}
+
+/// Every user preset button in the browser, with the file badge drawn right after it (if any).
+fn user_preset_entries(h: &mut Harness) -> Vec<(String, Option<String>)> {
+    let nodes = h.drawn_nodes();
+    let mut entries: Vec<(String, Option<String>)> = nodes
+        .iter()
+        .filter(|(t, _)| t.starts_with("👤 "))
+        .map(|(t, r)| {
+            let badge = nodes
+                .iter()
+                .find(|(b, br)| b.ends_with(".rawdawgpreset") && (br.center().y - r.center().y).abs() < 4.0 && br.left() >= r.right() - 1.0 && br.left() < r.right() + 16.0);
+            (t.clone(), badge.map(|(b, _)| b.clone()))
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// Whether the refusal is shown right under the preset name field (the status bar repeats it).
+fn save_row_says_taken(h: &mut Harness) -> bool {
+    let field = h.rect(super::presets::save_name_id());
+    h.drawn_nodes().into_iter().any(|(t, r)| t == super::presets::DUPLICATE_NAME && r.top() >= field.bottom() - 1.0 && r.top() < field.bottom() + 40.0)
+}
+
+/// The save row's Save button (not the project's Save).
+fn preset_save_button(h: &mut Harness) -> egui::Rect {
+    let field = h.rect(super::presets::save_name_id());
+    h.drawn_nodes().into_iter().find(|(t, r)| t == "Save" && r.center().y > field.top() && r.center().y < field.bottom()).map(|(_, r)| r).expect("the save row has a Save button")
+}
+
+#[test]
+fn saving_a_preset_under_a_taken_name_is_refused_with_the_row_left_open() {
+    use super::presets::DUPLICATE_NAME;
+    let mut h = Harness::new(None);
+    h.app.typing_enabled = true;
+    let instance = h.app.project.channels[0].instrument.id;
+    save_preset_as(&mut h, "My Bass");
+    assert!(h.app.status_line.starts_with("Saved preset"), "{}", h.app.status_line);
+    assert!(!h.app.synth_panel.presets.show_save, "a successful save closes the row");
+    let files = user_preset_files(&h);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let saved = std::fs::read(&files[0]).unwrap();
+    assert!(h.drawn_texts().iter().any(|t| t == "👤 My Bass"), "the new preset is listed");
+
+    // a different sound under the same name: nothing is written, the row stays open with the reason
+    let mut louder = h.app.synth_mirrors[&instance].patch().clone();
+    louder.master_db -= 3.0;
+    super::synth_panel::commit_patch(&mut h.app, instance, louder);
+    save_preset_as(&mut h, "My Bass");
+    assert!(save_row_says_taken(&mut h), "the reason is shown in the save row");
+    assert_eq!(h.app.status_line, DUPLICATE_NAME);
+    assert!(h.app.synth_panel.presets.show_save, "the row stays open for another name");
+    assert_eq!(user_preset_files(&h), files, "no second file");
+    assert_eq!(std::fs::read(&files[0]).unwrap(), saved, "the existing preset is unchanged");
+    let texts = h.drawn_texts();
+    assert_eq!(texts.iter().filter(|t| t.starts_with("👤 My Bass")).count(), 1, "one preset of that name in the browser: {texts:?}");
+
+    // letter case and extra spaces do not make it another name, and factory names are taken too
+    let factory = rawdawg_synthesizer::presets::factory_presets()[0].name;
+    for taken in [" my  BASS ", factory] {
+        // typing the name clears the earlier reason in the row; clear the status bar's copy too
+        h.app.status_line.clear();
+        save_preset_as(&mut h, taken);
+        assert!(save_row_says_taken(&mut h) && h.app.status_line == DUPLICATE_NAME, "{taken:?} is refused");
+        assert_eq!(user_preset_files(&h), files, "{taken:?} wrote no file");
+    }
+
+    // the keyboard is back in the name: typing replaces it (and plays no notes), the reason goes
+    assert!(h.ctx.memory(|m| m.has_focus(super::presets::save_name_id())), "the name field has the keyboard after a refusal");
+    h.app.live_log.clear();
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![
+        egui::Event::Key { key: egui::Key::B, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Text("Deep Bass".into()),
+    ]);
+    h.frame(vec![egui::Event::Key { key: egui::Key::B, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    assert!(h.app.live_log.is_empty(), "keys typed into the name do not play notes");
+    assert!(!save_row_says_taken(&mut h), "editing the name clears the reason");
+    let save = preset_save_button(&mut h);
+    h.click_at(save.center(), egui::PointerButton::Primary);
+    settle_presets(&mut h);
+    assert!(h.app.status_line.starts_with("Saved preset"), "{}", h.app.status_line);
+    assert!(!h.app.synth_panel.presets.show_save);
+    assert_eq!(user_preset_files(&h).len(), 2);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "👤 My Bass") && texts.iter().any(|t| t == "👤 Deep Bass"), "{texts:?}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_added_to_the_folder_after_the_scan_still_takes_its_name() {
+    let mut h = Harness::new(None);
+    // the browser has scanned the (empty) folder; another window saves "Shared Pad" meanwhile
+    settle_presets(&mut h);
+    assert!(h.app.synth_panel.presets.scanned && h.app.synth_panel.presets.user.is_empty());
+    let other = put_user_preset(&h, "From elsewhere.rawdawgpreset", "Shared Pad");
+    // with an embedded asset that does not match its manifest: the name check reads manifests
+    // only, so it still sees the name (an import would refuse this file)
+    let mut m = rawdawg_project::preset::read_preset_manifest(&other).unwrap();
+    m.assets.push(rawdawg_project::preset::PresetAssetRef { name: "a.bin".into(), sha256: "0".repeat(64), bytes: 1 });
+    rawdawg_project::preset::write_preset(&other, &m, &[("a.bin".to_owned(), b"not this".to_vec())]).unwrap();
+    assert!(rawdawg_project::preset::read_preset(&other).is_err());
+    save_preset_as(&mut h, "Shared Pad");
+    assert!(save_row_says_taken(&mut h), "refused: {}", h.app.status_line);
+    assert_eq!(user_preset_files(&h), vec![other], "nothing else was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn different_names_with_the_same_file_name_both_save() {
+    let mut h = Harness::new(None);
+    save_preset_as(&mut h, "A/B");
+    save_preset_as(&mut h, "A_B");
+    let dir = user_preset_dir(&h);
+    assert_eq!(user_preset_files(&h), vec![dir.join("A_B 2.rawdawgpreset"), dir.join("A_B.rawdawgpreset")]);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "👤 A/B") && texts.iter().any(|t| t == "👤 A_B"), "{texts:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn same_named_presets_already_in_the_folder_are_told_apart_by_file_name() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    put_user_preset(&h, "My Bass 2.rawdawgpreset", "My Bass");
+    put_user_preset(&h, "other.rawdawgpreset", "my bass");
+    put_user_preset(&h, "Lead.rawdawgpreset", "Lead");
+    let rescan = h.scroll_into_view("Rescan", |h| h.node("Rescan"));
+    h.click_at(rescan.center(), egui::PointerButton::Primary);
+    settle_presets(&mut h);
+    let badge = |f: &str| Some(f.to_owned());
+    assert_eq!(
+        user_preset_entries(&mut h),
+        vec![
+            ("👤 Lead".to_owned(), None),
+            ("👤 My Bass".to_owned(), badge("My Bass 2.rawdawgpreset")),
+            ("👤 My Bass".to_owned(), badge("My Bass.rawdawgpreset")),
+            ("👤 my bass".to_owned(), badge("other.rawdawgpreset")),
+        ],
+        "each same-named preset carries its file name beside it"
+    );
+    // the file name is a badge of its own, not part of the name: a preset literally named like
+    // a name with its file name in brackets is another name and still looks different
+    save_preset_as(&mut h, "My Bass (My Bass 2)");
+    assert!(h.app.status_line.starts_with("Saved preset"), "{}", h.app.status_line);
+    let entries = user_preset_entries(&mut h);
+    assert!(entries.contains(&("👤 My Bass (My Bass 2)".to_owned(), None)), "{entries:?}");
+    let distinct: std::collections::HashSet<_> = entries.iter().collect();
+    assert_eq!((entries.len(), distinct.len()), (5, 5), "no two entries look alike: {entries:?}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_save_waits_off_the_ui_thread_with_the_row_held() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    // another window holds the preset folder (it is saving): this save has to wait
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Held Pad");
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.synth_panel.presets.save.is_some(), "the UI keeps drawing while the save waits");
+    assert!(h.app.status_line.starts_with("Saving preset"), "{}", h.app.status_line);
+    // the row is held: the name cannot change under the save
+    let field = h.rect(super::presets::save_name_id());
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.frame(vec![egui::Event::Text("x".into())]);
+    assert_eq!(h.app.synth_panel.presets.save_name, "Held Pad");
+    assert!(user_preset_files(&h).is_empty());
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(h.app.status_line.starts_with("Saved preset"), "{}", h.app.status_line);
+    assert_eq!(user_preset_files(&h), vec![user_preset_dir(&h).join("Held Pad.rawdawgpreset")]);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_save_refuses_when_the_folder_cannot_show_the_name_is_free() {
+    use super::presets::{SaveOutcome, SaveTicket, save_unique};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-unreadable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch = rawdawg_synthesizer::Patch::default();
+    let save = |name: &str| save_unique(&dir, &patch, name, "bass", &SaveTicket::default(), || {});
+    let presets = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".rawdawgpreset"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(save("Review Bass"), SaveOutcome::Saved(dir.join("Review Bass.rawdawgpreset")));
+    // a preset file that cannot be read could carry the name: refused, naming the file (a
+    // readable preset with the name still settles that it is taken)
+    std::fs::write(dir.join("Broken.rawdawgpreset"), b"not a zip").unwrap();
+    assert_eq!(save("Review Bass"), SaveOutcome::Taken);
+    match save("Another Bass") {
+        SaveOutcome::Failed(e) => assert!(e.contains("Broken.rawdawgpreset"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_file(dir.join("Broken.rawdawgpreset")).unwrap();
+    // a folder that cannot be listed (write and search allowed, read not): refused too
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let listable = std::fs::read_dir(&dir).is_ok(); // root reads anyway
+        let outcome = save("Review Bass");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !listable {
+            match outcome {
+                SaveOutcome::Failed(e) => assert!(e.contains("cannot list"), "{e}"),
+                other => panic!("an unlistable folder must not count as empty: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(presets(), ["Review Bass.rawdawgpreset".to_owned()].into(), "only the first save wrote a preset");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unreadable_preset_is_reported_in_the_browser_and_blocks_the_save() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "Good.rawdawgpreset", "Good");
+    std::fs::write(user_preset_dir(&h).join("Broken.rawdawgpreset"), b"not a zip").unwrap();
+    let rescan = h.scroll_into_view("Rescan", |h| h.node("Rescan"));
+    h.click_at(rescan.center(), egui::PointerButton::Primary);
+    settle_presets(&mut h);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "👤 Good"), "what can be read is listed: {texts:?}");
+    assert!(texts.iter().any(|t| t == "Could not read Broken.rawdawgpreset (Rescan to try again)"), "{texts:?}");
+    save_preset_as(&mut h, "New Sound");
+    assert!(h.app.synth_panel.presets.show_save, "the row stays open");
+    let field = h.rect(super::presets::save_name_id());
+    let reason = h
+        .drawn_nodes()
+        .into_iter()
+        .find(|(t, r)| t.starts_with("Not saved: could not check that the name is free") && r.top() >= field.bottom() - 1.0 && r.top() < field.bottom() + 40.0);
+    assert!(reason.is_some_and(|(t, _)| t.contains("Broken.rawdawgpreset")), "the reason under the name names the file");
+    assert!(!user_preset_dir(&h).join("New Sound.rawdawgpreset").exists());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn closing_waits_for_a_preset_save_still_running() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Kept Pad");
+    // another editor in front: the save is followed all the same
+    h.app.editor_view = EditorView::Mixer;
+    h.frame(vec![]);
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    h.frame(vec![]);
+    assert!(h.root_commands().contains(&egui::ViewportCommand::CancelClose), "{:?}", h.root_commands());
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "{:?}", h.root_commands());
+    assert!(h.drawn_texts().iter().any(|t| t == "rawDAWg closes as soon as the preset “Kept Pad” is saved."));
+    assert!(!user_preset_dir(&h).join("Kept Pad.rawdawgpreset").exists());
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Kept Pad.rawdawgpreset").exists(), "the preset was written");
+    let held = h.root_commands().iter().position(|c| *c == egui::ViewportCommand::CancelClose).unwrap();
+    assert!(h.root_commands()[held..].contains(&egui::ViewportCommand::Close), "then the window closes: {:?}", h.root_commands());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn closing_without_a_waiting_preset_save_cancels_it_before_it_writes() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Dropped Pad");
+    let ticket = h.app.synth_panel.presets.save.as_ref().unwrap().ticket.clone();
+    // "Don't close" keeps the window and the save
+    h.request_close();
+    let stay = h.node("Don't close").expect("the wait window offers to stay");
+    h.click_at(stay.center(), egui::PointerButton::Primary);
+    assert!(!h.app.synth_panel.presets.close_after_save && h.app.synth_panel.presets.save.is_some());
+    // "Close without saving the preset" cancels it while it waits, and closes
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    let close = h.node("Close without saving the preset").expect("the wait window offers to close");
+    h.click_at(close.center(), egui::PointerButton::Primary);
+    assert!(h.root_commands().contains(&egui::ViewportCommand::Close), "{:?}", h.root_commands());
+    assert!(ticket.is_cancelled() && h.app.synth_panel.presets.save.is_none());
+    drop(other_window);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Open the save row (unless open) and type `name`, without pressing Save.
+fn type_preset_name(h: &mut Harness, name: &str) {
+    if !h.app.synth_panel.presets.show_save {
+        let open = h.scroll_into_view("Save as preset…", |h| h.node("Save as preset…"));
+        h.click_at(open.center(), egui::PointerButton::Primary);
+    }
+    let field = h.scroll_into_view("the preset name field", |h| {
+        h.frame(vec![]);
+        h.ctx.read_response(super::presets::save_name_id()).map(|r| r.rect)
+    });
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text(name.into())]);
+}
+
+/// Press the save row's Save button and release it in the frame in which the window system
+/// asks the window to close.
+fn release_save_with_close_request(h: &mut Harness) {
+    let at = preset_save_button(h).center();
+    h.move_to(at);
+    h.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.take_commands(egui::ViewportId::ROOT);
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+        events: vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+        ..Default::default()
+    };
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    h.run(input);
+}
+
+#[test]
+fn a_save_pressed_in_the_frame_of_a_close_request_still_holds_the_close() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    assert!(!h.app.history.is_dirty(), "a clean project: nothing else holds the close");
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    type_preset_name(&mut h, "Same Frame Pad");
+    release_save_with_close_request(&mut h);
+    assert!(h.app.synth_panel.presets.save.is_some(), "the save started in that frame");
+    assert!(h.root_commands().contains(&egui::ViewportCommand::CancelClose), "the close is held for it: {:?}", h.root_commands());
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close));
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Same Frame Pad.rawdawgpreset").exists(), "the preset was written");
+    let held = h.root_commands().iter().position(|c| *c == egui::ViewportCommand::CancelClose).unwrap();
+    assert!(h.root_commands()[held..].contains(&egui::ViewportCommand::Close), "then the window closes: {:?}", h.root_commands());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn with_unsaved_changes_the_project_question_still_decides_the_close() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    make_project_dirty(&mut h);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    type_preset_name(&mut h, "Dirty Pad");
+    release_save_with_close_request(&mut h);
+    assert!(h.app.files.close_prompt, "the unsaved-project question is asked");
+    assert!(h.root_commands().contains(&egui::ViewportCommand::CancelClose) && !h.root_commands().contains(&egui::ViewportCommand::Close), "{:?}", h.root_commands());
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Dirty Pad.rawdawgpreset").exists(), "the preset was written");
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "the preset save does not answer the project question: {:?}", h.root_commands());
+    assert!(h.app.files.close_prompt && h.app.history.is_dirty(), "the question is still open, the changes kept");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// One close request from the window system: whether eframe would close the window (nothing in
+/// that frame cancelled it).
+fn close_request_closes(h: &mut Harness) -> bool {
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    !h.root_commands().contains(&egui::ViewportCommand::CancelClose)
+}
+
+/// Make a change to the project, so closing asks about it.
+fn make_project_dirty(h: &mut Harness) {
+    let instance = h.app.project.channels[0].instrument.id;
+    let mut louder = h.app.synth_mirrors[&instance].patch().clone();
+    louder.master_db -= 3.0;
+    super::synth_panel::commit_patch(&mut h.app, instance, louder);
+    assert!(h.app.history.is_dirty());
+}
+
+#[test]
+fn every_close_request_waits_while_a_preset_save_runs() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    assert!(!h.app.history.is_dirty(), "a clean project: only the preset save holds the close");
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Twice Closed Pad");
+    for request in 1..=3 {
+        assert!(!close_request_closes(&mut h), "close request {request} is held");
+        h.frame(vec![]);
+        assert!(!user_preset_dir(&h).join("Twice Closed Pad.rawdawgpreset").exists());
+    }
+    h.take_commands(egui::ViewportId::ROOT);
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Twice Closed Pad.rawdawgpreset").exists(), "the preset was written");
+    assert_eq!(h.root_commands().iter().filter(|c| **c == egui::ViewportCommand::Close).count(), 1, "then the window closes, once: {:?}", h.root_commands());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn every_close_request_waits_while_the_project_question_is_open() {
+    let mut h = Harness::new(None);
+    make_project_dirty(&mut h);
+    assert!(!close_request_closes(&mut h), "the first request asks");
+    assert!(h.app.files.close_prompt);
+    h.frame(vec![]);
+    assert!(!close_request_closes(&mut h), "a second click on the close button does not lose the changes");
+    assert!(h.app.files.close_prompt && h.app.history.is_dirty());
+}
+
+#[test]
+fn cancelling_the_project_question_also_cancels_the_close_after_a_preset_save() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    make_project_dirty(&mut h);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    type_preset_name(&mut h, "Kept Open Pad");
+    release_save_with_close_request(&mut h);
+    assert!(h.app.files.close_prompt && h.app.synth_panel.presets.save.is_some(), "both hold the close");
+    let cancel = h.node("Cancel").expect("the unsaved-changes question offers Cancel");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    assert!(!h.app.files.close_prompt);
+    assert!(h.node("Don't close").is_none(), "the close is taken back: nothing waits to close");
+    h.take_commands(egui::ViewportId::ROOT);
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Kept Open Pad.rawdawgpreset").exists(), "the preset was written");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "the cancelled close does not start again: {:?}", h.root_commands());
+    assert!(!h.app.files.close_prompt && h.app.history.is_dirty(), "rawDAWg stays open with the changes");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn escape_on_the_project_question_also_cancels_the_close_after_a_preset_save() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    make_project_dirty(&mut h);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    type_preset_name(&mut h, "Escaped Pad");
+    release_save_with_close_request(&mut h);
+    assert!(h.app.files.close_prompt && h.app.synth_panel.presets.save.is_some(), "both hold the close");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!h.app.files.close_prompt && !h.app.synth_panel.presets.close_after_save);
+    h.take_commands(egui::ViewportId::ROOT);
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Escaped Pad.rawdawgpreset").exists(), "the preset was written");
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "{:?}", h.root_commands());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn cancelling_the_save_as_of_save_and_close_also_cancels_the_close_after_a_preset_save() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    h.app.new_project();
+    make_project_dirty(&mut h);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    type_preset_name(&mut h, "Never Saved Pad");
+    release_save_with_close_request(&mut h);
+    assert!(h.app.files.close_prompt && h.app.synth_panel.presets.save.is_some(), "both hold the close");
+    // a never-saved project: "Save and close" opens Save As; its Cancel keeps rawDAWg open
+    let save_and_close = h.node("Save and close").expect("the unsaved-changes question");
+    h.click_at(save_and_close.center(), egui::PointerButton::Primary);
+    assert!(h.app.files.close_after_save && h.app.files.dialog == Some(super::project_files::FileDialog::SaveAs));
+    assert!(h.node("Don't close").is_none(), "the Save As decides first, not the preset wait");
+    h.window_click(super::save_as::viewport_id(), "Cancel");
+    assert!(h.app.files.dialog.is_none() && !h.app.synth_panel.presets.close_after_save, "the close is taken back");
+    h.take_commands(egui::ViewportId::ROOT);
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Never Saved Pad.rawdawgpreset").exists(), "the preset was written");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "{:?}", h.root_commands());
+    assert!(!h.app.files.close_prompt && h.app.history.is_dirty(), "rawDAWg stays open with the changes");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_save_finishing_under_the_save_as_of_save_and_close_leaves_the_close_to_it() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    h.app.new_project();
+    make_project_dirty(&mut h);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    type_preset_name(&mut h, "Under Save As Pad");
+    release_save_with_close_request(&mut h);
+    let save_and_close = h.node("Save and close").expect("the unsaved-changes question");
+    h.click_at(save_and_close.center(), egui::PointerButton::Primary);
+    assert!(h.app.files.close_after_save, "Save As is open for the close");
+    h.take_commands(egui::ViewportId::ROOT);
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Under Save As Pad.rawdawgpreset").exists(), "the preset was written");
+    h.frame(vec![]);
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "the project is not saved yet: {:?}", h.root_commands());
+    assert!(h.app.files.dialog == Some(super::project_files::FileDialog::SaveAs) && !h.app.files.close_prompt, "the Save As stays in front, not asked again");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Let the save run and write for real, but hand its answer to the app only when the test says
+/// so: returns the sender the app now listens to and the real writer's receiver.
+fn hold_save_answer(h: &mut Harness) -> (std::sync::mpsc::Sender<super::presets::SaveOutcome>, std::sync::mpsc::Receiver<super::presets::SaveOutcome>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pending = h.app.synth_panel.presets.save.as_mut().expect("a save is running");
+    (tx, std::mem::replace(&mut pending.rx, rx))
+}
+
+/// A clean project, the preset folder held by "another window", Save pressed for `name` and the
+/// window's close button clicked: the save waits, and so does the close.
+fn close_waiting_for_a_save(h: &mut Harness, name: &str) -> std::fs::File {
+    settle_presets(h);
+    assert!(!h.app.history.is_dirty());
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(h)).unwrap();
+    press_preset_save(h, name);
+    assert!(!close_request_closes(h));
+    h.frame(vec![]);
+    other_window
+}
+
+/// The real writer's answer, once it has written.
+fn written_answer(real: &std::sync::mpsc::Receiver<super::presets::SaveOutcome>) -> super::presets::SaveOutcome {
+    let answer = real.recv_timeout(std::time::Duration::from_secs(10)).expect("the writer answers");
+    assert!(matches!(answer, super::presets::SaveOutcome::Saved(_)), "{answer:?}");
+    answer
+}
+
+fn pointer_button(at: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn dont_close_released_as_the_save_answer_arrives_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Stay Pad");
+    let stay = h.node("Don't close").expect("the wait window offers to stay").center();
+    let (tx, real) = hold_save_answer(&mut h);
+    drop(other_window);
+    let answer = written_answer(&real);
+    h.move_to(stay);
+    h.frame(vec![pointer_button(stay, true)]);
+    h.take_commands(egui::ViewportId::ROOT);
+    // the answer is there when the frame of the release starts
+    tx.send(answer).unwrap();
+    h.frame(vec![pointer_button(stay, false)]);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "Don't close was clicked: {:?}", h.root_commands());
+    assert!(h.app.synth_panel.presets.save.is_none() && !h.app.synth_panel.presets.close_after_save);
+    assert!(user_preset_dir(&h).join("Stay Pad.rawdawgpreset").exists(), "the preset was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn dont_close_released_while_the_save_answer_arrives_mid_frame_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Mid Frame Pad");
+    let stay = h.node("Don't close").expect("the wait window offers to stay").center();
+    let (tx, real) = hold_save_answer(&mut h);
+    drop(other_window);
+    let answer = written_answer(&real);
+    h.move_to(stay);
+    h.frame(vec![pointer_button(stay, true)]);
+    h.take_commands(egui::ViewportId::ROOT);
+    // the answer arrives after the frame's logic, before its UI
+    let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), events: vec![pointer_button(stay, false)], ..Default::default() };
+    h.run_split(input, move |_| tx.send(answer).unwrap());
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "Don't close was clicked: {:?}", h.root_commands());
+    assert!(h.app.synth_panel.presets.save.is_none() && !h.app.synth_panel.presets.close_after_save);
+    assert!(user_preset_dir(&h).join("Mid Frame Pad.rawdawgpreset").exists(), "the preset was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn escape_pressed_as_the_save_answer_arrives_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Escape Pad");
+    let (tx, real) = hold_save_answer(&mut h);
+    drop(other_window);
+    let answer = written_answer(&real);
+    h.take_commands(egui::ViewportId::ROOT);
+    tx.send(answer).unwrap();
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "Escape took the close back: {:?}", h.root_commands());
+    assert!(h.app.synth_panel.presets.save.is_none() && !h.app.synth_panel.presets.close_after_save);
+    assert!(user_preset_dir(&h).join("Escape Pad.rawdawgpreset").exists(), "the preset was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_hidden_window_still_closes_once_its_waiting_save_is_written() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Hidden Pad");
+    assert!(h.app.synth_panel.presets.close_after_save);
+    h.take_commands(egui::ViewportId::ROOT);
+    drop(other_window);
+    // minimized: eframe runs only the logic, no UI, until the window is shown again
+    let mut commands = Vec::new();
+    for _ in 0..2000 {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), ..Default::default() };
+        let app = &mut h.app;
+        let out = h.ctx.run_logic(&input, |ctx| app.logic_pass(ctx));
+        commands.extend(out.viewport_commands.into_values().flatten());
+        if commands.contains(&egui::ViewportCommand::Close) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(commands.contains(&egui::ViewportCommand::Close), "the close goes ahead without a UI frame: {commands:?}");
+    assert!(user_preset_dir(&h).join("Hidden Pad.rawdawgpreset").exists(), "the preset was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// One frame carrying `events` in which the window system also asks the window to close again.
+fn frame_with_close_request(h: &mut Harness, events: Vec<egui::Event>) {
+    let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), events, ..Default::default() };
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    h.run(input);
+}
+
+#[test]
+fn dont_close_released_with_another_close_request_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Repeat Close Pad");
+    let stay = h.node("Don't close").expect("the wait window offers to stay").center();
+    h.move_to(stay);
+    h.frame(vec![pointer_button(stay, true)]);
+    h.take_commands(egui::ViewportId::ROOT);
+    // the close button clicked again in the frame that releases Don't close
+    frame_with_close_request(&mut h, vec![pointer_button(stay, false)]);
+    assert!(h.root_commands().contains(&egui::ViewportCommand::CancelClose), "that request is cancelled too: {:?}", h.root_commands());
+    assert!(!h.app.synth_panel.presets.close_after_save, "Don't close stands");
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Repeat Close Pad.rawdawgpreset").exists(), "the preset was written");
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "the window stays: {:?}", h.root_commands());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn cancel_on_the_project_question_with_another_close_request_keeps_the_window() {
+    let mut h = Harness::new(None);
+    make_project_dirty(&mut h);
+    assert!(!close_request_closes(&mut h));
+    h.frame(vec![]);
+    let cancel = h.node("Cancel").expect("the unsaved-changes question offers Cancel").center();
+    h.move_to(cancel);
+    h.frame(vec![pointer_button(cancel, true)]);
+    h.take_commands(egui::ViewportId::ROOT);
+    frame_with_close_request(&mut h, vec![pointer_button(cancel, false)]);
+    assert!(h.root_commands().contains(&egui::ViewportCommand::CancelClose), "{:?}", h.root_commands());
+    assert!(!h.app.files.close_prompt, "Cancel stands: the question is not asked again");
+    h.frame(vec![]);
+    assert!(h.node("Save and close").is_none() && h.app.history.is_dirty());
+}
+
+#[test]
+fn a_save_as_that_keeps_copies_also_gives_up_a_close_waiting_for_a_preset_save() {
+    let music = save_as_fixture("kept-preset-close");
+    let id = super::save_as::viewport_id();
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    h.app.prefs.last_save_folder = Some(music.clone());
+    add_note(&mut h, 0);
+    h.trash.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    // a never-saved project with changes, a preset save waiting for the folder, and a close
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    type_preset_name(&mut h, "Kept Copies Pad");
+    release_save_with_close_request(&mut h);
+    assert!(h.app.files.close_prompt && h.app.synth_panel.presets.close_after_save, "both hold the close");
+    // Save and close onto Old.rawdawg; the trash refuses the old project: copies are kept
+    click(&mut h, "Save and close");
+    h.settle_save_as();
+    h.window_click(id, "Old.rawdawg");
+    h.window_click(id, "Save");
+    h.window_click(id, "Replace");
+    h.settle_trash();
+    h.frame(vec![]);
+    assert!(!h.app.history.is_dirty() && music.join("Old (replaced).rawdawg").is_dir(), "saved, the old project kept beside it");
+    assert!(!h.app.synth_panel.presets.close_after_save, "rawDAWg stays to say where the copies are");
+    h.take_commands(egui::ViewportId::ROOT);
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Kept Copies Pad.rawdawgpreset").exists(), "the preset was written");
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close) && !h.app.files.closing, "not closed: {:?}", h.root_commands());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_readable_preset_settles_a_taken_name_despite_an_unreadable_one() {
+    use super::presets::{SaveOutcome, SaveTicket, save_unique};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-mixed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // listed first, cannot be read
+    std::fs::write(dir.join("A Broken.rawdawgpreset"), b"not a zip").unwrap();
+    let patch = rawdawg_synthesizer::Patch::default();
+    rawdawg_project::preset::write_preset(&dir.join("Z Recognized.rawdawgpreset"), &rawdawg_project::preset::PresetManifest::new_synth("Known Taken", &patch, &[]), &[]).unwrap();
+    let save = |name: &str| save_unique(&dir, &patch, name, "bass", &SaveTicket::default(), || {});
+    assert_eq!(save("known  taken"), SaveOutcome::Taken, "the readable preset shows the name is taken");
+    match save("Something Else") {
+        SaveOutcome::Failed(e) => assert!(e.contains("A Broken.rawdawgpreset"), "{e}"),
+        other => panic!("without a match the unreadable file still refuses the save: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_cancelled_save_waiting_for_the_folder_writes_nothing() {
+    use super::presets::{SaveOutcome, SaveTicket, save_unique};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lock = rawdawg_project::preset::lock_preset_dir(&dir).unwrap();
+    let ticket = SaveTicket::default();
+    let save = std::thread::spawn({
+        let (dir, ticket) = (dir.clone(), ticket.clone());
+        move || save_unique(&dir, &rawdawg_synthesizer::Patch::default(), "Late Pad", "pad", &ticket, || {})
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(ticket.cancel(), "a waiting save can be cancelled");
+    drop(lock);
+    assert_eq!(save.join().unwrap(), SaveOutcome::Cancelled);
+    assert!(!dir.join("Late Pad.rawdawgpreset").exists(), "nothing was written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_saves_of_one_name_cannot_both_publish_it() {
+    use super::presets::{SaveOutcome, SaveTicket, save_unique};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch = rawdawg_synthesizer::Patch::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut early = None;
+    // the first save has found the name free but not published it yet: a second save of the
+    // same name (another window) runs now and gets time to finish
+    let first = save_unique(&dir, &patch, "Review Bass", "bass", &SaveTicket::default(), || {
+        let (dir, patch) = (dir.clone(), patch.clone());
+        std::thread::spawn(move || tx.send(save_unique(&dir, &patch, "Review Bass", "bass", &SaveTicket::default(), || {})).unwrap());
+        early = rx.recv_timeout(std::time::Duration::from_millis(300)).ok();
+    });
+    assert_eq!(early, None, "the second save waited for the first instead of checking the name meanwhile");
+    let second = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the second save finishes");
+    assert_eq!(first, SaveOutcome::Saved(dir.join("Review Bass.rawdawgpreset")));
+    assert_eq!(second, SaveOutcome::Taken, "the second save sees the published name");
+    let presets: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".rawdawgpreset")).collect();
+    assert_eq!(presets, vec!["Review Bass.rawdawgpreset".to_owned()], "one preset of that name");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7186,6 +8036,8 @@ fn a_saved_asio_device_comes_back_as_itself_after_a_restart_even_when_it_is_miss
         ui_preset: None,
         catalog: None,
         recovery_dir: Some(std::env::temp_dir().join(format!("rawdawg-test-asio-{}-{no_audio}", std::process::id()))),
+        // never the user's preset folder
+        presets_dir: Some(std::env::temp_dir().join(format!("rawdawg-test-asio-presets-{}-{no_audio}", std::process::id()))),
     };
     let app = App::build(&ctx, opts(true), back.clone(), false);
     assert_eq!(app.settings.request(), StreamConfigRequest { device_id: Some(SCARLETT_ASIO.into()), sample_rate_hz: Some(48_000), buffer_frames: Some(128) });
@@ -9117,6 +9969,31 @@ fn project_persistence_waits_for_a_recording_session_until_its_take_is_committed
     assert_eq!(rig.notes(&h).len(), 1, "committed before anything else");
     h.app.new_project();
     assert_ne!(h.app.project.project_id, project, "New goes on once the take is in");
+}
+
+#[test]
+fn a_close_refused_during_a_recording_is_not_taken_up_by_a_preset_save_started_in_its_frame() {
+    // nothing closes on a recording: a preset save started in the frame of that close does not
+    // make rawDAWg close once it is written
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 1;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    rig.render(10);
+    assert!(h.app.recording_session(), "counting in");
+    type_preset_name(&mut h, "Recording Pad");
+    release_save_with_close_request(&mut h);
+    assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "refused");
+    assert!(h.app.recording_session(), "still recording");
+    assert!(h.app.synth_panel.presets.save.is_some(), "the save started in that frame");
+    assert!(!h.app.synth_panel.presets.close_after_save, "and the refused close does not wait for it");
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Recording Pad.rawdawgpreset").exists(), "the preset was written");
+    assert!(!h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close), "rawDAWg stays open");
+    let _ = rig;
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
 #[test]

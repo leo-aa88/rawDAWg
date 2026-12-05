@@ -79,6 +79,9 @@ pub struct GuiOptions {
     /// Folder for never-saved projects and their autosaves (default: `unsaved` in the per-user
     /// data folder; tests use their own).
     pub recovery_dir: Option<PathBuf>,
+    /// Folder for the user's synth presets (default: `presets` in the per-user data folder;
+    /// tests use their own).
+    pub presets_dir: Option<PathBuf>,
 }
 
 pub fn run_gui(opts: GuiOptions) -> anyhow::Result<()> {
@@ -337,6 +340,11 @@ pub(crate) struct App {
     screenshot_requested: bool,
     /// Set when a same-frame `Ctrl+S` follows `Enter` in the mixer rename dialog and must run after it commits.
     deferred_save: bool,
+    /// The last frame ran the UI (`draw_parts`); false after a logic-only frame (hidden window).
+    drew_last_frame: bool,
+    /// The user took a close back in this frame (`keep_open`): this frame's close request stays
+    /// cancelled, whatever looks at it later in the frame.
+    close_taken_back: bool,
     /// Layer of the widget that held keyboard focus at the end of the previous pass (for Escape dialog routing).
     focused_layer: Option<egui::LayerId>,
     /// Which project session this is: counted up whenever another project becomes the open one
@@ -478,6 +486,8 @@ impl App {
             started: std::time::Instant::now(),
             screenshot_requested: false,
             deferred_save: false,
+            drew_last_frame: false,
+            close_taken_back: false,
             focused_layer: None,
             session: 0,
             prefs,
@@ -498,6 +508,7 @@ impl App {
             midi_dirty: HashMap::new(),
             persist_prefs,
         };
+        app.synth_panel.presets.dir = opts.presets_dir.clone().or_else(presets::user_preset_dir);
         app.rebuild_mirrors();
         app.recompile();
         if let Some(path) = &preset_to_import {
@@ -2715,7 +2726,7 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.step(ctx);
+        self.logic_pass(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2740,8 +2751,19 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// What eframe's `logic` runs every frame, also when the window is hidden and no UI runs.
+    pub(crate) fn logic_pass(&mut self, ctx: &egui::Context) {
+        self.step(ctx);
+        // the UI takes a save's answer at the end of its frame; with the window hidden (the last
+        // frame drew nothing) no click or key can take the close back, so take it here
+        if !std::mem::take(&mut self.drew_last_frame) {
+            presets::take_save_answer(self, ctx);
+        }
+    }
+
     /// Per-frame logic (shortcuts, input polling, engine housekeeping). Also used by headless tests.
     pub(crate) fn step(&mut self, ctx: &egui::Context) {
+        self.close_taken_back = false;
         theme::apply(ctx);
         self.deferred_save = mixer::split_save_around_rename_enter(self, ctx);
         // while Save As is open in its own window, the main window waits for it
@@ -2753,6 +2775,7 @@ impl App {
             // the main window came to the front: Save As goes in front of it again
             ctx.send_viewport_cmd_to(save_as::viewport_id(), egui::ViewportCommand::Focus);
         }
+        presets::poll_library(self, ctx);
         self.poll_project_files(ctx);
         self.poll_plugins();
         self.poll_plugin_editors(ctx);
@@ -2911,6 +2934,12 @@ impl App {
             ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = prev);
             layer
         });
+        // after this frame's input: a Save pressed in this frame started its write after `step`
+        // answered the close request, so hold the close for it too; then a finished preset save
+        // closes the window only if the close still stands
+        self.hold_close_for_new_preset_save(ui.ctx());
+        presets::take_save_answer(self, ui.ctx());
+        self.drew_last_frame = true;
     }
 
     fn editor_contents(&mut self, ui: &mut egui::Ui) {
