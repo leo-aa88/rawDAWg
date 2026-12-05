@@ -1195,7 +1195,8 @@ Commands (2026-12-04): `cargo fmt --all -- --check` exit 0; `git diff --check` e
 - Tests (each mutation-checked: drop serde default, drop range check, wrong display offset, drop the term, add it after the division, write coarse instead, skip the voice refresh, other category, UI writes coarse, up/down swapped, header order, tooltip removed, preset or randomizer fifth back in coarse; all killed; the "after the division" mutant survives the render test and is killed by the unit test): `patch.rs`, `params.rs`, `tests/synth.rs`, `mutate.rs`, `morph.rs`, `presets.rs`, UI `transpose_moves_one_oscillator_by_whole_semitones_apart_from_its_octave_and_is_saved`, `the_transpose_tooltip_names_the_interval`, `every_transposition_has_an_interval_name`. `transpose_and_voices_show_and_take_their_real_values` now picks the instrument's Transpose by its `+0 st` row (the oscillator column header is also called Transpose).
 - Compatibility: a scratch test (not committed) rendered the default sound, every factory preset and each generator kind at six coarse/fine tunings (67 renders, 72 000 stereo frames each) to raw f32 on `bf29e3f` and on the change: deterministic run to run, and all 67 byte-identical before and after, the two rewritten presets included.
 - Commands: `cargo fmt --all -- --check` 0; `cargo clippy --workspace --all-targets --locked -- -D warnings` 0; `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` 0; `cargo test --workspace --locked` 0 (836 passed); `cargo xtask verify --suite headless` 0; `cargo xtask verify --suite plugins` 0 (PL-03/04/05 BLOCKED as before); after the final formatting, `cargo test -p rawdawg --locked` 0 (232 + 7 passed).
-- Open: listening to intervals on a real device; the panel on real Windows 11 and Ubuntu desktops (GUI-01); the four new parameters in an independent host (PL-05). Not pushed; no PR.
+- Open: listening to intervals on a real device; the panel on real Windows 11 and Ubuntu desktops (GUI-01); the four new parameters in an independent host (PL-05).
+- Pushed `5cc0f7d` (owner approved 2026-12-04); PR #66 against `main`. CI run 47453852743: success (Dependency audit, Ubuntu 24.04, Windows 2022).
 
 ## Commands and results (this machine, 2026-11-24)
 
@@ -1911,7 +1912,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 
 ## Next action
 
-Per-oscillator Transpose (issue #40, branch `feat/oscillator-transpose`, ADR 0014): implemented and checked locally, committed on the branch; next: owner review, then push and a PR against `main`.
+Per-oscillator Transpose (issue #40, branch `feat/oscillator-transpose`, ADR 0014): PR #66, CI run 47453852743 green on Ubuntu 24.04 and Windows 2022; next: owner review and merge.
 
 Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, against `main`, ADR 0010/0011/0012): the Windows ASIO build passed CI (run 46349688879); the round for review 6180048666 (the recorder captures events, not inferred state; the fixes of the whole-change review) passed CI (run 47217888124); the fix for review 6181404888 ("System default" described only by the default audio system's default device) is pushed: check its CI run and the owner's re-review. A finding that a take lacks state from before it or from across a loop wrap is an accepted limitation (ADR 0012), as are those of issues #55 to #63. After merge: HW-02 on the owner's Scarlett Solo and microKEY2 with the first release built with this change (`docs/TESTING.md` §6.1), including an input and output on the one ASIO driver and choosing ASIO while an ASIO input is open; ASIO is not called validated before it passes. Owner review: ASIO licence terms (Open gates).
 
