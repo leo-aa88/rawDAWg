@@ -1,7 +1,7 @@
 //! Real-time engine core. Owns the live plan; renders blocks; applies commands
 //! at block boundaries; publishes status through atomics.
 
-use crate::commands::{EngineCommand, LiveInput, PanicEpoch, Recorded, RecordedEvent, TransportMode};
+use crate::commands::{EngineCommand, LiveInput, PanicEpoch, ParamReport, Recorded, RecordedEvent, TransportMode};
 use crate::plan::Plan;
 use crate::schedule::{Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
@@ -15,6 +15,7 @@ use rawdawg_types::ChannelId;
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events_with};
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::units::SampleRate;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
@@ -185,11 +186,22 @@ pub const MAX_INPUTS_PER_BLOCK: usize = 1024;
 /// [`EngineStatus::pending_record_end`] when no end of recording waits.
 pub const NO_RECORD_END: i64 = i64::MIN;
 
+/// A command in the queue, with whether its sender wants a [`ParamReport`] for it.
+struct Queued {
+    cmd: EngineCommand,
+    receipt: bool,
+}
+
 /// Non-RT handle: sends commands and plans, reads status.
 pub struct EngineHandle {
-    commands: QueueProducer<EngineCommand>,
+    commands: QueueProducer<Queued>,
     plans: HandoffProducer<Plan>,
     record: QueueConsumer<Recorded>,
+    reports: QueueConsumer<ParamReport>,
+    /// Reports numbered sends are owed and not polled yet: a numbered parameter command is only
+    /// admitted while a slot is free, so the engine never waits for the report queue.
+    reports_owed: usize,
+    report_capacity: usize,
     live_input: Option<LiveInputSender>,
     /// Panics owed because a live event or panic did not fit in the command queue
     /// (`Panic { source: Some(_) }` or `GlobalPanic`), at the queue position after everything
@@ -296,6 +308,38 @@ impl EngineHandle {
     /// queued: live input queued from then on carries its number, and the engine applies the
     /// panic to exactly the live input queued before it, whichever queue it drains first.
     pub fn send(&mut self, cmd: EngineCommand) -> Result<(), EngineCommand> {
+        self.queue(cmd, false).map(|_| ())
+    }
+
+    /// Send a command as [`Self::send`] does and return its number in the command stream. A
+    /// parameter change sent this way gets exactly one [`ParamReport`] with that number; it is
+    /// refused while every report slot is owed, so poll them ([`Self::poll_param_report`]).
+    pub fn send_numbered(&mut self, cmd: EngineCommand) -> Result<u64, EngineCommand> {
+        let receipt = cmd.changes_param();
+        if receipt && self.reports_owed >= self.report_capacity {
+            self.status.command_overflows.incr();
+            return Err(cmd);
+        }
+        let seq = self.queue(cmd, receipt)?;
+        if receipt {
+            self.reports_owed += 1;
+        }
+        Ok(seq)
+    }
+
+    /// The next report on a parameter change sent with [`Self::send_numbered`].
+    pub fn poll_param_report(&mut self) -> Option<ParamReport> {
+        let r = self.reports.pop();
+        if r.is_some() {
+            self.reports_owed -= 1;
+        }
+        r
+    }
+
+    /// [`Self::send`], with whether a report is wanted; returns the command's number. A panic
+    /// kept for later (the queue was full) has no number yet: the one returned is the number the
+    /// next command gets, at most its own (only parameter changes are numbered for reports).
+    fn queue(&mut self, cmd: EngineCommand, receipt: bool) -> Result<u64, EngineCommand> {
         let cmd = match cmd {
             EngineCommand::Panic { source: None } => EngineCommand::GlobalPanic(PanicEpoch(self.status.panic_epoch.fetch_add(1, Ordering::AcqRel) + 1)),
             other => other,
@@ -311,12 +355,12 @@ impl EngineHandle {
             self.status.command_overflows.incr();
             return Err(cmd);
         }
-        let lost = match self.commands.push(cmd) {
+        let lost = match self.commands.push(Queued { cmd, receipt }) {
             Ok(()) => {
                 self.sent += 1;
-                return Ok(());
+                return Ok(self.sent - 1);
             }
-            Err(lost) => lost,
+            Err(lost) => lost.cmd,
         };
         self.status.command_overflows.incr();
         match lost {
@@ -327,7 +371,7 @@ impl EngineHandle {
             // kept, not returned: a returned panic retried by the caller would be queued twice
             EngineCommand::Panic { .. } | EngineCommand::GlobalPanic(_) => {
                 self.owe_panic(lost);
-                Ok(())
+                Ok(self.sent)
             }
             other => Err(other),
         }
@@ -350,7 +394,7 @@ impl EngineHandle {
     /// regularly (the UI does each frame): a source that sends nothing more still gets its own.
     pub fn flush_panics(&mut self) {
         while let Some(panic) = self.owed_panics.first() {
-            if self.commands.push(panic.clone()).is_err() {
+            if self.commands.push(Queued { cmd: panic.clone(), receipt: false }).is_err() {
                 return;
             }
             self.sent += 1;
@@ -373,8 +417,16 @@ impl EngineHandle {
     pub fn plan_in_use(&self) -> u64 {
         self.status.plan_revision.load(Ordering::Acquire)
     }
-    /// Publish a new plan; returns it back (boxed) if the handoff is full (retry later).
-    pub fn publish_plan(&mut self, plan: Plan) -> Result<u64, Box<Plan>> {
+    /// Whether a plan published now would be accepted (the audio thread took the earlier ones).
+    pub fn can_publish_plan(&self) -> bool {
+        self.plans.has_room()
+    }
+    /// Publish a new plan; returns it back (boxed) if the handoff is full (retry later). The plan
+    /// records how many commands were sent before it, so the engine applies those to processors
+    /// it carries over and drops their parameter events for processors it built fresh from the
+    /// project (whose state already supersedes them).
+    pub fn publish_plan(&mut self, mut plan: Plan) -> Result<u64, Box<Plan>> {
+        plan.stamp_commands_before(self.sent);
         self.plans.publish(plan).map_err(|rawdawg_rt::handoff::PublishError::Full(p)| Box::new(p))
     }
     /// Collect and drop retired plans (deallocation happens here, off RT).
@@ -450,7 +502,16 @@ fn sort_echo(echo: &mut [(usize, TimedEvent)], scratch: &mut Vec<(usize, TimedEv
 /// block may end a note that already started. A parameter write is no note: it stays (a knob
 /// moved in the block of a panic was dropped uncounted, and the processor kept the old value
 /// under the new one shown).
+///
+/// An all-notes-off stays, whoever sent it, unless the cancellation already releases every note
+/// it ends: a cancellation of its own source releases only that source's notes, and it may end
+/// more (every source's on its channel: review 6187303019). One the cancellation covers goes,
+/// or it would end notes played after it (review 6194723090: kept through a panic of every
+/// source, a held all-notes-off cut a note started after the panic).
 fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
+    if let EventKind::AllNotesOff { source: ends } = ev.kind {
+        return source.is_some() && ends != source;
+    }
     source.is_some_and(|s| ev.source != s)
         || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. })
         || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
@@ -507,6 +568,15 @@ impl EventStage {
             e.retain(|ev| survives_cancel(ev, source));
         }
     }
+    /// Whether `channel`'s stage has room for one more event.
+    fn has_room(&self, channel: usize) -> bool {
+        self.events.get(channel).is_some_and(|v| v.len() < v.capacity())
+    }
+    /// Whether `channel`'s stage has room for one more event once [`Self::purge_channel`] of
+    /// `source` dropped what it drops (bounded by the stage's capacity).
+    fn has_room_after_purge(&self, channel: usize, source: Option<EventSource>) -> bool {
+        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source)).count() < v.capacity())
+    }
     /// Push without growing; returns false when full.
     #[inline]
     fn push(&mut self, channel: usize, ev: TimedEvent) -> bool {
@@ -543,8 +613,32 @@ const MAX_ACTIVE_SCHEDULED: usize = 2048;
 /// plays); beyond this they play at once and count as late.
 pub const MAX_PENDING_LIVE: usize = 256;
 
-/// A held live event: channel, event, stream frame it is due at, arrival number.
-type HeldLive = (rawdawg_types::ChannelId, TimedEvent, u64, u64);
+/// A held live event: channel, event, stream frame it is due at, arrival number, and its place
+/// in the command stream.
+type HeldLive = (rawdawg_types::ChannelId, TimedEvent, u64, u64, Sent);
+
+/// A command's place in the command stream, and whether its sender wants a [`ParamReport`].
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    seq: u64,
+    receipt: bool,
+}
+
+impl Sent {
+    /// Live input from the live input queue: no place in the command stream (it is ordered by
+    /// its own queue and the panic numbers) and no report.
+    const DIRECT: Sent = Sent { seq: u64::MAX, receipt: false };
+
+    /// The number to report `event` under, when it changes a parameter and a report was asked for.
+    fn report_for(self, event: &TimedEvent) -> Option<u64> {
+        (self.receipt && matches!(event.kind, EventKind::Param { .. })).then_some(self.seq)
+    }
+}
+
+/// The source every parameter change taken live is staged under ([`Engine::stage_param`]): a
+/// parameter belongs to no source, and one source keeps the changes of a frame in arrival order.
+/// Scheduled automation (`Transport`) sorts before it at one frame, as the mouse always did.
+const LIVE_PARAM_SOURCE: EventSource = EventSource::Mouse;
 
 /// Sources whose live events are ordered separately within a block.
 const LIVE_ORDER_SOURCES: usize = 32;
@@ -572,6 +666,51 @@ const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_
 /// The channel of an echoed release staged on every channel.
 const ECHO_ALL_CHANNELS: usize = usize::MAX;
 
+/// Panic boundaries an engine keeps at once ([`Engine::release_fences`]). When full, they merge
+/// per channel and, if that frees nothing (as many distinct channels as entries: held releases
+/// may name channels the plan does not have), into one for every channel: never more.
+const MAX_RELEASE_FENCES: usize = MAX_PENDING_LIVE;
+
+/// A cancellation's boundary on one channel ([`Engine::release_fences`]): while a release of
+/// every source sent to the channel before it is outstanding (held for later, waiting for its
+/// plan, or played in this block), the cancelled source's input for the channel sent after it
+/// waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReleaseFence {
+    /// `None`: every channel (fences merged when merging per channel freed no room).
+    channel: Option<rawdawg_types::ChannelId>,
+    /// The cancelled source; `None` for every source (fences merged when the table was full:
+    /// every source's input after the earliest boundary waits, which delays and never exposes).
+    source: Option<EventSource>,
+    /// The input that waits: sent after the (earliest) cancellation, commands numbered from
+    /// `after_cmd`, direct input that arrived after `after_arrival`.
+    after_cmd: u64,
+    after_arrival: u64,
+    /// The releases it waits for: sent before the (latest) cancellation, commands numbered below
+    /// `older_cmd`, direct input that arrived at or before `older_arrival`. Equal to the above
+    /// for one cancellation; a later one of the same source or a merge widens both, so no
+    /// release an earlier boundary waited for is forgotten (review 6197222462).
+    older_cmd: u64,
+    older_arrival: u64,
+}
+
+impl ReleaseFence {
+    /// Whether the fence is for `channel`.
+    fn on(&self, channel: rawdawg_types::ChannelId) -> bool {
+        self.channel.is_none_or(|c| c == channel)
+    }
+    /// Whether an event sent as `sent` (arrival number `arrival`) was sent before the earliest
+    /// cancellation (it does not wait).
+    fn before(&self, sent: Sent, arrival: u64) -> bool {
+        if sent.seq != Sent::DIRECT.seq { sent.seq < self.after_cmd } else { arrival <= self.after_arrival }
+    }
+    /// Whether a release sent as `sent` (arrival number `arrival`) is one the fence waits for
+    /// (sent before the latest cancellation).
+    fn older(&self, sent: Sent, arrival: u64) -> bool {
+        if sent.seq != Sent::DIRECT.seq { sent.seq < self.older_cmd } else { arrival <= self.older_arrival }
+    }
+}
+
 /// What travels on the live input queue: the input and the panic number it was sent under.
 #[derive(Clone, Copy, Debug)]
 struct QueuedLive {
@@ -581,7 +720,22 @@ struct QueuedLive {
 
 pub struct Engine {
     plan: Plan,
-    commands: QueueConsumer<EngineCommand>,
+    commands: QueueConsumer<Queued>,
+    /// Commands addressed to processors (live events, parameter changes) taken from the queue
+    /// that wait for a plan published before them, in order (bounded: capacity reserved in
+    /// `new`; beyond it they are dropped, counted and reported).
+    fenced: VecDeque<(EngineCommand, Sent)>,
+    /// The block `streams_ready` prepared (its frame count): `render_block` renders that one
+    /// instead of preparing another, so both see the same plan, transport and events.
+    prepared: Option<usize>,
+    /// A plan [`Self::install_plan`] was given while a block was prepared: installed at the start
+    /// of the next block. Offline and tests only.
+    deferred_plan: Option<Plan>,
+    /// The plan a deferred install replaced, kept so it is not dropped while rendering; dropped
+    /// by the next [`Self::install_plan`].
+    replaced_plan: Option<Plan>,
+    /// What became of each numbered parameter command (one report each; see [`ParamReport`]).
+    reports: QueueProducer<ParamReport>,
     /// Timed live events sent straight from the threads that received them.
     live_in: QueueConsumer<QueuedLive>,
     /// Number of the last panic of every source applied: live input sent before it is dropped
@@ -593,7 +747,10 @@ pub struct Engine {
     /// Pedal lifts a full stage refused, with the channel they were for (by id: a plan swap
     /// may move it): staged first in the next block, and their source's events wait in the
     /// hold until they are. Preallocated, bounded ([`OWED_PEDAL_LIFTS`]).
-    owed_pedal_lifts: Vec<(rawdawg_types::ChannelId, TimedEvent)>,
+    /// Also a channel's all-notes-off with no room in its block (it ends that channel's notes
+    /// only). Each keeps its place in the command stream: delivered only to the processor it was
+    /// sent to ([`Self::deliver_owed_pedal_lifts`]).
+    owed_pedal_lifts: Vec<(rawdawg_types::ChannelId, TimedEvent, u64)>,
     /// Live events and releases staged in this block for the recorder, with their channel
     /// index: purged with the stage, sent once the block's input is settled. Preallocated.
     echo: Vec<(usize, TimedEvent)>,
@@ -667,6 +824,17 @@ pub struct Engine {
     /// Live events held for later blocks: (channel, event, stream frame, arrival number), in
     /// arrival order, so a source's events leave the hold in the order they came.
     pending_live: Vec<HeldLive>,
+    /// Boundaries left by a cancellation of a source that kept an older all-notes-off of every
+    /// source (it still ends the other sources' notes), held for later or waiting for its plan:
+    /// that source's input for the channel sent after the cancellation waits until the release
+    /// has played, so the release does not end it (reviews 6195053853, 6195474097, 6196340347).
+    /// One per channel and source; bounded ([`MAX_PENDING_LIVE`], more than the channels an
+    /// engine stages: when full, a channel's fences merge into one, so there is always room).
+    release_fences: Vec<ReleaseFence>,
+    /// Releases of every source staged in this block: channel, place in the command stream and
+    /// arrival number (cleared with the stage). Bounded ([`ECHO_CAPACITY`], the live events a
+    /// block can place).
+    staged_releases: Vec<(rawdawg_types::ChannelId, Sent, u64)>,
     /// Arrival number of the next live event.
     live_seq: u64,
     sample_rate: SampleRate,
@@ -682,7 +850,9 @@ pub struct Engine {
     /// A recording's `Start` is on the record queue and its `End` is not: what ends recording
     /// then ends it on the queue.
     recording_open: bool,
-    /// Commands taken from the command queue so far ([`EngineStatus::commands_applied`]).
+    /// Commands taken from the command queue so far: the number of the next one (the app's
+    /// handle counts the same sequence; see [`Plan::commands_before`]). Those still waiting in
+    /// `fenced` are not applied yet ([`EngineStatus::commands_applied`] stops before them).
     commands_applied: u64,
     /// Count-in: frames left and the beat length; playback starts when it reaches zero.
     count_in_left: i64,
@@ -802,7 +972,9 @@ impl Engine {
     pub fn new(rate: SampleRate, max_frames: usize, limits: &EngineLimits) -> (Engine, EngineHandle) {
         // the clock timed live input is placed on, fixed before the audio thread reads it
         rawdawg_rt::clock::init();
-        let (cmd_p, cmd_c) = ControlQueue::create::<EngineCommand>(limits.max_control_messages_per_queue as usize);
+        let (cmd_p, cmd_c) = ControlQueue::create::<Queued>(limits.max_control_messages_per_queue as usize);
+        let report_capacity = limits.max_control_messages_per_queue as usize + MAX_PENDING_LIVE;
+        let (rep_p, rep_c) = ControlQueue::create::<ParamReport>(report_capacity);
         let (plan_p, plan_c) = Handoff::create::<Plan>(4);
         let (rec_p, rec_c) = ControlQueue::create::<Recorded>(limits.max_control_messages_per_queue as usize);
         let (live_p, live_c) = ControlQueue::create::<QueuedLive>(limits.max_control_messages_per_queue as usize);
@@ -810,6 +982,11 @@ impl Engine {
         let engine = Engine {
             plan: Plan::empty(rate, max_frames),
             commands: cmd_c,
+            fenced: VecDeque::with_capacity(limits.max_control_messages_per_queue as usize),
+            prepared: None,
+            deferred_plan: None,
+            replaced_plan: None,
+            reports: rep_p,
             live_in: live_c,
             epoch_seen: 0,
             owed_releases: Vec::with_capacity(OWED_RELEASES),
@@ -843,6 +1020,8 @@ impl Engine {
             transport_clock: 0,
             block_frames: 0,
             pending_live: Vec::with_capacity(MAX_PENDING_LIVE),
+            release_fences: Vec::with_capacity(MAX_RELEASE_FENCES),
+            staged_releases: Vec::with_capacity(ECHO_CAPACITY),
             live_seq: 0,
             live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
             live_order_len: 0,
@@ -874,7 +1053,10 @@ impl Engine {
             monitor_fill: 0,
         };
         let live_input = Some(LiveInputSender { queue: live_p, status: status.clone() });
-        (engine, EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, live_input, owed_panics: Vec::new(), sent: 0, status })
+        (
+            engine,
+            EngineHandle { commands: cmd_p, plans: plan_p, record: rec_c, reports: rep_c, reports_owed: 0, report_capacity, live_input, owed_panics: Vec::new(), sent: 0, status },
+        )
     }
 
     pub fn status(&self) -> &Arc<EngineStatus> {
@@ -888,8 +1070,25 @@ impl Engine {
     }
     /// Install a plan directly (offline renderer / tests; not used by the RT path). Like the
     /// RT swap, carried-over nodes migrate their live state from the previous plan.
+    ///
+    /// With a block prepared by [`Self::streams_ready`] and not rendered yet, the plan is
+    /// installed at the start of the next block instead: the prepared block renders with the
+    /// plan that resolved its events to its processors (review 6198768576: a gain change for the
+    /// first synth went to the synth a reordered plan put in its slot). The plan it replaces is
+    /// then still in use, so an empty plan is returned; the replaced one is kept and dropped by
+    /// the next call (off the audio path). The latest call wins: one made with no block prepared
+    /// drops a plan an earlier call deferred.
     pub fn install_plan(&mut self, mut plan: Plan) -> Plan {
+        self.replaced_plan = None;
         self.stage.ensure_channels(plan.slots.len().max(1));
+        if self.prepared.is_some() {
+            // a plan deferred by an earlier call is superseded (dropped here, off the audio path)
+            self.deferred_plan = Some(plan);
+            return Plan::empty(self.plan.sample_rate, self.plan.max_frames);
+        }
+        // the latest install wins: an older one still deferred is dropped here, off the audio path
+        // (review 6199423390: it replaced this one at the next block)
+        self.deferred_plan = None;
         plan.migrate_from(&mut self.plan);
         let old = std::mem::replace(&mut self.plan, plan);
         self.on_plan_changed();
@@ -990,7 +1189,253 @@ impl Engine {
     /// echo it to the recorder with the project frame it lands on).
     /// Drop held timed events from `source` (all when `None`); bounded, no allocation.
     fn purge_pending(&mut self, source: Option<EventSource>) {
-        self.pending_live.retain(|(_, e, _, _)| survives_cancel(e, source));
+        // (parameter changes survive a cancellation, so no report is owed here)
+        self.pending_live.retain(|(_, e, _, _, _)| survives_cancel(e, source));
+    }
+
+    /// After a cancellation of `source`: an all-notes-off of every source held for later, or
+    /// waiting for its plan, stays (it ends the other sources' notes), but the cancellation
+    /// already ended `source`'s, and what `source` sends after it must not be ended by the older
+    /// release (ADR 0011). Its input for that channel sent after the cancellation waits for the
+    /// release instead ([`Self::release_fence_due`]); what was sent before (other releases
+    /// included) keeps its time. One fence per channel and source: a later cancellation of the
+    /// same source moves its boundary (what came between was cancelled too). Never refused: a
+    /// full table merges a channel's fences ([`Self::merge_fences`]).
+    fn fence_held_releases(&mut self, source: EventSource) {
+        let (after_cmd, after_arrival) = (self.commands_applied, self.live_seq);
+        // each channel with a release kept (bounded by the queues; `add_fence` keeps one per
+        // channel and source)
+        for i in 0..self.pending_live.len() {
+            let (channel, ev, ..) = self.pending_live[i];
+            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
+                self.add_fence(channel, source, after_cmd, after_arrival);
+            }
+        }
+        for i in 0..self.fenced.len() {
+            let channel = match &self.fenced[i].0 {
+                EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } if matches!(event.kind, EventKind::AllNotesOff { source: None }) => *channel,
+                _ => continue,
+            };
+            self.add_fence(channel, source, after_cmd, after_arrival);
+        }
+        // and one already staged in this block (it plays at its offset in it, which may follow
+        // the source's next input there: review 6197222462)
+        for i in 0..self.staged_releases.len() {
+            let (channel, ..) = self.staged_releases[i];
+            self.add_fence(channel, source, after_cmd, after_arrival);
+        }
+    }
+
+    /// Record the boundary of a cancellation of `source` on `channel` (see
+    /// [`Self::fence_held_releases`]); returns its fence's index. Never more than
+    /// [`MAX_RELEASE_FENCES`], never refused, no allocation: a full table merges first.
+    fn add_fence(&mut self, channel: rawdawg_types::ChannelId, source: EventSource, after_cmd: u64, after_arrival: u64) -> usize {
+        // a later cancellation of the same source (or one a merged fence covers): its input after
+        // the earlier one was cancelled (or is a release or a parameter change, which do not need
+        // the wait), and the releases sent before either still wait
+        let covering = |f: &ReleaseFence| f.on(channel) && f.source.is_none_or(|s| s == source);
+        if !self.release_fences.iter().any(covering) && self.release_fences.len() >= MAX_RELEASE_FENCES {
+            self.merge_fences();
+            if !self.release_fences.iter().any(covering) && self.release_fences.len() >= MAX_RELEASE_FENCES {
+                self.merge_all_fences();
+            }
+        }
+        if let Some(i) = self.release_fences.iter().position(covering) {
+            let f = &mut self.release_fences[i];
+            if f.source.is_some() {
+                f.after_cmd = after_cmd;
+                f.after_arrival = after_arrival;
+            }
+            f.older_cmd = f.older_cmd.max(after_cmd);
+            f.older_arrival = f.older_arrival.max(after_arrival);
+            return i;
+        }
+        // below the bound (merged above when full: into one fence at most, which covers every
+        // channel and source); the capacity is reserved in `new`, so this does not allocate
+        self.release_fences.push(ReleaseFence { channel: Some(channel), source: Some(source), after_cmd, after_arrival, older_cmd: after_cmd, older_arrival: after_arrival });
+        self.release_fences.len() - 1
+    }
+
+    /// Merge every fence into one for every channel and source (see [`Self::merge_fences`]).
+    fn merge_all_fences(&mut self) {
+        let Some(mut all) = self.release_fences.first().copied() else { return };
+        for f in &self.release_fences[1..] {
+            all.after_cmd = all.after_cmd.min(f.after_cmd);
+            all.after_arrival = all.after_arrival.min(f.after_arrival);
+            all.older_cmd = all.older_cmd.max(f.older_cmd);
+            all.older_arrival = all.older_arrival.max(f.older_arrival);
+        }
+        all.channel = None;
+        all.source = None;
+        self.release_fences.clear();
+        self.release_fences.push(all);
+    }
+
+    /// Merge every channel's fences into one for every source: the input after the earliest
+    /// boundary waits (its sources' input after their own boundaries among it; others' too, which
+    /// only delays it), for every release sent before the latest (each one any of them waited
+    /// for). Leaves at most one fence per channel.
+    fn merge_fences(&mut self) {
+        let mut i = 0;
+        while i < self.release_fences.len() {
+            let mut merged = self.release_fences[i];
+            let mut j = i + 1;
+            while j < self.release_fences.len() {
+                let f = self.release_fences[j];
+                if f.channel == merged.channel {
+                    merged.after_cmd = merged.after_cmd.min(f.after_cmd);
+                    merged.after_arrival = merged.after_arrival.min(f.after_arrival);
+                    merged.older_cmd = merged.older_cmd.max(f.older_cmd);
+                    merged.older_arrival = merged.older_arrival.max(f.older_arrival);
+                    self.release_fences.swap_remove(j);
+                } else {
+                    j += 1;
+                }
+            }
+            merged.source = None;
+            self.release_fences[i] = merged;
+            i += 1;
+        }
+    }
+
+    /// The frame input waiting at fence `f` waits for: the latest outstanding release of every
+    /// source sent to its channel before its boundary (held: its frame; waiting for its plan:
+    /// its frame or 0), or the next block when one was staged in this block. `None` when none is
+    /// outstanding.
+    ///
+    /// With `channel`, only the releases for that channel count: input for one channel is ended
+    /// by no other channel's release, so a fence merged over every channel holds it back only for
+    /// its own (review 6197991504: input for B waited for releases held for other channels, absent
+    /// ones too, and a full hold dropped it). Without, any channel the fence covers (is it still
+    /// waiting for anything).
+    fn fence_due(&self, f: &ReleaseFence, channel: Option<rawdawg_types::ChannelId>) -> Option<u64> {
+        let next_block = self.rendered + self.block_frames as u64;
+        let counts = |c: rawdawg_types::ChannelId| channel.map_or(f.on(c), |ch| ch == c && f.on(c));
+        // a release it waits for staged in this block: its offset there may follow the input's,
+        // so the input waits for the next block (review 6196340347); only that release's own
+        // channel and place in the command stream count (review 6198226783: a release sent after
+        // the boundary, staged for the input's channel, held the input back)
+        let mut due = None;
+        for &(c, sent, arrival) in &self.staged_releases {
+            if counts(c) && f.older(sent, arrival) {
+                due = Some(next_block);
+            }
+        }
+        for h in &self.pending_live {
+            if counts(h.0) && matches!(h.1.kind, EventKind::AllNotesOff { source: None }) && f.older(h.4, h.3) {
+                due = due.max(Some(h.2));
+            }
+        }
+        for (cmd, sent) in &self.fenced {
+            let (channel, event, frame) = match cmd {
+                EngineCommand::Live { channel, event } => (*channel, *event, 0),
+                EngineCommand::LiveAt { channel, event, stream_frame } => (*channel, *event, *stream_frame),
+                _ => continue,
+            };
+            if counts(channel) && matches!(event.kind, EventKind::AllNotesOff { source: None }) && sent.seq < f.older_cmd {
+                due = due.max(Some(frame));
+            }
+        }
+        due
+    }
+
+    /// The stream frame input `event` for `channel` (numbered `seq` on arrival, sent as `sent`)
+    /// waits for, when it was sent after a cancellation of its source that kept an older release.
+    /// An all-notes-off never waits (reviews 6197817574, 6197991504: one held back was dropped by a
+    /// full hold, leaving its notes sounding): it is a release, and once admitted it also cancels
+    /// the waiting input of its scope sent to its channel before it (`purge_pending_before`), so
+    /// nothing it should end starts after it.
+    fn release_fence_due(&self, channel: rawdawg_types::ChannelId, event: &TimedEvent, seq: u64, sent: Sent) -> Option<u64> {
+        if matches!(event.kind, EventKind::AllNotesOff { .. }) {
+            return None;
+        }
+        self.release_fences
+            .iter()
+            .filter(|f| f.on(channel) && f.source.is_none_or(|s| s == event.source) && !f.before(sent, seq))
+            .filter_map(|f| self.fence_due(f, Some(channel)))
+            .max()
+    }
+
+    /// Drop the held events for `channel` from `source` (all when `None`) that arrived before
+    /// `seq` and do not survive a cancellation; bounded, no allocation.
+    fn purge_pending_before(&mut self, channel: rawdawg_types::ChannelId, source: Option<EventSource>, seq: u64) {
+        self.pending_live.retain(|(c, e, _, s, _)| *c != channel || *s > seq || survives_cancel(e, source));
+    }
+
+    /// RT: report what became of a numbered parameter command (its slot was reserved when it
+    /// was sent, so the queue has room).
+    fn report(&mut self, seq: Option<u64>, applied: bool) {
+        if let Some(seq) = seq
+            && self.reports.push(ParamReport { seq, applied }).is_err()
+        {
+            self.status.dropped_events.incr();
+        }
+    }
+
+    /// Drop the events from `source` (all when `None`) that wait for their plan and do not
+    /// survive a cancellation ([`survives_cancel`]): a panic sent after them cancels their keys
+    /// and expression. Their note-offs, pedal lifts and parameter changes keep waiting, as they
+    /// stay held and staged (review 6185093348: a hosted plugin's notes end only by them).
+    fn purge_fenced(&mut self, source: Option<EventSource>) {
+        let mut i = 0;
+        while i < self.fenced.len() {
+            let cancelled = match &self.fenced[i].0 {
+                EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } => !survives_cancel(event, source),
+                _ => false,
+            };
+            if cancelled {
+                self.fenced.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Whether the command numbered `seq` was sent after a plan that is not installed yet.
+    fn waits_for_plan(&self, seq: u64) -> bool {
+        self.plans.peek_pending().is_some_and(|p| seq >= p.commands_before)
+    }
+
+    /// A command taken from the queue: one addressed to processors (a key, a parameter change)
+    /// sent after a plan that is not installed yet waits for it in `fenced` (with every such
+    /// command after it), so it reaches the graph that was current when it was sent; a key for a
+    /// channel that plan adds plays on that channel. Transport, panic and settings commands are
+    /// handled at once: a plan that cannot be installed yet never holds them back.
+    fn take_command(&mut self, cmd: EngineCommand, sent: Sent) {
+        if cmd.needs_graph() && (!self.fenced.is_empty() || self.waits_for_plan(sent.seq)) {
+            if self.fenced.len() < self.fenced.capacity() {
+                self.fenced.push_back((cmd, sent));
+                return;
+            }
+            // no room: dropped (counted), and a live event's source cancelled here, as a full
+            // hold does: a release dropped here must not leave its note sounding (review
+            // 6185093348), and its keys still waiting must not start after it. The release
+            // reaches the processors playing now, which a carried-over plan takes along
+            self.status.dropped_events.incr();
+            match cmd {
+                EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } if !matches!(event.kind, EventKind::Param { .. }) => {
+                    self.purge_fenced(Some(event.source));
+                    self.cancel(Some(event.source));
+                }
+                _ => self.report(sent.receipt.then_some(sent.seq), false),
+            }
+            return;
+        }
+        self.handle_command(cmd, sent);
+    }
+
+    /// Handle the waiting commands whose plan is installed now, oldest first (they came before
+    /// everything still in the queue), at most `budget` of them.
+    fn release_fenced(&mut self, mut budget: usize) {
+        while budget > 0 && self.takes_command() {
+            match self.fenced.front() {
+                Some(&(_, sent)) if !self.waits_for_plan(sent.seq) => {}
+                _ => break,
+            }
+            let Some((cmd, sent)) = self.fenced.pop_front() else { break };
+            budget -= 1;
+            self.handle_command(cmd, sent);
+        }
     }
 
     /// End everything from `source` (all when `None`) on every channel: its events held for
@@ -998,16 +1443,22 @@ impl Engine {
     /// start after this, and its sounding notes are released. Bounded, no allocation.
     fn cancel(&mut self, source: Option<EventSource>) {
         self.purge_pending(source);
+        // the staged releases the stage purge below drops leave the list with them (review
+        // 6198378108: a release a panic of every source dropped still held input back)
+        self.staged_releases.retain(|_| survives_cancel(&TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }), source));
+        if let Some(s) = source {
+            self.fence_held_releases(s);
+        }
         self.stage.purge(source);
         // a pedal lift owed from an earlier block stays, as a release does (a Reset All
         // Controllers of the cancelled source as the pedal-up it owes, not a reset of the other
         // controllers after the cancellation)
-        for (_, e) in self.owed_pedal_lifts.iter_mut() {
+        for (_, e, _) in self.owed_pedal_lifts.iter_mut() {
             if source.is_none_or(|s| s == e.source) && matches!(e.kind, EventKind::Control { cc: 121, .. }) {
                 e.kind = EventKind::Control { cc: 64, value: 0.0 };
             }
         }
-        self.owed_pedal_lifts.retain(|(_, e)| survives_cancel(e, source));
+        self.owed_pedal_lifts.retain(|(_, e, _)| survives_cancel(e, source));
         self.echo.retain(|(_, e)| survives_cancel(e, source));
         if source.is_none() {
             self.active.clear();
@@ -1072,33 +1523,48 @@ impl Engine {
         self.owed_releases.len() < OWED_RELEASES
     }
 
-    fn owes_release(&self, source: EventSource) -> bool {
-        self.owed_releases.iter().any(|o| o.is_none_or(|s| s == source)) || self.owed_pedal_lifts.iter().any(|(_, e)| e.source == source)
+    /// Whether an event of `source` for `channel` waits for a release owed before it: its
+    /// source's, or an all-notes-off owed to its channel that ends its notes.
+    fn owes_release(&self, source: EventSource, channel: rawdawg_types::ChannelId) -> bool {
+        self.owed_releases.iter().any(|o| o.is_none_or(|s| s == source))
+            || self
+                .owed_pedal_lifts
+                .iter()
+                .any(|(c, e, _)| e.source == source || (*c == channel && matches!(e.kind, EventKind::AllNotesOff { source: s } if s.is_none_or(|s| s == source))))
     }
 
-    /// Owe a pedal lift (a sustain pedal-up or a Reset All Controllers) a full stage refused to
-    /// `channel`: a held pedal must not keep its notes sounding. Beyond [`OWED_PEDAL_LIFTS`] the
-    /// source's release is owed instead (it ends the notes the pedal holds).
-    fn owe_pedal_lift(&mut self, channel: rawdawg_types::ChannelId, ev: TimedEvent) {
+    /// Owe a pedal lift (a sustain pedal-up or a Reset All Controllers), or a channel's
+    /// all-notes-off, a full stage refused to `channel`, with its place in the command stream
+    /// (`seq`): a held pedal must not keep its notes sounding, and a channel's release must end
+    /// that channel's notes only (review 6186630301: owed as its source's release, it cut the
+    /// source's notes on every other channel too). Beyond [`OWED_PEDAL_LIFTS`] the source's
+    /// release is owed instead (it ends the notes the pedal holds, and the channel's).
+    fn owe_pedal_lift(&mut self, channel: rawdawg_types::ChannelId, ev: TimedEvent, seq: u64) {
         if self.owed_pedal_lifts.len() < OWED_PEDAL_LIFTS {
-            self.owed_pedal_lifts.push((channel, ev));
+            self.owed_pedal_lifts.push((channel, ev, seq));
+        } else if let EventKind::AllNotesOff { source } = ev.kind {
+            self.owe_release(source);
         } else {
             self.owe_release(Some(ev.source));
         }
     }
 
-    /// Stage the pedal lifts owed from the last block, at its start, in the order they were
-    /// owed; one whose channel's stage is still full stays owed, one whose channel is gone is
-    /// dropped (counted). Call after [`Self::deliver_owed_releases`].
+    /// Stage the pedal lifts (and channel releases) owed from the last block, at its start, in
+    /// the order they were owed; one whose channel's stage is still full stays owed, one whose
+    /// channel is gone is dropped (counted). One whose processor the project rebuilt since it
+    /// was sent is dropped: the pedal and the voices it would end went with the old processor,
+    /// and its source's later events waited behind it, so the new one holds none it should end.
+    /// Call after [`Self::deliver_owed_releases`].
     fn deliver_owed_pedal_lifts(&mut self) {
         let mut keep = 0;
         for i in 0..self.owed_pedal_lifts.len() {
-            let (channel, mut ev) = self.owed_pedal_lifts[i];
+            let (channel, mut ev, seq) = self.owed_pedal_lifts[i];
             ev.frame = 0;
             match self.plan.channel_index(channel) {
+                Some(ci) if seq < self.plan.built_at(ci) => {}
                 Some(ci) if self.stage.push(ci, ev) => self.echo_event(ci, ev),
                 Some(_) => {
-                    self.owed_pedal_lifts[keep] = (channel, ev);
+                    self.owed_pedal_lifts[keep] = (channel, ev, seq);
                     keep += 1;
                 }
                 None => self.status.dropped_events.incr(),
@@ -1232,13 +1698,14 @@ impl Engine {
     /// behind them. When the hold is full the event is dropped and its source cancelled here,
     /// at this point of its stream (both counted): playing it at once instead could put a
     /// release before the note it ends, which the hold still has.
-    fn hold_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64, seq: u64) {
+    fn hold_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64, seq: u64, sent: Sent) {
         if self.pending_live.len() < MAX_PENDING_LIVE {
             let at = self.pending_live.partition_point(|h| h.3 < seq);
-            self.pending_live.insert(at, (channel, event, stream_frame, seq));
+            self.pending_live.insert(at, (channel, event, stream_frame, seq, sent));
         } else {
             self.status.late_events.incr();
             self.status.dropped_events.incr();
+            self.report(sent.report_for(&event), false);
             self.cancel(Some(event.source));
         }
     }
@@ -1249,39 +1716,96 @@ impl Engine {
         self.live_seq
     }
 
-    fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32, seq: u64) {
+    /// Deliver a live event to a channel's instrument at `offset` frames into this block (and
+    /// echo it to the recorder). An event is dropped when the channel's processor was built
+    /// from the project after it was sent; a parameter change is reported when its sender asked.
+    fn place_live(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, offset: u32, seq: u64, sent: Sent) {
+        let param = matches!(event.kind, EventKind::Param { .. });
         // the source's release is owed (it did not fit in this block): what it sends after
-        // waits for the next block, where the release comes first
-        if self.owes_release(event.source) {
+        // waits for the next block, where the release comes first. A parameter change ends no
+        // note: it does not wait (or a later change could overtake it); nor does an all-notes-
+        // off, which is a release itself and, once admitted, cancels the waiting input it ends
+        // (review 6198226783: a release for B waited behind one owed on A, in a full hold)
+        let release = matches!(event.kind, EventKind::AllNotesOff { .. });
+        if !param && !release && self.owes_release(event.source, channel) {
             let next_block = self.rendered + self.block_frames as u64;
-            return self.hold_live(channel, event, next_block, seq);
+            return self.hold_live(channel, event, next_block, seq, sent);
         }
-        // an all-notes-off (a disconnected device's release, focus loss) also cancels that
-        // source's notes still waiting for a later block, or they would start after it
-        if let EventKind::AllNotesOff { source } = event.kind {
-            self.purge_pending(source);
-        } else if matches!(event.kind, EventKind::Reset) {
-            self.purge_pending(None);
+        // sent after its source's cancellation, which kept an older release of every source for
+        // this channel (held for later or waiting for its plan): it plays once that release has
+        // (which does not end it)
+        if !param
+            && !self.release_fences.is_empty()
+            && let Some(due) = self.release_fence_due(channel, &event, seq, sent)
+        {
+            let next_block = self.rendered + self.block_frames as u64;
+            return self.hold_live(channel, event, due.max(next_block), seq, sent);
         }
         let Some(ci) = self.plan.channel_index(channel) else {
             self.status.dropped_events.incr();
+            self.report(sent.report_for(&event), false);
             return;
         };
-        // ...and its notes already staged earlier in this block on this channel (the release
-        // sorts to the block start, so a staged note-on would sound after it)
-        if let EventKind::AllNotesOff { source } = event.kind {
-            self.stage.purge_channel(ci, source);
-            self.echo.retain(|(c, e)| *c != ci || survives_cancel(e, source));
+        // sent to a processor the project rebuilt (or replaced) since: it reaches the graph that
+        // was current when it was sent or nothing (review 6185093348). The new processor has
+        // the parameter's state, a key would start an old note on it, and a release or pedal
+        // lift has no voice there to end (the old processor took its voices when it was retired)
+        if sent.seq < self.plan.built_at(ci) {
+            self.report(sent.report_for(&event), false);
+            return;
+        }
+        if param {
+            if let Some(ev) = self.stage_param(ci, event, offset, sent) {
+                self.echo_event(ci, ev);
+            }
+            return;
         }
         // after the source's previous event in this block, or the next block when it is full
         let Some(offset) = self.ordered_offset(event.source, offset) else {
             let next_block = self.rendered + self.block_frames as u64;
-            return self.hold_live(channel, event, next_block, seq);
+            return self.hold_live(channel, event, next_block, seq, sent);
         };
         let mut ev = event;
         ev.frame = offset;
-        if self.stage.push(ci, ev) {
+        // an all-notes-off (or a reset) also cancels the notes of its source (every source) sent
+        // to its channel before it: those still waiting for a later block, or they would start
+        // after it, and those staged earlier in this block (the release sorts to the block
+        // start, so a staged note-on would sound after it). Only once it is admitted, and only
+        // there: staged (its room counted after the notes it cancels there, review 6186630301),
+        // or for an all-notes-off with no room, owed to its channel (never dropped). A reset with
+        // no room is dropped and changes nothing (reviews 6185392784, 6186277358). A panic of
+        // the whole graph is a command of its own
+        let fits = match ev.kind {
+            EventKind::AllNotesOff { source } => self.stage.has_room_after_purge(ci, source),
+            _ => self.stage.has_room(ci),
+        };
+        match ev.kind {
+            EventKind::AllNotesOff { source } => {
+                self.purge_pending_before(channel, source, seq);
+                if fits {
+                    self.stage.purge_channel(ci, source);
+                    // (the releases of every source it drops there leave the list too)
+                    if source.is_none() {
+                        self.staged_releases.retain(|(c, ..)| *c != channel);
+                    }
+                    self.echo.retain(|(c, e)| *c != ci || survives_cancel(e, source));
+                }
+            }
+            EventKind::Reset if fits => self.purge_pending_before(channel, None, seq),
+            _ => {}
+        }
+        let staged = self.stage.push(ci, ev);
+        self.report(sent.report_for(&event), staged);
+        if staged {
             self.echo_event(ci, ev);
+            // (kept for this block: a cancellation in it, and the fences, look it up)
+            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
+                if self.staged_releases.len() < self.staged_releases.capacity() {
+                    self.staged_releases.push((channel, sent, seq));
+                } else {
+                    self.status.dropped_events.incr();
+                }
+            }
             return;
         }
         self.status.dropped_events.incr();
@@ -1292,30 +1816,56 @@ impl Engine {
             EventKind::NoteOff { .. } | EventKind::Control { cc: 123, .. } => self.owe_release(Some(ev.source)),
             // a pedal lift that does not fit must not leave the pedal holding its notes: owed to
             // its channel, first in the next block (review 6163823108)
-            EventKind::Control { cc: 64, value } if value < 0.5 => self.owe_pedal_lift(channel, ev),
-            EventKind::Control { cc: 121, .. } => self.owe_pedal_lift(channel, ev),
-            EventKind::AllNotesOff { source } => self.owe_release(source),
+            EventKind::Control { cc: 64, value } if value < 0.5 => self.owe_pedal_lift(channel, ev, sent.seq),
+            EventKind::Control { cc: 121, .. } => self.owe_pedal_lift(channel, ev, sent.seq),
+            // an all-notes-off ends its channel's notes: owed to that channel (review 6186630301)
+            EventKind::AllNotesOff { .. } => self.owe_pedal_lift(channel, ev, sent.seq),
             _ => {}
         }
     }
 
+    /// Stage a parameter change on `slot` at `offset` frames into this block: 0 for one to
+    /// apply at once (from the UI, a mapped controller, a retry), its frame for a timed one.
+    /// The changes of a block reach the processor in the order the engine took them: those at
+    /// one frame keep it through the stable sort, and none is moved after its source's other
+    /// events, so an older change never lands after a newer one (review 6185093348: a mouse
+    /// change moved to frame 1 overtook a mapped controller's at frame 0). The sort orders the
+    /// events of one frame by source and MIDI channel before their arrival, so every change is
+    /// staged as [`LIVE_PARAM_SOURCE`] on MIDI channel 0: changes of one parameter from any
+    /// sender compare equal (review 6185392784: a device's change sorted after a later
+    /// `Param`). Counted when the stage is full, reported when its sender asked; returns the
+    /// staged event.
+    fn stage_param(&mut self, slot: usize, mut ev: TimedEvent, offset: u32, sent: Sent) -> Option<TimedEvent> {
+        ev.frame = offset;
+        ev.source = LIVE_PARAM_SOURCE;
+        ev.channel = 0;
+        let staged = self.stage.push(slot, ev);
+        if !staged {
+            self.status.dropped_events.incr();
+        }
+        self.report(sent.report_for(&ev), staged);
+        staged.then_some(ev)
+    }
+
     /// A live event due at `stream_frame`: inside this block at its frame, held when it is due
     /// later, played at once and counted as late when its frame has passed.
-    fn place_timed(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64) {
+    fn place_timed(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, stream_frame: u64, sent: Sent) {
         let start = self.rendered;
         let seq = self.next_seq();
         if stream_frame < start {
             // already past: as soon as possible, and counted
             self.status.late_events.incr();
-            self.place_live(channel, event, 0, seq);
+            self.place_live(channel, event, 0, seq, sent);
         } else if stream_frame < start + self.block_frames as u64 {
-            self.place_live(channel, event, (stream_frame - start) as u32, seq);
+            self.place_live(channel, event, (stream_frame - start) as u32, seq, sent);
         } else {
-            self.hold_live(channel, event, stream_frame, seq);
+            // held with its place in the command stream: checked against the processor, and
+            // reported, when it plays
+            self.hold_live(channel, event, stream_frame, seq, sent);
         }
     }
 
-    fn handle_command(&mut self, cmd: EngineCommand) {
+    fn handle_command(&mut self, cmd: EngineCommand, sent: Sent) {
         match cmd {
             EngineCommand::Play => {
                 if !self.playing {
@@ -1360,13 +1910,18 @@ impl Engine {
             }
             EngineCommand::SetLoopEnabled(b) => self.loop_enabled_override = Some(b),
             EngineCommand::Param { instance, id, value } => {
-                if let Some(slot) = self.plan.slot_of(instance) {
-                    let ev = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id, value });
-                    if !self.stage.push(slot, ev) {
-                        self.status.dropped_events.incr();
+                let ev = TimedEvent::new(0, LIVE_PARAM_SOURCE, 0, EventKind::Param { id, value });
+                match self.plan.slot_of(instance) {
+                    // in order with the UI's live parameter events (one rule for every change)
+                    Some(slot) if sent.seq >= self.plan.built_at(slot) => {
+                        self.stage_param(slot, ev, 0, sent);
                     }
-                } else {
-                    self.status.dropped_events.incr();
+                    // a processor built from the project after this was sent already has its state
+                    Some(_) => self.report(sent.report_for(&ev), false),
+                    None => {
+                        self.status.dropped_events.incr();
+                        self.report(sent.report_for(&ev), false);
+                    }
                 }
             }
             EngineCommand::SetRecording(b) => {
@@ -1379,7 +1934,7 @@ impl Engine {
             EngineCommand::PlayWithCountInBars { bars } => {
                 // the bars of the meter where playback will start, as the ruler shows it there
                 let meter = self.plan.meter.meter_at(rawdawg_types::units::Tick(self.current_tick()));
-                self.handle_command(EngineCommand::PlayWithCountIn { beats: bars.saturating_mul(u32::from(meter.numerator)) });
+                self.handle_command(EngineCommand::PlayWithCountIn { beats: bars.saturating_mul(u32::from(meter.numerator)) }, sent);
             }
             EngineCommand::PlayWithCountIn { beats } => {
                 if !self.playing && self.count_in_left <= 0 {
@@ -1398,12 +1953,17 @@ impl Engine {
             }
             EngineCommand::Live { channel, event } => {
                 let seq = self.next_seq();
-                self.place_live(channel, event, 0, seq)
+                self.place_live(channel, event, 0, seq, sent)
             }
-            EngineCommand::LiveAt { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame),
-            EngineCommand::Panic { source } => self.cancel(source),
+            EngineCommand::LiveAt { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame, sent),
+            // the keys of that source still waiting for their plan were sent before it: ended too
+            EngineCommand::Panic { source } => {
+                self.purge_fenced(source);
+                self.cancel(source);
+            }
             // each number applies once: a second copy would cut the live input sent after it
             EngineCommand::GlobalPanic(PanicEpoch(epoch)) if epoch > self.epoch_seen => {
+                self.purge_fenced(None);
                 self.cancel(None);
                 self.epoch_seen = epoch;
             }
@@ -1727,11 +2287,13 @@ impl Engine {
     /// Offline rendering: whether every streamed clip has the source frames the next
     /// `frames` of transport need (loops disabled); requests what is missing. Call from
     /// the rendering thread, not from an audio callback.
+    ///
+    /// The first call prepares the next block (plan swap, queued input and commands, seek) and
+    /// later calls check that same block, so commands sent while waiting go to the block after
+    /// it. Render it with [`Self::render_block`] and the same `frames`.
     pub fn streams_ready(&mut self, frames: usize) -> bool {
-        // apply queued transport commands first so the position/mode are current
-        while let Some(cmd) = self.commands.pop() {
-            self.commands_applied += 1;
-            self.handle_command(cmd);
+        if self.prepared.is_none() {
+            self.prepare_block(frames.min(self.max_frames));
         }
         if !self.playing || self.mode != TransportMode::Song {
             return true;
@@ -2057,11 +2619,15 @@ impl Engine {
         self.metronome_ring(l, r, done, frames, decay);
     }
 
-    /// Render one block into `out_l`/`out_r` (already zeroed, equal length ≤ max_frames).
-    /// This is the single render path for both real-time and offline operation.
-    pub fn render_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
-        let t0 = std::time::Instant::now();
-        let frames = out_l.len().min(out_r.len()).min(self.max_frames);
+    /// Steps 1–2 of a block: install a waiting plan, then take the held and queued input and the
+    /// commands (transport, keys, parameter changes) and apply a stop's releases.
+    fn prepare_block(&mut self, frames: usize) {
+        // 0. a plan installed directly while the last block was prepared (see `install_plan`)
+        if let Some(mut plan) = self.deferred_plan.take() {
+            plan.migrate_from(&mut self.plan);
+            self.replaced_plan = Some(std::mem::replace(&mut self.plan, plan));
+            self.on_plan_changed();
+        }
         // 1. plan swap at block boundary (refused when retirement is full)
         if self.plans.try_swap_with(&mut self.plan, |new, old| new.migrate_from(old)) {
             self.on_plan_changed();
@@ -2072,6 +2638,7 @@ impl Engine {
         }
         // 2. commands (timed live events due in this block first)
         self.stage.clear();
+        self.staged_releases.clear();
         self.block_frames = frames;
         // the stamp timed input is placed with: odd sequence while its three fields change
         self.status.stamp_seq.fetch_add(1, Ordering::AcqRel);
@@ -2100,22 +2667,33 @@ impl Engine {
         self.deliver_owed_releases();
         self.deliver_owed_pedal_lifts();
         for i in 0..self.due_live.len() {
-            let (channel, event, at, seq) = self.due_live[i];
+            let (channel, event, at, seq, sent) = self.due_live[i];
             if !self.takes_live_input() {
                 // back into the hold at their place (they came from it: there is room)
-                self.hold_live(channel, event, at, seq);
+                self.hold_live(channel, event, at, seq, sent);
                 continue;
             }
             let offset = at.saturating_sub(self.rendered) as u32;
-            self.place_live(channel, event, offset, seq);
+            self.place_live(channel, event, offset, seq, sent);
         }
         self.due_live.clear();
+        // fences whose release has played (or gone) end
+        let mut i = 0;
+        while i < self.release_fences.len() {
+            if self.fence_due(&self.release_fences[i], None).is_some() {
+                i += 1;
+            } else {
+                self.release_fences.swap_remove(i);
+            }
+        }
         // timed input sent by the threads that received it, then the UI's commands. A panic of
         // every source is numbered, and so is the live input sent after it: live input sent
         // before a panic already applied is dropped (it ended), and live input sent after one
         // still queued waits until the commands reach it. Each queue gives at most what it held
         // when the block began, and never more than MAX_INPUTS_PER_BLOCK: a producer refilling
         // the slots this frees cannot keep the callback busy.
+        // commands that waited for a plan installed now come before the ones still queued
+        self.release_fenced(MAX_INPUTS_PER_BLOCK);
         let mut live_budget = self.live_in.len().min(MAX_INPUTS_PER_BLOCK);
         let mut command_budget = self.commands.len().min(MAX_INPUTS_PER_BLOCK);
         loop {
@@ -2130,16 +2708,17 @@ impl Engine {
                     continue;
                 }
                 match q.input {
-                    LiveInput::Event { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame),
+                    LiveInput::Event { channel, event, stream_frame } => self.place_timed(channel, event, stream_frame, Sent::DIRECT),
                     LiveInput::Cancel { source } => self.cancel(Some(source)),
                 }
             }
             let epoch = self.epoch_seen;
             while command_budget > 0 && self.takes_command() {
-                let Some(cmd) = self.commands.pop() else { break };
+                let Some(Queued { cmd, receipt }) = self.commands.pop() else { break };
                 command_budget -= 1;
+                let sent = Sent { seq: self.commands_applied, receipt };
                 self.commands_applied += 1;
-                self.handle_command(cmd);
+                self.take_command(cmd, sent);
                 if self.epoch_seen != epoch {
                     break;
                 }
@@ -2158,6 +2737,26 @@ impl Engine {
                 self.release(Some(EventSource::Transport));
             }
         }
+        self.prepared = Some(frames);
+    }
+
+    /// Render one block into `out_l`/`out_r` (already zeroed, equal length ≤ max_frames).
+    /// This is the single render path for both real-time and offline operation.
+    pub fn render_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        let t0 = std::time::Instant::now();
+        let frames = out_l.len().min(out_r.len()).min(self.max_frames);
+        // the block `streams_ready` prepared, or a new one
+        let frames = match self.prepared {
+            Some(p) => {
+                debug_assert_eq!(p, frames, "render the block streams_ready prepared, with its length");
+                p.min(frames)
+            }
+            None => {
+                self.prepare_block(frames);
+                frames
+            }
+        };
+        self.prepared = None;
         // 3. transport schedule
         self.schedule_block(frames);
         // the recorder gets the live events this block plays, now that no input can drop them,
@@ -2421,7 +3020,9 @@ impl Engine {
         self.status.transport_clock.store(self.transport_clock, Ordering::Relaxed);
         // last of the block's transport state: a reader that sees these commands applied also
         // sees what the block recorded and the transport it left (EngineHandle::applied)
-        self.status.commands_applied.store(self.commands_applied, Ordering::Release);
+        // (a command still waiting for its plan is not applied, nor any after it)
+        let applied = self.fenced.front().map_or(self.commands_applied, |(_, sent)| sent.seq);
+        self.status.commands_applied.store(applied, Ordering::Release);
         self.status.blocks.incr();
         self.status.frames.fetch_add(frames as u64, Ordering::Relaxed);
         self.rendered += frames as u64;
@@ -2474,7 +3075,7 @@ mod tests {
         assert!(live.send_event(ch, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9), 256 + 10));
         // a second copy of the same number (what a panic retried by its caller used to be):
         // applied again it would cut the note sent after the first
-        assert!(handle.commands.push(EngineCommand::GlobalPanic(PanicEpoch(1))).is_ok());
+        assert!(handle.commands.push(Queued { cmd: EngineCommand::GlobalPanic(PanicEpoch(1)), receipt: false }).is_ok());
         assert!(peak(&mut engine, 40) > 0.01, "the copy of the panic erased the note sent after it");
     }
 }

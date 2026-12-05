@@ -40,6 +40,11 @@ pub struct ChannelNode {
     pub fingerprint: u64,
     /// The live instance with this id matches `fingerprint`: migrate its state on swap.
     pub carry_over: bool,
+    /// Where in the app's command stream this processor was built from the project: parameter
+    /// events sent before it are superseded by that state. Set when the plan is published
+    /// ([`crate::engine::EngineHandle::publish_plan`]) and kept from the previous plan when the
+    /// processor carries over ([`Plan::migrate_from`]).
+    pub built_at: u64,
     pub gain: Smoother,
     pub pan_l: f32,
     pub pan_r: f32,
@@ -72,6 +77,9 @@ pub struct MixerNode {
     pub peak_r: f32,
     pub inserts: Vec<InsertNode>,
     pub sends: Vec<SendNode>,
+    /// Indices into `sends` in [`SendKey`] order, prepared off-thread so migration matches the
+    /// sends of two plans in one linear merge.
+    pub send_order: Vec<usize>,
     /// External sidechain input summed from `sidechain` sends.
     pub sidechain: AudioBuffer,
     pub sidechain_fed: bool,
@@ -89,6 +97,8 @@ pub struct InsertNode {
     pub processor: Box<dyn Processor>,
     pub fingerprint: u64,
     pub carry_over: bool,
+    /// As [`ChannelNode::built_at`].
+    pub built_at: u64,
     pub bypass: bool,
     pub has_mix: bool,
     pub mix: Smoother,
@@ -102,6 +112,8 @@ pub struct InsertNode {
 /// A send edge into another mixer channel (main input or sidechain).
 pub struct SendNode {
     pub target_index: usize,
+    /// What makes this send the same edge in another plan (indices may differ between plans).
+    pub key: SendKey,
     pub gain: Smoother,
     pub pre_fader: bool,
     pub sidechain: bool,
@@ -109,8 +121,15 @@ pub struct SendNode {
     pub comp: [DelayLine; 2],
 }
 
-/// Sends per mixer node whose state carries over a recompile (more keep working, fresh).
-const MAX_SENDS_MATCHED: usize = 32;
+/// A send's identity across recompiles: its target, kind, and which of the strip's sends with
+/// that target and kind it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SendKey {
+    pub target: MixerChannelId,
+    pub sidechain: bool,
+    pub pre_fader: bool,
+    pub ordinal: u32,
+}
 
 /// Continue a running processor in the new plan (see [`Plan::migrate_from`]).
 fn carry_processor(new: &mut Box<dyn Processor>, old: &mut Box<dyn Processor>) {
@@ -125,6 +144,9 @@ fn carry_processor(new: &mut Box<dyn Processor>, old: &mut Box<dyn Processor>) {
 /// Everything the RT thread needs; immutable topology, mutable DSP state.
 pub struct Plan {
     pub revision: u64,
+    /// Commands the app had sent when it published this plan ([`crate::engine::EngineHandle::publish_plan`]);
+    /// parameter events among them are superseded for processors this plan built fresh.
+    pub commands_before: u64,
     pub sample_rate: SampleRate,
     pub max_frames: usize,
     pub channels: Vec<ChannelNode>,
@@ -489,6 +511,10 @@ pub fn compile_with(
 ) -> Result<CompileOutput, CompileError> {
     let mut missing_plugins: Vec<String> = Vec::new();
     rawdawg_project::validate(project).map_err(|e| CompileError::Invalid(e.to_string()))?;
+    let sends: usize = project.mixer.channels.iter().map(|m| m.sends.len()).sum();
+    if sends > limits.max_sends as usize {
+        return Err(CompileError::Limit(format!("{sends} sends (at most {}); remove some to play the project", limits.max_sends)));
+    }
     if project.channels.len() + project.mixer.channels.len() > limits.max_processing_nodes as usize {
         return Err(CompileError::Limit(format!("{} processing nodes (max {})", project.channels.len() + project.mixer.channels.len(), limits.max_processing_nodes)));
     }
@@ -538,6 +564,7 @@ pub fn compile_with(
                 processor,
                 fingerprint,
                 carry_over,
+                built_at: 0,
                 bypass: inst.bypass,
                 has_mix,
                 mix: Smoother::new(if has_mix { inst.mix } else { 1.0 }, 0.01, sr as f32),
@@ -546,13 +573,19 @@ pub fn compile_with(
                 slot,
             });
         }
-        let sends = m
+        let mut keys: Vec<SendKey> = Vec::with_capacity(m.sends.len());
+        let sends: Vec<SendNode> = m
             .sends
             .iter()
             .filter_map(|snd| {
                 let target_index = project.mixer.channels.iter().position(|c| c.id == snd.target_id)?;
+                let (sidechain, pre_fader) = (snd.sidechain, snd.tap == rawdawg_project::SendTap::PreFader);
+                let ordinal = keys.iter().filter(|k| (k.target, k.sidechain, k.pre_fader) == (snd.target_id, sidechain, pre_fader)).count() as u32;
+                let key = SendKey { target: snd.target_id, sidechain, pre_fader, ordinal };
+                keys.push(key);
                 Some(SendNode {
                     target_index,
+                    key,
                     gain: Smoother::new(snd.level_db.to_linear() as f32, 0.01, sr as f32),
                     pre_fader: snd.tap == rawdawg_project::SendTap::PreFader,
                     sidechain: snd.sidechain,
@@ -561,6 +594,8 @@ pub fn compile_with(
                 })
             })
             .collect();
+        let mut send_order: Vec<usize> = (0..sends.len()).collect();
+        send_order.sort_by_key(|&k| sends[k].key);
         mixer.push(MixerNode {
             id: m.id,
             name: m.name.clone(),
@@ -574,6 +609,7 @@ pub fn compile_with(
             peak_r: 0.0,
             inserts,
             sends,
+            send_order,
             sidechain: AudioBuffer::new(2, max_frames),
             sidechain_fed: false,
             comp_frames: 0,
@@ -644,6 +680,7 @@ pub fn compile_with(
             processor,
             fingerprint,
             carry_over,
+            built_at: 0,
             gain: Smoother::new(c.gain_db.to_linear() as f32, 0.01, sr as f32),
             pan_l: pl,
             pan_r: pr,
@@ -761,6 +798,7 @@ pub fn compile_with(
     let _ = Db::UNITY;
     let plan = Plan {
         revision,
+        commands_before: 0,
         sample_rate: rate,
         max_frames,
         channels,
@@ -804,6 +842,7 @@ impl Plan {
         let sr = rate.as_f64() as f32;
         Self {
             revision: 0,
+            commands_before: 0,
             sample_rate: rate,
             max_frames,
             channels: vec![],
@@ -820,6 +859,7 @@ impl Plan {
                 peak_r: 0.0,
                 inserts: vec![],
                 sends: vec![],
+                send_order: vec![],
                 sidechain: AudioBuffer::new(2, max_frames),
                 sidechain_fed: false,
                 comp_frames: 0,
@@ -848,6 +888,27 @@ impl Plan {
         }
     }
 
+    /// Mark every processor as built at `commands_before` in the app's command stream (non-RT,
+    /// before publishing; carried-over processors take their own boundary back on migration).
+    pub fn stamp_commands_before(&mut self, commands_before: u64) {
+        self.commands_before = commands_before;
+        for c in &mut self.channels {
+            c.built_at = commands_before;
+        }
+        for i in self.mixer.iter_mut().flat_map(|m| m.inserts.iter_mut()) {
+            i.built_at = commands_before;
+        }
+    }
+
+    /// Command-stream boundary of a slot's processor (0: none, nothing is superseded).
+    pub fn built_at(&self, slot: usize) -> u64 {
+        match self.slots.get(slot) {
+            Some(Slot::Channel(ci)) => self.channels.get(*ci).map_or(0, |c| c.built_at),
+            Some(Slot::Insert { mixer, insert }) => self.mixer.get(*mixer).and_then(|m| m.inserts.get(*insert)).map_or(0, |i| i.built_at),
+            None => 0,
+        }
+    }
+
     pub fn channel_index(&self, id: ChannelId) -> Option<usize> {
         self.channels.iter().position(|c| c.id == id)
     }
@@ -857,6 +918,15 @@ impl Plan {
         self.slot_instances.iter().position(|x| *x == id)
     }
 
+    /// The processor of instance `id`, and whether it is carried over from the plan playing
+    /// (`false`: built from the project for this plan).
+    pub fn processor_of(&self, id: InstanceId) -> Option<(&dyn Processor, bool)> {
+        match self.slots.get(self.slot_of(id)?)? {
+            Slot::Channel(ci) => self.channels.get(*ci).map(|c| (c.processor.as_ref(), c.carry_over)),
+            Slot::Insert { mixer, insert } => self.mixer.get(*mixer)?.inserts.get(*insert).map(|i| (i.processor.as_ref(), i.carry_over)),
+        }
+    }
+
     /// RT-safe, bounded: move live state from `old` into this plan, so a recompile changes
     /// only what was edited.
     ///
@@ -864,11 +934,14 @@ impl Plan {
     ///   processors are swapped in whole (voices, delay lines, reverb tails, envelopes and
     ///   smoothers continue sample for sample); hosted plugins move their running audio half
     ///   through `migrate_from`.
-    /// - Latency compensation and dry lines, gain and mix smoothers of channels, mixer nodes,
-    ///   inserts and sends that still exist carry their contents when their lengths match.
+    /// - Latency compensation and dry lines of channels, mixer nodes, inserts and sends that
+    ///   still exist carry their contents when their lengths match.
+    /// - Their gain and mix smoothers continue from the level that is playing toward the value
+    ///   this plan was compiled with: an edited volume glides to the new value, an unchanged
+    ///   one stays where it is.
     /// - The master limiter keeps its envelope and lookahead.
     ///
-    /// Only pointer swaps and smoother snaps; `old` ends up holding the fresh state and is
+    /// Only pointer swaps and smoother hand-overs; `old` ends up holding the fresh state and is
     /// retired off the audio thread.
     pub fn migrate_from(&mut self, old: &mut Plan) {
         if old.sample_rate != self.sample_rate || old.max_frames != self.max_frames {
@@ -878,8 +951,9 @@ impl Plan {
             let Some(prev) = old.channels.iter_mut().find(|o| o.instance_id == node.instance_id) else { continue };
             if node.carry_over {
                 carry_processor(&mut node.processor, &mut prev.processor);
+                node.built_at = prev.built_at;
             }
-            node.gain.snap(prev.gain.current());
+            node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
             }
@@ -887,11 +961,8 @@ impl Plan {
         for mi in 0..self.mixer.len() {
             let id = self.mixer[mi].id;
             let Some(pi) = old.mixer.iter().position(|o| o.id == id) else { continue };
-            // send targets by id (mixer indices may differ between plans)
-            let targets: [Option<MixerChannelId>; MAX_SENDS_MATCHED] = std::array::from_fn(|k| self.mixer[mi].sends.get(k).map(|s| self.mixer[s.target_index].id));
-            let prev_targets: [Option<MixerChannelId>; MAX_SENDS_MATCHED] = std::array::from_fn(|k| old.mixer[pi].sends.get(k).map(|s| old.mixer[s.target_index].id));
             let (node, prev) = (&mut self.mixer[mi], &mut old.mixer[pi]);
-            node.gain.snap(prev.gain.current());
+            node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
             }
@@ -899,22 +970,28 @@ impl Plan {
                 let Some(p) = prev.inserts.iter_mut().find(|o| o.instance_id == ins.instance_id) else { continue };
                 if ins.carry_over {
                     carry_processor(&mut ins.processor, &mut p.processor);
+                    ins.built_at = p.built_at;
                 }
-                ins.mix.snap(p.mix.current());
+                ins.mix.continue_from(&p.mix);
                 if ins.latency == p.latency {
                     std::mem::swap(&mut ins.dry, &mut p.dry);
                 }
             }
-            let mut used = [false; MAX_SENDS_MATCHED];
-            for (k, send) in node.sends.iter_mut().enumerate().take(MAX_SENDS_MATCHED) {
-                let found = (0..prev.sends.len().min(MAX_SENDS_MATCHED))
-                    .find(|&j| !used[j] && prev_targets[j] == targets[k] && prev.sends[j].sidechain == send.sidechain && prev.sends[j].pre_fader == send.pre_fader);
-                if let Some(j) = found {
-                    used[j] = true;
-                    let p = &mut prev.sends[j];
-                    send.gain.snap(p.gain.current());
-                    if send.comp_frames == p.comp_frames {
-                        std::mem::swap(&mut send.comp, &mut p.comp);
+            // the same edges in both plans: one merge over the key orders prepared at compile time
+            let (mut a, mut b) = (0, 0);
+            while a < node.send_order.len() && b < prev.send_order.len() {
+                let (k, j) = (node.send_order[a], prev.send_order[b]);
+                match node.sends[k].key.cmp(&prev.sends[j].key) {
+                    std::cmp::Ordering::Less => a += 1,
+                    std::cmp::Ordering::Greater => b += 1,
+                    std::cmp::Ordering::Equal => {
+                        let (send, p) = (&mut node.sends[k], &mut prev.sends[j]);
+                        send.gain.continue_from(&p.gain);
+                        if send.comp_frames == p.comp_frames {
+                            std::mem::swap(&mut send.comp, &mut p.comp);
+                        }
+                        a += 1;
+                        b += 1;
                     }
                 }
             }
