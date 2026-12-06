@@ -3745,6 +3745,7 @@ dependencies = [
  "proptest",
  "rawdawg-transport",
  "rawdawg-types",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

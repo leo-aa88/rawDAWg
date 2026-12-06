@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const PRESET_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -197,113 +197,146 @@ pub struct PresetFile {
     pub assets: Vec<(String, Vec<u8>)>,
 }
 
-/// Write a preset archive atomically (temp file + rename). Creates missing folders and replaces
-/// a file already at `path`.
+/// Write a preset archive at `path`, replacing a file already there; creates missing folders.
+/// The archive is written into a staging file of its own, created exclusively under a fresh name
+/// (an existing name, which may be a link to another preset, is never opened), then renamed into
+/// place: the rename replaces the directory entry at `path` and never writes through a link.
 pub fn write_preset(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
-    manifest.validate()?;
-    create_parent(path)?;
-    replace_with_archive(path, manifest, assets)
+    write_staged(path, manifest, assets, staging_names(path), |from, to| Ok(std::fs::rename(from, to)?), true)
 }
 
 /// [`write_preset`] for a writer that must stay out of the user preset library `library` (an
-/// export, a rack or effect preset): the library's files are published only under its lock,
-/// with a name check, never over another file. The folder checked is the one the writer opens:
-/// where `path`'s folder will be once the missing folders are created ([`resolve_dir_for_write`]),
-/// before creating them, and again, as it then really is, before writing. A destination whose
-/// place cannot be told before creating it is refused. Accepted limitation: another program
-/// replacing a folder on the way with a link between the second check and the write.
+/// export, a rack or effect preset): the library's files are published only under its lock, with
+/// a name check, never over another file. The folder compared with the library is where the file
+/// is published ([`Place`]: by file-system identity, so links, bind mounts and junctions are the
+/// library too, and by the names still to be created): before any folder is created, and again
+/// right before the rename, once the folders exist. A destination whose place cannot be told
+/// before creating its folders is refused. Accepted limitation: another program replacing a
+/// folder on the way between that last check and the rename.
 pub fn write_preset_outside(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)], library: &Path) -> Result<(), PresetError> {
     let folder = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
     check_outside(folder, library)?;
-    manifest.validate()?;
-    create_parent(path)?;
-    check_outside(folder, library)?;
-    replace_with_archive(path, manifest, assets)
-}
-
-fn replace_with_archive(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
-    let tmp = path.with_extension("rawdawgpreset.tmp");
-    write_archive(std::fs::File::create(&tmp)?, manifest, assets)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    write_staged(
+        path,
+        manifest,
+        assets,
+        staging_names(path),
+        |from, to| {
+            check_outside(folder, library)?;
+            Ok(std::fs::rename(from, to)?)
+        },
+        true,
+    )
 }
 
 fn check_outside(folder: &Path, library: &Path) -> Result<(), PresetError> {
     let unclear = |p: &Path| PresetError::UnclearDestination(p.display().to_string());
-    let library = resolve_dir_for_write(library).ok_or_else(|| unclear(library))?;
-    let folder_at = resolve_dir_for_write(folder).ok_or_else(|| unclear(folder))?;
-    if same_place(&folder_at, &library) { Err(PresetError::InLibrary) } else { Ok(()) }
+    let library_at = Place::of(library).ok_or_else(|| unclear(library))?;
+    let folder_at = Place::of(folder).ok_or_else(|| unclear(folder))?;
+    if folder_at == library_at { Err(PresetError::InLibrary) } else { Ok(()) }
 }
 
-/// Where the folder `dir` is once `create_dir_all` has made what is missing of it: the nearest
-/// part that exists, as the file system resolves it (links, `..`, letter case), followed by the
-/// names still to be created. `None` when that cannot be told before creating them (a `..` among
-/// the missing part, which resolves through a folder not made yet) or the existing part cannot be
-/// resolved for another reason than being missing. On Windows `std::path::absolute` has already
-/// taken `..` off the path text (`GetFullPathNameW`), as Windows does when it opens a path, so a
-/// `..` never reaches the missing part there.
-pub fn resolve_dir_for_write(dir: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let abs = std::path::absolute(dir).ok()?;
-    let mut existing = abs.as_path();
-    let mut missing: Vec<Component<'_>> = Vec::new();
-    loop {
-        match std::fs::canonicalize(existing) {
-            Ok(mut out) => {
-                for c in missing.iter().rev() {
-                    match c {
-                        Component::Normal(name) => out.push(name),
-                        Component::CurDir => {}
-                        _ => return None,
+/// Where a folder is, or will be once `create_dir_all` has made what is missing of it: the
+/// nearest part that exists, by file-system identity (device and inode on Unix, volume serial
+/// number and file index on Windows; every alias of a folder, a link, a bind mount or a junction,
+/// is the same folder), followed by the names still to be created.
+#[derive(Debug)]
+struct Place {
+    existing: same_file::Handle,
+    missing: Vec<std::ffi::OsString>,
+}
+
+impl Place {
+    /// `None` when the place cannot be told before creating folders: a `..` among the missing
+    /// names (it resolves through a folder not made yet; on Windows `std::path::absolute` has
+    /// already taken `..` off the path text, as Windows does when it opens a path), or an
+    /// existing part that cannot be opened for another reason than being missing.
+    fn of(dir: &Path) -> Option<Place> {
+        use std::path::Component;
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let abs = std::path::absolute(dir).ok()?;
+        let mut existing = abs.as_path();
+        let mut missing: Vec<Component<'_>> = Vec::new();
+        loop {
+            match std::fs::metadata(existing) {
+                Ok(_) => {
+                    let handle = same_file::Handle::from_path(existing).ok()?;
+                    let mut names = Vec::new();
+                    for c in missing.iter().rev() {
+                        match c {
+                            Component::Normal(name) => names.push(name.to_os_string()),
+                            Component::CurDir => {}
+                            _ => return None,
+                        }
                     }
+                    return Some(Place { existing: handle, missing: names });
                 }
-                return Some(out);
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(existing.components().next_back()?);
+                    existing = existing.parent()?;
+                }
+                Err(_) => return None,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                missing.push(existing.components().next_back()?);
-                existing = existing.parent()?;
-            }
-            Err(_) => return None,
         }
     }
 }
 
-/// Whether two resolved folders are one: compared without letter case where the file system
-/// usually ignores it (the names still to be created were not resolved by it).
-fn same_place(a: &Path, b: &Path) -> bool {
-    if cfg!(any(windows, target_os = "macos")) { a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() } else { a == b }
+impl PartialEq for Place {
+    /// The same existing folder, and the same names to be created below it (compared without
+    /// letter case where the file system usually ignores it).
+    fn eq(&self, other: &Place) -> bool {
+        let same_name = |a: &std::ffi::OsString, b: &std::ffi::OsString| {
+            if cfg!(any(windows, target_os = "macos")) { a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() } else { a == b }
+        };
+        self.existing == other.existing && self.missing.len() == other.missing.len() && self.missing.iter().zip(&other.missing).all(|(a, b)| same_name(a, b))
+    }
 }
 
 /// Write a preset archive at `path` only if nothing is there yet. The archive is completed and
 /// synced in a temporary file of its own, then hard-linked into place: one atomic step that
 /// fails with [`std::io::ErrorKind::AlreadyExists`] (as `PresetError::Io`) instead of
-/// replacing a file that appeared meanwhile, also one another process wrote. Readers never see
-/// a partial preset under `path`. A file system without hard links gets an error before
-/// anything exists at `path`; the temporary file is always removed.
+/// replacing a file another writer published meanwhile.
 pub fn write_preset_new(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
+    write_preset_new_with(path, manifest, assets, staging_names(path), |from, to| std::fs::hard_link(from, to))
+}
+
+/// Fresh staging file names beside `path`: a short hidden name with another extension, whatever
+/// the preset is called (a name the file system takes as a preset is never too long for its
+/// staging file); listings never pick it up. The names are hard to guess, but are not trusted:
+/// each is created exclusively (`write_staged`).
+fn staging_names(path: &Path) -> impl Fn(u32) -> std::path::PathBuf + '_ {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    // a short hidden name with another extension, whatever the preset is called (a name the file
-    // system takes as a preset is never too long for its staging file); listings never pick it up
-    let staging = |attempt: u32| path.with_file_name(format!(".rawdawg-{:x}-{n:x}-{nanos:x}-{attempt}.tmp", std::process::id()));
-    write_preset_new_with(path, manifest, assets, staging, |from, to| std::fs::hard_link(from, to))
+    move |attempt: u32| path.with_file_name(format!(".rawdawg-{:x}-{n:x}-{nanos:x}-{attempt}.tmp", std::process::id()))
 }
 
 /// [`write_preset_new`] with the staging names and the publishing step passed in (tests
-/// recreate leftovers and inject failures). The staging file is created exclusively, so a name
-/// left behind by an earlier run (which may still be a link to a published preset) is never
-/// written into: the next name is tried, and only a file this call created is removed.
+/// recreate leftovers and inject failures).
 fn write_preset_new_with(
     path: &Path,
     manifest: &PresetManifest,
     assets: &[(String, Vec<u8>)],
     staging: impl Fn(u32) -> std::path::PathBuf,
     link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), PresetError> {
+    write_staged(path, manifest, assets, staging, |from, to| Ok(link(from, to)?), false)
+}
+
+/// Write the archive into a staging file created exclusively (a name left behind by an earlier
+/// run, or a link someone put there, is never written into: the next name is tried, and only a
+/// file this call created is removed), then `publish` it at `path` (`moves`: the publishing step
+/// takes the staging file away, as a rename does; otherwise, as for a hard link, it is removed).
+fn write_staged(
+    path: &Path,
+    manifest: &PresetManifest,
+    assets: &[(String, Vec<u8>)],
+    staging: impl Fn(u32) -> std::path::PathBuf,
+    publish: impl FnOnce(&Path, &Path) -> Result<(), PresetError>,
+    moves: bool,
 ) -> Result<(), PresetError> {
     manifest.validate()?;
     create_parent(path)?;
@@ -320,8 +353,10 @@ fn write_preset_new_with(
         }
     }
     let Some((tmp, file)) = owned else { return Err(PresetError::Io(std::io::Error::other("no free staging file name"))) };
-    let result = write_archive(file, manifest, assets).and_then(|()| link(&tmp, path).map_err(PresetError::from));
-    let _ = std::fs::remove_file(&tmp);
+    let result = write_archive(file, manifest, assets).and_then(|()| publish(&tmp, path));
+    if result.is_err() || !moves {
+        let _ = std::fs::remove_file(&tmp);
+    }
     result?;
     // make the new name durable too (POSIX: the directory entry is in the parent)
     #[cfg(unix)]
@@ -645,6 +680,64 @@ mod tests {
         write_preset_outside(&elsewhere, &manifest(), &[], &library).unwrap();
         assert_eq!(read_preset(&elsewhere).unwrap().manifest.name, "Test Sound");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_staging_name_already_taken_by_a_link_is_never_written_through() {
+        // an exporter that opened a known staging name with `File::create` followed a link there
+        // and truncated the preset it points to, before any check of where it publishes
+        let root = std::env::temp_dir().join(format!("rawdawg-preset-staging-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let library = root.join("presets");
+        let saved = library.join("Shared Pad.rawdawgpreset");
+        write_preset(&saved, &manifest(), &[]).unwrap();
+        let bytes = std::fs::read(&saved).unwrap();
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let target = out.join("Copy.rawdawgpreset");
+        let mut copy = manifest();
+        copy.name = "Copy".into();
+        // the name the writer used to stage in, and the first staging names, link to the preset
+        std::fs::hard_link(&saved, target.with_extension("rawdawgpreset.tmp")).unwrap();
+        let staging = |attempt: u32| out.join(format!("stage-{attempt}.tmp"));
+        std::fs::hard_link(&saved, staging(0)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&saved, staging(1)).unwrap();
+        #[cfg(not(unix))]
+        std::fs::hard_link(&saved, staging(1)).unwrap();
+        write_preset_outside(&target, &copy, &[], &library).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes, "the library preset is untouched");
+        write_staged(&target, &copy, &[], staging, |from, to| Ok(std::fs::rename(from, to)?), true).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes, "the taken names were skipped, not written into");
+        assert!(staging(0).exists() && staging(1).exists(), "the links are left as they were");
+        assert!(!staging(2).exists(), "the staging file it made was renamed into place");
+        assert_eq!(read_preset(&target).unwrap().manifest.name, "Copy");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A bind mount of the library: a second path to the same folder that `canonicalize` does not
+    /// resolve. Needs a bind mount, so it is run by hand (Linux; no root where unprivileged user
+    /// namespaces are allowed), from the workspace:
+    ///
+    /// `B=$(mktemp -d) && mkdir -p $B/library $B/alias && RAWDAWG_TEST_BIND=$B unshare -rm sh -c 'mount --bind $RAWDAWG_TEST_BIND/library $RAWDAWG_TEST_BIND/alias && cargo test -p rawdawg-project --lib a_bind_mounted -- --ignored'`
+    #[test]
+    #[ignore = "needs a bind mount of RAWDAWG_TEST_BIND/library on RAWDAWG_TEST_BIND/alias; see the doc comment"]
+    fn a_bind_mounted_alias_of_the_library_is_the_library() {
+        let root = std::path::PathBuf::from(std::env::var_os("RAWDAWG_TEST_BIND").expect("RAWDAWG_TEST_BIND"));
+        let (library, alias) = (root.join("library"), root.join("alias"));
+        assert_ne!(std::fs::canonicalize(&library).unwrap(), std::fs::canonicalize(&alias).unwrap(), "paths do not tell them apart");
+        let saved = library.join("Shared Pad.rawdawgpreset");
+        write_preset(&saved, &manifest(), &[]).unwrap();
+        assert!(alias.join("Shared Pad.rawdawgpreset").exists(), "the alias shows the library");
+        let bytes = std::fs::read(&saved).unwrap();
+        let mut other = manifest();
+        other.name = "Other".into();
+        let r = write_preset_outside(&alias.join("Shared Pad.rawdawgpreset"), &other, &[], &library);
+        assert!(matches!(r, Err(PresetError::InLibrary)), "{r:?}");
+        let r = write_preset_outside(&alias.join("New.rawdawgpreset"), &other, &[], &library);
+        assert!(matches!(r, Err(PresetError::InLibrary)), "{r:?}");
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes, "the library preset is untouched");
+        assert!(!library.join("New.rawdawgpreset").exists(), "nothing added");
     }
 
     #[test]

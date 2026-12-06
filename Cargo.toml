@@ -27,6 +27,10 @@ directories = "6.0.0"
 # Full Unicode case folding (CaseFolding.txt, C+F) for comparing user preset names: a name differing
 # only in letter case is the same name, in every script ("Σ" and "ς", "Maße" and "MASSE").
 unicase = "2.10.0"
+# File-system identity of folders (device and inode on Unix, volume and file index on Windows):
+# a preset written outside the library must not land in it through any alias (links, bind
+# mounts, junctions). Already in the lock file through walkdir.
+same-file = "1.0.6"
 # The OS trash for a project Save As replaced (Recycle Bin / freedesktop trash; ADR 0009). No
 # jiff dates or D-Bus portal: only moving a folder to the trash is used.
 trash = { version = "5.4.0", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded"] }

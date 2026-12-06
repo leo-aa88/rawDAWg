@@ -17,6 +17,7 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
 zip = { workspace = true }
+same-file = { workspace = true }
 
 # The freedesktop trash's dates are in local time (`replace::move_into_trash`).
 [target.'cfg(target_os = "linux")'.dependencies]
