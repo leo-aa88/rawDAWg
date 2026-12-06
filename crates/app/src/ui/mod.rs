@@ -340,8 +340,11 @@ pub(crate) struct App {
     screenshot_requested: bool,
     /// Set when a same-frame `Ctrl+S` follows `Enter` in the mixer rename dialog and must run after it commits.
     deferred_save: bool,
-    /// The last frame ran the UI (`draw_parts`); false after a logic-only frame (hidden window).
-    drew_last_frame: bool,
+    /// The input time of the last frame whose UI ran (`draw_parts`). A UI frame starts an egui
+    /// pass, which gives the input a new time before `logic` runs; a logic-only frame (hidden
+    /// window) runs no pass and leaves it as it was. So `logic` sees this time again exactly when
+    /// no UI runs after it in the same frame.
+    ui_input_time: Option<f64>,
     /// The user took a close back in this frame (`keep_open`): this frame's close request stays
     /// cancelled, whatever looks at it later in the frame.
     close_taken_back: bool,
@@ -486,7 +489,7 @@ impl App {
             started: std::time::Instant::now(),
             screenshot_requested: false,
             deferred_save: false,
-            drew_last_frame: false,
+            ui_input_time: None,
             close_taken_back: false,
             focused_layer: None,
             session: 0,
@@ -2754,9 +2757,11 @@ impl App {
     /// What eframe's `logic` runs every frame, also when the window is hidden and no UI runs.
     pub(crate) fn logic_pass(&mut self, ctx: &egui::Context) {
         self.step(ctx);
-        // the UI takes a save's answer at the end of its frame; with the window hidden (the last
-        // frame drew nothing) no click or key can take the close back, so take it here
-        if !std::mem::take(&mut self.drew_last_frame) {
+        // the UI takes a save's answer at the end of its frame, after its input; only in a frame
+        // in which no UI runs (the window hidden: no click or key can take the close back) is it
+        // taken here. Decided by this frame, not the last one: the first frame shown again after
+        // a hidden one carries input of its own
+        if self.ui_input_time == Some(ctx.input(|i| i.time)) {
             presets::take_save_answer(self, ctx);
         }
     }
@@ -2939,7 +2944,7 @@ impl App {
         // closes the window only if the close still stands
         self.hold_close_for_new_preset_save(ui.ctx());
         presets::take_save_answer(self, ui.ctx());
-        self.drew_last_frame = true;
+        self.ui_input_time = Some(ui.ctx().input(|i| i.time));
     }
 
     fn editor_contents(&mut self, ui: &mut egui::Ui) {

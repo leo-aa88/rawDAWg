@@ -1604,6 +1604,95 @@ fn saving_a_preset_under_a_taken_name_is_refused_with_the_row_left_open() {
 }
 
 #[test]
+fn names_that_differ_only_in_case_outside_ascii_are_the_same_preset_name() {
+    use super::presets::DUPLICATE_NAME;
+    let mut h = Harness::new(None);
+    // Greek capital sigma and final sigma, and German sharp s and its capitals, differ only in
+    // case (Unicode case folding), though lowercasing keeps each pair apart
+    for (first, then) in [("Σ", "ς"), ("Maße", "MASSE")] {
+        let before = user_preset_files(&h).len();
+        h.app.status_line.clear();
+        save_preset_as(&mut h, first);
+        assert!(h.app.status_line.starts_with("Saved preset"), "{first:?}: {}", h.app.status_line);
+        assert_eq!(user_preset_files(&h).len(), before + 1);
+        h.app.status_line.clear();
+        save_preset_as(&mut h, then);
+        assert!(save_row_says_taken(&mut h) && h.app.status_line == DUPLICATE_NAME, "{then:?} after {first:?} is refused: {}", h.app.status_line);
+        assert_eq!(user_preset_files(&h).len(), before + 1, "{then:?} wrote no file");
+    }
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Click `menu`, then the menu's `item` (the popup is drawn last, so its button is the last of
+/// that label).
+fn click_menu_item(h: &mut Harness, menu: &str, item: &str) {
+    let open = h.scroll_into_view(menu, |h| h.node(menu));
+    h.click_at(open.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    let at = h.drawn_nodes().into_iter().filter(|(t, _)| t == item).map(|(_, r)| r).next_back().unwrap_or_else(|| panic!("{item:?} not in {menu:?}"));
+    h.click_at(at.center(), egui::PointerButton::Primary);
+}
+
+#[test]
+fn preset_files_saved_elsewhere_never_write_into_the_preset_library() {
+    // only Save as preset writes into the library (under its lock, never over a file): Export,
+    // rack presets and effect presets refuse it, by any spelling of the folder
+    let mut h = Harness::new(None);
+    let existing = put_user_preset(&h, "Shared Pad.rawdawgpreset", "Shared Pad");
+    let bytes = std::fs::read(&existing).unwrap();
+    let library = user_preset_dir(&h);
+    // (`sub/..` is the library itself, though not the same path as written)
+    std::fs::create_dir_all(library.join("sub")).unwrap();
+    let targets = [library.join("Copy.rawdawgpreset"), existing.clone(), library.join("sub").join("..").join("Copy.rawdawgpreset")];
+    let open = h.scroll_into_view("Save as preset…", |h| h.node("Save as preset…"));
+    h.click_at(open.center(), egui::PointerButton::Primary);
+    for target in &targets {
+        h.app.synth_panel.presets.export_path = target.display().to_string();
+        click(&mut h, "Export");
+        assert!(h.app.status_line.starts_with("Not exported"), "{}: {}", target.display(), h.app.status_line);
+        assert_eq!(user_preset_files(&h), vec![existing.clone()], "nothing added");
+        assert_eq!(std::fs::read(&existing).unwrap(), bytes, "nothing replaced");
+    }
+    // anywhere else, Export writes as before
+    let elsewhere = std::env::temp_dir().join(format!("rawdawg-test-export-{}", std::process::id()));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    h.app.synth_panel.presets.export_path = elsewhere.join("Copy.rawdawgpreset").display().to_string();
+    click(&mut h, "Export");
+    assert!(h.app.status_line.starts_with("Exported"), "{}", h.app.status_line);
+    assert!(elsewhere.join("Copy.rawdawgpreset").exists());
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    let _ = std::fs::remove_dir_all(&library);
+
+    // a channel's rack preset
+    let mut h = Harness::with_preset(Some("../../fixtures/demo-song.rawdawg"), Some("mixer"));
+    let existing = put_user_preset(&h, "Shared Pad.rawdawgpreset", "Shared Pad");
+    let bytes = std::fs::read(&existing).unwrap();
+    let library = user_preset_dir(&h);
+    for target in [library.join("Rack.rawdawgpreset"), existing.clone()] {
+        h.app.mixer.rack_preset_path = target.display().to_string();
+        click_menu_item(&mut h, "Rack preset…", "Save");
+        assert!(h.app.status_line.starts_with("Not saved"), "{}: {}", target.display(), h.app.status_line);
+        assert_eq!(user_preset_files(&h), vec![existing.clone()], "nothing added");
+        assert_eq!(std::fs::read(&existing).unwrap(), bytes, "nothing replaced");
+    }
+    let _ = std::fs::remove_dir_all(&library);
+
+    // an effect's preset file
+    let mut h = Harness::with_preset(Some("../../fixtures/demo-song.rawdawg"), Some(&format!("effect:{}", rawdawg_effects::reverb::TYPE_ID)));
+    let existing = put_user_preset(&h, "Shared Pad.rawdawgpreset", "Shared Pad");
+    let bytes = std::fs::read(&existing).unwrap();
+    let library = user_preset_dir(&h);
+    for target in [library.join("Verb"), library.join("Shared Pad")] {
+        h.app.effect_panel.preset_path = target.display().to_string();
+        click_menu_item(&mut h, "Preset file…", "Save");
+        assert!(h.app.status_line.starts_with("Not saved"), "{}: {}", target.display(), h.app.status_line);
+        assert_eq!(user_preset_files(&h), vec![existing.clone()], "nothing added");
+        assert_eq!(std::fs::read(&existing).unwrap(), bytes, "nothing replaced");
+    }
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
 fn a_preset_added_to_the_folder_after_the_scan_still_takes_its_name() {
     let mut h = Harness::new(None);
     // the browser has scanned the (empty) folder; another window saves "Shared Pad" meanwhile
@@ -1618,7 +1707,16 @@ fn a_preset_added_to_the_folder_after_the_scan_still_takes_its_name() {
     assert!(rawdawg_project::preset::read_preset(&other).is_err());
     save_preset_as(&mut h, "Shared Pad");
     assert!(save_row_says_taken(&mut h), "refused: {}", h.app.status_line);
-    assert_eq!(user_preset_files(&h), vec![other], "nothing else was written");
+    assert_eq!(user_preset_files(&h), vec![other.clone()], "nothing else was written");
+    // and the browser accepts only what Import accepts: after a Rescan the file is reported as
+    // unreadable, with no button to preview or load it
+    let rescan = h.scroll_into_view("Rescan", |h| h.node("Rescan"));
+    h.click_at(rescan.center(), egui::PointerButton::Primary);
+    settle_presets(&mut h);
+    assert!(h.app.synth_panel.presets.user.is_empty(), "not listed: {:?}", h.app.synth_panel.presets.user.iter().map(|p| &p.name).collect::<Vec<_>>());
+    let texts = h.drawn_texts();
+    assert!(!texts.iter().any(|t| t.starts_with("👤 Shared Pad")), "no button for it: {texts:?}");
+    assert!(texts.iter().any(|t| t.contains("Could not read From elsewhere.rawdawgpreset")), "{texts:?}");
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
@@ -2131,6 +2229,34 @@ fn a_hidden_window_still_closes_once_its_waiting_save_is_written() {
     }
     assert!(commands.contains(&egui::ViewportCommand::Close), "the close goes ahead without a UI frame: {commands:?}");
     assert!(user_preset_dir(&h).join("Hidden Pad.rawdawgpreset").exists(), "the preset was written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn dont_close_released_in_the_first_frame_after_a_hidden_one_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let other_window = close_waiting_for_a_save(&mut h, "Shown Again Pad");
+    let stay = h.node("Don't close").expect("the wait window offers to stay").center();
+    let (tx, real) = hold_save_answer(&mut h);
+    h.move_to(stay);
+    h.frame(vec![pointer_button(stay, true)]);
+    h.take_commands(egui::ViewportId::ROOT);
+    // hidden for a moment: eframe runs only the logic, the save still writing
+    let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)), ..Default::default() };
+    let app = &mut h.app;
+    let out = h.ctx.run_logic(&input, |ctx| app.logic_pass(ctx));
+    assert!(!out.viewport_commands.into_values().flatten().any(|c| c == egui::ViewportCommand::Close));
+    assert!(h.app.synth_panel.presets.save.is_some(), "still writing");
+    // shown again: the real answer and the release on Don't close come in the same, first full frame
+    drop(other_window);
+    tx.send(written_answer(&real)).unwrap();
+    h.frame(vec![pointer_button(stay, false)]);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "Don't close was clicked: {:?}", h.root_commands());
+    assert!(h.app.synth_panel.presets.save.is_none() && !h.app.synth_panel.presets.close_after_save);
+    assert!(user_preset_dir(&h).join("Shown Again Pad.rawdawgpreset").exists(), "the preset was written");
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 

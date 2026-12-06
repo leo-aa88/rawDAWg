@@ -112,8 +112,25 @@ pub(crate) fn save_name_id() -> egui::Id {
 
 /// The form in which preset names are compared: letter case and extra spaces do not make two
 /// names different (they would look alike in the browser, and on Windows their files collide).
-fn name_key(name: &str) -> String {
-    name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+/// Case is removed by full Unicode case folding, not lowercasing: lowercase keeps "ς" apart from
+/// "σ" (the lowercase of "Σ") and "ß" apart from "ss", though both pairs differ only in case.
+pub(crate) fn name_key(name: &str) -> String {
+    unicase::UniCase::new(name.split_whitespace().collect::<Vec<_>>().join(" ")).to_folded_case()
+}
+
+/// Whether `path` names a file in the user preset library folder `library`. Only Save as preset writes
+/// there: under the folder's lock, after the name check, and never over another file. Every
+/// other preset writer (Export, rack and effect presets) refuses such a path, since it could add
+/// a second preset of a taken name or replace one. Folders are compared as the file system
+/// resolves them (links, `..`, letter case where it ignores case); a folder that does not exist
+/// is not the library (nothing can be written into it: `write_preset` creates no folders).
+pub(crate) fn in_preset_library(library: Option<&Path>, path: &Path) -> bool {
+    let Some(dir) = library else { return false };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    matches!((std::fs::canonicalize(parent), std::fs::canonicalize(dir)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The `.rawdawgpreset` files in `dir`, sorted; an error when the folder cannot be listed.
@@ -130,8 +147,11 @@ fn preset_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// Read the user preset library for the browser (runs on the library thread): manifests only,
-/// no asset is inflated. What cannot be read is left out and reported.
+/// Read the user preset library for the browser (runs on the library thread). Each archive is
+/// read and validated whole, as Import reads it (entries, sizes, every embedded asset against its
+/// manifest hash), so the browser holds only the patches that passed: preview and Load play
+/// exactly what was validated. What cannot be read is left out and reported. (The save's name
+/// check reads manifests only: a preset whose archive is broken still holds its name.)
 fn read_library(dir: &Path) -> (Vec<UserPreset>, Option<String>) {
     let files = match preset_files(dir) {
         Ok(f) => f,
@@ -142,7 +162,7 @@ fn read_library(dir: &Path) -> (Vec<UserPreset>, Option<String>) {
     let mut unreadable = Vec::new();
     let mut user = Vec::new();
     for path in files {
-        match rawdawg_project::preset::read_preset_manifest(&path) {
+        match rawdawg_project::preset::read_preset(&path).map(|p| p.manifest) {
             Ok(m) if m.type_id == rawdawg_synthesizer::TYPE_ID => {
                 if let Ok(patch) = Patch::from_json(&serde_json::to_vec(&m.state).unwrap_or_default()) {
                     user.push(UserPreset { path, name: m.name, file_badge: None, character: m.tags.first().cloned().unwrap_or_default(), patch });
@@ -476,11 +496,16 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             ui.label("Export to");
             ui.add(egui::TextEdit::singleline(&mut st.export_path).hint_text("/path/My Sound.rawdawgpreset").desired_width(260.0));
             if ui.button("Export").clicked() && !st.export_path.trim().is_empty() {
-                let patch = app.synth_mirrors[&instance].patch().clone();
-                let manifest = rawdawg_project::preset::PresetManifest::new_synth(&patch.name, &patch, &[]);
-                match rawdawg_project::preset::write_preset(std::path::Path::new(st.export_path.trim()), &manifest, &[]) {
-                    Ok(()) => app.status_line = format!("Exported {}", st.export_path),
-                    Err(e) => app.status_line = format!("Export failed: {e}"),
+                let path = PathBuf::from(st.export_path.trim());
+                if in_preset_library(st.dir.as_deref(), &path) {
+                    app.status_line = "Not exported: that is the preset library folder. To add this sound there, use Save as preset…".into();
+                } else {
+                    let patch = app.synth_mirrors[&instance].patch().clone();
+                    let manifest = rawdawg_project::preset::PresetManifest::new_synth(&patch.name, &patch, &[]);
+                    app.status_line = match rawdawg_project::preset::write_preset(&path, &manifest, &[]) {
+                        Ok(()) => format!("Exported {}", path.display()),
+                        Err(e) => format!("Export failed: {e}"),
+                    };
                 }
             }
             ui.label("Import");
