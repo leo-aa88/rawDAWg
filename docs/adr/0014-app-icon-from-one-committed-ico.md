@@ -1,7 +1,8 @@
 # ADR 0014 — The app icon is one committed ICO
 
 Status: accepted · Date: 2026-12-06 · Owner decisions of 2026-12-06 (artwork, master size,
-shape, 16 px) · Plan: `docs/plans/app-icon.md` · Requirements PLAT-01, PLAT-04, spec "Product
+shape, 16 px, the UI_UX.md wording) · Amends UI_UX.md §1 ("Original, simple waveform-style
+icon") · Plan: `docs/plans/app-icon.md` · Requirements PLAT-01, PLAT-04, spec "Product
 identity" (original visual assets)
 
 ## Context
@@ -70,9 +71,10 @@ are unchanged. The deb gains `hicolor/24x24`. Windows builds now need rc.exe, wh
 SDK installs with the MSVC Build Tools that every Windows build already requires. No project
 file, preference or plugin ABI changes.
 
-UI_UX.md §1 still reads "Original, simple waveform-style icon". The owner's icon keeps a
-waveform but leads with the dog. **Proposed amendment, pending the owner's agreement:** "The
-owner's rawDAWg icon (`assets/icons/favicon.ico`): a dog with headphones over a waveform."
+**Amendment to UI_UX.md §1, agreed by the owner on 2026-12-06.** It read "Original, simple
+waveform-style icon", and the owner's icon keeps a waveform but leads with the dog. It now reads
+"The icon is the owner's rawDAWg icon (`assets/icons/favicon.ico`, ADR 0014): a dog with
+headphones over a waveform".
 
 ## Scope
 

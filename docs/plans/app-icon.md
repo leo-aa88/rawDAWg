@@ -59,12 +59,9 @@ Answered by the owner on 2026-12-06:
    transparency, and code does not reshape it.
 4. **16 px: a shrunk copy of the art**, derived like the other sizes (accepted limitation below).
 
-Still open, proposed in ADR 0014 for the owner to accept:
-
-5. **Spec wording.** UI_UX.md §1 says "Original, simple waveform-style icon". The new art keeps a
-   waveform but leads with the dog. Proposed amendment: "the owner's rawDAWg icon
-   (`assets/icons/favicon.ico`): a dog with headphones over a waveform". This is an explicit
-   amendment recorded in ADR 0014, not a silent rewrite.
+5. **Spec wording: amended (agreed 2026-12-06).** UI_UX.md §1 said "Original, simple
+   waveform-style icon". It now names the owner's icon (`assets/icons/favicon.ico`): a dog with
+   headphones over a waveform. ADR 0014 records the amendment.
 
 ## Design
 
