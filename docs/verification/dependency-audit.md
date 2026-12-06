@@ -5,6 +5,26 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
+## Run of 2026-12-06, second (PR #41, reviews 6209417900 and 6209636990)
+
+No dependency change in the end. `same-file` 1.0.6 was made a direct dependency of
+`rawdawg-project` to compare folders by identity, then removed again: on Unix it opens a path for
+reading to get its identity, which waits for ever on a named pipe (review 6209636990). Folder
+identity now comes from the metadata on Unix (device and inode) and, on Windows, from
+`GetFileInformationByHandle` on a folder opened for its attributes only, through `windows-sys`,
+already a Windows dependency of `rawdawg-project`. `Cargo.lock` is as after the run below.
+`cargo deny --offline --locked check` (0.20.2) exited 0: advisories ok, bans ok, licenses ok, sources ok.
+
+## Run of 2026-12-06 (PR #41, branch `claude/issue-39-plan-6118ee`)
+
+`cargo deny --offline --locked check` (0.20.2, local advisory database) exited 0: advisories ok,
+bans ok, licenses ok, sources ok; three `license-not-encountered` warnings, as before. New crate:
+`unicase` 2.10.0 (MIT OR Apache-2.0, no dependencies, `crates/app` only). Use: preset names are
+compared after full Unicode case folding (`UniCase::to_folded_case`, generated from the Unicode
+Character Database's `CaseFolding.txt`, statuses C and F), so names that differ only in case are
+one name in every script (review 6209016417 of PR #41: lowercasing kept "ς" apart from "σ").
+Nothing else in `Cargo.lock` changed.
+
 ## Run of 2026-12-02 (PR #43, branch `claude/rawdawg-windows-asio-aab542`)
 
 CI's "Dependency audit" failed on `b5274d3` (run 46927342180): `pin-project-lite` 0.2.18 in
