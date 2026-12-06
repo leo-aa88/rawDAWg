@@ -242,7 +242,9 @@ fn check_outside(folder: &Path, library: &Path) -> Result<(), PresetError> {
 /// part that exists, as the file system resolves it (links, `..`, letter case), followed by the
 /// names still to be created. `None` when that cannot be told before creating them (a `..` among
 /// the missing part, which resolves through a folder not made yet) or the existing part cannot be
-/// resolved for another reason than being missing.
+/// resolved for another reason than being missing. On Windows `std::path::absolute` has already
+/// taken `..` off the path text (`GetFullPathNameW`), as Windows does when it opens a path, so a
+/// `..` never reaches the missing part there.
 pub fn resolve_dir_for_write(dir: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
@@ -603,7 +605,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let in_library = |r: Result<(), PresetError>| matches!(r, Err(PresetError::InLibrary));
-        let unclear = |r: Result<(), PresetError>| matches!(r, Err(PresetError::UnclearDestination(_)));
 
         // a library not created yet (a fresh profile): writing into it would create it
         let library = root.join("data").join("presets");
@@ -619,9 +620,16 @@ mod tests {
         assert!(in_library(write_preset_outside(&existing, &manifest(), &[], &library)));
         std::fs::create_dir_all(library.join("sub")).unwrap();
         assert!(in_library(write_preset_outside(&library.join("sub").join("..").join("Shared Pad.rawdawgpreset"), &manifest(), &[], &library)));
-        // through a folder that does not exist yet: `create_dir_all` would make `new`, and the
-        // rename would land in the library through `..`
-        assert!(unclear(write_preset_outside(&library.join("new").join("..").join("Shared Pad.rawdawgpreset"), &manifest(), &[], &library)));
+        // through a folder that does not exist yet: on Unix `create_dir_all` would make `new`, and
+        // the rename would land in the library through `..`, so where it lands cannot be told
+        // first; Windows takes `..` off the path text before using it (`GetFullPathNameW`, also in
+        // `std::path::absolute`), so there it is plainly the library
+        let through_new = write_preset_outside(&library.join("new").join("..").join("Shared Pad.rawdawgpreset"), &manifest(), &[], &library);
+        if cfg!(windows) {
+            assert!(matches!(through_new, Err(PresetError::InLibrary)), "{through_new:?}");
+        } else {
+            assert!(matches!(through_new, Err(PresetError::UnclearDestination(_))), "{through_new:?}");
+        }
         assert!(!library.join("new").exists(), "nothing created");
         #[cfg(unix)]
         {
