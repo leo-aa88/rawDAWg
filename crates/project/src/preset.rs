@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const PRESET_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -176,6 +176,13 @@ pub enum PresetError {
     UnsafeEntry(String),
     #[error("{what} exceeds the limit of {limit} bytes")]
     TooLarge { what: String, limit: u64 },
+    /// [`write_preset_outside`]: the destination is the user preset library folder.
+    #[error("that is the user preset library folder")]
+    InLibrary,
+    /// [`write_preset_outside`]: where the destination is cannot be told before its folders are
+    /// created (a `..` after a folder that does not exist yet).
+    #[error("cannot tell where {0} is before creating it: a \"..\" follows a folder that does not exist")]
+    UnclearDestination(String),
 }
 
 fn is_safe_entry_name(name: &str) -> bool {
@@ -190,14 +197,83 @@ pub struct PresetFile {
     pub assets: Vec<(String, Vec<u8>)>,
 }
 
-/// Write a preset archive atomically (temp file + rename).
+/// Write a preset archive atomically (temp file + rename). Creates missing folders and replaces
+/// a file already at `path`.
 pub fn write_preset(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
     manifest.validate()?;
     create_parent(path)?;
+    replace_with_archive(path, manifest, assets)
+}
+
+/// [`write_preset`] for a writer that must stay out of the user preset library `library` (an
+/// export, a rack or effect preset): the library's files are published only under its lock,
+/// with a name check, never over another file. The folder checked is the one the writer opens:
+/// where `path`'s folder will be once the missing folders are created ([`resolve_dir_for_write`]),
+/// before creating them, and again, as it then really is, before writing. A destination whose
+/// place cannot be told before creating it is refused. Accepted limitation: another program
+/// replacing a folder on the way with a link between the second check and the write.
+pub fn write_preset_outside(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)], library: &Path) -> Result<(), PresetError> {
+    let folder = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    check_outside(folder, library)?;
+    manifest.validate()?;
+    create_parent(path)?;
+    check_outside(folder, library)?;
+    replace_with_archive(path, manifest, assets)
+}
+
+fn replace_with_archive(path: &Path, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
     let tmp = path.with_extension("rawdawgpreset.tmp");
     write_archive(std::fs::File::create(&tmp)?, manifest, assets)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn check_outside(folder: &Path, library: &Path) -> Result<(), PresetError> {
+    let unclear = |p: &Path| PresetError::UnclearDestination(p.display().to_string());
+    let library = resolve_dir_for_write(library).ok_or_else(|| unclear(library))?;
+    let folder_at = resolve_dir_for_write(folder).ok_or_else(|| unclear(folder))?;
+    if same_place(&folder_at, &library) { Err(PresetError::InLibrary) } else { Ok(()) }
+}
+
+/// Where the folder `dir` is once `create_dir_all` has made what is missing of it: the nearest
+/// part that exists, as the file system resolves it (links, `..`, letter case), followed by the
+/// names still to be created. `None` when that cannot be told before creating them (a `..` among
+/// the missing part, which resolves through a folder not made yet) or the existing part cannot be
+/// resolved for another reason than being missing.
+pub fn resolve_dir_for_write(dir: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let abs = std::path::absolute(dir).ok()?;
+    let mut existing = abs.as_path();
+    let mut missing: Vec<Component<'_>> = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut out) => {
+                for c in missing.iter().rev() {
+                    match c {
+                        Component::Normal(name) => out.push(name),
+                        Component::CurDir => {}
+                        _ => return None,
+                    }
+                }
+                return Some(out);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(existing.components().next_back()?);
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Whether two resolved folders are one: compared without letter case where the file system
+/// usually ignores it (the names still to be created were not resolved by it).
+fn same_place(a: &Path, b: &Path) -> bool {
+    if cfg!(any(windows, target_os = "macos")) { a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() } else { a == b }
 }
 
 /// Write a preset archive at `path` only if nothing is there yet. The archive is completed and
@@ -519,6 +595,48 @@ mod tests {
             assert!(read_preset_manifest(&p).is_err(), "{case}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_writer_kept_out_of_the_library_is_checked_where_it_will_write() {
+        let root = std::env::temp_dir().join(format!("rawdawg-preset-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let in_library = |r: Result<(), PresetError>| matches!(r, Err(PresetError::InLibrary));
+        let unclear = |r: Result<(), PresetError>| matches!(r, Err(PresetError::UnclearDestination(_)));
+
+        // a library not created yet (a fresh profile): writing into it would create it
+        let library = root.join("data").join("presets");
+        assert!(in_library(write_preset_outside(&library.join("New.rawdawgpreset"), &manifest(), &[], &library)));
+        assert!(in_library(write_preset_outside(&root.join("data").join(".").join("presets").join("New.rawdawgpreset"), &manifest(), &[], &library)));
+        assert!(!library.exists(), "the refused write created no folder");
+
+        // an existing library with a preset in it
+        std::fs::create_dir_all(&library).unwrap();
+        let existing = library.join("Shared Pad.rawdawgpreset");
+        write_preset(&existing, &manifest(), &[]).unwrap();
+        let bytes = std::fs::read(&existing).unwrap();
+        assert!(in_library(write_preset_outside(&existing, &manifest(), &[], &library)));
+        std::fs::create_dir_all(library.join("sub")).unwrap();
+        assert!(in_library(write_preset_outside(&library.join("sub").join("..").join("Shared Pad.rawdawgpreset"), &manifest(), &[], &library)));
+        // through a folder that does not exist yet: `create_dir_all` would make `new`, and the
+        // rename would land in the library through `..`
+        assert!(unclear(write_preset_outside(&library.join("new").join("..").join("Shared Pad.rawdawgpreset"), &manifest(), &[], &library)));
+        assert!(!library.join("new").exists(), "nothing created");
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&library, &link).unwrap();
+            assert!(in_library(write_preset_outside(&link.join("Shared Pad.rawdawgpreset"), &manifest(), &[], &library)));
+        }
+        assert_eq!(std::fs::read(&existing).unwrap(), bytes, "the library preset is unchanged");
+        assert_eq!(std::fs::read_dir(&library).unwrap().count(), 2, "only the preset and `sub`");
+
+        // anywhere else it writes, creating the folders it needs
+        let elsewhere = root.join("exports").join("deep").join("Copy.rawdawgpreset");
+        write_preset_outside(&elsewhere, &manifest(), &[], &library).unwrap();
+        assert_eq!(read_preset(&elsewhere).unwrap().manifest.name, "Test Sound");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

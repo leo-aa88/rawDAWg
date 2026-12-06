@@ -1636,22 +1636,36 @@ fn click_menu_item(h: &mut Harness, menu: &str, item: &str) {
 #[test]
 fn preset_files_saved_elsewhere_never_write_into_the_preset_library() {
     // only Save as preset writes into the library (under its lock, never over a file): Export,
-    // rack presets and effect presets refuse it, by any spelling of the folder
+    // rack presets and effect presets refuse it, by any spelling of the folder, also where the
+    // folder or a folder on the way is still to be created
     let mut h = Harness::new(None);
-    let existing = put_user_preset(&h, "Shared Pad.rawdawgpreset", "Shared Pad");
-    let bytes = std::fs::read(&existing).unwrap();
     let library = user_preset_dir(&h);
-    // (`sub/..` is the library itself, though not the same path as written)
-    std::fs::create_dir_all(library.join("sub")).unwrap();
-    let targets = [library.join("Copy.rawdawgpreset"), existing.clone(), library.join("sub").join("..").join("Copy.rawdawgpreset")];
     let open = h.scroll_into_view("Save as preset…", |h| h.node("Save as preset…"));
     h.click_at(open.center(), egui::PointerButton::Primary);
+    // a fresh profile: the library does not exist yet, and Export would create it
+    assert!(!library.exists());
+    h.app.synth_panel.presets.export_path = library.join("Copy.rawdawgpreset").display().to_string();
+    click(&mut h, "Export");
+    assert!(h.app.status_line.starts_with("Not exported"), "{}", h.app.status_line);
+    assert!(!library.exists(), "the library was not created by Export");
+    let existing = put_user_preset(&h, "Shared Pad.rawdawgpreset", "Shared Pad");
+    let bytes = std::fs::read(&existing).unwrap();
+    // (`sub/..` is the library itself, though not the same path as written; `new/..` would be
+    // too, once Export had created `new`)
+    std::fs::create_dir_all(library.join("sub")).unwrap();
+    let targets = [
+        library.join("Copy.rawdawgpreset"),
+        existing.clone(),
+        library.join("sub").join("..").join("Copy.rawdawgpreset"),
+        library.join("new").join("..").join("Shared Pad.rawdawgpreset"),
+    ];
     for target in &targets {
         h.app.synth_panel.presets.export_path = target.display().to_string();
         click(&mut h, "Export");
         assert!(h.app.status_line.starts_with("Not exported"), "{}: {}", target.display(), h.app.status_line);
         assert_eq!(user_preset_files(&h), vec![existing.clone()], "nothing added");
         assert_eq!(std::fs::read(&existing).unwrap(), bytes, "nothing replaced");
+        assert!(!library.join("new").exists(), "no folder created on the way");
     }
     // anywhere else, Export writes as before
     let elsewhere = std::env::temp_dir().join(format!("rawdawg-test-export-{}", std::process::id()));
@@ -1690,6 +1704,90 @@ fn preset_files_saved_elsewhere_never_write_into_the_preset_library() {
         assert_eq!(std::fs::read(&existing).unwrap(), bytes, "nothing replaced");
     }
     let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn a_preset_whose_sound_cannot_be_read_is_reported_and_keeps_its_name() {
+    use super::presets::DUPLICATE_NAME;
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    // a sound archive that is whole (Import'"'"'s archive checks pass) but whose synth state does
+    // not decode: Import refuses it, so the browser must not offer it either
+    let file = put_user_preset(&h, "Empty State.rawdawgpreset", "Empty Pad");
+    let mut m = rawdawg_project::preset::read_preset_manifest(&file).unwrap();
+    m.state = serde_json::json!({});
+    rawdawg_project::preset::write_preset(&file, &m, &[]).unwrap();
+    let archive = rawdawg_project::preset::read_preset(&file).expect("the archive itself is valid");
+    assert!(rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&archive.manifest.state).unwrap()).is_err(), "its sound is not");
+    let rescan = h.scroll_into_view("Rescan", |h| h.node("Rescan"));
+    h.click_at(rescan.center(), egui::PointerButton::Primary);
+    settle_presets(&mut h);
+    assert!(h.app.synth_panel.presets.user.is_empty(), "not offered");
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t.contains("Could not read Empty State.rawdawgpreset")), "named as unreadable: {texts:?}");
+    // its name can still be read: that name is taken, any other is free
+    h.app.status_line.clear();
+    save_preset_as(&mut h, "Empty Pad");
+    assert!(save_row_says_taken(&mut h) && h.app.status_line == DUPLICATE_NAME, "{}", h.app.status_line);
+    h.app.status_line.clear();
+    save_preset_as(&mut h, "Other Pad");
+    assert!(h.app.status_line.starts_with("Saved preset"), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn rescans_while_the_library_is_read_add_one_follow_up_read() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    // every read is held after reading, until the test lets it answer
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let (r, g) = (reads.clone(), gate.clone());
+    h.app.synth_panel.presets.reader = super::presets::LibraryReader(std::sync::Arc::new(move |dir: &std::path::Path| {
+        let found = super::presets::read_library(dir);
+        r.fetch_add(1, SeqCst);
+        let _ = g.lock().unwrap().recv();
+        found
+    }));
+    let rescan = |h: &mut Harness| {
+        let at = h.scroll_into_view("Rescan", |h| h.node("Rescan"));
+        h.click_at(at.center(), egui::PointerButton::Primary);
+    };
+    let wait_for_reads = |h: &mut Harness, n: usize| {
+        for _ in 0..2000 {
+            if reads.load(SeqCst) >= n {
+                return;
+            }
+            h.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("read {n} never ran");
+    };
+    rescan(&mut h);
+    wait_for_reads(&mut h, 1);
+    // a preset published while that read runs, and Rescan clicked again and again
+    put_user_preset(&h, "Late.rawdawgpreset", "Late Pad");
+    for _ in 0..3 {
+        rescan(&mut h);
+    }
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert_eq!(reads.load(SeqCst), 1, "no read started beside the running one");
+    // the running read answers (without the late preset); one more read follows, and only one
+    release.send(()).unwrap();
+    wait_for_reads(&mut h, 2);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert_eq!(reads.load(SeqCst), 2, "one follow-up read for all the clicks");
+    drop(release);
+    settle_presets(&mut h);
+    assert_eq!(reads.load(SeqCst), 2);
+    assert!(h.app.synth_panel.presets.user.iter().any(|p| p.name == "Late Pad"), "the follow-up lists what changed meanwhile");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
 #[test]
