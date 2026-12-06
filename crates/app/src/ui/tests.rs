@@ -1711,7 +1711,7 @@ fn a_preset_whose_sound_cannot_be_read_is_reported_and_keeps_its_name() {
     use super::presets::DUPLICATE_NAME;
     let mut h = Harness::new(None);
     settle_presets(&mut h);
-    // a sound archive that is whole (Import'"'"'s archive checks pass) but whose synth state does
+    // a sound archive that is whole (Import's archive checks pass) but whose synth state does
     // not decode: Import refuses it, so the browser must not offer it either
     let file = put_user_preset(&h, "Empty State.rawdawgpreset", "Empty Pad");
     let mut m = rawdawg_project::preset::read_preset_manifest(&file).unwrap();
@@ -1953,6 +1953,36 @@ fn an_unreadable_preset_is_reported_in_the_browser_and_blocks_the_save() {
     assert!(reason.is_some_and(|(t, _)| t.contains("Broken.rawdawgpreset")), "the reason under the name names the file");
     assert!(!user_preset_dir(&h).join("New Sound.rawdawgpreset").exists());
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// A named pipe in the preset folder, under a preset's name (Linux: opening it for reading
+/// would wait for a writer for ever).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_pipe_in_the_preset_folder_is_reported_and_holds_neither_the_browser_nor_a_save() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "Good.rawdawgpreset", "Good");
+    let dir = user_preset_dir(&h);
+    assert!(std::process::Command::new("mkfifo").arg(dir.join("Pipe.rawdawgpreset")).status().unwrap().success());
+    // the library read answers (settle_presets gives up after about ten seconds)
+    let rescan = h.scroll_into_view("Rescan", |h| h.node("Rescan"));
+    h.click_at(rescan.center(), egui::PointerButton::Primary);
+    settle_presets(&mut h);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "👤 Good"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Could not read Pipe.rawdawgpreset (Rescan to try again)"), "{texts:?}");
+    // the save answers too, saying why, and lets go of the library's lock
+    save_preset_as(&mut h, "New Sound");
+    assert!(h.app.synth_panel.presets.show_save, "the row stays open");
+    assert!(h.app.synth_panel.presets.save_error.as_deref().is_some_and(|e| e.contains("Pipe.rawdawgpreset")), "{:?}", h.app.synth_panel.presets.save_error);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let d = dir.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(rawdawg_project::preset::lock_preset_dir(&d).is_ok());
+    });
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "another window can take the library's lock");
+    assert!(!dir.join("New Sound.rawdawgpreset").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

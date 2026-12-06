@@ -464,11 +464,31 @@ pub fn lock_preset_dir(dir: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Open the preset archive at `path` for reading. Only a regular file is read: anything else at
+/// that name (a named pipe, a device, a folder) is refused without waiting on it. On Linux the
+/// open does not block (a named pipe with no writer would make it wait for ever, on whatever
+/// thread asked: the UI's, or a save holding the library's lock), and the opened handle's
+/// type is checked before anything is read. (`O_NONBLOCK` changes nothing for a regular file.)
+fn open_archive(path: &Path) -> Result<std::fs::File, PresetError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(PresetError::Invalid(format!("{} is not a preset file (not a regular file)", path.display())));
+    }
+    Ok(file)
+}
+
 /// Read and validate only a preset's manifest: the entry table is checked as in
 /// [`read_preset`] and the manifest inflated within its bound, but no asset is decompressed or
 /// hashed. For listing a preset library; an import reads the whole preset with `read_preset`.
 pub fn read_preset_manifest(path: &Path) -> Result<PresetManifest, PresetError> {
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(|e| PresetError::Zip(e.to_string()))?;
+    let mut archive = zip::ZipArchive::new(open_archive(path)?).map_err(|e| PresetError::Zip(e.to_string()))?;
     if archive.len() > MAX_ENTRIES {
         return Err(PresetError::TooLarge { what: "entry count".into(), limit: MAX_ENTRIES as u64 });
     }
@@ -499,7 +519,7 @@ pub fn read_preset_manifest(path: &Path) -> Result<PresetManifest, PresetError> 
 
 /// Read and validate a preset archive with bounded decompression.
 pub fn read_preset(path: &Path) -> Result<PresetFile, PresetError> {
-    let file = std::fs::File::open(path)?;
+    let file = open_archive(path)?;
     read_preset_from(file)
 }
 
@@ -770,6 +790,33 @@ mod tests {
         assert!(staging(0).exists() && staging(1).exists(), "the links are left as they were");
         assert!(!staging(2).exists(), "the staging file it made was renamed into place");
         assert_eq!(read_preset(&target).unwrap().manifest.name, "Copy");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_regular_file_is_read_as_a_preset() {
+        let root = std::env::temp_dir().join(format!("rawdawg-preset-not-a-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // (only Linux adds the named pipe)
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut entries = vec![root.join("Folder.rawdawgpreset")];
+        std::fs::create_dir_all(&entries[0]).unwrap();
+        // a named pipe with no writer: a blocking open for reading would wait for ever
+        #[cfg(target_os = "linux")]
+        {
+            let pipe = root.join("Pipe.rawdawgpreset");
+            assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+            entries.push(pipe);
+        }
+        for entry in entries {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = entry.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send((read_preset_manifest(&path).is_err(), read_preset(&path).is_err()));
+            });
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok((true, true)), "{} refused at once", entry.display());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
