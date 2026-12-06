@@ -8,6 +8,13 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### App icon (2026-12-06, PLAT-01/PLAT-04, branch `feat/app-icon` from `main` at `62b42e0`, ADR 0014)
+
+- The owner's icon (drawn by the owner, AGPL-3.0 with the project; a 256×256 master) is committed once, as `assets/icons/favicon.ico` (PNG entries 16/24/32/48/64/128/256), made by the new `cargo xtask icon --source <png>`. Everything else is an entry of it: the main window icon (`native_options()`, which Save As and Open inherit; it was eframe's egui logo), the `rawdawg.exe` icon resource (`crates/app/build.rs`, `embed-resource` 3.0.12, skipped under `DOCS_RS`), Windows top-level plugin-editor windows (`WM_SETICON` from the exe resource), the deb's hicolor PNGs (24x24 added) and the Windows payload's `rawdawg.ico`/`rawdawg.png`. The procedural package icon is removed. Reader shared by app and xtask: `rawdawg_ui::app_icon`.
+- Tests: `rawdawg-ui` `app_icon` (committed sizes; malformed files refused), `rawdawg` `the_main_window_shows_the_rawdawg_icon`, xtask `the_icon_is_made_from_a_square_master_of_at_least_256_px_without_upscaling`, `the_committed_icon_is_exactly_what_xtask_icon_makes_from_its_own_master`, `packages_install_the_committed_icon_entries_as_they_are`, `an_exe_without_the_icon_resource_is_refused`; E2E-08 compares every installed hicolor PNG with the ICO. Mutation checks: removing `.with_icon(..)` failed the window test; `has_icon` always true failed the exe test; dropping the 256 px minimum failed the master test (all restored). The E2E-08 comparison was not mutation-checked (it rebuilds the deb). Pillow reads the ICO as 7 sizes, and its 256 px entry equals the master pixel for pixel.
+- Commands (WSL2, this worktree), each exit 0: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings`; `cargo test --workspace --locked`; `cargo xtask verify --suite headless` (17 PASS); `WAYLAND_DISPLAY= cargo xtask verify --suite plugins` (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED as before); lintian 0 errors, 0 warnings; `cargo deny --locked check` (advisories, bans, licenses, sources ok).
+- NOT RUN: a Windows build here (rc.exe and the resource link run first in CI on the PR); the icon on Windows 11 and Ubuntu 24.04 desktops (gate below). Owner review pending: the UI_UX.md §1 wording amendment ADR 0014 proposes.
+
 ### Mixer channel rename (2026-11-27, CORE-05, issue #34)
 
 - The strip requests focus once when Rename opens. Enter commits the edit on focus loss. An outside pointer press commits it before the clicked control can switch editors.
@@ -2072,6 +2079,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 - 0006 plugin editors: software-rendered egui in native child windows (X11, Win32), ticked by the host.
 - 0007 pattern automation (`pattern_id` on curves, plays with the pattern in both modes) and the `native.morph` morph rack instrument.
 - 0008 fade offsets on audio clips (a split inside a fade continues the ramp) and autosaves owned by the window that wrote them.
+- 0014 the app icon is one committed ICO (`assets/icons/favicon.ico`); window, exe resource and packages use its entries.
 
 ## Open gates (not passed; do not mark as done)
 
@@ -2090,6 +2098,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 | HW-02 low-latency audio on Windows (PLAT-02, IO-01, ADR 0010/0011) | BLOCKED (owner hardware; owner decision 2026-12-02: run on the first release built with PR #43, as development is on WSL; ASIO not called validated until it passes) | Focusrite Scarlett Solo with the Focusrite ASIO driver and a Korg microKEY2, with a CI-built Windows package: the eleven steps of `docs/TESTING.md` §6.1 (driver listed and selectable, negotiated buffer and reported latency at 64 and 128 frames, refused size reported, ten minutes of playing without glitches, restart keeps ASIO, missing driver never becomes WASAPI, duplex on one driver, rescan while running). Record in `docs/verification/hardware.md`. The 5–10 ms latency target is to be read from the driver, not asserted. |
 | WASAPI exclusive mode (TESTING §6) | UNSUPPORTED by the pinned CPAL | CPAL 0.18.2 opens WASAPI in shared mode only (no exclusive mode, no `IAudioClient3`); the low-latency Windows path is ASIO. Revisit on a CPAL upgrade. |
 | ASIO licence terms (ADR 0010) | OWNER REVIEW | The Windows binary links the Steinberg ASIO SDK 2.3.4 under its GPLv3 option (compatible with the AGPL-3.0 `LICENSE`). Confirm; a GPL-incompatible project licence later would need Steinberg's proprietary agreement or `--cfg rawdawg_no_asio`. |
+| App icon on desktops (PLAT-01/04, ADR 0014) | NOT RUN | Windows 11: title bar, taskbar, Alt-Tab, Task Manager at 100/200 %; `rawdawg.exe` in Explorer; Start-menu shortcut; Apps & features; `.rawdawgpreset` icon; Save As/Open; a hosted plugin's top-level editor. Ubuntu 24.04 GNOME (Wayland and X11) with the deb installed: dock, Activities, app grid. |
 | Packaging (PLAT-04) | PARTIAL | deb, MSI and portable zip built and uploaded by CI; install/uninstall on clean Ubuntu 24.04 and Windows 11 machines NOT RUN; signing is an owner decision. |
 | Reference-workload benchmark (QUAL-04, TESTING §4) | PARTIAL | M1 subset measured above; full workload (samplers, EQ/comp per track, send reverbs, limiter, ≥5 min) at M8 on reference hardware. |
 
@@ -2114,6 +2123,8 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 - WSLg's Wayland socket stopped answering during the 2026-11-25 session (the app blocks inside winit's registry roundtrip before any rawDAWg code runs); screenshots since then are captured with `WAYLAND_DISPLAY` unset (XWayland). Not a rawDAWg defect; a real desktop session is required for GUI-01 anyway.
 
 ## Next action
+
+App icon (branch `feat/app-icon`, ADR 0014): implemented and checked on Linux; the Windows CI run of its PR is the first build with the exe resource (rc.exe). Then the desktop gate "App icon on desktops", and the owner's answer on the UI_UX.md §1 wording.
 
 Low-latency audio (PR #43, branch `claude/rawdawg-windows-asio-aab542`, against `main`, ADR 0010/0011/0012): the Windows ASIO build passed CI (run 46349688879); the round for review 6180048666 (the recorder captures events, not inferred state; the fixes of the whole-change review) passed CI (run 47217888124); the fix for review 6181404888 ("System default" described only by the default audio system's default device) is pushed: check its CI run and the owner's re-review. A finding that a take lacks state from before it or from across a loop wrap is an accepted limitation (ADR 0012), as are those of issues #55 to #63. After merge: HW-02 on the owner's Scarlett Solo and microKEY2 with the first release built with this change (`docs/TESTING.md` §6.1), including an input and output on the one ASIO driver and choosing ASIO while an ASIO input is open; ASIO is not called validated before it passes. Owner review: ASIO licence terms (Open gates).
 

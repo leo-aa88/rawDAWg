@@ -5,6 +5,15 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
+## Run of 2026-12-06 (branch `feat/app-icon`, ADR 0014)
+
+`cargo deny --locked check` (0.20.2) exited 0: advisories ok, bans ok, licenses ok, sources ok;
+the three `license-not-encountered` warnings as before. New: `embed-resource` 3.0.12 (MIT), a
+build dependency of `rawdawg` that compiles the icon resource into `rawdawg.exe` with rc.exe.
+New in `Cargo.lock`, used only when building on an MSVC host: `vswhom` 0.1.0, `vswhom-sys`
+0.1.3 (compiles a small C++ file with `cc`) and `winreg` 0.56.0, all MIT. Its other
+dependencies (`cc`, `rustc_version`, `toml`, `memchr`) were already in the lock file.
+
 ## Run of 2026-12-02 (PR #43, branch `claude/rawdawg-windows-asio-aab542`)
 
 CI's "Dependency audit" failed on `b5274d3` (run 46927342180): `pin-project-lite` 0.2.18 in

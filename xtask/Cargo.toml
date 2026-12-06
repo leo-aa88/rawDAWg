@@ -22,6 +22,7 @@ rawdawg-plugin-vst3 = { path = "../crates/plugin-vst3" }
 rawdawg-fuzz = { path = "../crates/fuzz" }
 rawdawg-fixtures = { path = "../crates/fixtures" }
 rawdawg-audio-io = { path = "../crates/audio-io" }
+rawdawg-ui = { path = "../crates/ui" }
 anyhow = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }

@@ -37,6 +37,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 directories = { workspace = true }
 
+[build-dependencies]
+embed-resource = { workspace = true }
+
 [features]
 default = []
 jack = ["rawdawg-audio-io/jack"]

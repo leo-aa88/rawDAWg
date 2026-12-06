@@ -8,6 +8,7 @@
 //! packages name the display brand only and are unsigned.
 
 use anyhow::{Context, bail};
+use rawdawg_ui::app_icon;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -81,61 +82,55 @@ pub fn build_release(root: &Path) -> anyhow::Result<PathBuf> {
 // ---------------------------------------------------------------------------------------------
 // shared payload: icon, licenses, SBOM
 
-/// Render the application icon (dark rounded square, bright waveform) at `size` pixels.
-pub fn icon_rgba(size: u32) -> image::RgbaImage {
-    let mut img = image::RgbaImage::new(size, size);
-    let s = size as f32;
-    let radius = s * 0.22;
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // rounded square mask
-            let cx = fx.clamp(radius, s - radius);
-            let cy = fy.clamp(radius, s - radius);
-            let inside = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() <= radius;
-            let mut px = if inside { [0x14, 0x16, 0x1a, 0xff] } else { [0, 0, 0, 0] };
-            if inside {
-                // waveform: a bright saw-like trace across the middle
-                let t = fx / s;
-                let wave = 0.5 + 0.28 * ((t * 3.0).fract() * 2.0 - 1.0);
-                let dist = (fy / s - wave).abs();
-                let thick = 0.045;
-                if dist < thick {
-                    let a = (1.0 - dist / thick).clamp(0.0, 1.0);
-                    let accent: [u8; 3] = [0xff, 0x7a, 0x1a];
-                    for (c, &acc) in px.iter_mut().take(3).zip(accent.iter()) {
-                        *c = (f32::from(*c) * (1.0 - a) + f32::from(acc) * a) as u8;
-                    }
-                }
-            }
-            img.put_pixel(x, y, image::Rgba(px));
-        }
-    }
-    img
-}
-
-pub fn write_icon_png(path: &Path, size: u32) -> anyhow::Result<()> {
+/// `cargo xtask icon --source <png>`: write `assets/icons/favicon.ico`, the one committed icon
+/// every window and package uses (ADR 0014), from the owner's master image.
+pub fn make_icon(root: &Path, source: &Path) -> anyhow::Result<PathBuf> {
+    let master = image::open(source).with_context(|| format!("reading {}", source.display()))?.into_rgba8();
+    let ico = ico_from_master(&master)?;
+    let path = root.join("assets").join("icons").join("favicon.ico");
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    icon_rgba(size).save_with_format(path, image::ImageFormat::Png).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    std::fs::write(&path, &ico).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
 }
 
-/// Windows `.ico` holding PNG-compressed images (supported since Windows Vista).
-pub fn write_icon_ico(path: &Path) -> anyhow::Result<()> {
-    let sizes = [16u32, 32, 48, 256];
-    let mut pngs = Vec::new();
-    for s in sizes {
-        let mut bytes = Vec::new();
-        icon_rgba(s).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)?;
-        pngs.push(bytes);
+/// The ICO for a square master at least as large as the largest icon size: one PNG per size in
+/// [`app_icon::SIZES`], reduced with Lanczos3. The entry the master's own size is the master's
+/// pixels, not resampled; nothing is ever upscaled. Only pixels are encoded, so the master's
+/// metadata (EXIF, ICC, XMP) is not carried over. The same master gives the same bytes.
+pub fn ico_from_master(master: &image::RgbaImage) -> anyhow::Result<Vec<u8>> {
+    let (w, h) = master.dimensions();
+    let largest = app_icon::SIZES[app_icon::SIZES.len() - 1];
+    if w != h {
+        bail!("the icon master is {w}×{h}; it must be square");
     }
+    if w < largest {
+        bail!("the icon master is {w}×{h}; it must be at least {largest}×{largest} (icons are never upscaled)");
+    }
+    let mut pngs = Vec::new();
+    for size in app_icon::SIZES {
+        let img = if size == w { master.clone() } else { image::imageops::resize(master, size, size, image::imageops::FilterType::Lanczos3) };
+        pngs.push(encode_png(&img)?);
+    }
+    Ok(ico_bytes(&app_icon::SIZES, &pngs))
+}
+
+fn encode_png(img: &image::RgbaImage) -> anyhow::Result<Vec<u8>> {
+    use image::ImageEncoder as _;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive).write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)?;
+    Ok(out)
+}
+
+/// A Windows `.ico` holding PNG-compressed images (supported since Windows Vista).
+fn ico_bytes(sizes: &[u32], pngs: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&[0, 0, 1, 0]);
     out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
     let mut offset = 6 + 16 * sizes.len() as u32;
-    for (s, png) in sizes.iter().zip(&pngs) {
+    for (s, png) in sizes.iter().zip(pngs) {
         let dim = if *s >= 256 { 0u8 } else { *s as u8 };
         out.extend_from_slice(&[dim, dim, 0, 0]);
         out.extend_from_slice(&1u16.to_le_bytes()); // colour planes
@@ -144,13 +139,41 @@ pub fn write_icon_ico(path: &Path) -> anyhow::Result<()> {
         out.extend_from_slice(&offset.to_le_bytes());
         offset += png.len() as u32;
     }
-    for png in &pngs {
+    for png in pngs {
         out.extend_from_slice(png);
     }
+    out
+}
+
+/// The committed icon's `size` px entry, as it is.
+pub fn icon_png(size: u32) -> anyhow::Result<&'static [u8]> {
+    app_icon::entries(app_icon::ICO).map_err(|e| anyhow::anyhow!("assets/icons/favicon.ico: {e}"))?;
+    app_icon::png(size).ok_or_else(|| anyhow::anyhow!("assets/icons/favicon.ico has no {size} px entry"))
+}
+
+fn write_icon_png(path: &Path, size: u32) -> anyhow::Result<()> {
+    let png = icon_png(size)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, out)?;
+    std::fs::write(path, png).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Whether an executable carries the committed icon: the resource compiler stores each icon
+/// image as it is, so the exe holds the 256 px PNG byte for byte.
+pub fn has_icon(exe: &[u8]) -> anyhow::Result<bool> {
+    let png = icon_png(256)?;
+    Ok(exe.windows(png.len()).any(|w| w == png))
+}
+
+/// A Windows package's `rawdawg.exe` must show the rawDAWg icon in Explorer and shortcuts:
+/// refuse one built without the icon resource (`crates/app/build.rs`).
+pub fn require_icon(exe: &Path) -> anyhow::Result<()> {
+    let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    if !has_icon(&bytes)? {
+        bail!("{} carries no rawDAWg icon resource. crates/app/build.rs compiles it with rc.exe from the Windows SDK (CONTRIBUTING.md).", exe.display());
+    }
     Ok(())
 }
 
@@ -390,7 +413,7 @@ pub fn package_deb(root: &Path) -> anyhow::Result<Produced> {
     let mime = usr.join("share").join("mime").join("packages");
     std::fs::create_dir_all(&mime)?;
     std::fs::write(mime.join(format!("{PACKAGE}.xml")), mime_xml())?;
-    for size in [16u32, 32, 48, 64, 128, 256] {
+    for size in app_icon::SIZES {
         write_icon_png(&usr.join("share").join("icons").join("hicolor").join(format!("{size}x{size}")).join("apps").join(format!("{PACKAGE}.png")), size)?;
     }
     let docs = usr.join("share").join("doc").join(PACKAGE);
@@ -649,13 +672,14 @@ pub fn require_asio(binary: &Path) -> anyhow::Result<()> {
 /// Windows payload directory shared by the MSI and the portable zip.
 fn windows_payload(root: &Path, release: &Path, dir: &Path) -> anyhow::Result<()> {
     require_asio(&release.join(format!("{PACKAGE}.exe")))?;
+    require_icon(&release.join(format!("{PACKAGE}.exe")))?;
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
     std::fs::copy(release.join(format!("{PACKAGE}.exe")), dir.join(format!("{PACKAGE}.exe")))?;
     write_plugin_bundles(release, &dir.join("plugins").join("CLAP"), &dir.join("plugins").join("VST3"))?;
     write_common_docs(root, &dir.join("docs"))?;
     write_icon_png(&dir.join(format!("{PACKAGE}.png")), 256)?;
-    write_icon_ico(&dir.join(format!("{PACKAGE}.ico")))?;
+    std::fs::write(dir.join(format!("{PACKAGE}.ico")), app_icon::ICO)?;
     copy_tree(&root.join("fixtures").join("demo-song.rawdawg"), &dir.join("demos").join("demo-song.rawdawg"))?;
     Ok(())
 }
@@ -875,16 +899,72 @@ mod tests {
         let synopsis = c.lines().find(|l| l.starts_with("Description: ")).unwrap();
         assert!(!synopsis.to_lowercase().starts_with("description: rawdawg"), "Debian: the synopsis must not start with the package name");
         assert!(!m.contains("project.json"), "never claim generic project.json files");
-        let icon = icon_rgba(32);
-        assert_eq!(icon.get_pixel(0, 0).0[3], 0, "corners are transparent");
-        assert_eq!(icon.get_pixel(16, 16).0[3], 255, "centre is opaque");
-        let dir = std::env::temp_dir().join(format!("rawdawg-ico-{}", std::process::id()));
-        let ico = dir.join("rawdawg.ico");
-        write_icon_ico(&ico).unwrap();
-        let bytes = std::fs::read(&ico).unwrap();
-        assert_eq!(&bytes[..6], &[0, 0, 1, 0, 4, 0], "ICO header with four images");
-        let first_offset = u32::from_le_bytes(bytes[18..22].try_into().unwrap()) as usize;
-        assert_eq!(&bytes[first_offset..first_offset + 8], b"\x89PNG\r\n\x1a\n", "PNG-compressed entries");
+    }
+
+    /// A master with no two neighbouring pixels alike, so any resampling of the full-size entry
+    /// would show.
+    fn test_master(size: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(size, size, |x, y| image::Rgba([(x * 7 + y) as u8, (y * 13 + x * 3) as u8, (x ^ y) as u8, 255]))
+    }
+
+    #[test]
+    fn the_icon_is_made_from_a_square_master_of_at_least_256_px_without_upscaling() {
+        let master = test_master(256);
+        let ico = ico_from_master(&master).unwrap();
+        assert_eq!(ico, ico_from_master(&master).unwrap(), "the same master gives the same bytes");
+        let entries = app_icon::entries(&ico).unwrap();
+        assert_eq!(entries.iter().map(|e| e.size).collect::<Vec<_>>(), app_icon::SIZES);
+        let full = image::load_from_memory(entries.last().unwrap().png).unwrap().into_rgba8();
+        assert!(full == master, "the 256 px entry is the master's own pixels");
+        let small = image::load_from_memory(entries[0].png).unwrap().into_rgba8();
+        assert_eq!(small.dimensions(), (16, 16));
+        let large = ico_from_master(&test_master(512)).unwrap();
+        assert_eq!(app_icon::entries(&large).unwrap().last().unwrap().size, 256, "a larger master is reduced to 256");
+        let small_master = ico_from_master(&test_master(128)).unwrap_err().to_string();
+        assert!(small_master.contains("at least 256×256"), "{small_master}");
+        let oblong = ico_from_master(&image::RgbaImage::new(256, 300)).unwrap_err().to_string();
+        assert!(oblong.contains("must be square"), "{oblong}");
+    }
+
+    #[test]
+    fn the_committed_icon_is_exactly_what_xtask_icon_makes_from_its_own_master() {
+        // the 256 px entry is the owner's master (never resampled), so regenerating from it must
+        // reproduce the committed file byte for byte: no hand-edited or stale entry
+        let master = image::load_from_memory(icon_png(256).unwrap()).unwrap().into_rgba8();
+        assert_eq!(master.dimensions(), (256, 256));
+        assert!(ico_from_master(&master).unwrap() == app_icon::ICO, "run `cargo xtask icon --source <master>` and commit assets/icons/favicon.ico");
+    }
+
+    #[test]
+    fn packages_install_the_committed_icon_entries_as_they_are() {
+        let dir = std::env::temp_dir().join(format!("rawdawg-icon-{}", std::process::id()));
+        for size in app_icon::SIZES {
+            let path = dir.join(format!("{size}.png"));
+            write_icon_png(&path, size).unwrap();
+            assert!(std::fs::read(&path).unwrap() == app_icon::png(size).unwrap(), "{size} px");
+        }
+        assert!(write_icon_png(&dir.join("20.png"), 20).unwrap_err().to_string().contains("no 20 px entry"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exe_without_the_icon_resource_is_refused() {
+        let png = app_icon::png(256).unwrap();
+        let mut exe = b"MZ\x90\0 some code".to_vec();
+        assert!(!has_icon(&exe).unwrap());
+        exe.extend_from_slice(&png[..png.len() - 1]);
+        assert!(!has_icon(&exe).unwrap(), "a truncated image is not the icon");
+        exe.extend_from_slice(png);
+        exe.extend_from_slice(b"more sections");
+        assert!(has_icon(&exe).unwrap());
+        let dir = std::env::temp_dir().join(format!("rawdawg-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.exe");
+        std::fs::write(&plain, b"MZ no resources").unwrap();
+        assert!(require_icon(&plain).unwrap_err().to_string().contains("no rawDAWg icon resource"));
+        let with = dir.join("with.exe");
+        std::fs::write(&with, &exe).unwrap();
+        require_icon(&with).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

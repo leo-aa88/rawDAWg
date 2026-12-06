@@ -54,6 +54,8 @@ egui = "0.37.0"
 x11rb = "0.14.0"
 windows-sys = "0.61.2"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+# Windows: the icon resource in rawdawg.exe (crates/app/build.rs, ADR 0014)
+embed-resource = "3.0.12"
 # Plugin ABI
 clack-plugin = "0.2.0"
 clack-host = "0.2.0"

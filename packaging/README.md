@@ -14,11 +14,14 @@ license report and a CycloneDX SBOM generated from `Cargo.lock`; `SHA256SUMS` li
 The deb installs the plugins into `/usr/lib/clap` and `/usr/lib/vst3`, a desktop entry
 (`rawdawg --open %f`), MIME types `application/x-rawdawg-project` (the `project.rawdawg` marker
 file every saved project folder carries, since folders cannot be associated by suffix) and
-`application/x-rawdawg-preset` (`*.rawdawgpreset`), and hicolor icons rendered at package time,
+`application/x-rawdawg-preset` (`*.rawdawgpreset`), and hicolor icons copied from the committed
+`assets/icons/favicon.ico` (ADR 0014),
 a `rawdawg(1)` man page generated from `rawdawg --help`, a Debian changelog, a machine-readable
 `copyright` carrying the full AGPL text, and `md5sums`. Binaries are stripped like `dh_strip`. The
 MSI installs the plugins into the common CLAP/VST3 folders and registers `.rawdawg` (the marker)
-and `.rawdawgpreset`. Artifacts follow the `rawdawg-<version>-<arch>` basename. Uninstall never touches user projects or preferences.
+and `.rawdawgpreset`. The Windows payload's `rawdawg.ico` is the committed icon file, and
+`rawdawg.exe` carries it as resource 1 (`crates/app/build.rs`, compiled with rc.exe from the
+Windows SDK). `cargo xtask package --format msi|portable` refuses an exe without that resource. Artifacts follow the `rawdawg-<version>-<arch>` basename. Uninstall never touches user projects or preferences.
 
 **Windows packages carry native ASIO support** (ADR 0010). The build needs LLVM (libclang) and
 the Steinberg ASIO SDK, pinned by checksum in `windows/fetch-asio-sdk.sh`

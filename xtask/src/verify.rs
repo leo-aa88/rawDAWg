@@ -1180,6 +1180,13 @@ fn plugin_checks(root: &Path, out: &Path) -> Vec<Check> {
                 if !status.success() {
                     bail!("dpkg-deb -x failed");
                 }
+                // every installed icon is the committed icon's entry of that size, byte for byte
+                for size in rawdawg_ui::app_icon::SIZES {
+                    let installed = base.join(format!("usr/share/icons/hicolor/{size}x{size}/apps/rawdawg.png"));
+                    if std::fs::read(&installed).ok().as_deref() != rawdawg_ui::app_icon::png(size) {
+                        bail!("{} is not the committed icon's {size} px entry", installed.display());
+                    }
+                }
                 // offline launch of the packaged binary: headless render of the packaged demo project
                 let exe = base.join("usr/bin/rawdawg");
                 let demo = base.join("usr/share/rawdawg/demos/demo-song.rawdawg");
