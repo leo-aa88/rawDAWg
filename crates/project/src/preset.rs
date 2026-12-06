@@ -233,52 +233,110 @@ pub fn write_preset_outside(path: &Path, manifest: &PresetManifest, assets: &[(S
 }
 
 fn check_outside(folder: &Path, library: &Path) -> Result<(), PresetError> {
-    let unclear = |p: &Path| PresetError::UnclearDestination(p.display().to_string());
-    let library_at = Place::of(library).ok_or_else(|| unclear(library))?;
-    let folder_at = Place::of(folder).ok_or_else(|| unclear(folder))?;
+    let place = |dir: &Path| match Place::of(dir) {
+        Ok(p) => Ok(p),
+        Err(Unplaced::Unclear) => Err(PresetError::UnclearDestination(dir.display().to_string())),
+        Err(Unplaced::Io(e)) => Err(PresetError::Io(e)),
+    };
+    let library_at = place(library)?;
+    let folder_at = place(folder)?;
     if folder_at == library_at { Err(PresetError::InLibrary) } else { Ok(()) }
 }
 
+/// A folder's identity in the file system, whatever path leads to it (a link, a bind mount or a
+/// junction to a folder is that folder): device and inode on Unix, volume serial number and file
+/// index on Windows.
+#[derive(Debug, PartialEq, Eq)]
+struct FolderId {
+    volume: u64,
+    index: u64,
+}
+
+impl FolderId {
+    /// The identity of `dir`, whose metadata `md` says it is a folder. Nothing is read from it:
+    /// on Unix the metadata holds the identity; on Windows the folder is opened for its
+    /// attributes only (also a folder that may be written into but not listed).
+    #[cfg(unix)]
+    fn of(_dir: &Path, md: &std::fs::Metadata) -> std::io::Result<FolderId> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FolderId { volume: md.dev(), index: md.ino() })
+    }
+
+    #[cfg(windows)]
+    fn of(dir: &Path, _md: &std::fs::Metadata) -> std::io::Result<FolderId> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetFileInformationByHandle};
+        // a folder is opened as a handle only with backup semantics; attributes are all it needs
+        let folder = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)?;
+        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value of that plain C struct.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `folder` is an open handle that lives across the call, and `info` is a writable
+        // BY_HANDLE_FILE_INFORMATION the call fills in.
+        if unsafe { GetFileInformationByHandle(folder.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(FolderId { volume: u64::from(info.dwVolumeSerialNumber), index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow) })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn of(_dir: &Path, _md: &std::fs::Metadata) -> std::io::Result<FolderId> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
 /// Where a folder is, or will be once `create_dir_all` has made what is missing of it: the
-/// nearest part that exists, by file-system identity (device and inode on Unix, volume serial
-/// number and file index on Windows; every alias of a folder, a link, a bind mount or a junction,
-/// is the same folder), followed by the names still to be created.
+/// nearest part that exists, by identity ([`FolderId`]), followed by the names still to be
+/// created.
 #[derive(Debug)]
 struct Place {
-    existing: same_file::Handle,
+    existing: FolderId,
     missing: Vec<std::ffi::OsString>,
 }
 
+/// Why a [`Place`] could not be told.
+enum Unplaced {
+    /// A `..` among the names still to be created: it resolves through a folder not made yet
+    /// (on Windows `std::path::absolute` has already taken `..` off the path text, as Windows
+    /// does when it opens a path, so this does not happen there).
+    Unclear,
+    /// The file system's own answer: the nearest existing part is not a folder, or it cannot
+    /// be looked at.
+    Io(std::io::Error),
+}
+
 impl Place {
-    /// `None` when the place cannot be told before creating folders: a `..` among the missing
-    /// names (it resolves through a folder not made yet; on Windows `std::path::absolute` has
-    /// already taken `..` off the path text, as Windows does when it opens a path), or an
-    /// existing part that cannot be opened for another reason than being missing.
-    fn of(dir: &Path) -> Option<Place> {
+    fn of(dir: &Path) -> Result<Place, Unplaced> {
         use std::path::Component;
         let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-        let abs = std::path::absolute(dir).ok()?;
+        let abs = std::path::absolute(dir).map_err(Unplaced::Io)?;
         let mut existing = abs.as_path();
         let mut missing: Vec<Component<'_>> = Vec::new();
         loop {
             match std::fs::metadata(existing) {
-                Ok(_) => {
-                    let handle = same_file::Handle::from_path(existing).ok()?;
+                // only a folder is looked into: anything else (a file, a named pipe) is not
+                // opened at all (opening a pipe waits for a writer)
+                Ok(md) if !md.is_dir() => {
+                    return Err(Unplaced::Io(std::io::Error::new(std::io::ErrorKind::NotADirectory, format!("{} is not a folder", existing.display()))));
+                }
+                Ok(md) => {
+                    let id = FolderId::of(existing, &md).map_err(Unplaced::Io)?;
                     let mut names = Vec::new();
                     for c in missing.iter().rev() {
                         match c {
                             Component::Normal(name) => names.push(name.to_os_string()),
                             Component::CurDir => {}
-                            _ => return None,
+                            _ => return Err(Unplaced::Unclear),
                         }
                     }
-                    return Some(Place { existing: handle, missing: names });
+                    return Ok(Place { existing: id, missing: names });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    missing.push(existing.components().next_back()?);
-                    existing = existing.parent()?;
+                    let (Some(name), Some(parent)) = (existing.components().next_back(), existing.parent()) else { return Err(Unplaced::Io(e)) };
+                    missing.push(name);
+                    existing = parent;
                 }
-                Err(_) => return None,
+                Err(e) => return Err(Unplaced::Io(e)),
             }
         }
     }
@@ -712,6 +770,60 @@ mod tests {
         assert!(staging(0).exists() && staging(1).exists(), "the links are left as they were");
         assert!(!staging(2).exists(), "the staging file it made was renamed into place");
         assert_eq!(read_preset(&target).unwrap().manifest.name, "Copy");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_destination_folder_that_is_not_a_folder_is_reported_without_being_opened() {
+        let root = std::env::temp_dir().join(format!("rawdawg-preset-not-a-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let library = root.join("presets");
+        std::fs::create_dir_all(&library).unwrap();
+        let not_a_folder = |r: &Result<(), PresetError>| matches!(r, Err(PresetError::Io(e)) if e.kind() == std::io::ErrorKind::NotADirectory);
+        // a named pipe with no writer: opening it for reading would wait for ever (on the thread
+        // that asked, the UI's); it is refused at once
+        #[cfg(unix)]
+        {
+            let fifo = root.join("pipe");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (target, lib) = (fifo.join("Copy.rawdawgpreset"), library.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(write_preset_outside(&target, &manifest(), &[], &lib));
+            });
+            let r = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("answered without waiting on the pipe");
+            assert!(not_a_folder(&r), "{r:?}");
+        }
+        // a file where the folder should be: the file system's answer, not "cannot tell"
+        let file = root.join("notes.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let r = write_preset_outside(&file.join("Copy.rawdawgpreset"), &manifest(), &[], &library);
+        assert!(not_a_folder(&r), "{r:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder that can be written into but not listed (write and search permission only).
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_still_told_apart_from_the_library() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("rawdawg-preset-unlisted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (library, drop_box) = (root.join("presets"), root.join("drop"));
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&drop_box).unwrap();
+        let write_only = std::fs::Permissions::from_mode(0o300);
+        std::fs::set_permissions(&drop_box, write_only.clone()).unwrap();
+        std::fs::set_permissions(&library, write_only).unwrap();
+        let exported = write_preset_outside(&drop_box.join("Copy.rawdawgpreset"), &manifest(), &[], &library);
+        let into_library = write_preset_outside(&library.join("Copy.rawdawgpreset"), &manifest(), &[], &library);
+        for dir in [&drop_box, &library] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        exported.unwrap();
+        assert!(drop_box.join("Copy.rawdawgpreset").exists());
+        assert!(matches!(into_library, Err(PresetError::InLibrary)), "{into_library:?}");
+        assert!(!library.join("Copy.rawdawgpreset").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -5,13 +5,14 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
-## Run of 2026-12-06, second (PR #41, review 6209417900)
+## Run of 2026-12-06, second (PR #41, reviews 6209417900 and 6209636990)
 
-`same-file` 1.0.6 (Unlicense/MIT) becomes a direct dependency of `rawdawg-project`; it was already
-in `Cargo.lock` (through `walkdir`), so the lock file only lists it under `rawdawg-project`. Use: a
-preset written outside the user preset library compares folders by file-system identity
-(`same_file::Handle`: device and inode on Unix, volume serial number and file index on Windows),
-so a link, bind mount or junction to the library is the library (`preset::write_preset_outside`).
+No dependency change in the end. `same-file` 1.0.6 was made a direct dependency of
+`rawdawg-project` to compare folders by identity, then removed again: on Unix it opens a path for
+reading to get its identity, which waits for ever on a named pipe (review 6209636990). Folder
+identity now comes from the metadata on Unix (device and inode) and, on Windows, from
+`GetFileInformationByHandle` on a folder opened for its attributes only, through `windows-sys`,
+already a Windows dependency of `rawdawg-project`. `Cargo.lock` is as after the run below.
 `cargo deny --offline --locked check` (0.20.2) exited 0: advisories ok, bans ok, licenses ok, sources ok.
 
 ## Run of 2026-12-06 (PR #41, branch `claude/issue-39-plan-6118ee`)
