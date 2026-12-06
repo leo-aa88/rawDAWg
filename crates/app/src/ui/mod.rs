@@ -90,6 +90,50 @@ pub fn run_gui(opts: GuiOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A parameter change on its way to a processor ([`App::params_in_flight`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamInFlight {
+    pub instance: rawdawg_types::InstanceId,
+    pub id: rawdawg_types::ParamId,
+    pub value: f32,
+    /// Number of its last send in the command stream; `None` until it is (re)sent.
+    pub seq: Option<u64>,
+}
+
+/// The parameter values to send again after `plan` (review 6185392784): of the parameters
+/// changed live (`live_edits`), those whose processor the plan builds anew from the project
+/// with another value than its control shows (its mirror). A change confirmed by the processor
+/// the plan replaces was confirmed for that processor only; until the project has it (a mapped
+/// controller commits once it rests, a drag when it ends) the new processor is built without it.
+/// A parameter the new processor already has is the project's: it leaves `live_edits`, as do
+/// those of instances the plan no longer has. A processor carried over keeps what it applied,
+/// unless `all` (see [`App::replay_all_edits`]): then every processor is checked as built (the
+/// plan holds each processor built from the project, whether or not it is swapped for a live one).
+fn replays_for(
+    plan: &rawdawg_audio_engine::Plan,
+    live_edits: &mut std::collections::HashSet<(rawdawg_types::InstanceId, rawdawg_types::ParamId)>,
+    all: bool,
+    synths: &HashMap<rawdawg_types::InstanceId, Synth>,
+    others: &HashMap<rawdawg_types::InstanceId, Box<dyn Processor>>,
+) -> Vec<(rawdawg_types::InstanceId, rawdawg_types::ParamId, f32)> {
+    let mut replays = Vec::new();
+    live_edits.retain(|&(instance, id)| {
+        let Some((processor, carried)) = plan.processor_of(instance) else { return false };
+        if carried && !all {
+            return true;
+        }
+        let shown = synths.get(&instance).and_then(|m| m.param(id)).or_else(|| others.get(&instance).and_then(|m| m.param(id)));
+        match shown {
+            Some(value) if processor.param(id) != Some(value) => {
+                replays.push((instance, id, value));
+                true
+            }
+            _ => false,
+        }
+    });
+    replays
+}
+
 pub(crate) enum AudioState {
     Disabled,
     Running(Box<AudioSystem>),
@@ -179,6 +223,26 @@ pub(crate) struct App {
     pub limits: EngineLimits,
     pub plan_revision: u64,
     pub plan_error: Option<String>,
+    /// The engine does not play the project as edited yet (its plan handoff was full, or a
+    /// processor missed a parameter change): rebuild from the project once a plan fits.
+    pub recompile_pending: bool,
+    /// Parameter changes the engine has not confirmed yet, the latest per (instance, parameter),
+    /// in the order they were made: kept until a processor applied them, and sent again with the
+    /// value the control shows when the queue refused them or the engine dropped them (see
+    /// [`Self::settle_params`]). The running processor keeps its notes.
+    pub params_in_flight: Vec<ParamInFlight>,
+    /// Parameters changed live (through the engine, before the project has the value): a plan
+    /// that builds their processor anew from the project gets the value each control shows sent
+    /// again after it ([`replays_for`]).
+    pub live_edits: std::collections::HashSet<(rawdawg_types::InstanceId, rawdawg_types::ParamId)>,
+    /// The processors the next plan of the document carries over may hold none of the live
+    /// edits: a new engine started (no processor of the old one lives on, whatever the
+    /// fingerprints say), or a recovery autosave played meanwhile. That plan checks every
+    /// remembered live edit against what it built, carried over or not ([`replays_for`]).
+    pub replay_all_edits: bool,
+    /// The document session (`session`) the waiting changes and live edits were made in: they
+    /// are dropped once another document is open, or the same one reopened.
+    edits_session: u64,
     pub prefs: Preferences,
     pub typing_enabled: bool,
     /// Held typing notes: key → (note id, pitch) so release uses the original pitch.
@@ -356,6 +420,11 @@ impl App {
             limits,
             plan_revision: 0,
             plan_error: None,
+            recompile_pending: false,
+            params_in_flight: Vec::new(),
+            live_edits: Default::default(),
+            replay_all_edits: false,
+            edits_session: 0,
             typing_enabled: true,
             held: HashMap::new(),
             next_note_id: 1,
@@ -558,10 +627,7 @@ impl App {
     /// are never saved (an Evolve preview's level match, or an autosave being compared).
     pub(crate) fn engine_project(&self) -> rawdawg_project::Project {
         // comparing a recovery candidate: the engine plays the autosave (listening only)
-        if let Some(c) = &self.files.compare
-            && c.listen_autosave
-            && !self.files.recovery.is_empty()
-        {
+        if let Some(c) = self.files.compare.as_ref().filter(|_| self.auditioning_autosave()) {
             return c.autosave.clone();
         }
         let mut project = self.project.clone();
@@ -574,7 +640,36 @@ impl App {
         project
     }
 
+    /// Whether the engine plays a recovery autosave being compared instead of the document:
+    /// the document's live edits are not delivered meanwhile (they wait, and are sent once the
+    /// document plays again), so the autosave sounds as it was saved.
+    pub(crate) fn auditioning_autosave(&self) -> bool {
+        self.files.compare.as_ref().is_some_and(|c| c.listen_autosave) && !self.files.recovery.is_empty()
+    }
+
+    /// A new engine plays (a device change, a restart): it has none of the old engine's
+    /// processors and none of its command numbers. Every change still on its way is sent to the
+    /// new one, its first plan is checked against every live edit, and it is told how to play.
+    pub(crate) fn engine_started(&mut self) {
+        self.sync_live_route();
+        self.replay_all_edits = true;
+        for p in &mut self.params_in_flight {
+            p.seq = None;
+        }
+        self.recompile();
+        // the new engine starts where the playhead is (set while audio was off, too),
+        // with the controls the old one had (it starts in Pattern mode, stopped)
+        self.send(EngineCommand::SeekTick(self.offline_playhead));
+        for cmd in self.engine_controls() {
+            self.send(cmd);
+        }
+    }
+
     pub(crate) fn recompile(&mut self) {
+        // a rebuild from the project as it is now supersedes any that is waiting
+        self.recompile_pending = false;
+        self.forget_edits_of_other_documents();
+        let auditioning = self.auditioning_autosave();
         let mut project = self.engine_project();
         // the assets of the project the engine plays (an autosave being compared may have more)
         self.assets.sync(self.project_path.clone(), &project);
@@ -590,30 +685,54 @@ impl App {
                 live.collect_returns();
             }
         }
+        // an autosave is played as it was saved: a native processor holding the document's live
+        // edits is built from the autosave, not carried over into it
+        let fingerprints = if auditioning {
+            let mut f = self.live_fingerprints.clone();
+            for (instance, _) in &self.live_edits {
+                if self.synth_mirrors.contains_key(instance) || self.other_mirrors.get(instance).is_some_and(|m| !rawdawg_plugin_host::is_hosted(m.as_ref())) {
+                    f.remove(instance);
+                }
+            }
+            std::borrow::Cow::Owned(f)
+        } else {
+            std::borrow::Cow::Borrowed(&self.live_fingerprints)
+        };
+        // the document's hosted plugins play as they are now while the autosave is compared: one
+        // live instance serves both versions, and the autosave's state loaded into it would
+        // replace the document's unsaved edits (the Compare view says so; review 6186630301)
+        let keep_live: Option<std::collections::HashSet<rawdawg_types::InstanceId>> = auditioning.then(|| {
+            let project = &self.project;
+            self.other_mirrors.iter().filter(|(id, m)| rawdawg_plugin_host::is_hosted(m.as_ref()) && project.instance(**id).is_some()).map(|(id, _)| *id).collect()
+        });
         let mut externals = crate::plugins::AppExternals {
             host: &mut self.plugin_host,
             mirrors: &mut self.other_mirrors,
             live_fingerprints: &self.live_fingerprints,
+            keep_live: keep_live.as_ref(),
             unavailable: Vec::new(),
             live_ids: Vec::new(),
         };
-        let compiled = rawdawg_audio_engine::compile_with(
-            &project,
-            self.plan_revision,
-            rawdawg_audio_io::stream::MAX_CHUNK_FRAMES,
-            &self.limits,
-            &self.live_fingerprints,
-            &self.assets,
-            &mut externals,
-        );
+        let compiled =
+            rawdawg_audio_engine::compile_with(&project, self.plan_revision, rawdawg_audio_io::stream::MAX_CHUNK_FRAMES, &self.limits, &fingerprints, &self.assets, &mut externals);
         let unavailable = std::mem::take(&mut externals.unavailable);
         let live_ids = std::mem::take(&mut externals.live_ids);
         match compiled {
             Ok(out) => {
                 sys.handle.collect_retired();
+                // the autosave being compared gets none of the document's live edits
+                let replays = if auditioning { Vec::new() } else { replays_for(&out.plan, &mut self.live_edits, self.replay_all_edits, &self.synth_mirrors, &self.other_mirrors) };
                 match self.record.publish_plan(&mut sys.handle, out.plan, tempo) {
                     Ok(_) => {
                         self.plan_error = None;
+                        // the document's processors hold its live edits again once this plan
+                        // (and the changes sent after it) plays; an autosave's never do
+                        self.replay_all_edits = auditioning;
+                        // sent after the plan: they wait for it and reach the processors it built
+                        for (instance, id, value) in replays {
+                            self.params_in_flight.retain(|p| (p.instance, p.id) != (instance, id));
+                            self.params_in_flight.push(ParamInFlight { instance, id, value, seq: None });
+                        }
                         // the old worker stops when replaced; the retired plan's streams go with it
                         self.stream_worker = out.stream_worker;
                         if !out.missing_plugins.is_empty() {
@@ -621,22 +740,55 @@ impl App {
                             self.status_line = format!("{} plugin(s) not available (state preserved): {why}", out.missing_plugins.len());
                         }
                         self.plugin_host.mark_live(live_ids);
-                        self.live_fingerprints = out.fingerprints;
+                        let before = std::mem::replace(&mut self.live_fingerprints, out.fingerprints);
+                        // a kept plugin still holds the document's state: the plan after the
+                        // comparison does not load the document's saved state over its edits
+                        for id in keep_live.iter().flatten() {
+                            match before.get(id) {
+                                Some(f) => self.live_fingerprints.insert(*id, *f),
+                                None => self.live_fingerprints.remove(id),
+                            };
+                        }
                         self.slots = out.slots;
                         for (id, sender) in out.table_senders {
                             self.table_senders.insert(id, sender);
                         }
                         self.table_senders.retain(|id, _| self.live_fingerprints.contains_key(id));
                     }
-                    Err(_) => self.plan_error = Some("engine busy; change not applied yet".to_owned()),
+                    Err(_) => {
+                        // rebuilt from the project once the audio thread has taken the earlier plans
+                        self.plan_error = Some("engine busy; change not applied yet".to_owned());
+                        self.recompile_pending = true;
+                    }
                 }
             }
-            Err(e) => self.plan_error = Some(e.to_string()),
+            Err(e) => {
+                if matches!(e, rawdawg_audio_engine::CompileError::Limit(_)) {
+                    // a project the engine cannot play must not go on sounding like the last one
+                    // that fitted: play nothing until it is edited back within the budget
+                    let empty = rawdawg_audio_engine::Plan::empty(sys.sample_rate, rawdawg_audio_io::stream::MAX_CHUNK_FRAMES);
+                    if sys.handle.publish_plan(empty).is_ok() {
+                        self.live_fingerprints.clear();
+                        self.table_senders.clear();
+                    } else {
+                        self.recompile_pending = true;
+                    }
+                }
+                self.plan_error = Some(e.to_string());
+            }
         }
     }
 
-    /// Record that the live processor already holds `state` (applied through live
-    /// events or table handoff), so the next recompile carries it over.
+    /// How many sends `cmd` adds to the mixer (negative: removes).
+    fn sends_added(&self, cmd: &Command) -> isize {
+        match cmd {
+            Command::SetMixerSends { id, sends } => sends.len() as isize - self.project.mixer_channel(*id).map_or(0, |m| m.sends.len()) as isize,
+            Command::AddMixerChannel { channel, .. } => channel.sends.len() as isize,
+            Command::Batch { commands } => commands.iter().map(|c| self.sends_added(c)).sum(),
+            _ => 0,
+        }
+    }
+
     /// Persist preferences unless this is a headless test instance.
     pub(crate) fn save_prefs(&self) {
         if self.persist_prefs
@@ -646,8 +798,38 @@ impl App {
         }
     }
 
+    /// Record that the live processor already holds `state` (applied through live events or
+    /// table handoff), so the next recompile carries it over. Call it before committing `state`:
+    /// the processor holds it only when it already held the committed state the edit started
+    /// from. When that state never reached the engine (a preset load whose plan is still waiting
+    /// to be rebuilt), the processor plays an older one, and the rebuild replaces it instead.
     pub(crate) fn mark_live_state(&mut self, instance_id: rawdawg_types::InstanceId, type_id: &str, state: &serde_json::Value) {
-        self.live_fingerprints.insert(instance_id, rawdawg_audio_engine::fingerprint_state(type_id, state));
+        // the processors that play are the autosave's being compared: they hold none of it
+        if self.auditioning_autosave() {
+            return;
+        }
+        let committed = self.project.instance(instance_id).map(|i| rawdawg_audio_engine::fingerprint_state(type_id, &i.state));
+        if committed.is_some() && self.live_fingerprints.get(&instance_id) == committed.as_ref() {
+            self.live_fingerprints.insert(instance_id, rawdawg_audio_engine::fingerprint_state(type_id, state));
+        }
+    }
+
+    /// Rebuild the plan when one is waiting and the engine has room for it (once per UI frame).
+    fn retry_recompile(&mut self) {
+        // retired plans make room for the next swap; commands sent after a waiting plan wait for it
+        if let AudioState::Running(sys) = &mut self.audio
+            && sys.handle.collect_retired() > 0
+        {
+            // hosted plugins in a retired plan hand their audio halves back (as in `recompile`)
+            for m in self.other_mirrors.values_mut() {
+                if let Some(live) = rawdawg_plugin_host::hosted_mut(m.as_mut()) {
+                    live.collect_returns();
+                }
+            }
+        }
+        if self.recompile_pending && matches!(&self.audio, AudioState::Running(sys) if sys.handle.can_publish_plan()) {
+            self.recompile();
+        }
     }
 
     /// Send `cmd` to the engine. A transport command (Play, Stop, Pause, a Rec switch, the mode)
@@ -662,8 +844,23 @@ impl App {
             _ => {}
         }
         if !recording::is_transport(&cmd) {
+            let param = self.param_of(&cmd);
+            let auditioning = self.auditioning_autosave();
             if let Some(engine) = engine_handle!(self) {
-                let _ = engine.send(cmd);
+                match param {
+                    // numbered: kept until a report says a processor applied it (settle_params)
+                    Some((instance, id, value)) => {
+                        self.live_edits.insert((instance, id));
+                        // not to the autosave being compared: sent once the document plays again
+                        let seq = if auditioning { None } else { engine.send_numbered(cmd).ok() };
+                        // the newest change of a parameter is the one that has to arrive
+                        self.params_in_flight.retain(|p| (p.instance, p.id) != (instance, id));
+                        self.params_in_flight.push(ParamInFlight { instance, id, value, seq });
+                    }
+                    None => {
+                        let _ = engine.send(cmd);
+                    }
+                }
             }
             return true;
         }
@@ -689,6 +886,61 @@ impl App {
         true
     }
 
+    /// The instance, parameter and value a command changes, if it changes one.
+    fn param_of(&self, cmd: &EngineCommand) -> Option<(rawdawg_types::InstanceId, rawdawg_types::ParamId, f32)> {
+        match cmd {
+            EngineCommand::Param { instance, id, value } => Some((*instance, *id, *value)),
+            EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } => match event.kind {
+                rawdawg_types::events::EventKind::Param { id, value } => self.project.channel(*channel).map(|c| (c.instrument.id, id, value)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Settle parameter changes with the engine (once per UI frame): forget those a processor
+    /// applied, and send again, oldest first and with the value each control shows now, those the
+    /// queue refused or the engine dropped (stops when the queue is full again).
+    fn settle_params(&mut self) {
+        let Some(engine) = engine_handle!(self) else {
+            self.params_in_flight.clear();
+            return;
+        };
+        while let Some(r) = engine.poll_param_report() {
+            // a report on an older send of a parameter changed since is not about the latest value
+            if let Some(k) = self.params_in_flight.iter().position(|p| p.seq == Some(r.seq)) {
+                if r.applied {
+                    self.params_in_flight.remove(k);
+                } else {
+                    self.params_in_flight[k].seq = None;
+                }
+            }
+        }
+        // a change is sent again with the value its control shows now, or its own when no control
+        // shows it (a mapped effect whose editor never opened). Undo, Redo and another document
+        // drop the changes they supersede explicitly (`drop_superseded`,
+        // `forget_edits_of_other_documents`; reviews 6186630301, 6187303019)
+        self.forget_edits_of_other_documents();
+        let project = &self.project;
+        self.params_in_flight.retain(|p| project.instance(p.instance).is_some());
+        // the autosave being compared plays: the document's changes wait until it plays again
+        if self.auditioning_autosave() {
+            return;
+        }
+        for k in 0..self.params_in_flight.len() {
+            let ParamInFlight { instance, id, value, seq } = self.params_in_flight[k];
+            if seq.is_some() {
+                continue;
+            }
+            let shown = self.synth_mirrors.get(&instance).and_then(|m| m.param(id)).or_else(|| self.other_mirrors.get(&instance).and_then(|m| m.param(id))).unwrap_or(value);
+            let Some(engine) = engine_handle!(self) else { return };
+            match engine.send_numbered(EngineCommand::Param { instance, id, value: shown }) {
+                Ok(n) => self.params_in_flight[k] = ParamInFlight { instance, id, value: shown, seq: Some(n) },
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Apply a persistent command as one undo entry and recompile.
     pub(crate) fn apply(&mut self, cmd: Command) {
         let _ = self.try_apply(cmd);
@@ -696,6 +948,12 @@ impl App {
 
     /// Apply a persistent command as one undo entry and recompile; returns whether it was accepted.
     pub(crate) fn try_apply(&mut self, cmd: Command) -> bool {
+        let added = self.sends_added(&cmd);
+        let total: usize = self.project.mixer.channels.iter().map(|m| m.sends.len()).sum();
+        if added > 0 && total as isize + added > self.limits.max_sends as isize {
+            self.status_line = format!("Edit rejected: a project plays at most {} sends ({total} now); remove one first", self.limits.max_sends);
+            return false;
+        }
         match self.history.apply(&mut self.project, cmd) {
             Ok(()) => {
                 self.rebuild_mirrors_if_needed();
@@ -947,22 +1205,94 @@ impl App {
         self.status_line = if problems.is_empty() { format!("Imported {}", path.display()) } else { problems.join("; ") };
     }
 
+    /// The project states of the instances that changes are waiting for or were made live on.
+    fn pending_states(&self) -> Vec<(rawdawg_types::InstanceId, Option<serde_json::Value>)> {
+        let mut ids: Vec<rawdawg_types::InstanceId> = self.params_in_flight.iter().map(|p| p.instance).chain(self.live_edits.iter().map(|(i, _)| *i)).collect();
+        ids.sort_unstable_by_key(|i| i.to_string());
+        ids.dedup();
+        ids.into_iter().map(|id| (id, self.project.instance(id).map(|i| i.state.clone()))).collect()
+    }
+
+    /// Undo or Redo changed the project under the changes waiting to be sent and the live edits:
+    /// those of an instance whose state the step replaced are superseded (the project says what
+    /// it plays now) and dropped, whether or not a control shows them (review 6187303019). Those
+    /// of other instances stay.
+    fn drop_superseded(&mut self, before: Vec<(rawdawg_types::InstanceId, Option<serde_json::Value>)>) {
+        let project = &self.project;
+        let replaced: Vec<rawdawg_types::InstanceId> =
+            before.into_iter().filter(|(id, state)| project.instance(*id).map(|i| &i.state) != state.as_ref()).map(|(id, _)| id).collect();
+        self.params_in_flight.retain(|p| !replaced.contains(&p.instance));
+        self.live_edits.retain(|(i, _)| !replaced.contains(i));
+    }
+
+    /// Changes waiting to be sent and live edits belong to the document they were made in:
+    /// dropped once another one is open (or the same one reopened, or a new one started).
+    fn forget_edits_of_other_documents(&mut self) {
+        if self.edits_session != self.session {
+            self.params_in_flight.clear();
+            self.live_edits.clear();
+            self.edits_session = self.session;
+        }
+    }
+
+    /// The project states of the instances that have controls (mirrors).
+    fn mirrored_states(&self) -> Vec<(rawdawg_types::InstanceId, serde_json::Value)> {
+        let ids = self.synth_mirrors.keys().chain(self.other_mirrors.keys());
+        ids.filter_map(|id| self.project.instance(*id).map(|i| (*id, i.state.clone()))).collect()
+    }
+
+    /// Rebuild the controls after Undo or Redo from the project, keeping those of every instance
+    /// whose state the step did not change (`before`): they hold its live values the project
+    /// does not have yet (a mapped controller's change waiting to be committed), which the
+    /// processor plays, and which a retry sends and the commit saves (review 6194723090).
+    fn rebuild_mirrors_after_step(&mut self, before: Vec<(rawdawg_types::InstanceId, serde_json::Value)>) {
+        let mut synths = std::mem::take(&mut self.synth_mirrors);
+        let mut others = std::mem::take(&mut self.other_mirrors);
+        // hosted instances are the live plugins: `rebuild_mirrors` keeps them itself
+        let hosted: Vec<rawdawg_types::InstanceId> = others.iter().filter(|(_, m)| rawdawg_plugin_host::is_hosted(m.as_ref())).map(|(id, _)| *id).collect();
+        for id in hosted {
+            if let Some(m) = others.remove(&id) {
+                self.other_mirrors.insert(id, m);
+            }
+        }
+        self.rebuild_mirrors();
+        for (id, state) in before {
+            if self.project.instance(id).map(|i| &i.state) != Some(&state) {
+                continue;
+            }
+            if let Some(m) = synths.remove(&id)
+                && self.synth_mirrors.contains_key(&id)
+            {
+                self.synth_mirrors.insert(id, m);
+            }
+            if let Some(m) = others.remove(&id) {
+                self.other_mirrors.entry(id).or_insert(m);
+            }
+        }
+    }
+
     pub(crate) fn undo(&mut self) {
+        let before = self.pending_states();
+        let controls = self.mirrored_states();
         if let Ok(label) = self.history.undo(&mut self.project) {
+            self.drop_superseded(before);
             self.status_line = format!("Undid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
-            self.rebuild_mirrors();
+            self.rebuild_mirrors_after_step(controls);
             self.recompile();
         }
     }
 
     pub(crate) fn redo(&mut self) {
+        let before = self.pending_states();
+        let controls = self.mirrored_states();
         if let Ok(label) = self.history.redo(&mut self.project) {
+            self.drop_superseded(before);
             self.status_line = format!("Redid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
-            self.rebuild_mirrors();
+            self.rebuild_mirrors_after_step(controls);
             self.recompile();
         }
     }
@@ -1354,20 +1684,13 @@ impl App {
                     None => format!("Audio: {} ({}) at {} Hz", sys.stream.config.device_name, sys.stream.config.backend.label(), sys.stream.config.sample_rate_hz),
                 };
                 self.audio = AudioState::Running(Box::new(sys));
-                self.sync_live_route();
                 if persist {
                     self.prefs.audio_device_id = req.device_id.clone();
                     self.prefs.sample_rate_hz = req.sample_rate_hz;
                     self.prefs.buffer_frames = req.buffer_frames;
                     self.save_prefs();
                 }
-                self.recompile();
-                // the new engine starts where the playhead is (set while audio was off, too),
-                // with the controls the old one had (it starts in Pattern mode, stopped)
-                self.send(EngineCommand::SeekTick(self.offline_playhead));
-                for cmd in self.engine_controls() {
-                    self.send(cmd);
-                }
+                self.engine_started();
             }
             Err(e) => {
                 self.status_line = format!("Audio unavailable: {e:#}");
@@ -2440,6 +2763,9 @@ impl App {
         self.sample_input_meter();
         self.commit_quiet_midi_changes();
         automation::poll_capture(self);
+        // a waiting plan first: changes sent after it reach the processors it plays
+        self.retry_recompile();
+        self.settle_params();
         // (each import waits while a Save As writes the project)
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let drop_target = self.playlist.drop_target.take();

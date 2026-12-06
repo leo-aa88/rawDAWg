@@ -38,6 +38,11 @@ pub struct HandoffProducer<T> {
 }
 
 impl<T> HandoffProducer<T> {
+    /// Whether [`Self::publish`] has room for another plan now.
+    pub fn has_room(&self) -> bool {
+        self.publish.free_slots() > 0
+    }
+
     /// Offer a new plan to the audio thread. Only succeeds if there is room.
     pub fn publish(&mut self, plan: T) -> Result<u64, PublishError<T>> {
         match self.publish.push(plan) {
@@ -72,6 +77,11 @@ impl<T> HandoffConsumer<T> {
     /// At a block boundary: if a new plan is available **and** the old one can
     /// be retired without blocking or dropping, swap and return `true`.
     /// Never deallocates on this thread.
+    /// The next plan waiting to be swapped in, if any (RT-safe).
+    pub fn peek_pending(&self) -> Option<&T> {
+        self.publish.peek()
+    }
+
     pub fn try_swap(&mut self, current: &mut T) -> bool {
         self.try_swap_with(current, |_, _| {})
     }

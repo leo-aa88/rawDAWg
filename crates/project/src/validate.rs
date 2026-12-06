@@ -500,6 +500,17 @@ mod tests {
     }
 
     #[test]
+    fn a_project_with_many_repeated_sends_still_loads() {
+        // the engine's send budget (EngineLimits::max_sends) is not a file format rule: a project
+        // over it opens, so its sends can be removed
+        let mut p = base();
+        let master = p.mixer.master_id;
+        let send = crate::Send { target_id: master, level_db: rawdawg_types::units::Db(0.0), tap: crate::SendTap::PreFader, sidechain: false };
+        p.mixer.channels.iter_mut().find(|m| m.id != master).unwrap().sends = vec![send; 513];
+        validate(&p).unwrap();
+    }
+
+    #[test]
     fn limits_are_enforced() {
         let mut p = base();
         let lim = Limits { max_channels: 1, ..Limits::default() };
