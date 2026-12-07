@@ -48,7 +48,7 @@ pub const L_UNISON_SPREAD: u32 = 10;
 pub const L_WT_POSITION: u32 = 11;
 /// Generator kind (read-only through the RT path: switching allocates).
 pub const L_KIND: u32 = 12;
-/// Semitones within the octave, added to the coarse tuning (−11…+11; ADR 0014).
+/// Semitones within the octave, added to the coarse tuning (−11…+11; ADR 0015).
 pub const L_TRANSPOSE: u32 = 13;
 pub const LAYER_CORE_COUNT: usize = 14;
 

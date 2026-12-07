@@ -272,7 +272,12 @@ mod tests {
         let w = CaptureWriter::start(&dir, q.writer, 44_100, 99).unwrap();
         p.push_interleaved(&vec![0.5f32; 2 * 1000]);
         p.flush_partial();
-        std::thread::sleep(Duration::from_millis(1100)); // past the 1 s flush
+        // wait for the writer's periodic flush (about once a second) to journal the frames; a
+        // fixed sleep loses the race when the machine is busy (the thread starts late)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while scan_unfinished(&dir).first().is_none_or(|(_, j)| j.frames_written < 768) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // "crash": forget the writer without stop (thread keeps the file open until dropped)
         let wav = w.wav_path.clone();
         std::mem::forget(w);

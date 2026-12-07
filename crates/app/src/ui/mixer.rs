@@ -924,9 +924,10 @@ fn rack_tools(app: &mut App, ui: &mut egui::Ui, m: &MixerChannel, cmds: &mut Vec
                     let path = std::path::PathBuf::from(app.mixer.rack_preset_path.trim()).with_extension("rawdawgpreset");
                     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "rack".into());
                     let manifest = rawdawg_project::preset::PresetManifest::new_rack(&name, &m.inserts);
-                    app.status_line = match rawdawg_project::preset::write_preset(&path, &manifest, &[]) {
+                    app.status_line = match super::presets::write_preset_file(app.synth_panel.presets.dir.as_deref(), &path, &manifest) {
                         Ok(()) => format!("Saved rack preset {}", path.display()),
-                        Err(e) => format!("Could not save the rack preset: {e}"),
+                        Err(rawdawg_project::preset::PresetError::InLibrary) => "Not saved: that is the synth preset library folder. Choose another folder for rack presets".into(),
+                        Err(e) => format!("Not saved: {e}"),
                     };
                     ui.close();
                 }

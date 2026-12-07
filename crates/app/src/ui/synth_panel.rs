@@ -399,7 +399,7 @@ fn oscillators(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, edits:
                 }
             });
             // transpose: semitones within the octave, a parameter of its own beside the octave's
-            // coarse tuning (ADR 0014), so neither control changes the other
+            // coarse tuning (ADR 0015), so neither control changes the other
             ui.horizontal(|ui| {
                 let max = rawdawg_synthesizer::patch::MAX_TRANSPOSE;
                 let semis = param(app, i, params::L_TRANSPOSE).map_or(layer.transpose_semitones, |p| p.2.round() as i32 - max);

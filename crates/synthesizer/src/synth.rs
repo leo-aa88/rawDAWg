@@ -975,7 +975,7 @@ impl Processor for Synth {
         std::mem::swap(&mut self.inbox, &mut old.inbox);
         std::mem::swap(&mut self.pending_retire, &mut old.pending_retire);
         std::mem::swap(&mut self.global_lfo, &mut old.global_lfo);
-        self.master.snap(old.master.current());
+        self.master.continue_from(&old.master);
         let (a, f) = (self.patch.amp_env, self.patch.filter_env);
         for v in &mut self.voices {
             v.set_envelopes(a, f);

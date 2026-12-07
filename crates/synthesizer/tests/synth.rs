@@ -430,6 +430,27 @@ fn migrate_from_carries_voices_and_tables_into_a_new_instance() {
     assert_eq!(h2.synth.stats().active_voices, 0);
 }
 
+#[test]
+fn a_migrated_instance_glides_to_its_own_master_gain() {
+    let spec = PrepareSpec::new(SR, 256, BusLayout::Stereo);
+    let start = |master_db: f32| {
+        let mut s = Synth::new(Patch { master_db, ..Patch::default() });
+        s.prepare(&spec).unwrap();
+        Harness { synth: s, l: vec![0.0; 256], r: vec![0.0; 256], transport: TransportView::stopped(SR) }
+    };
+    let mut h = start(-10.0);
+    let held = h.render(12_000, 256, &[(0, on(1, 60, 1.0))]);
+    let mut h2 = start(-30.0);
+    h2.synth.migrate_from(&mut h.synth);
+    assert_eq!(h2.synth.stats().active_voices, 1, "the note carried over");
+    let after = h2.render(24_000, 256, &[]);
+    assert!(after[..64].windows(2).chain(held[held.len() - 64..].windows(2)).all(|w| (w[1] - w[0]).abs() < 0.25), "no jump at the hand-over");
+    assert!((after[0] - held[held.len() - 1]).abs() < 0.05, "starts at the old level: {} after {}", after[0], held[held.len() - 1]);
+    // the new instance's −30 dB, not the old one's −10 dB (20 dB = a tenth)
+    let ratio = rms(&after[12_000..]) / rms(&held[6_000..]);
+    assert!((ratio - 0.1).abs() < 0.02, "level ratio {ratio}");
+}
+
 fn layer_patch(generator: rawdawg_synthesizer::patch::Generator) -> Patch {
     Patch { layers: vec![Layer::with_generator(generator)], ..Patch::default() }
 }

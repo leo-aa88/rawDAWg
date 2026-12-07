@@ -172,7 +172,7 @@ pub fn mutate_once(parent: &Patch, seed: u64, chaos: f32, locks: &Locks) -> Patc
             let kind = rng.below(6) as usize;
             let mut l = Layer::with_generator(Generator::default_of_kind(kind));
             l.level_db = -6.0;
-            // the octave in the coarse tuning, the fifth in the transposition (ADR 0014)
+            // the octave in the coarse tuning, the fifth in the transposition (ADR 0015)
             (l.coarse_semitones, l.transpose_semitones) = [(0, 0), (0, 0), (0, 0), (12, 0), (-12, 0), (0, 7)][rng.below(6) as usize];
             p.layers.push(l);
         }

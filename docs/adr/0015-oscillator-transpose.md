@@ -1,4 +1,4 @@
-# ADR 0014 — Transpose for each oscillator, a parameter of its own
+# ADR 0015 — Transpose for each oscillator, a parameter of its own
 
 Status: accepted · Date: 2026-12-04 · Owner request: issue #40; the owner accepted the plan's four
 defaults (`docs/plans/oscillator-transpose.md`) · Requirements SYN-01, DATA-02, PLUG-01 (no

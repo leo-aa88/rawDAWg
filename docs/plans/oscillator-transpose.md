@@ -1,10 +1,10 @@
 # Implementation plan — Transpose for each oscillator
 
-Status: implemented on branch `feat/oscillator-transpose` with the four defaults (owner accepted 2026-12-04; ADR 0014) · Date: 2026-12-02 ·
+Status: implemented on branch `feat/oscillator-transpose` with the four defaults (owner accepted 2026-12-04; ADR 0015; numbered 0015 on 2026-12-07, as `main` took 0014 for the app icon) · Date: 2026-12-02 ·
 Issue: [leo-aa88/rawDAWg#40](https://github.com/leo-aa88/rawDAWg/issues/40) ·
 Requirements: SYN-01 (layer tuning), DATA-02 (patches and presets round-trip), PLUG-01 (the
 exported synth has the same parameters); no specification text changes · ADR to write with
-slice 1: `docs/adr/0014-oscillator-transpose.md` (0013 is the Open window's, on `feat/open-window`)
+slice 1: `docs/adr/0015-oscillator-transpose.md` (0013 is the Open window's, 0014 the app icon's)
 
 ## Goal
 
@@ -36,7 +36,7 @@ is missing is a control for it that is independent of the octave. That is the de
 
 ## Design
 
-### A parameter of its own (the decision ADR 0014 records)
+### A parameter of its own (the decision ADR 0015 records)
 
 Transpose is a **new value and a new parameter beside the coarse tuning**, not a second view of
 it:
@@ -111,7 +111,7 @@ automation and host sessions; in the simple view it is only ever the Octave butt
 
 **Scope.** Changes: `Layer` and its validation, the layer parameter block, the two `Synth`
 matches, `update_mix`, the Oscillators grid, two factory presets and the randomizer's new-layer
-choice (same pitch, written with Transpose), tests, the user guide, ADR 0014, the evidence rows.
+choice (same pitch, written with Transpose), tests, the user guide, ADR 0015, the evidence rows.
 Untouched: the coarse and fine parameters and their IDs, the global **Transpose**/**Detune**
 (tuning), the Octave control's behaviour, `PATCH_VERSION`, the project schema version, the
 sampler and SoundFont player, the morph rack's own parameters, the specification files.
@@ -158,7 +158,7 @@ modulation) are bounded by the oscillator's frequency clamp, with no NaN.
 
 Each ends with the checks in `AGENTS.md` green and its tests mutation-checked.
 
-1. **Engine and parameter.** ADR 0014. The field, its validation and default; `L_TRANSPOSE` and
+1. **Engine and parameter.** ADR 0015. The field, its validation and default; `L_TRANSPOSE` and
    its descriptor; the two `Synth` matches; `update_mix`. Tests T1–T7. After this slice the
    control already works in the Advanced view, in automation and in the exported plugins
    (`cargo xtask verify --suite plugins`).

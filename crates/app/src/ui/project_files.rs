@@ -161,6 +161,13 @@ pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, re
     SaveOutcome { result, leftovers }
 }
 
+/// Whether the autosave has third-party plugins the document has too: while it is compared they
+/// play with their settings in the document (see [`App::auditioning_autosave`]).
+pub(crate) fn keeps_live_plugins(document: &Project, autosave: &Project) -> bool {
+    let inserts = autosave.mixer.channels.iter().flat_map(|m| m.inserts.iter());
+    autosave.channels.iter().map(|c| &c.instrument).chain(inserts).any(|i| i.format != rawdawg_project::PluginFormat::Native && document.instance(i.id).is_some())
+}
+
 pub(crate) struct RecoveryCompare {
     pub autosave: Project,
     pub changes: Vec<String>,
@@ -747,7 +754,8 @@ impl App {
             // rawDAWg stays as it is to say where (nothing that waited for the save leaves the
             // project before the user saw it)
             Ok(true) | Err(rawdawg_project::PersistError::BothKept(_)) => {
-                self.files.close_after_save = false;
+                // a close waiting for a preset save is given up as well
+                self.keep_open();
                 self.files.open_after_save = None;
             }
             Ok(false) => {
@@ -837,42 +845,109 @@ impl App {
         {
             self.autosave_now(&dir);
         }
-        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        self.guard_close(ctx, kept);
+    }
+
+    /// The one answer to the window system's close request this frame, given before the UI.
+    /// While anything holds the close, every request is cancelled, a second click on the window's
+    /// close button included: a Save As still writing (rawDAWg closes once it is done), a
+    /// recording (nothing closes until its take is in), a preset save still running (rawDAWg
+    /// closes once it is written), then unsaved project changes (the question decides). After the
+    /// UI only a preset save started by it is added (`hold_close_for_new_preset_save`).
+    fn guard_close(&mut self, ctx: &egui::Context, kept: bool) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
         // a Save As that ended this very frame with a copy kept for the user is said before
         // anything closes: a close request in the same frame is held back (the status line, the
         // error and the notice say where each copy is)
-        if close_requested && kept {
+        if kept {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_taken_back = true;
             return;
         }
         // a Save As finishes first, its trash step included (stopping it halfway would leave its
         // folders for manual recovery); rawDAWg closes once it is done
-        if close_requested && self.files.save_job.is_some() {
+        if self.files.save_job.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.files.close_after_save = true;
             self.status_line = "Saving… rawDAWg closes when the save is done".into();
             return;
         }
         // a recording session holds rawDAWg open until its take is in (a "Save and close" that
-        // finished meanwhile included): nothing closes on a recording
-        if close_requested && self.recording_blocks() {
+        // finished meanwhile included): nothing closes on a recording, and nothing waits to close
+        // after it (this frame's close is answered; a preset save started later in the frame does
+        // not take it up)
+        if self.recording_blocks() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.files.closing = false;
+            self.close_taken_back = true;
+            return;
+        }
+        // a preset save finishes first too; rawDAWg closes once it is written
+        if self.synth_panel.presets.save.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.synth_panel.presets.close_after_save = true;
+            ctx.request_repaint();
             return;
         }
         // closing the main window gives up a Save As in progress first (also one "Save and
-        // close" opened: asking again is the answer to a second close)
-        if close_requested && self.files.dialog == Some(FileDialog::SaveAs) {
+        // close" opened: asking again is the answer to a second close, not taking it back)
+        if self.files.dialog == Some(FileDialog::SaveAs) {
             self.close_file_dialog();
         }
-        if close_requested && !self.files.closing {
+        if !self.files.closing {
             self.commit_deferred_edits();
         }
         // unsaved work waits for an answer: every close request is held back while it does (the
         // prompt being open already is no answer; Save or Discard is)
-        if close_requested && self.history.is_dirty() {
+        if self.history.is_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.files.close_prompt = true;
+            ctx.request_repaint();
+        }
+    }
+
+    /// After the UI: a Save pressed in this frame started its preset write after `guard_close`
+    /// answered this frame's close request, and eframe decides the close after both; hold the
+    /// close for that save too. Nothing else is decided again: a close the user took back in
+    /// this frame (Don't close, Cancel, Escape) stays cancelled.
+    pub(crate) fn hold_close_for_new_preset_save(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_taken_back && self.synth_panel.presets.save.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.synth_panel.presets.close_after_save = true;
+            ctx.request_repaint();
+        }
+    }
+
+    /// The user took the close back (Cancel or Escape on the unsaved-changes question, a Save As
+    /// it opened, or the preset wait): forget every reason to close, so a save finishing later
+    /// does not start the close again.
+    pub(crate) fn keep_open(&mut self) {
+        self.close_taken_back = true;
+        self.files.close_prompt = false;
+        self.files.close_after_save = false;
+        self.synth_panel.presets.close_after_save = false;
+    }
+
+    /// A Save As ends without saving, or gives way to another dialog: when "Save and close"
+    /// opened it, the close is taken back with it.
+    fn forget_close_after_save(&mut self) {
+        if std::mem::take(&mut self.files.close_after_save) {
+            self.keep_open();
+        }
+    }
+
+    /// The user closes the file dialog (Cancel, Escape, its window's close button): when "Save
+    /// and close" opened its Save As, the close is taken back with it.
+    pub(crate) fn cancel_file_dialog(&mut self) {
+        if self.saving_blocks() {
+            return;
+        }
+        let closing = self.files.close_after_save;
+        self.close_file_dialog();
+        if closing {
+            self.keep_open();
         }
     }
 
@@ -984,7 +1059,7 @@ impl App {
         if let Some(kind) = self.files.dialog
             && layer == file_dialog_layer_id(kind)
         {
-            self.close_file_dialog();
+            self.cancel_file_dialog();
             return true;
         }
         if self.files.rename.is_some() && layer == project_rename_layer_id() {
@@ -1012,14 +1087,16 @@ impl App {
     pub(crate) fn close_top_dialog(&mut self, ctx: &egui::Context) -> bool {
         // the Save As window is in front of everything in the main window
         if self.save_as_blocks_main_window(ctx) {
-            self.close_file_dialog();
+            self.cancel_file_dialog();
             return true;
         }
         if self.files.open_prompt.take().is_some() {
             return true;
         }
-        if self.files.close_prompt {
-            self.files.close_prompt = false;
+        // the unsaved-changes question, or a close waiting for a preset save: Escape is Cancel
+        // ("Don't close"), for both
+        if self.files.close_prompt || self.synth_panel.presets.close_after_save {
+            self.keep_open();
             return true;
         }
         // Check whichever dialog window owns keyboard focus (recorded before Escape cleared focus
@@ -1038,7 +1115,7 @@ impl App {
             }
         }
         if self.files.dialog.is_some() {
-            self.close_file_dialog();
+            self.cancel_file_dialog();
             return true;
         }
         if self.files.rename.take().is_some() {
@@ -1134,7 +1211,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     // "Save and close" belongs to the Save As it opened: leaving that for another dialog (New,
     // Open) forgets it, or a later ordinary Save As would quit
     if !matches!(app.files.dialog, Some(FileDialog::SaveAs)) {
-        app.files.close_after_save = false;
+        app.forget_close_after_save();
         app.files.open_after_save = None;
         // a replace question ends with its window (and lets go of the project it held), and so
         // do the checks it had running
@@ -1218,7 +1295,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         });
         if !open {
             app.files.dialog = None;
-            app.files.close_after_save = false;
+            app.forget_close_after_save();
             app.files.open_after_save = None;
         }
     }
@@ -1294,6 +1371,15 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         ui.label(egui::RichText::new("(Play/Stop as usual; nothing is changed until you choose)").small().color(theme::TEXT_SECONDARY));
                     });
+                    // said before listening: one live instance of a third-party plugin serves
+                    // both versions (review 6186630301)
+                    if keeps_live_plugins(&app.project, &cmp.autosave) {
+                        ui.label(
+                            egui::RichText::new("Third-party plugins your project has play the autosave with their settings in your project now, not with the autosave's.")
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
                     ui.separator();
                 }
             }
@@ -1385,6 +1471,8 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             });
         });
     }
+    // ---- a close waiting for a preset save
+    super::presets::close_wait_window(app, ctx);
     // ---- unsaved changes on close
     /// A prompt's answer waits while a recording session is on (it may have started while the
     /// prompt was open): the prompt stays, saying why.
@@ -1424,7 +1512,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 if ui.button("Cancel").clicked() {
-                    app.files.close_prompt = false;
+                    app.keep_open();
                 }
             });
             if let Some(n) = &app.files.prompt_note {
