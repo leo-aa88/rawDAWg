@@ -3,7 +3,8 @@
 Status: accepted · Date: 2026-12-06 · Revised 2026-12-06 after review 6211260958 of PR #68
 (the exe check reads the resource table; the resource script names no path; larger masters are
 reduced to 256 px first; PNG entries are checked whole), and after review 6215093972 (one icon
-group only; the non-ASCII check is a real build) · Owner decisions of 2026-12-06 (artwork, master size,
+group only; the non-ASCII check is a real build), and after review 6215554814 (one language
+version per icon resource; the build test finds the exe from Cargo's report) · Owner decisions of 2026-12-06 (artwork, master size,
 shape, 16 px, the UI_UX.md wording) · Amends UI_UX.md §1 ("Original, simple waveform-style
 icon") · Plan: `docs/plans/app-icon.md` · Requirements PLAT-01, PLAT-04, spec "Product
 identity" (original visual assets)
@@ -60,7 +61,9 @@ installs is one of its entries, byte for byte, or that entry decoded.**
   stay `rawdawg.*`. Windows packaging reads the exe's PE resource table (`object`, read-only PE
   support) the way Windows does. Explorer shows the *first* icon group, and named groups sort
   before numbered ones, so the exe must hold **exactly one** icon group (`RT_GROUP_ICON`),
-  numbered 1. That group must list exactly the committed sizes, each `RT_ICON` image byte for
+  numbered 1. Windows also picks among *language versions* of a resource by the user's UI
+  languages, so the group and every image it lists must each exist in **exactly one** language
+  (any one). That group must list exactly the committed sizes, each `RT_ICON` image byte for
   byte the committed entry (`require_icon`). The
   PNG bytes the app embeds for its own window (`include_bytes!`) do not count. `xtask verify`'s
   deb check decodes every installed PNG and compares it with the ICO.
@@ -124,8 +127,9 @@ plugins, the desktop entry, MIME types, the WiX ProgIds, and the project format.
   warning is logged.
 - A master that is not square or is under 256 px: `xtask icon` refuses it and names the size.
 - An exe that carries the icon's bytes but no icon group 1, another icon group besides group 1
-  (named or numbered), a group listing a missing image, or a group whose images differ from the
-  committed ones: Windows packaging refuses it and says which.
+  (named or numbered), a second language version of the group or of an image, a group listing a
+  missing image, or a group whose images differ from the committed ones: Windows packaging
+  refuses it and says which.
 - An executable without resource 1 (a test binary): `LoadImageW` returns null, and the editor
   window keeps the default icon.
 
@@ -148,12 +152,16 @@ plugins, the desktop entry, MIME types, the WiX ProgIds, and the project format.
   256 px entry, packages copying entries as they are, PE images built in the test: the icon
   group found, and refused when absent though the bytes are present, when an image is missing,
   wrong or the group truncated, and when a named group or a second numbered group comes with
-  group 1); the deb check in `xtask verify`; lintian. On Windows CI only,
-  `crates/app/tests/windows_icon.rs`: Windows opens the built `rawdawg.exe` as a resource image,
-  enumerates its icon groups (exactly one, numbered 1) and loads it at 16, 32 and 256 px; and a
-  real `cargo build` of this crate's `build.rs`, resource script and icon (the locked
+  group 1, and when the group or an image has a second language version); the deb check in
+  `xtask verify`; lintian. On Windows CI only, `crates/app/tests/windows_icon.rs`: Windows opens
+  the built `rawdawg.exe` as a resource image, enumerates its icon groups (exactly one, numbered
+  1) and the languages of the group and of each image (one each), loads every image's bytes and
+  compares them with the committed entries, and loads the icon at 16, 32 and 256 px; and a real
+  `cargo build` of this crate's `build.rs`, resource script and icon (the locked
   `embed-resource`, the same environment and so the same resource compiler) from a checkout
-  under `rawdawg-ícone-José-…` produces an exe that passes the same Windows check. Each new test was mutation-checked where it runs (the
+  under `rawdawg-ícone-José-…` produces an exe (found through Cargo's `compiler-artifact`
+  report, so a configured build target does not move it out of sight) that passes the same
+  Windows check. Each new test was mutation-checked where it runs (the
   Windows-only tests not: no Windows machine here).
 - Manual, open until run: Windows 11 (title bar, taskbar, Alt-Tab and Task Manager at 100 % and
   200 %; `rawdawg.exe` in Explorer; the Start-menu shortcut; Apps & features; the

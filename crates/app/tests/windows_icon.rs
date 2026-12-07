@@ -5,8 +5,10 @@
 
 use std::path::Path;
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{EnumResourceNamesW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, RT_GROUP_ICON};
+use windows_sys::Win32::System::LibraryLoader::{
+    EnumResourceLanguagesW, EnumResourceNamesW, FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW, LoadResource, LockResource, SizeofResource,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, RT_GROUP_ICON, RT_ICON};
 use windows_sys::core::{BOOL, PCWSTR};
 
 const ICON_ID: u16 = 1; // rawdawg_ui::app_icon::RESOURCE_ID
@@ -42,16 +44,61 @@ unsafe fn icon_groups(module: HMODULE) -> Vec<String> {
     groups
 }
 
-/// Windows shows the rawDAWg icon for `exe`: the exe holds one icon group, numbered 1, and
-/// Windows loads it at 16, 32 and 256 px.
+/// The language versions of resource `id` of type `kind`, as Windows enumerates them.
+///
+/// # Safety
+/// `module` is a module loaded as a resource image.
+unsafe fn languages(module: HMODULE, kind: PCWSTR, id: u16) -> Vec<u16> {
+    unsafe extern "system" fn collect(_: HMODULE, _: PCWSTR, _: PCWSTR, language: u16, out: isize) -> BOOL {
+        // SAFETY: `out` is the Vec passed below, alive for the enumeration
+        unsafe { (*(out as *mut Vec<u16>)).push(language) };
+        1
+    }
+    let mut found: Vec<u16> = Vec::new();
+    // SAFETY: the callback only appends to `found`, which outlives the call
+    unsafe { EnumResourceLanguagesW(module, kind, id as usize as PCWSTR, Some(collect), &mut found as *mut Vec<u16> as isize) };
+    found
+}
+
+/// The bytes of resource `id` of type `kind`, as Windows loads them.
+///
+/// # Safety
+/// `module` is a module loaded as a resource image, alive while the bytes are copied.
+unsafe fn resource_bytes(module: HMODULE, kind: PCWSTR, id: u16) -> Option<Vec<u8>> {
+    // SAFETY: the resource handles belong to `module`; LockResource points into its image, valid
+    // for SizeofResource bytes, copied before returning
+    unsafe {
+        let info = FindResourceW(module, id as usize as PCWSTR, kind);
+        if info.is_null() {
+            return None;
+        }
+        let data = LockResource(LoadResource(module, info)) as *const u8;
+        (!data.is_null()).then(|| std::slice::from_raw_parts(data, SizeofResource(module, info) as usize).to_vec())
+    }
+}
+
+/// Windows shows the rawDAWg icon for `exe`: the exe holds one icon group, numbered 1, in one
+/// language; each image it lists is in one language and is, byte for byte, the committed
+/// icon's entry of that size; and Windows loads the icon at 16, 32 and 256 px.
 fn assert_windows_shows_the_icon(exe: &Path) {
     let name = ICON_ID as usize as *const u16;
     // SAFETY: a NUL-terminated path; the module is mapped as resources only (no code runs) and
     // freed below; the icon handles are destroyed after the check.
-    let (groups, icons) = unsafe {
+    let (groups, group_langs, images, icons) = unsafe {
         let module = LoadLibraryExW(wide(exe).as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE);
         assert!(!module.is_null(), "{} could not be opened as a resource image", exe.display());
         let groups = icon_groups(module);
+        let group_langs = languages(module, RT_GROUP_ICON, ICON_ID);
+        // GRPICONDIR: reserved, type, count; then 14-byte records: width, …, bytes (8..12), id (12..14)
+        let group = resource_bytes(module, RT_GROUP_ICON, ICON_ID).unwrap_or_default();
+        let count = group.get(4..6).map_or(0, |c| usize::from(u16::from_le_bytes([c[0], c[1]])));
+        let images: Vec<(u32, Vec<u16>, Option<Vec<u8>>)> = (0..count)
+            .filter_map(|i| group.get(6 + 14 * i..20 + 14 * i))
+            .map(|r| {
+                let id = u16::from_le_bytes([r[12], r[13]]);
+                (if r[0] == 0 { 256 } else { u32::from(r[0]) }, languages(module, RT_ICON, id), resource_bytes(module, RT_ICON, id))
+            })
+            .collect();
         let icons: Vec<(i32, bool)> = [16, 32, 256]
             .iter()
             .map(|&s| {
@@ -63,9 +110,16 @@ fn assert_windows_shows_the_icon(exe: &Path) {
             })
             .collect();
         FreeLibrary(module);
-        (groups, icons)
+        (groups, group_langs, images, icons)
     };
     assert_eq!(groups, [ICON_ID.to_string()], "{}: Explorer shows the first icon group, so group {ICON_ID} must be the only one", exe.display());
+    assert_eq!(group_langs.len(), 1, "{}: icon group {ICON_ID} in languages {group_langs:x?}; Windows picks one by the user's language", exe.display());
+    let committed = rawdawg_ui::app_icon::entries(rawdawg_ui::app_icon::ICO).unwrap();
+    assert_eq!(images.iter().map(|i| i.0).collect::<Vec<_>>(), committed.iter().map(|e| e.size).collect::<Vec<_>>(), "{}: the icon's sizes", exe.display());
+    for ((size, langs, bytes), entry) in images.iter().zip(&committed) {
+        assert_eq!(langs.len(), 1, "{}: the {size} px image in languages {langs:x?}", exe.display());
+        assert!(bytes.as_deref() == Some(entry.png), "{}: the {size} px image Windows loads is not the committed one", exe.display());
+    }
     for (size, loaded) in icons {
         assert!(loaded, "Windows could not load the {size} px icon from {}", exe.display());
     }
@@ -102,16 +156,23 @@ fn the_icon_resource_builds_from_a_checkout_under_a_non_ascii_folder() {
     .unwrap();
     std::fs::write(app.join("src").join("main.rs"), "fn main() {}\n").unwrap();
 
-    let target = root.join("target");
     let out = std::process::Command::new(env!("CARGO"))
         .current_dir(&app)
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")
-        .args(["build", "--offline", "--target-dir"])
-        .arg(&target)
+        .args(["build", "--offline", "--message-format=json", "--target-dir"])
+        .arg(root.join("target"))
         .output()
         .unwrap();
     assert!(out.status.success(), "the build from {} failed:\n{}", root.display(), String::from_utf8_lossy(&out.stderr));
-    assert_windows_shows_the_icon(&target.join("debug").join("rawdawg.exe"));
+    // where Cargo put the exe (a configured build target, for one, adds a folder): its own report
+    let exe = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "rawdawg" && m["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == "bin")))
+        .find_map(|m| m["executable"].as_str().map(std::path::PathBuf::from))
+        .expect("cargo reported the rawdawg executable");
+    assert!(exe.starts_with(&root), "{} is outside the non-ASCII checkout", exe.display());
+    assert_windows_shows_the_icon(&exe);
     let _ = std::fs::remove_dir_all(&root);
 }

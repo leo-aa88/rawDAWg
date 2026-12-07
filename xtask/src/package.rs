@@ -179,6 +179,14 @@ fn write_icon_png(path: &Path, size: u32) -> anyhow::Result<()> {
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 
+fn resource_kind(kind: u16) -> String {
+    match kind {
+        RT_ICON => "icon image".into(),
+        RT_GROUP_ICON => "icon group".into(),
+        other => format!("resource type {other}"),
+    }
+}
+
 /// The icon an executable shows, as Windows loads it: icon group
 /// [`app_icon::RESOURCE_ID`] (`RT_GROUP_ICON`) in the PE resource table and the `RT_ICON` images
 /// it lists, as (size, image bytes) in the group's order.
@@ -199,10 +207,15 @@ pub fn exe_icon(exe: &[u8]) -> anyhow::Result<Vec<(u32, &[u8])>> {
         let root = rsrc.root()?;
         let Some(ResourceDirectoryEntryData::Table(of_kind)) = find(&root, kind)? else { return Ok(None) };
         let Some(ResourceDirectoryEntryData::Table(langs)) = find(&of_kind, id)? else { return Ok(None) };
-        let Some(first) = langs.entries.first() else { return Ok(None) };
-        let ResourceDirectoryEntryData::Data(entry) = first.data(rsrc)? else { bail!("resource {kind}/{id} nests too deep") };
+        // Windows picks among language versions by the user's UI languages: one version only,
+        // so every user sees the image checked here
+        let [only] = langs.entries else {
+            let versions: Vec<String> = langs.entries.iter().map(|e| format!("{:#06x}", e.name_or_id.get(LE) & 0xFFFF)).collect();
+            bail!("{} {id} has {} language versions [{}]; Windows picks one by the user's language, so it must have one", resource_kind(kind), versions.len(), versions.join(", "));
+        };
+        let ResourceDirectoryEntryData::Data(entry) = only.data(rsrc)? else { bail!("{} {id} nests too deep", resource_kind(kind)) };
         let (rva, len) = (entry.offset_to_data.get(LE), entry.size.get(LE) as usize);
-        let data = sections.pe_data_at(exe, rva).and_then(|d| d.get(..len)).ok_or_else(|| anyhow::anyhow!("resource {kind}/{id} lies outside the file"))?;
+        let data = sections.pe_data_at(exe, rva).and_then(|d| d.get(..len)).ok_or_else(|| anyhow::anyhow!("{} {id} lies outside the file", resource_kind(kind)))?;
         Ok(Some(data))
     };
     // Explorer shows the first icon group, and named groups sort before numbered ones: the exe
@@ -1074,6 +1087,20 @@ mod tests {
         two.push((RT_GROUP_ICON, 2, full_group.2.clone()));
         let err = check_exe_icon(&test_pe(&two, b"")).unwrap_err().to_string();
         assert!(err.contains("icon groups [1, 2]"), "{err}");
+        // one group 1 but a second language version Windows may pick instead: of the group, or of
+        // an image; and a single version in another language (any one language is fine)
+        let in_lang = |res: &[(u16, u16, Vec<u8>)], lang: u16| res.iter().map(|r| (r.0, r.1, lang, r.2.clone())).collect::<Vec<_>>();
+        let mut other_art = in_lang(&good, 0x409);
+        other_art.push((RT_GROUP_ICON, 1, 0x411, grp_icon_dir(&[(256, 99, icon[0].png.len())])));
+        other_art.push((RT_ICON, 99, 0x411, icon[0].png.to_vec()));
+        let err = check_exe_icon(&test_pe_langs(&other_art, b"")).unwrap_err().to_string();
+        assert!(err.contains("icon group 1 has 2 language versions [0x0409, 0x0411]"), "{err}");
+        let mut other_image = in_lang(&good, 0x409);
+        other_image.push((RT_ICON, 3, 0x411, icon[0].png.to_vec()));
+        let err = check_exe_icon(&test_pe_langs(&other_image, b"")).unwrap_err().to_string();
+        assert!(err.contains("icon image 3 has 2 language versions"), "{err}");
+        check_exe_icon(&test_pe_langs(&in_lang(&good, 0x411), b"")).unwrap();
+        check_exe_icon(&test_pe_langs(&in_lang(&good, 0), b"")).unwrap();
         // a named resource of another type changes nothing
         check_exe_icon(&test_pe_named(&good, &[(24, "MANIFEST", b"<assembly/>".to_vec())], b"")).unwrap();
 
@@ -1129,9 +1156,24 @@ mod tests {
 
     /// [`test_pe`] with named resources too ((type, name, data)), as rc.exe writes `AAA ICON …`.
     fn test_pe_named(resources: &[(u16, u16, Vec<u8>)], named: &[(u16, &str, Vec<u8>)], rdata: &[u8]) -> Vec<u8> {
+        let all: Vec<TestRes<'_>> = named.iter().map(|r| (r.0, Err(r.1), 0x409, &r.2[..])).chain(resources.iter().map(|r| (r.0, Ok(r.1), 0x409, &r.2[..]))).collect();
+        test_pe_from(&all, rdata)
+    }
+
+    /// [`test_pe`] with each resource's language ((type, id, language, data)): one entry per
+    /// (type, id) in the table, with a language directory listing every language given for it.
+    fn test_pe_langs(resources: &[(u16, u16, u16, Vec<u8>)], rdata: &[u8]) -> Vec<u8> {
+        let all: Vec<TestRes<'_>> = resources.iter().map(|r| (r.0, Ok(r.1), r.2, &r.3[..])).collect();
+        test_pe_from(&all, rdata)
+    }
+
+    /// A resource for the PE builder: type, `Ok(id)` or `Err(name)`, language, data.
+    type TestRes<'a> = (u16, Result<u16, &'a str>, u16, &'a [u8]);
+
+    fn test_pe_from(resources: &[TestRes<'_>], rdata: &[u8]) -> Vec<u8> {
         let up = |n: usize, a: usize| n.div_ceil(a).max(1) * a;
         let rsrc_va = 0x1000 + up(rdata.len(), 0x1000);
-        let rsrc = test_rsrc(resources, named, rsrc_va as u32);
+        let rsrc = test_rsrc(resources, rsrc_va as u32);
         let mut pe = vec![0u8; 0x200];
         pe[..2].copy_from_slice(b"MZ");
         pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
@@ -1149,7 +1191,7 @@ mod tests {
         put32(&mut pe, opt + 56, (rsrc_va + up(rsrc.len(), 0x1000)) as u32);
         put32(&mut pe, opt + 60, 0x200);
         put32(&mut pe, opt + 108, 16);
-        if !resources.is_empty() || !named.is_empty() {
+        if !resources.is_empty() {
             put32(&mut pe, opt + 128, rsrc_va as u32);
             put32(&mut pe, opt + 132, rsrc.len() as u32);
         }
@@ -1170,39 +1212,50 @@ mod tests {
         pe
     }
 
-    /// A `.rsrc` section at `va`: type → name or id → language (0x409) directories (named
-    /// entries first, as in a real table), data entries, names, data.
-    fn test_rsrc(ids: &[(u16, u16, Vec<u8>)], named: &[(u16, &str, Vec<u8>)], va: u32) -> Vec<u8> {
-        // (type, Err(name) | Ok(id), data), named first
-        let resources: Vec<(u16, Result<u16, &str>, &[u8])> = named.iter().map(|r| (r.0, Err(r.1), &r.2[..])).chain(ids.iter().map(|r| (r.0, Ok(r.1), &r.2[..]))).collect();
+    /// A `.rsrc` section at `va`: type → name or id → language directories (named entries
+    /// first, as in a real table), data entries, names, data.
+    fn test_rsrc(resources: &[TestRes<'_>], va: u32) -> Vec<u8> {
         let mut kinds: Vec<u16> = resources.iter().map(|r| r.0).collect();
         kinds.sort_unstable();
         kinds.dedup();
+        // the (type, name) slots in order, named first, each with the resources of its languages
+        let mut slots: Vec<(u16, Result<u16, &str>, Vec<usize>)> = Vec::new();
+        for named in [true, false] {
+            for (i, r) in resources.iter().enumerate().filter(|(_, r)| r.1.is_err() == named) {
+                match slots.iter_mut().find(|s| s.0 == r.0 && s.1 == r.1) {
+                    Some(s) => s.2.push(i),
+                    None => slots.push((r.0, r.1, vec![i])),
+                }
+            }
+        }
         let dir_len = |n: usize| 16 + 8 * n;
-        let of_kind = |k: u16| resources.iter().enumerate().filter(move |(_, r)| r.0 == k).map(|(i, _)| i);
+        let of_kind = |k: u16| slots.iter().enumerate().filter(move |(_, s)| s.0 == k).map(|(i, _)| i);
         let mut kind_dirs = Vec::new();
         let mut at = dir_len(kinds.len());
         for &k in &kinds {
             kind_dirs.push(at);
             at += dir_len(of_kind(k).count());
         }
-        let lang_dirs: Vec<usize> = (0..resources.len()).map(|i| at + dir_len(1) * i).collect();
-        at += dir_len(1) * resources.len();
+        let mut lang_dirs = Vec::new();
+        for s in &slots {
+            lang_dirs.push(at);
+            at += dir_len(s.2.len());
+        }
         let data_entries: Vec<usize> = (0..resources.len()).map(|i| at + 16 * i).collect();
         at += 16 * resources.len();
-        let mut names = vec![0; resources.len()];
-        for (i, r) in resources.iter().enumerate() {
-            if let Err(name) = r.1 {
+        let mut names = vec![0; slots.len()];
+        for (i, s) in slots.iter().enumerate() {
+            if let Err(name) = s.1 {
                 at = at.next_multiple_of(2);
                 names[i] = at;
                 at += 2 + 2 * name.encode_utf16().count();
             }
         }
         let mut blobs = Vec::new();
-        for r in &resources {
+        for r in resources {
             at = at.next_multiple_of(8);
             blobs.push(at);
-            at += r.2.len();
+            at += r.3.len();
         }
         let mut out = vec![0u8; at];
         let dir = |out: &mut Vec<u8>, pos: usize, entries: &[(u32, u32)]| {
@@ -1219,7 +1272,7 @@ mod tests {
         for (&k, &d) in kinds.iter().zip(&kind_dirs) {
             let entries: Vec<(u32, u32)> = of_kind(k)
                 .map(|i| {
-                    let name = match resources[i].1 {
+                    let name = match slots[i].1 {
                         Ok(id) => u32::from(id),
                         Err(_) => names[i] as u32 | HIGH,
                     };
@@ -1228,18 +1281,20 @@ mod tests {
                 .collect();
             dir(&mut out, d, &entries);
         }
-        for (i, r) in resources.iter().enumerate() {
-            if let Err(name) = r.1 {
+        for (i, s) in slots.iter().enumerate() {
+            if let Err(name) = s.1 {
                 let units: Vec<u16> = name.encode_utf16().collect();
                 out[names[i]..names[i] + 2].copy_from_slice(&(units.len() as u16).to_le_bytes());
                 for (j, u) in units.iter().enumerate() {
                     out[names[i] + 2 + 2 * j..names[i] + 4 + 2 * j].copy_from_slice(&u.to_le_bytes());
                 }
             }
-            dir(&mut out, lang_dirs[i], &[(0x409, data_entries[i] as u32)]);
+            dir(&mut out, lang_dirs[i], &s.2.iter().map(|&r| (u32::from(resources[r].2), data_entries[r] as u32)).collect::<Vec<_>>());
+        }
+        for (i, r) in resources.iter().enumerate() {
             out[data_entries[i]..data_entries[i] + 4].copy_from_slice(&(va + blobs[i] as u32).to_le_bytes());
-            out[data_entries[i] + 4..data_entries[i] + 8].copy_from_slice(&(r.2.len() as u32).to_le_bytes());
-            out[blobs[i]..blobs[i] + r.2.len()].copy_from_slice(r.2);
+            out[data_entries[i] + 4..data_entries[i] + 8].copy_from_slice(&(r.3.len() as u32).to_le_bytes());
+            out[blobs[i]..blobs[i] + r.3.len()].copy_from_slice(r.3);
         }
         out
     }
