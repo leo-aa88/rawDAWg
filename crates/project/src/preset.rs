@@ -116,13 +116,6 @@ impl PresetManifest {
 
     /// Manifest for a flagship synth patch (`state` must be the serialized patch).
     pub fn new_synth<T: Serialize>(name: &str, patch: &T, tags: &[String]) -> Self {
-        let state = serde_json::to_value(patch).unwrap_or(Value::Null);
-        let mutation = state.get("mutation").map(|m| PresetMutation {
-            algorithm_version: m.get("algorithm_version").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            seed: m.get("seed").and_then(|v| v.as_u64()).unwrap_or(0),
-            chaos: m.get("chaos").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-            locks: m.get("locks").cloned().unwrap_or(Value::Null),
-        });
         Self {
             schema_version: PRESET_SCHEMA_VERSION,
             preset_id: rawdawg_types::PresetId::new(),
@@ -133,11 +126,27 @@ impl PresetManifest {
             author: String::new(),
             tags: tags.to_vec(),
             description: String::new(),
-            state,
+            state: Value::Null,
             assets: vec![],
-            mutation,
-            generator: format!("{} {}", rawdawg_types::PRODUCT_NAME, rawdawg_types::VERSION),
+            mutation: None,
+            generator: String::new(),
         }
+        .with_synth_state(patch)
+    }
+
+    /// This manifest with `patch` as its sound: `state` and `mutation` replaced and `generator`
+    /// stamped. The id, name, kind, type, tags, author, description and asset references are
+    /// kept (saving into an existing preset changes only its sound, ADR 0016).
+    pub fn with_synth_state<T: Serialize>(mut self, patch: &T) -> Self {
+        self.state = serde_json::to_value(patch).unwrap_or(Value::Null);
+        self.mutation = self.state.get("mutation").map(|m| PresetMutation {
+            algorithm_version: m.get("algorithm_version").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            seed: m.get("seed").and_then(|v| v.as_u64()).unwrap_or(0),
+            chaos: m.get("chaos").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+            locks: m.get("locks").cloned().unwrap_or(Value::Null),
+        });
+        self.generator = format!("{} {}", rawdawg_types::PRODUCT_NAME, rawdawg_types::VERSION);
+        self
     }
 
     pub fn validate(&self) -> Result<(), PresetError> {
@@ -195,6 +204,21 @@ pub struct PresetFile {
     pub manifest: PresetManifest,
     /// Asset entry name → bytes (already validated against the manifest).
     pub assets: Vec<(String, Vec<u8>)>,
+    /// The preset's revision ([`manifest_revision`] of what was read).
+    pub revision: String,
+}
+
+/// The bytes [`write_preset`] and [`write_preset_new`] store as `manifest.json`.
+fn manifest_bytes(manifest: &PresetManifest) -> Result<Vec<u8>, PresetError> {
+    serde_json::to_vec_pretty(manifest).map_err(|e| PresetError::Invalid(e.to_string()))
+}
+
+/// A preset's revision: the SHA-256 of its `manifest.json` entry exactly as stored. The manifest
+/// holds the sound, the name, the tags, the preset id and every asset's hash, so any change that
+/// matters changes it; recompressing the same content does not. This is the revision of a preset
+/// written with `manifest` (ADR 0016).
+pub fn manifest_revision(manifest: &PresetManifest) -> Result<String, PresetError> {
+    Ok(sha256_hex(&manifest_bytes(manifest)?))
 }
 
 /// Write a preset archive at `path`, replacing a file already there; creates missing folders.
@@ -439,7 +463,7 @@ fn write_archive(file: std::fs::File, manifest: &PresetManifest, assets: &[(Stri
     let mut zip = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     zip.start_file("manifest.json", opts).map_err(|e| PresetError::Zip(e.to_string()))?;
-    zip.write_all(&serde_json::to_vec_pretty(manifest).map_err(|e| PresetError::Invalid(e.to_string()))?)?;
+    zip.write_all(&manifest_bytes(manifest)?)?;
     for (name, bytes) in assets {
         if !is_safe_entry_name(name) || name.contains('/') {
             return Err(PresetError::UnsafeEntry(name.clone()));
@@ -488,6 +512,11 @@ fn open_archive(path: &Path) -> Result<std::fs::File, PresetError> {
 /// [`read_preset`] and the manifest inflated within its bound, but no asset is decompressed or
 /// hashed. For listing a preset library; an import reads the whole preset with `read_preset`.
 pub fn read_preset_manifest(path: &Path) -> Result<PresetManifest, PresetError> {
+    read_preset_manifest_with_revision(path).map(|(manifest, _)| manifest)
+}
+
+/// [`read_preset_manifest`], with the preset's revision ([`manifest_revision`] of what was read).
+pub fn read_preset_manifest_with_revision(path: &Path) -> Result<(PresetManifest, String), PresetError> {
     let mut archive = zip::ZipArchive::new(open_archive(path)?).map_err(|e| PresetError::Zip(e.to_string()))?;
     if archive.len() > MAX_ENTRIES {
         return Err(PresetError::TooLarge { what: "entry count".into(), limit: MAX_ENTRIES as u64 });
@@ -514,7 +543,7 @@ pub fn read_preset_manifest(path: &Path) -> Result<PresetManifest, PresetError> 
     let bytes = read_bounded(&mut entry, MAX_MANIFEST_BYTES)?;
     let manifest: PresetManifest = serde_json::from_slice(&bytes).map_err(|e| PresetError::Invalid(format!("manifest JSON: {e}")))?;
     manifest.validate()?;
-    Ok(manifest)
+    Ok((manifest, sha256_hex(&bytes)))
 }
 
 /// Read and validate a preset archive with bounded decompression.
@@ -528,7 +557,7 @@ pub fn read_preset_from<R: Read + std::io::Seek>(reader: R) -> Result<PresetFile
     if archive.len() > MAX_ENTRIES {
         return Err(PresetError::TooLarge { what: "entry count".into(), limit: MAX_ENTRIES as u64 });
     }
-    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut manifest_entry: Option<Vec<u8>> = None;
     let mut assets: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut total_assets: u64 = 0;
@@ -549,7 +578,7 @@ pub fn read_preset_from<R: Read + std::io::Seek>(reader: R) -> Result<PresetFile
             if entry.size() > MAX_MANIFEST_BYTES {
                 return Err(PresetError::TooLarge { what: "manifest".into(), limit: MAX_MANIFEST_BYTES });
             }
-            manifest_bytes = Some(read_bounded(&mut entry, MAX_MANIFEST_BYTES)?);
+            manifest_entry = Some(read_bounded(&mut entry, MAX_MANIFEST_BYTES)?);
         } else if let Some(name) = raw_name.strip_prefix("assets/") {
             if name.contains('/') || !is_safe_entry_name(name) {
                 return Err(PresetError::UnsafeEntry(raw_name));
@@ -565,7 +594,7 @@ pub fn read_preset_from<R: Read + std::io::Seek>(reader: R) -> Result<PresetFile
             // unknown entries are ignored but must still be safe (checked above)
         }
     }
-    let bytes = manifest_bytes.ok_or_else(|| PresetError::Invalid("manifest.json missing".into()))?;
+    let bytes = manifest_entry.ok_or_else(|| PresetError::Invalid("manifest.json missing".into()))?;
     let manifest: PresetManifest = serde_json::from_slice(&bytes).map_err(|e| PresetError::Invalid(format!("manifest JSON: {e}")))?;
     manifest.validate()?;
     // every manifest asset must be present with matching size and hash
@@ -579,7 +608,7 @@ pub fn read_preset_from<R: Read + std::io::Seek>(reader: R) -> Result<PresetFile
             return Err(PresetError::Invalid(format!("asset {} hash mismatch", a.name)));
         }
     }
-    Ok(PresetFile { manifest, assets })
+    Ok(PresetFile { manifest, assets, revision: sha256_hex(&bytes) })
 }
 
 /// Read at most `limit` bytes; an entry that keeps producing data beyond its
@@ -897,6 +926,89 @@ mod tests {
         assert!(matches!(r, Err(PresetError::InLibrary)), "{r:?}");
         assert_eq!(std::fs::read(&saved).unwrap(), bytes, "the library preset is untouched");
         assert!(!library.join("New.rawdawgpreset").exists(), "nothing added");
+    }
+
+    #[test]
+    fn a_revision_changes_with_the_manifest_and_not_with_recompression() {
+        let dir = tmp("revision").parent().unwrap().to_owned();
+        let m = manifest();
+        let written = dir.join("Written.rawdawgpreset");
+        write_preset(&written, &m, &[]).unwrap();
+        let expected = manifest_revision(&m).unwrap();
+        // both readers name what the writer stored
+        assert_eq!(read_preset(&written).unwrap().revision, expected);
+        assert_eq!(read_preset_manifest_with_revision(&written).unwrap(), (m.clone(), expected.clone()));
+        // the same manifest stored uncompressed: other file bytes, the same revision
+        let stored = dir.join("Stored.rawdawgpreset");
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.start_file("manifest.json", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+            zip.write_all(&manifest_bytes(&m).unwrap()).unwrap();
+            zip.finish().unwrap();
+        }
+        std::fs::write(&stored, buf.into_inner()).unwrap();
+        assert_ne!(std::fs::read(&stored).unwrap(), std::fs::read(&written).unwrap());
+        assert_eq!(read_preset(&stored).unwrap().revision, expected);
+        // any change to the manifest is another revision
+        let mut renamed = m.clone();
+        renamed.name = "Other".into();
+        write_preset(&written, &renamed, &[]).unwrap();
+        let other = read_preset(&written).unwrap().revision;
+        assert_ne!(other, expected);
+        assert_eq!(other, manifest_revision(&renamed).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_synth_state_changes_only_the_sound() {
+        let mut m = manifest();
+        m.author = "Me".into();
+        m.description = "Deep and round".into();
+        m.tags = vec!["bass".into(), "dark".into()];
+        let data = b"asset".to_vec();
+        m.assets.push(PresetAssetRef { name: format!("{}.bin", sha256_hex(&data)), sha256: sha256_hex(&data), bytes: data.len() as u64 });
+        m.generator = "rawDAWg 0.1.0".into();
+        let sound =
+            serde_json::json!({"version": 1, "name": "Test Sound", "mutation": {"algorithm_version": 2, "seed": 99, "chaos": 80.0, "locks": {"categories": [], "params": []}}});
+        let saved = m.clone().with_synth_state(&sound);
+        assert_eq!(saved.state, sound);
+        assert_eq!(saved.mutation.as_ref().map(|x| (x.algorithm_version, x.seed)), Some((2, 99)));
+        assert_eq!(saved.generator, format!("{} {}", rawdawg_types::PRODUCT_NAME, rawdawg_types::VERSION));
+        // everything else is the preset's own
+        let kept = |x: &PresetManifest| {
+            (
+                x.schema_version,
+                x.preset_id,
+                x.kind.clone(),
+                x.type_id.clone(),
+                x.state_version,
+                x.name.clone(),
+                x.author.clone(),
+                x.tags.clone(),
+                x.description.clone(),
+                x.assets.clone(),
+            )
+        };
+        assert_eq!(kept(&saved), kept(&m));
+    }
+
+    /// Another window listing the library holds the preset open for reading while a save replaces
+    /// it (Windows refuses the rename unless the reader shares delete access, as Rust's files do).
+    #[test]
+    fn a_preset_open_for_reading_is_still_replaced() {
+        let path = tmp("open-reader");
+        let dir = path.parent().unwrap().to_owned();
+        write_preset(&path, &manifest(), &[]).unwrap();
+        let reader = std::fs::File::open(&path).unwrap();
+        let mut newer = manifest();
+        newer.name = "Newer".into();
+        write_preset(&path, &newer, &[]).unwrap();
+        assert_eq!(read_preset(&path).unwrap().manifest.name, "Newer");
+        drop(reader);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("open-reader.rawdawgpreset")], "no staging file is left");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

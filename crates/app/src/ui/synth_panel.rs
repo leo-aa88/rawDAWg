@@ -752,8 +752,27 @@ pub(crate) fn finish_abandoned(app: &mut App) {
     }
 }
 
-/// Replace the whole patch (structure change, preset load, reset): undoable,
-/// rebuilds the mirror and the plan (the live instance is replaced).
+/// Load a whole sound onto a synth with the user preset it came from (`None`: a factory preset or
+/// an imported file, which clears the link) as one undo step, "Load preset" (ADR 0016). Returns
+/// whether the project took it.
+pub(crate) fn commit_preset(app: &mut App, instance_id: InstanceId, patch: rawdawg_synthesizer::Patch, preset: Option<rawdawg_project::PresetRef>) -> bool {
+    if let Err(e) = patch.validate() {
+        app.status_line = format!("Patch rejected: {e}");
+        return false;
+    }
+    // the loaded sound plays at its own level (an Evolve level match was for its card only)
+    app.synth_panel.evolve.preview_trim_db = None;
+    let state: serde_json::Value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
+    // the panel's controls show (and their edits start from) the mirror: it holds the new sound
+    if let Some(m) = app.synth_mirrors.get_mut(&instance_id) {
+        let _ = m.set_patch(patch);
+    }
+    app.try_apply(Command::Batch { commands: vec![Command::SetInstanceState { instance_id, state_version: 1, state }, Command::SetInstancePreset { instance_id, preset }] })
+}
+
+/// Replace the whole patch (structure change, reset, a kept Evolve card): undoable, rebuilds the
+/// mirror and the plan (the live instance is replaced). A sound edit: the instrument's link to the
+/// preset it was loaded from stays (preset loads go through `commit_preset`).
 pub(crate) fn commit_patch(app: &mut App, instance_id: InstanceId, patch: rawdawg_synthesizer::Patch) {
     if let Err(e) = patch.validate() {
         app.status_line = format!("Patch rejected: {e}");

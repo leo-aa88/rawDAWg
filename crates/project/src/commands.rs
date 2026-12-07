@@ -90,6 +90,12 @@ pub enum Command {
         state_version: u32,
         state: Value,
     },
+    /// Record which user preset an instance's state comes from (a preset load, a Save as preset);
+    /// sound edits never change it (ADR 0016).
+    SetInstancePreset {
+        instance_id: InstanceId,
+        preset: Option<PresetRef>,
+    },
     SetInstanceBypass {
         instance_id: InstanceId,
         bypass: bool,
@@ -456,6 +462,11 @@ impl Command {
                 let old_v = std::mem::replace(&mut i.state_version, state_version);
                 let old = std::mem::replace(&mut i.state, state);
                 Ok(Command::SetInstanceState { instance_id, state_version: old_v, state: old })
+            }
+            Command::SetInstancePreset { instance_id, preset } => {
+                let i = p.instance_mut(instance_id).ok_or_else(|| unknown("instance", instance_id))?;
+                let old = std::mem::replace(&mut i.preset, preset);
+                Ok(Command::SetInstancePreset { instance_id, preset: old })
             }
             Command::SetInstanceBypass { instance_id, bypass } => {
                 let i = p.instance_mut(instance_id).ok_or_else(|| unknown("instance", instance_id))?;
@@ -1001,6 +1012,7 @@ impl Command {
             Command::MoveChannel { .. } => "Move channel",
             Command::SetChannelMixer { .. } => "Route channel",
             Command::SetInstanceState { .. } => "Edit sound",
+            Command::SetInstancePreset { .. } => "Current preset",
             Command::SetInstanceBypass { .. } => "Bypass",
             Command::RenameMixerChannel { .. } => "Rename mixer channel",
             Command::SetInstanceMix { .. } => "Mix",
@@ -1053,6 +1065,8 @@ impl Command {
                     "Delete mixer channel"
                 } else if has(|c| matches!(c, Command::AddMixerChannel { .. })) {
                     "Add mixer channel"
+                } else if has(|c| matches!(c, Command::SetInstancePreset { .. })) && has(|c| matches!(c, Command::SetInstanceState { .. })) {
+                    "Load preset"
                 } else {
                     "Edit"
                 }
@@ -1338,6 +1352,44 @@ mod tests {
         h.begin_gesture().unwrap();
         assert!(matches!(h.hold(), Err(CommandError::GestureActive)));
         h.commit_gesture().unwrap();
+    }
+
+    #[test]
+    fn loading_a_preset_is_one_undo_step_that_restores_the_previous_link() {
+        let mut p = proj();
+        let original = p.clone();
+        let mut h = History::new();
+        let iid = p.channels[0].instrument.id;
+        let link = |name: &str| Some(PresetRef { preset_id: PresetId::new(), name: name.into(), file: format!("{name}.rawdawgpreset") });
+        let load = |state: Value, preset: Option<PresetRef>| Command::Batch {
+            commands: vec![Command::SetInstanceState { instance_id: iid, state_version: 1, state }, Command::SetInstancePreset { instance_id: iid, preset }],
+        };
+        let (bass, pad) = (link("Bass"), link("Pad"));
+        h.apply(&mut p, load(serde_json::json!({"x": "bass"}), bass.clone())).unwrap();
+        assert_eq!((h.undo_len(), h.undo_label()), (1, Some("Load preset")), "one undo step");
+        // a sound edit keeps the link
+        h.apply(&mut p, Command::SetInstanceState { instance_id: iid, state_version: 1, state: serde_json::json!({"x": "bass, brighter"}) }).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, bass);
+        h.apply(&mut p, load(serde_json::json!({"x": "pad"}), pad.clone())).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, pad);
+        // undoing a load brings back the link and the sound it replaced
+        h.undo(&mut p).unwrap();
+        assert_eq!((&p.channels[0].instrument.preset, &p.channels[0].instrument.state), (&bass, &serde_json::json!({"x": "bass, brighter"})));
+        h.undo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, bass);
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, original, "no link, the first sound");
+        // redo replays them
+        h.redo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, bass);
+        h.redo(&mut p).unwrap();
+        h.redo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, pad);
+        // the link alone (a Save as preset) is a step of its own
+        h.apply(&mut p, Command::SetInstancePreset { instance_id: iid, preset: bass.clone() }).unwrap();
+        assert_eq!(h.undo_label(), Some("Current preset"));
+        h.undo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, pad);
     }
 
     #[test]

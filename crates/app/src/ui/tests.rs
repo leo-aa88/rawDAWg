@@ -1501,6 +1501,14 @@ fn press_preset_save(h: &mut Harness, name: &str) {
     h.click_at(save.center(), egui::PointerButton::Primary);
 }
 
+/// Where a save wrote, or what it answered instead.
+fn saved_path(outcome: super::presets::SaveOutcome) -> Result<PathBuf, super::presets::SaveOutcome> {
+    match outcome {
+        super::presets::SaveOutcome::Saved(saved) => Ok(saved.path),
+        other => Err(other),
+    }
+}
+
 /// Run frames until the preset library thread has answered (a library read or a save).
 fn settle_presets(h: &mut Harness) {
     for _ in 0..2000 {
@@ -1903,7 +1911,7 @@ fn a_save_refuses_when_the_folder_cannot_show_the_name_is_free() {
             .filter(|n| n.ends_with(".rawdawgpreset"))
             .collect::<std::collections::BTreeSet<_>>()
     };
-    assert_eq!(save("Review Bass"), SaveOutcome::Saved(dir.join("Review Bass.rawdawgpreset")));
+    assert_eq!(saved_path(save("Review Bass")), Ok(dir.join("Review Bass.rawdawgpreset")));
     // a preset file that cannot be read could carry the name: refused, naming the file (a
     // readable preset with the name still settles that it is taken)
     std::fs::write(dir.join("Broken.rawdawgpreset"), b"not a zip").unwrap();
@@ -2483,6 +2491,657 @@ fn a_readable_preset_settles_a_taken_name_despite_an_unreadable_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- Save preset: saving changes into a loaded user preset (issue #67, ADR 0016) ----
+
+/// The link the first channel's instrument has.
+fn current_link(h: &Harness) -> Option<rawdawg_project::PresetRef> {
+    h.app.project.channels[0].instrument.preset.clone()
+}
+
+/// Whether the widget labelled `text` is drawn disabled (`None`: not drawn).
+fn drawn_disabled(h: &mut Harness, text: &str) -> Option<bool> {
+    h.accessibility_nodes().iter().find(|n| n.label() == Some(text)).map(|n| n.is_disabled())
+}
+
+/// Let more than egui's double-click time pass, so the next click is a single one.
+fn pause(h: &mut Harness) {
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+}
+
+/// Click the widget labelled `text` (scrolled into view first).
+fn press(h: &mut Harness, text: &str) {
+    let r = h.scroll_into_view(text, |h| h.node(text));
+    h.click_at(r.center(), egui::PointerButton::Primary);
+}
+
+/// Read the user preset folder again (Rescan) and wait for the list.
+fn rescan_presets(h: &mut Harness) {
+    settle_presets(h);
+    press(h, "Rescan");
+    settle_presets(h);
+}
+
+/// Double-click the 👤 entry named `name` (the one with the file badge `file`, when several share
+/// the name): it loads, as one undo step.
+fn load_user_preset(h: &mut Harness, name: &str, file: Option<&str>) {
+    let label = format!("👤 {name}");
+    let find = |h: &mut Harness| -> Option<egui::Rect> {
+        let nodes = h.drawn_nodes();
+        nodes
+            .iter()
+            .filter(|(t, _)| *t == label)
+            .find(|(_, r)| {
+                file.is_none_or(|f| {
+                    nodes.iter().any(|(b, br)| b == f && (br.center().y - r.center().y).abs() < 4.0 && br.left() >= r.right() - 1.0 && br.left() < r.right() + 16.0)
+                })
+            })
+            .map(|(_, r)| *r)
+    };
+    pause(h);
+    let at = h.scroll_into_view(&label, find).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    h.click_at(at, egui::PointerButton::Primary);
+    h.frame(vec![]);
+}
+
+/// Make the first channel's sound quieter (a sound edit, one undo step); the new sound.
+fn change_sound(h: &mut Harness) -> rawdawg_synthesizer::Patch {
+    let instance = h.app.project.channels[0].instrument.id;
+    let mut quieter = h.app.synth_mirrors[&instance].patch().clone();
+    quieter.master_db -= 3.0;
+    super::synth_panel::commit_patch(&mut h.app, instance, quieter.clone());
+    h.frame(vec![]);
+    quieter
+}
+
+/// The sound saved in a preset file.
+fn preset_sound(path: &std::path::Path) -> rawdawg_synthesizer::Patch {
+    let m = rawdawg_project::preset::read_preset(path).unwrap().manifest;
+    rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&m.state).unwrap()).unwrap()
+}
+
+/// What another rawDAWg window does when it saves into the preset at `path`: the same preset
+/// with another sound (output gain `db`). The file's bytes afterwards.
+fn another_window_saves_into(path: &std::path::Path, db: f32) -> Vec<u8> {
+    let file = rawdawg_project::preset::read_preset(path).unwrap();
+    let mut theirs = preset_sound(path);
+    theirs.master_db = db;
+    rawdawg_project::preset::write_preset(path, &file.manifest.with_synth_state(&theirs), &file.assets).unwrap();
+    std::fs::read(path).unwrap()
+}
+
+/// Save preset, then Replace, and wait for the answer.
+fn save_into_loaded_preset(h: &mut Harness) {
+    press(h, "Save preset");
+    press(h, "Replace");
+    settle_presets(h);
+}
+
+fn says(h: &mut Harness, start: &str) -> bool {
+    h.drawn_texts().iter().any(|t| t.starts_with(start))
+}
+
+#[test]
+fn save_preset_writes_the_changed_sound_into_the_loaded_user_preset() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    let before = rawdawg_project::preset::read_preset(&path).unwrap();
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let link = current_link(&h).expect("the load links the preset");
+    assert_eq!((link.preset_id, link.name.as_str(), link.file.as_str()), (before.manifest.preset_id, "My Bass", "My Bass.rawdawgpreset"));
+    assert_eq!(h.app.history.undo_label(), Some("Load preset"), "one undo step");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "nothing changed yet");
+    assert!(h.drawn_texts().iter().any(|t| t == "Current: 👤 My Bass"));
+    let quieter = change_sound(&mut h);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(false));
+    assert!(h.drawn_texts().iter().any(|t| t == "Current: 👤 My Bass • changed"));
+    let undo_steps = h.app.history.undo_len();
+    save_into_loaded_preset(&mut h);
+    assert_eq!(h.app.status_line, "Saved your changes into 👤 My Bass");
+    assert_eq!(user_preset_files(&h), vec![path.clone()], "the same file, and no other");
+    let after = rawdawg_project::preset::read_preset(&path).unwrap();
+    assert!(super::presets::same_sound(&preset_sound(&path), &quieter), "the changed sound is saved");
+    let kept = |m: &rawdawg_project::preset::PresetManifest| (m.preset_id, m.name.clone(), m.tags.clone(), m.author.clone(), m.description.clone());
+    assert_eq!(kept(&after.manifest), kept(&before.manifest), "the preset keeps its id, name and character");
+    assert_eq!(h.app.history.undo_len(), undo_steps, "writing the file is no project edit");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "saved: nothing left to save");
+    assert_eq!(user_preset_entries(&mut h), vec![("👤 My Bass".to_owned(), None)], "still one preset");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn save_preset_waits_for_replace_and_cancel_writes_nothing() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    let bytes = std::fs::read(&path).unwrap();
+    press(&mut h, "Save preset");
+    settle_presets(&mut h);
+    assert!(h.drawn_texts().iter().any(|t| t == "Replace the sound saved in 👤 My Bass with this one? This can't be undone."));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing is written before Replace");
+    press(&mut h, "Cancel");
+    settle_presets(&mut h);
+    assert!(!says(&mut h, "Replace the sound saved in"), "the question is gone");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "Cancel writes nothing");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn save_preset_is_not_offered_for_factory_presets_previews_or_unchanged_sounds() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    let reason = |h: &mut Harness| super::presets::save_into_target(&mut h.app, instance).err();
+    // nothing of yours loaded
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    let r = reason(&mut h);
+    assert!(r.as_deref().is_some_and(|r| r.starts_with("Load one of your presets (👤)")), "{r:?}");
+    // one of yours, unchanged, then changed
+    load_user_preset(&mut h, "My Bass", None);
+    assert_eq!(reason(&mut h).as_deref(), Some("No changes since 👤 My Bass was loaded or saved"));
+    change_sound(&mut h);
+    assert_eq!(reason(&mut h), None);
+    // previewing another sound: what plays is not the instrument's sound
+    let factory = rawdawg_synthesizer::presets::factory_presets()[0].name;
+    pause(&mut h);
+    let at = h.scroll_into_view(factory, |h| h.node(factory)).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert_eq!(reason(&mut h).as_deref(), Some("Load or cancel the preview first"));
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    press(&mut h, "Cancel");
+    assert_eq!(reason(&mut h), None, "back to the changed sound");
+    // a factory preset is read-only: loading one clears the link
+    pause(&mut h);
+    h.click_at(at, egui::PointerButton::Primary);
+    h.click_at(at, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert_eq!(current_link(&h), None);
+    let r = reason(&mut h);
+    assert!(r.as_deref().is_some_and(|r| r.starts_with("Load one of your presets (👤)")), "{r:?}");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn previewing_does_not_link_but_the_preview_bars_load_does() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    // a single click previews: that is not a load
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 My Bass", |h| h.node("👤 My Bass")).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert!(h.app.synth_panel.presets.preview_backup.is_some(), "previewing");
+    assert_eq!(current_link(&h), None, "a preview links nothing");
+    // the preview bar's Load keeps the previewed preset, link included
+    press(&mut h, "Load");
+    assert!(h.app.synth_panel.presets.preview_backup.is_none());
+    assert_eq!(current_link(&h).map(|l| (l.name, l.file)), Some(("My Bass".to_owned(), "My Bass.rawdawgpreset".to_owned())));
+    assert_eq!(h.app.history.undo_label(), Some("Load preset"));
+    // a factory preset loaded the same way clears it
+    let factory = rawdawg_synthesizer::presets::factory_presets()[0].name;
+    pause(&mut h);
+    let at = h.scroll_into_view(factory, |h| h.node(factory)).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    press(&mut h, "Load");
+    assert_eq!(current_link(&h), None);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_question_about_one_preset_never_saves_into_another() {
+    let mut h = Harness::new(None);
+    let bass = put_user_preset(&h, "Bass.rawdawgpreset", "Bass");
+    let pad = put_user_preset(&h, "Pad.rawdawgpreset", "Pad");
+    rescan_presets(&mut h);
+    let files = |b: &std::path::Path, p: &std::path::Path| (std::fs::read(b).unwrap(), std::fs::read(p).unwrap());
+    // loading another preset takes the question away
+    load_user_preset(&mut h, "Bass", None);
+    change_sound(&mut h);
+    press(&mut h, "Save preset");
+    assert!(says(&mut h, "Replace the sound saved in 👤 Bass"));
+    load_user_preset(&mut h, "Pad", None);
+    assert!(!says(&mut h, "Replace the sound saved in"), "the question about Bass is gone");
+    // so does an undo back to another preset: the instrument is Bass again, with its changed
+    // sound, while the question named Pad
+    change_sound(&mut h);
+    press(&mut h, "Save preset");
+    assert!(says(&mut h, "Replace the sound saved in 👤 Pad"));
+    let before = files(&bass, &pad);
+    h.app.undo();
+    h.app.undo();
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.name), Some("Bass".to_owned()));
+    assert!(!says(&mut h, "Replace the sound saved in"), "the question about Pad is gone");
+    assert_eq!(files(&bass, &pad), before, "nothing is written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preview_on_another_channel_blocks_save_preset_and_links_nothing_there() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    put_user_preset(&h, "Pad.rawdawgpreset", "Pad");
+    rescan_presets(&mut h);
+    let a = h.app.project.channels[0].id;
+    h.app.selected_channel = Some(a);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    // a copy of the channel: linked to My Bass too, with the changed sound
+    let (duplicate, b) = super::channels::duplicate_channel(&h.app.project, a, false).unwrap();
+    h.app.apply(duplicate);
+    let b_instance = h.app.project.channel(b).unwrap().instrument.id;
+    h.app.selected_channel = Some(a);
+    h.frame(vec![]);
+    assert_eq!(super::presets::save_into_target(&mut h.app, b_instance).err(), None, "the copy can save");
+    // a 👤 preset previewed on the first channel
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 Pad", |h| h.node("👤 Pad")).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert!(h.app.synth_panel.presets.preview_backup.is_some());
+    assert_eq!(super::presets::save_into_target(&mut h.app, b_instance).err().as_deref(), Some("Load or cancel the preview first"), "any preview holds Save preset");
+    // the preview bar's Load on the copy's panel does not link the copy to the previewed preset
+    h.app.selected_channel = Some(b);
+    h.frame(vec![]);
+    press(&mut h, "Load");
+    let b_link = h.app.project.channel(b).unwrap().instrument.preset.clone();
+    assert_ne!(b_link.map(|l| l.name), Some("Pad".to_owned()), "Pad's sound was never loaded there");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_save_as_that_waited_does_not_relink_a_sound_loaded_meanwhile() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "Pad.rawdawgpreset", "Pad");
+    rescan_presets(&mut h);
+    // the Save as waits for another window that holds the folder; meanwhile Pad is loaded
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Lead");
+    load_user_preset(&mut h, "Pad", None);
+    assert_eq!(current_link(&h).map(|l| l.name), Some("Pad".to_owned()));
+    drop(other_window);
+    settle_presets(&mut h);
+    h.frame(vec![]);
+    assert!(user_preset_dir(&h).join("Lead.rawdawgpreset").exists(), "Lead is saved");
+    assert_eq!(current_link(&h).map(|l| l.name), Some("Pad".to_owned()), "the instrument keeps the preset loaded last");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn without_a_preset_folder_save_preset_says_so() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    h.app.synth_panel.presets.dir = None;
+    h.app.project.channels[0].instrument.preset =
+        Some(rawdawg_project::PresetRef { preset_id: rawdawg_types::PresetId::new(), name: "Old".into(), file: "Old.rawdawgpreset".into() });
+    h.frame(vec![]);
+    assert_eq!(super::presets::save_into_target(&mut h.app, instance).err().as_deref(), Some("This system has no user data folder for your presets"));
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+}
+
+#[test]
+fn undoing_a_load_takes_the_preset_link_back() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let link = current_link(&h);
+    assert!(link.is_some());
+    change_sound(&mut h);
+    // the question is open while the load is undone: it goes, and nothing is written
+    press(&mut h, "Save preset");
+    let bytes = std::fs::read(&path).unwrap();
+    h.app.undo();
+    h.app.undo();
+    h.frame(vec![]);
+    assert_eq!(current_link(&h), None, "undoing the load takes the link back");
+    assert!(!says(&mut h, "Replace the sound saved in"), "no question about a preset the sound no longer comes from");
+    settle_presets(&mut h);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing is written into the preset");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    // redo brings the link back with the sounds
+    h.app.redo();
+    assert_eq!(current_link(&h), link);
+    h.app.redo();
+    h.frame(vec![]);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(false), "the change is back too");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_changed_by_another_window_is_not_overwritten_without_asking() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let ours = change_sound(&mut h);
+    let theirs = another_window_saves_into(&path, -20.0);
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 My Bass was changed elsewhere since you loaded it"), "{:?}", h.drawn_texts());
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "nothing was written");
+    // keep both: this sound becomes a new preset, which the instrument then saves into
+    press(&mut h, "Save as new preset…");
+    assert!(h.app.synth_panel.presets.show_save, "the Save as row opens");
+    save_preset_as(&mut h, "My Bass Two");
+    assert!(h.app.status_line.starts_with("Saved preset"), "{}", h.app.status_line);
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "the other window's version stays");
+    let two = user_preset_dir(&h).join("My Bass Two.rawdawgpreset");
+    assert!(super::presets::same_sound(&preset_sound(&two), &ours));
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.name), Some("My Bass Two".to_owned()));
+    // that one is changed elsewhere too: Replace it anyway puts this sound over it
+    let ours = change_sound(&mut h);
+    another_window_saves_into(&two, -30.0);
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 My Bass Two was changed elsewhere since you loaded it"));
+    press(&mut h, "Replace it anyway");
+    settle_presets(&mut h);
+    assert_eq!(h.app.status_line, "Saved your changes into 👤 My Bass Two");
+    assert!(super::presets::same_sound(&preset_sound(&two), &ours));
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn two_saves_into_one_preset_ask_the_second() {
+    use super::presets::{SaveOutcome, SaveTicket, save_into};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-into-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Pad.rawdawgpreset");
+    let base = rawdawg_synthesizer::presets::factory_presets()[3].patch.clone();
+    let manifest = rawdawg_project::preset::PresetManifest::new_synth("Pad", &base, &["pad".to_owned()]);
+    rawdawg_project::preset::write_preset(&path, &manifest, &[]).unwrap();
+    let link = rawdawg_project::PresetRef { preset_id: manifest.preset_id, name: "Pad".into(), file: "Pad.rawdawgpreset".into() };
+    let loaded = rawdawg_project::preset::manifest_revision(&manifest).unwrap();
+    let (mut first_sound, mut second_sound) = (base.clone(), base.clone());
+    first_sound.master_db = -6.0;
+    second_sound.master_db = -12.0;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut early = None;
+    // the first save has checked the revision but not written yet: a second window's save into
+    // the same preset, from the same revision, runs now and gets time to finish
+    let first = save_into(&dir, &link, &loaded, &first_sound, &SaveTicket::default(), || {
+        let (dir, link, loaded) = (dir.clone(), link.clone(), loaded.clone());
+        std::thread::spawn(move || tx.send(save_into(&dir, &link, &loaded, &second_sound, &SaveTicket::default(), || {})).unwrap());
+        early = rx.recv_timeout(std::time::Duration::from_millis(300)).ok();
+    });
+    assert_eq!(early, None, "the second save waited for the first");
+    let second = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the second save answers");
+    let SaveOutcome::Saved(saved) = first else { panic!("{first:?}") };
+    assert_eq!(second, SaveOutcome::Changed { revision: saved.revision }, "the second window is asked, not obeyed");
+    assert_eq!(preset_sound(&path).master_db, -6.0, "the first save's sound stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_preset_removed_from_the_folder_is_not_recreated() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    std::fs::remove_file(&path).unwrap();
+    // the list still shows it; the save looks again
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 My Bass is no longer in your preset folder"), "{:?}", h.drawn_texts());
+    assert!(user_preset_files(&h).is_empty(), "nothing is recreated");
+    assert!(current_link(&h).is_some(), "the link stays: a file put back is saved into again");
+    rescan_presets(&mut h);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    assert!(h.drawn_texts().iter().any(|t| t == "Current: 👤 My Bass (not found)"));
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_renamed_in_the_folder_is_still_the_one_saved_into() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let ours = change_sound(&mut h);
+    let renamed = user_preset_dir(&h).join("Renamed.rawdawgpreset");
+    std::fs::rename(&path, &renamed).unwrap();
+    save_into_loaded_preset(&mut h);
+    assert_eq!(h.app.status_line, "Saved your changes into 👤 My Bass");
+    assert_eq!(user_preset_files(&h), vec![renamed.clone()], "the renamed file, and no other");
+    assert!(super::presets::same_sound(&preset_sound(&renamed), &ours));
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn copies_of_a_preset_save_into_the_one_that_was_loaded() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    // a copy made in a file manager: the same preset id and name
+    let copy = user_preset_dir(&h).join("Copy.rawdawgpreset");
+    std::fs::copy(&path, &copy).unwrap();
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", Some("Copy.rawdawgpreset"));
+    assert_eq!(current_link(&h).map(|l| l.file), Some("Copy.rawdawgpreset".to_owned()));
+    let original = std::fs::read(&path).unwrap();
+    let ours = change_sound(&mut h);
+    save_into_loaded_preset(&mut h);
+    assert!(super::presets::same_sound(&preset_sound(&copy), &ours), "the loaded copy is saved into");
+    assert_eq!(std::fs::read(&path).unwrap(), original, "the other copy is untouched");
+    // the loaded copy renamed: two files carry the id and neither has its file name
+    let third = user_preset_dir(&h).join("Third.rawdawgpreset");
+    std::fs::rename(&copy, &third).unwrap();
+    change_sound(&mut h);
+    let (a, b) = (std::fs::read(&path).unwrap(), std::fs::read(&third).unwrap());
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "Several files in your preset folder are copies of 👤 My Bass (My Bass.rawdawgpreset, Third.rawdawgpreset)"), "{:?}", h.drawn_texts());
+    assert_eq!((std::fs::read(&path).unwrap(), std::fs::read(&third).unwrap()), (a, b), "nothing is written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_hostile_preset_link_never_reaches_outside_the_library() {
+    use super::presets::{SaveOutcome, SaveTicket, save_into};
+    let root = std::env::temp_dir().join(format!("rawdawg-test-preset-hostile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (library, outside) = (root.join("presets"), root.join("outside"));
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    // a preset outside the library carries the id a project's link names
+    let patch = rawdawg_synthesizer::presets::factory_presets()[3].patch.clone();
+    let m = rawdawg_project::preset::PresetManifest::new_synth("Target", &patch, &[]);
+    let target = outside.join("Target.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&target, &m, &[]).unwrap();
+    let bytes = std::fs::read(&target).unwrap();
+    let revision = rawdawg_project::preset::manifest_revision(&m).unwrap();
+    let mut louder = patch.clone();
+    louder.master_db = 0.0;
+    let absolute = target.display().to_string();
+    for file in ["../outside/Target.rawdawgpreset", "Target.rawdawgpreset", absolute.as_str()] {
+        let link = rawdawg_project::PresetRef { preset_id: m.preset_id, name: "Target".into(), file: file.into() };
+        assert_eq!(save_into(&library, &link, &revision, &louder, &SaveTicket::default(), || {}), SaveOutcome::Gone, "{file}");
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), bytes, "the file outside is untouched");
+    let created = std::fs::read_dir(&library).unwrap().filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|x| x == "rawdawgpreset")).count();
+    assert_eq!(created, 0, "nothing is created");
+    // in the window: such a link is not offered for saving
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    h.app.project.channels[0].instrument.preset =
+        Some(rawdawg_project::PresetRef { preset_id: m.preset_id, name: "Target".into(), file: "../outside/Target.rawdawgpreset".into() });
+    h.frame(vec![]);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_preset_keeps_the_presets_embedded_assets() {
+    use super::presets::{SaveOutcome, SaveTicket, save_into};
+    use rawdawg_project::preset::{PresetAssetRef, sha256_hex};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-into-assets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch = rawdawg_synthesizer::presets::factory_presets()[3].patch.clone();
+    let data = b"a single cycle".to_vec();
+    let asset = format!("{}.bin", sha256_hex(&data));
+    let mut m = rawdawg_project::preset::PresetManifest::new_synth("Pad", &patch, &["pad".to_owned(), "warm".to_owned()]);
+    m.author = "Me".into();
+    m.description = "Slow and round".into();
+    m.assets.push(PresetAssetRef { name: asset.clone(), sha256: sha256_hex(&data), bytes: data.len() as u64 });
+    let path = dir.join("Pad.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&path, &m, &[(asset.clone(), data.clone())]).unwrap();
+    let link = rawdawg_project::PresetRef { preset_id: m.preset_id, name: "Pad".into(), file: "Pad.rawdawgpreset".into() };
+    let mut louder = patch.clone();
+    louder.master_db = -1.0;
+    let revision = rawdawg_project::preset::manifest_revision(&m).unwrap();
+    let SaveOutcome::Saved(saved) = save_into(&dir, &link, &revision, &louder, &SaveTicket::default(), || {}) else { panic!("not saved") };
+    let back = rawdawg_project::preset::read_preset(&path).unwrap();
+    assert_eq!(back.assets, vec![(asset, data)], "the embedded asset is carried over");
+    let kept = |m: &rawdawg_project::preset::PresetManifest| (m.preset_id, m.name.clone(), m.tags.clone(), m.author.clone(), m.description.clone(), m.assets.clone());
+    assert_eq!(kept(&back.manifest), kept(&m));
+    assert_eq!(back.revision, saved.revision);
+    assert_eq!(preset_sound(&path).master_db, -1.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closing_waits_for_a_save_into_a_preset() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let ours = change_sound(&mut h);
+    h.app.history.mark_saved();
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    h.frame(vec![]);
+    assert!(h.root_commands().contains(&egui::ViewportCommand::CancelClose), "{:?}", h.root_commands());
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "{:?}", h.root_commands());
+    assert!(h.drawn_texts().iter().any(|t| t == "rawDAWg closes as soon as the preset “My Bass” is saved."));
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(super::presets::same_sound(&preset_sound(&path), &ours), "the preset was written");
+    let held = h.root_commands().iter().position(|c| *c == egui::ViewportCommand::CancelClose).unwrap();
+    assert!(h.root_commands()[held..].contains(&egui::ViewportCommand::Close), "then the window closes: {:?}", h.root_commands());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_save_into_a_preset_that_ends_in_a_question_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    h.app.history.mark_saved();
+    // another window holds the folder while it saves into the same preset
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    let theirs = another_window_saves_into(&path, -20.0);
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    h.frame(vec![]);
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "the window stays for the question: {:?}", h.root_commands());
+    assert!(h.app.status_line.starts_with("Not closed: the preset was not saved (👤 My Bass was changed elsewhere"), "{}", h.app.status_line);
+    assert!(says(&mut h, "👤 My Bass was changed elsewhere since you loaded it"));
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn save_as_preset_links_the_new_preset_and_undo_takes_it_back() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    save_preset_as(&mut h, "Fresh Pad");
+    h.frame(vec![]);
+    let file = user_preset_dir(&h).join("Fresh Pad.rawdawgpreset");
+    let id = rawdawg_project::preset::read_preset(&file).unwrap().manifest.preset_id;
+    assert_eq!(current_link(&h), Some(rawdawg_project::PresetRef { preset_id: id, name: "Fresh Pad".into(), file: "Fresh Pad.rawdawgpreset".into() }));
+    assert_eq!(h.app.history.undo_label(), Some("Current preset"));
+    // the instrument's sound keeps its own name: only the name differs from the file's sound
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "just saved: no changes");
+    let ours = change_sound(&mut h);
+    save_into_loaded_preset(&mut h);
+    assert_eq!(h.app.status_line, "Saved your changes into 👤 Fresh Pad");
+    assert!(super::presets::same_sound(&preset_sound(&file), &ours));
+    // undo the edit, then the link: the file stays
+    h.app.undo();
+    h.app.undo();
+    assert_eq!(current_link(&h), None);
+    assert!(file.exists());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_save_as_answer_during_a_slider_drag_links_after_the_drag() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    press_preset_save(&mut h, "Dragged Pad");
+    // a slider is being dragged as the answer arrives: the project takes no edit meanwhile
+    h.app.history.begin_gesture().unwrap();
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Dragged Pad.rawdawgpreset").exists());
+    assert_eq!(current_link(&h), None, "not while the drag goes on");
+    h.app.history.commit_gesture().unwrap();
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.name), Some("Dragged Pad".to_owned()), "linked right after it");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_reopened_project_still_offers_save_preset() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let root = std::env::temp_dir().join(format!("rawdawg-test-preset-link-reopen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let song = root.join("Song.rawdawg");
+    rawdawg_project::save_project_dir(&song, &h.app.project).unwrap();
+    // another session opens the project, with the same preset folder
+    let mut later = Harness::new(Some(song.to_str().unwrap()));
+    later.app.synth_panel.presets.dir = Some(user_preset_dir(&h));
+    rescan_presets(&mut later);
+    assert_eq!(current_link(&later), current_link(&h), "the link was saved with the project");
+    assert_eq!(drawn_disabled(&mut later, "Save preset"), Some(true), "unchanged");
+    let ours = change_sound(&mut later);
+    save_into_loaded_preset(&mut later);
+    assert_eq!(later.app.status_line, "Saved your changes into 👤 My Bass");
+    assert!(super::presets::same_sound(&preset_sound(&path), &ours));
+    drop(later);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn the_preset_header_fits_at_1024_by_720() {
+    let mut h = Harness::new(None);
+    h.size = egui::vec2(1024.0, 720.0);
+    // a name wider than the room the header has left for it (names have no length limit)
+    let long = "A Very Long Preset Name That Keeps Going Well Beyond Its Room";
+    put_user_preset(&h, "Long.rawdawgpreset", long);
+    rescan_presets(&mut h);
+    // at this width the list shows the factory presets first: search for it, as one would
+    h.app.synth_panel.presets.search = "very long".into();
+    load_user_preset(&mut h, long, None);
+    assert!(current_link(&h).is_some(), "loaded");
+    change_sound(&mut h);
+    assert!(says(&mut h, "Current: 👤 A Very Long"), "the header names the preset");
+    for label in ["Save preset", "Save as preset…", "Rescan"] {
+        let r = h.scroll_into_view(label, |h| h.node(label));
+        let clip = h.app.editor_clip;
+        assert!(r.left() >= clip.left() - 0.5 && r.right() <= clip.right() + 0.5, "{label} at {r:?} is outside the panel {clip:?}");
+    }
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
 #[test]
 fn a_cancelled_save_waiting_for_the_folder_writes_nothing() {
     use super::presets::{SaveOutcome, SaveTicket, save_unique};
@@ -2520,7 +3179,7 @@ fn two_saves_of_one_name_cannot_both_publish_it() {
     });
     assert_eq!(early, None, "the second save waited for the first instead of checking the name meanwhile");
     let second = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the second save finishes");
-    assert_eq!(first, SaveOutcome::Saved(dir.join("Review Bass.rawdawgpreset")));
+    assert_eq!(saved_path(first), Ok(dir.join("Review Bass.rawdawgpreset")));
     assert_eq!(second, SaveOutcome::Taken, "the second save sees the published name");
     let presets: Vec<_> =
         std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".rawdawgpreset")).collect();
@@ -3391,7 +4050,7 @@ fn an_evolve_level_match_never_applies_to_another_sound() {
     // a preset from the preset browser is a different sound: its own level
     let mut preset = base.clone();
     preset.master_db -= 3.0;
-    super::presets::preview(&mut h.app, instance, &preset);
+    super::presets::preview(&mut h.app, instance, &preset, None);
     assert_eq!(gain(&h), ch.gain_db.0, "the preset plays at its own level");
     // committing another sound or undoing ends it too
     super::evolve::cancel_preview(&mut h.app);

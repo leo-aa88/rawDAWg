@@ -1,6 +1,6 @@
 # Implementation plan — save changes into an existing user preset (issue #67)
 
-Status: planned, ready to implement. Owner decisions 1–4 were answered on 2026-12-06 ·
+Status: implemented on `feat/save-into-preset` (PR #69, 2026-12-07); GUI-01 desktop checks open. Owner decisions 1–4 were answered on 2026-12-06 ·
 Date: 2026-12-06 · Issue: [leo-aa88/rawDAWg#67](https://github.com/leo-aa88/rawDAWg/issues/67) ·
 Requirements: SYN-08 (save/favorite/rename), DATA-02 (save/load native patches), UI_UX.md
 ("Avoid modal dialogs except destructive irreversible actions"; "visibly disabled with reason") ·
@@ -73,8 +73,8 @@ Decided in this plan, following the decisions above:
   Its inverse restores the old value. Its label is "Current preset", which is used for the
   Save-as link alone. A `Batch` holding both `SetInstanceState` and `SetInstancePreset` is
   labelled "Load preset".
-- Sound edits (`SetInstanceState` from every editor, Randomize, Evolve, Start from, waveform and
-  graph edits) never touch the link: the sound "changed since it was loaded".
+- Sound edits (`SetInstanceState` from every editor, Randomize, Evolve, Start from, Reset to
+  Init, waveform and graph edits) never touch the link: the sound "changed since it was loaded".
 - Loading writes the sound and the link together, in one batch and one undo step, through a new
   `synth_panel::commit_preset(app, instance, patch, link: Option<PresetRef>)`, which takes over
   `commit_patch`'s mirror update:
@@ -135,8 +135,9 @@ the folder, read under the lock):
 ### Save preset (app)
 
 **Header row** (`presets.rs:478`): **Save preset** goes right before **Save as preset…**. After the
-"Presets" title, a small secondary label shows the linked preset ("👤 My Bass", or "👤 My Bass •
-changed"). It is truncated (`.truncate()`, at most about 180 points) so the row never grows at
+"Presets" title, a small secondary label shows the linked preset ("Current: 👤 My Bass", "Current: 👤 My
+Bass • changed" or "Current: 👤 My Bass (not found)"; the "Current:" keeps it apart from the
+list's 👤 entries). It is truncated (`.truncate()`, at most about 180 points) so the row never grows at
 1024×720.
 
 **Save preset is enabled** only when all of these hold. Otherwise it is disabled, and its hover text
@@ -147,7 +148,7 @@ gives the first reason that applies:
 | The instrument has a link | "Load one of your presets (👤) to save changes into it. Factory presets can't be changed: use Save as preset…" |
 | The library has been read | "Reading your presets…" |
 | The link resolves in the listing | "👤 My Bass is no longer in your preset folder. Use Save as preset…, or Rescan if you put it back." / "Several files in your preset folder are copies of 👤 My Bass…" |
-| No preset or Evolve preview is playing on this instrument | "Load or cancel the preview first" |
+| No preset or Evolve preview is playing (on any instrument: the window keeps one preview backup) | "Load or cancel the preview first" |
 | No preset save is running | (the row is held, as today) |
 | The sound differs from the listed preset's sound, ignoring the name | "No changes since 👤 My Bass was loaded or saved" |
 
@@ -253,7 +254,7 @@ view, and renaming presets.
 6. **The link follows undo.** Loading sets it, factory Load and Import clear it, and sound edits
    keep it. Undo and redo restore it with the sound they restore.
 7. **Save preset is enabled only when it would do what it says.** That means a resolvable link, no
-   preview playing, no save running, and a sound that differs from the preset's.
+   preview playing on any instrument, no save running, and a sound that differs from the preset's.
 8. **Closing behaves as it does for Save as.** Closing waits for a running Save preset by the same
    rules as Save as, and a save that ends in a question never closes the window.
 9. **Unlinked projects are unchanged.** A project with no link serializes byte for byte as before:
