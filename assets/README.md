@@ -13,5 +13,6 @@ the result:
 cargo xtask icon --source path/to/master.png
 ```
 
-The 256 px entry is the master's own pixels, and the smaller sizes are reductions of it. To
-start from the current icon, extract its 256 px entry: that entry is the master.
+A larger master is first reduced to 256 px. The 256 px entry is then the canonical master, and
+the smaller sizes are reductions of it. To start from the current icon, extract its 256 px
+entry: it regenerates the file byte for byte.

@@ -1,6 +1,8 @@
 # ADR 0014 — The app icon is one committed ICO
 
-Status: accepted · Date: 2026-12-06 · Owner decisions of 2026-12-06 (artwork, master size,
+Status: accepted · Date: 2026-12-06 · Revised 2026-12-06 after review 6211260958 of PR #68
+(the exe check reads the resource table; the resource script names no path; larger masters are
+reduced to 256 px first; PNG entries are checked whole) · Owner decisions of 2026-12-06 (artwork, master size,
 shape, 16 px, the UI_UX.md wording) · Amends UI_UX.md §1 ("Original, simple waveform-style
 icon") · Plan: `docs/plans/app-icon.md` · Requirements PLAT-01, PLAT-04, spec "Product
 identity" (original visual assets)
@@ -25,30 +27,40 @@ installs is one of its entries, byte for byte, or that entry decoded.**
 
 - Contents: PNG-compressed entries at 16, 24, 32, 48, 64, 128 and 256 px
   (`rawdawg_ui::app_icon::SIZES`): the Windows shell sizes plus the hicolor ones.
-- Made by `cargo xtask icon --source <png>` from a square master of at least 256 px. The
-  256 px entry is the master's own pixels, and the smaller ones are Lanczos3 reductions.
-  Nothing is upscaled. Only pixels are encoded, so the master's EXIF, ICC and XMP metadata are
-  dropped. The same master gives the same bytes. The master is not committed: the 256 px entry
-  is the master, so `xtask icon` run on that entry reproduces the committed file, which a test
-  checks.
-- Reader: `rawdawg_ui::app_icon` (the bytes, `entries`, `png(size)`). It is shared by the app
-  and xtask and refuses a malformed file with a reason.
+- Made by `cargo xtask icon --source <png>` from a square master of at least 256 px. A larger
+  master is first reduced to 256 px. That 256 px image is the **canonical master**: it is the
+  256 px entry, and every smaller entry is a Lanczos3 reduction of it, never of the original.
+  So `xtask icon` run on the committed 256 px entry reproduces the committed file byte for
+  byte, whatever master it came from; tests check this for the committed file and for a 512 px
+  master. A 256 px master is used as it is. Nothing is upscaled. Only pixels are encoded, so the
+  master's EXIF, ICC and XMP metadata are dropped. The master is not committed.
+- Reader: `rawdawg_ui::app_icon` (the bytes, `entries`, `png(size)`), shared by the app and
+  xtask. It is an index: it refuses a malformed file with a reason, including a PNG whose chunks
+  do not run from IHDR to an IEND at its very end (a truncated or padded image), but checks no
+  CRCs or pixels. Where an image is shown or installed it is decoded: the window icon by eframe,
+  and every entry by `xtask` (`validated_icon`) before anything is packaged.
 - **Main window:** `native_options()` sets the decoded 256 px entry as the viewport icon. Save As
   and Open set none and inherit it (eframe's wgpu integration copies the parent's icon). If
   decoding ever fails, the window gets the *empty* icon, which eframe treats as "no icon", and
   a warning is logged. `None` would bring the egui logo back.
-- **`rawdawg.exe`:** `crates/app/build.rs` compiles `1 ICON "favicon.ico"` into the `rawdawg`
-  binary with `embed-resource` (rc.exe from the Windows SDK) on Windows targets. It does not
-  run under `DOCS_RS`, the Windows type check from Linux (ADR 0010). Resource id 1 is the first
-  icon group, the one Explorer and shortcuts show.
+- **`rawdawg.exe`:** `crates/app/build.rs` compiles `crates/app/rawdawg.rc`
+  (`1 ICON "rawdawg.ico"`) into the `rawdawg` binary with `embed-resource` (rc.exe from the
+  Windows SDK) on Windows targets. rc.exe reads a script in the system's ANSI code page, so the
+  script names no path: the build copies the ICO into `OUT_DIR` as `rawdawg.ico`, which
+  `embed-resource` passes to rc.exe as an include directory on the (Unicode) command line. A
+  checkout under `C:\Users\José` therefore builds. It does not run under `DOCS_RS`, the
+  Windows type check from Linux (ADR 0010). Resource id 1 is the first icon group, the one
+  Explorer and shortcuts show.
 - **Hosted plugin editor windows on Windows:** `Parent::TopLevel` windows get the exe's resource
   1 at the big and small system sizes through `WM_SETICON`. The handles are loaded once and
   kept for the life of the process. Child windows inside other hosts are not touched.
 - **Packages:** the deb's hicolor PNGs (all seven sizes) and the Windows payload's `rawdawg.ico`
-  and `rawdawg.png` are copied from the ICO, and the installed names stay `rawdawg.*`. Windows
-  packaging refuses an exe that does not contain the 256 px entry (`require_icon`; rc.exe
-  stores icon images as they are). `xtask verify`'s deb check compares every installed PNG with
-  the ICO.
+  and `rawdawg.png` are copied from the ICO, after every entry decodes, and the installed names
+  stay `rawdawg.*`. Windows packaging reads the exe's PE resource table (`object`, read-only PE
+  support) the way Windows does: icon group 1 (`RT_GROUP_ICON`) must exist and list exactly the
+  committed sizes, each `RT_ICON` image byte for byte the committed entry (`require_icon`). The
+  PNG bytes the app embeds for its own window (`include_bytes!`) do not count. `xtask verify`'s
+  deb check decodes every installed PNG and compares it with the ICO.
 - The procedural icon is removed.
 
 ## Alternatives
@@ -61,6 +73,11 @@ installs is one of its entries, byte for byte, or that entry decoded.**
   cross-compiled. Rejected in favour of "use libraries for infrastructure"; `embed-resource`
   added only MSVC-host crates (`vswhom`, `vswhom-sys`, `winreg`, all MIT) to the lock file.
 - **`winresource`.** It needs `windres` when cross-compiling and offers nothing more here.
+- **Checking the exe by searching its bytes for the 256 px PNG** (the first version of this
+  PR). Rejected by review 6211260958: the window icon embeds the same bytes, so an exe without
+  the resource passed.
+- **A hand-written PE resource reader.** Rejected for `object` (Apache-2.0 OR MIT, only
+  `memchr` besides), following "use libraries for infrastructure".
 - **Decode with `image`'s `ico` feature.** Not needed: the entries are PNGs, and the reader
   finds them in a few lines.
 
@@ -99,9 +116,13 @@ plugins, the desktop entry, MIME types, the WiX ProgIds, and the project format.
 
 - rc.exe missing or failing on a Windows build: the build script panics with the reason and
   points to the Windows SDK. It never produces a silently iconless exe.
-- A malformed ICO committed: `rawdawg-ui`'s tests fail on both OSes. At runtime the window has
-  no icon and a warning is logged.
+- A malformed ICO committed (a truncated or undecodable entry included): `rawdawg-ui`'s tests
+  fail on both OSes, and `xtask` refuses to package it. At runtime the window has no icon and a
+  warning is logged.
 - A master that is not square or is under 256 px: `xtask icon` refuses it and names the size.
+- An exe that carries the icon's bytes but no icon group 1, a group listing a missing image, or
+  a group whose images differ from the committed ones: Windows packaging refuses it and says
+  which.
 - An executable without resource 1 (a test binary): `LoadImageW` returns null, and the editor
   window keeps the default icon.
 
@@ -118,11 +139,16 @@ plugins, the desktop entry, MIME types, the WiX ProgIds, and the project format.
 
 ## Verification
 
-- Automated: `rawdawg-ui` `app_icon` tests (the committed sizes; malformed files refused);
-  `rawdawg` `the_main_window_shows_the_rawdawg_icon`; xtask tests (the master rules, the
-  committed file regenerating byte for byte, packages copying entries as they are, an exe
-  without the resource refused); the deb check in `xtask verify`; lintian. Each new test was
-  mutation-checked.
+- Automated: `rawdawg-ui` `app_icon` tests (the committed sizes; malformed, truncated and padded
+  PNGs refused); `rawdawg` `the_main_window_shows_the_rawdawg_icon`; xtask tests (the master
+  rules, a 512 px master and the committed file each regenerating byte for byte from their
+  256 px entry, packages copying entries as they are, PE images built in the test: the icon
+  group found, and refused when absent though the bytes are present, when an image is missing,
+  wrong or the group truncated); the deb check in `xtask verify`; lintian. On Windows CI only,
+  `crates/app/tests/windows_icon.rs`: Windows opens the built `rawdawg.exe` as a resource image
+  and loads icon group 1 at 16, 32 and 256 px, and rc.exe compiles the resource script from a
+  folder named `rawdawg-ícone-José-…`. Each new test was mutation-checked where it runs (the
+  Windows-only tests not: no Windows machine here).
 - Manual, open until run: Windows 11 (title bar, taskbar, Alt-Tab and Task Manager at 100 % and
   200 %; `rawdawg.exe` in Explorer; the Start-menu shortcut; Apps & features; the
   `.rawdawgpreset` file icon; Save As and Open; a hosted plugin's top-level editor window) and

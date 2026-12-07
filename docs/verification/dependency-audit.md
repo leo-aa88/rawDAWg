@@ -14,6 +14,12 @@ New in `Cargo.lock`, used only when building on an MSVC host: `vswhom` 0.1.0, `v
 0.1.3 (compiles a small C++ file with `cc`) and `winreg` 0.56.0, all MIT. Its other
 dependencies (`cc`, `rustc_version`, `toml`, `memchr`) were already in the lock file.
 
+After review 6211260958 of PR #68: `object` 0.41.0 (Apache-2.0 OR MIT;
+`default-features = false`, features `read_core`, `pe`, `std`; its only dependency `memchr` was
+already locked), a dependency of `xtask` only, reads the PE resource table of the built
+`rawdawg.exe` before packaging. `windows-sys` (already locked) became a Windows-only
+dev-dependency of `rawdawg` for the test that opens the built exe as a resource image.
+
 ## Run of 2026-12-06, second (PR #41, reviews 6209417900 and 6209636990)
 
 No dependency change in the end. `same-file` 1.0.6 was made a direct dependency of

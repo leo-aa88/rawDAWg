@@ -3063,6 +3063,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3572,6 +3581,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicase",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5676,6 +5686,7 @@ dependencies = [
  "hound",
  "image",
  "libc",
+ "object",
  "rawdawg-audio-engine",
  "rawdawg-audio-io",
  "rawdawg-dsp",
