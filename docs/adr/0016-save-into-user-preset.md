@@ -46,21 +46,42 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   (`PresetFile::revision`, `read_preset_manifest_with_revision`), and `manifest_revision` gives
   the revision of a written manifest. File times are not used, because they are coarse.
 - **A save advances only its own source.** After a successful save, the instrument's link takes
-  the revision written, in place and without an undo step (the file write cannot be undone, and
-  undoing to before it must not hide the window's own change from a later save), but only if the
-  instrument still has the link the save started from; the project is then marked unsaved. Any
-  other source (a sound an undo or a load brought back meanwhile) keeps its own revision, so a
-  save from it asks first.
-- **Unchanged means: the sound of the linked revision.** The window keeps the sound of every
-  revision it has read or written (`PresetBrowserState::sounds`). The instrument is unchanged when
-  its sound equals its link's revision's sound, never a newer listing of the file, which another
-  window's save may have changed (review 6226219651). When the window has not read that revision
-  (a reopened project whose file changed since), the button stays enabled and the save asks.
+  the revision written, without an undo step (the file write cannot be undone, and undoing to
+  before it must not hide the window's own change from a later save), but only if the instrument
+  still has the link the save started from. Any other source (a sound an undo or a load brought
+  back meanwhile) keeps its own revision, so a save from it asks first.
+- **A save's answer is a project change like any other** (review 6228537919). The advance, and
+  Save as's new link, are queued (`AfterSave`) and made by `settle_saved_presets` at the first
+  frame the project takes edits: never inside a project a Save As holds, never during a slider
+  gesture. The advance goes through `History::apply_without_undo`, which numbers it as a new
+  revision without an undo entry, so a project Save As of the snapshot taken before it leaves the
+  project unsaved. A Save As settles the queue as soon as it lets the project go, before it
+  decides on a close waiting for it, and a preset answer settles it before sending a waiting
+  close; the close then asks about the unsaved project.
+- **A save belongs to the project session it started in** (review 6228537919). A Save As copy
+  keeps instrument ids and links, so after File › Open of the original a late answer would have
+  matched it. The pending save records `App::session`; an answer in another session keeps the
+  library write (the status says another project is open) but changes no link and opens no
+  question there. The Save preset row records its session too and is not shown in another.
+- **Unchanged means: the sound of the linked revision.** The window keeps a 32-byte print of the
+  sound of every revision it has read or written (`PresetBrowserState::prints`: the SHA-256 of
+  the sound's JSON with its name left out, `sound_print`), never the sound itself: a four-layer
+  wavetable sound holds over 500 KiB of samples, and keeping one per revision grew without bound
+  (review 6228537919). Library reads and saves take prints on their own threads. The instrument's
+  print is worked out again only when its sound changes (`sound_print_memo`, one sound). The
+  instrument is unchanged when its print is its link's revision's, never a newer listing's, which
+  another window's save may have changed (review 6226219651). When the window has not read that
+  revision (a reopened project whose file changed since), the button stays enabled and the save
+  asks.
 - **One audition per instrument.** The preset preview and the Evolve preview each kept a backup
   of the sound before them, so cancelling an Evolve preview after a preset Load brought the old
-  sound back under the new link (review 6226219651). Now starting either preview on an instrument
-  takes over the other's backup there: one backup holds the committed sound, and a Load or Use
-  sound captures it as the undo step's inverse.
+  sound back under the new link (review 6226219651). Starting either preview on an instrument
+  takes over the other's backup there, and a preset preview taking over deselects the Evolve card
+  (it no longer plays). Every sound commit on an instrument (`commit_patch`, `commit_preset`: a
+  Load, Import, Use sound, Freeze, a structure change) first ends the preview playing on it,
+  whichever panel started it, putting back the sound from before it so the undo step's inverse is
+  that sound (review 6228537919: Import during an Evolve preview, and Use sound during a preset
+  preview, left the other preview armed).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -90,7 +111,7 @@ preset id, author, description and embedded assets. Factory presets stay read-on
     so a preview started elsewhere may have put a sound on this one);
   - no preset save is running;
   - the sound differs from the linked revision's sound, or that sound is unknown. Names are
-    ignored in that comparison (`same_sound`, an exhaustive destructuring of `Patch`).
+    ignored in that comparison (the print leaves the name out).
 
   Otherwise the button is disabled and its hover text gives the reason. The preview bar's
   **Load** links only a 👤 preview started on that instrument.
@@ -119,13 +140,17 @@ Must hold (a counter-example is a defect):
    the one the user chose to replace.
 6. Loading sets the link, a factory Load and Import clear it, and sound edits keep it. Undo and
    redo restore it, revision included, with the sound. Cancelling a preview never changes the
-   sound or link a Load or Use sound committed.
+   sound or link a commit made, and a commit's undo returns to the sound from before any preview.
 7. Save preset is enabled only under the conditions above; a listing refreshed after another
    window's save never makes an untouched sound read as changed.
 8. Closing waits for a running Save preset by the Save as rules, and a save that ends in a
    question never closes the window.
 9. A project with no link serializes as before (no `preset` key).
 10. No preset file is read or written on the UI thread.
+11. A save's answer changes only the project session it was started in, never a project a Save
+    As holds, and its link change is a project revision: a project saved before it is unsaved
+    after it, and a close waiting for either save asks before dropping it.
+12. Memory kept per preset revision is bounded by a fixed small size (a print, not a sound).
 
 Accepted (recorded, not fixed):
 
@@ -154,6 +179,9 @@ Accepted (recorded, not fixed):
    account does not resolve there, and Save preset says why.
 10. **Reset to Init and Start from count as edits.** They keep the link, so Save preset would
     replace the preset with that sound after asking.
+11. **Prints are kept for the window's life.** One print (32 bytes and its revision's name) per
+    revision read or written stays until the window closes. Two different sounds with equal
+    prints (a SHA-256 collision) would read as unchanged.
 
 ## Alternatives
 
@@ -175,7 +203,15 @@ Accepted (recorded, not fixed):
   so a save after undo could overwrite another window's change unasked (review 6226219651).
   Replaced by the revision in the link, which history restores.
 - **An undo step for each save's revision advance.** Undo would then say it undid "Save preset"
-  while the file stays changed. Rejected for the in-place advance.
+  while the file stays changed. Rejected for a change without an undo step.
+- **The advance written straight into the instrument, marking the project unsaved** (the second
+  version). It changed a project a Save As held, and the Save As then marked it saved at the
+  snapshot's revision, without the advance (review 6228537919). Replaced by the queued change
+  through the history.
+- **Keeping each revision's whole sound** (the second version). Exact, but it held every revision's
+  waveforms for the window's life (review 6228537919). Pruning to the revisions still reachable
+  from links and undo history would need the history to be walked; a print is as exact up to a
+  hash collision, and 32 bytes. Replaced by prints.
 - **File modification times as the revision.** Too coarse (AGENTS.md), and blind to a rewrite
   within the same tick.
 - **Overwriting at once, with the old version moved to the trash.** No question to answer, but the
@@ -203,7 +239,8 @@ the code restored); `PROGRESS.md` records the runs.
   `an_unknown_instance_field_is_ignored_on_open`,
   `a_revision_changes_with_the_manifest_and_not_with_recompression`,
   `with_synth_state_changes_only_the_sound`, `a_preset_open_for_reading_is_still_replaced` (on
-  Ubuntu and the Windows CI runner).
+  Ubuntu and the Windows CI runner), `a_state_fingerprint_is_the_hash_of_its_json`,
+  `a_change_without_undo_is_a_new_revision_and_waits_for_a_hold`.
 - UI (`crates/app/src/ui/tests.rs`):
   `save_preset_writes_the_changed_sound_into_the_loaded_user_preset`,
   `previewing_does_not_link_but_the_preview_bars_load_does`,
@@ -228,7 +265,14 @@ the code restored); `PROGRESS.md` records the runs.
   `a_save_into_a_preset_that_ends_in_a_question_keeps_the_window`,
   `save_as_preset_links_the_new_preset_and_undo_takes_it_back`,
   `a_save_as_answer_during_a_slider_drag_links_after_the_drag`,
-  `a_reopened_project_still_offers_save_preset`, `the_preset_header_fits_at_1024_by_720`.
+  `a_reopened_project_still_offers_save_preset`, `the_preset_header_fits_at_1024_by_720`,
+  `committing_a_sound_ends_the_preview_playing_on_its_instrument`,
+  `a_preset_save_from_another_project_leaves_the_project_open_now_alone`,
+  `a_save_as_preset_from_another_project_links_nothing_in_the_project_open_now`,
+  `a_question_row_from_another_project_is_not_shown`,
+  `a_preset_save_that_finishes_during_a_project_save_as_leaves_the_project_unsaved`,
+  `a_close_that_waited_for_save_preset_asks_about_the_project_it_left_unsaved`,
+  `the_sound_cache_keeps_a_print_per_revision_not_the_sound`.
 - Manual (GUI-01, open): on Windows 11 and an Ubuntu desktop, load a 👤 preset, change it, Save
   preset and Replace, then reload it and hear the change. With two windows on one preset, the
   second save asks. A file renamed or deleted in Explorer or Files is refused with Save as preset

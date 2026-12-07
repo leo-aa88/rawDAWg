@@ -177,14 +177,8 @@ pub(crate) fn cancel_preview(app: &mut App) {
 /// own level, as it will everywhere else.
 pub(crate) fn use_sound(app: &mut App, instance: InstanceId, patch: &Patch) {
     app.synth_panel.evolve.preview_trim_db = None;
-    if let Some((_, before)) = app.synth_panel.evolve.preview_backup.take() {
-        // restore the project to the pre-preview state so the command's inverse is exact
-        if let Ok(p) = Patch::from_json(&before)
-            && let Some(ch) = app.project.channels.iter_mut().find(|c| c.instrument.id == instance)
-        {
-            ch.instrument.state = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
-        }
-    }
+    // the commit ends the preview on the instrument (this one, or a preset preview that took
+    // over from it): the undo step goes back to the sound from before it
     super::synth_panel::commit_patch(app, instance, patch.clone());
 }
 

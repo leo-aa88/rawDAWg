@@ -1217,6 +1217,24 @@ impl History {
         Ok(())
     }
 
+    /// Apply a command that changes the project without being a step of its own (a preset save
+    /// advancing the revision its link expects, ADR 0016): refused like `apply` while the project
+    /// is held or a gesture is open, numbered as a new revision (so a save of an earlier revision
+    /// leaves the project unsaved), with no undo entry and the redo stack kept.
+    pub fn apply_without_undo(&mut self, p: &mut Project, cmd: Command) -> Result<(), CommandError> {
+        if self.held {
+            return Err(CommandError::Held);
+        }
+        if self.gesture.is_some() {
+            return Err(CommandError::GestureActive);
+        }
+        if cmd.apply(p)?.is_noop() {
+            return Ok(());
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
     fn push_undo(&mut self, inverse: Command, label: &'static str) {
         self.undo.push((inverse, label));
         if self.undo.len() > self.max_depth {
@@ -1390,6 +1408,35 @@ mod tests {
         assert_eq!(h.undo_label(), Some("Current preset"));
         h.undo(&mut p).unwrap();
         assert_eq!(p.channels[0].instrument.preset, pad);
+    }
+
+    #[test]
+    fn a_change_without_undo_is_a_new_revision_and_waits_for_a_hold() {
+        let mut p = proj();
+        let mut h = History::new();
+        let iid = p.channels[0].instrument.id;
+        let id = PresetId::new();
+        let link = |revision: &str| Some(PresetRef { preset_id: id, name: "Bass".into(), file: "Bass.rawdawgpreset".into(), revision: revision.into() });
+        h.apply(&mut p, Command::SetInstancePreset { instance_id: iid, preset: link("r1") }).unwrap();
+        h.apply(&mut p, Command::SetInstanceState { instance_id: iid, state_version: 1, state: serde_json::json!({"x": 1}) }).unwrap();
+        h.undo(&mut p).unwrap();
+        let (undo, revision) = (h.undo_len(), h.revision());
+        // a Save As snapshot taken now (revision R) holds the project
+        h.hold().unwrap();
+        let advance = Command::SetInstancePreset { instance_id: iid, preset: link("r2") };
+        assert!(matches!(h.apply_without_undo(&mut p, advance.clone()), Err(CommandError::Held)));
+        assert_eq!(p.channels[0].instrument.preset, link("r1"), "nothing changes while held");
+        h.release();
+        h.apply_without_undo(&mut p, advance).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, link("r2"));
+        assert_eq!((h.undo_len(), h.revision()), (undo, revision + 1), "a revision, but no undo step");
+        // the Save As of revision R finishes: the change after it is still unsaved
+        h.mark_saved_at(revision);
+        assert!(h.is_dirty());
+        assert!(h.can_redo(), "the redo stack is kept");
+        // undo goes to the step before; the change itself is not a step
+        h.undo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, None);
     }
 
     #[test]

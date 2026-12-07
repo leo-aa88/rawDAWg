@@ -746,6 +746,10 @@ impl App {
         let Some(job) = self.files.save_job.take() else { return false };
         // the project can change again
         self.history.release();
+        // a preset save that finished while the project was held changes its link now: it is a
+        // revision after the one just written, so the project stays unsaved and a close waiting
+        // for this save asks about it
+        super::presets::settle_saved_presets(self);
         let finished = self.finish_save(job.plan, outcome);
         // a copy kept for the user to decide about (the replaced project the trash refused, or
         // both projects after a replace that could not be undone): said before anything leaves
@@ -765,7 +769,7 @@ impl App {
                 if leaving {
                     self.commit_deferred_edits();
                 }
-                let note = "Changes came in while saving (a controller or a plugin window); save them too?";
+                let note = "Changes came in while saving (a controller, a plugin window or a preset save); save them too?";
                 if !self.history.is_dirty() {
                     if self.files.close_after_save {
                         // the whole operation is done (its trash step too): rawDAWg closes

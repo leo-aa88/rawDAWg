@@ -623,6 +623,27 @@ fn read_bounded<R: Read>(r: &mut R, limit: u64) -> Result<Vec<u8>, PresetError> 
     Ok(out)
 }
 
+/// A compact fingerprint of a sound's state: the SHA-256 of its JSON, written straight into the
+/// hash (a large wavetable is never held as text). Equal states give equal fingerprints; a state
+/// that cannot be written as JSON gives none. ADR 0016 keeps one per preset revision instead of
+/// the sound itself.
+pub fn state_fingerprint<T: Serialize>(state: &T) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    struct Hashing(sha2::Sha256);
+    impl Write for Hashing {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut h = Hashing(sha2::Sha256::new());
+    serde_json::to_writer(&mut h, state).ok()?;
+    Some(h.0.finalize().into())
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(bytes);
@@ -958,6 +979,21 @@ mod tests {
         assert_ne!(other, expected);
         assert_eq!(other, manifest_revision(&renamed).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_fingerprint_is_the_hash_of_its_json() {
+        let a = serde_json::json!({"version": 1, "master_db": -6.0, "table": [0.0, 0.5, -0.5]});
+        let mut b = a.clone();
+        assert_eq!(state_fingerprint(&a), state_fingerprint(&b), "equal states, equal fingerprints");
+        let as_text = serde_json::to_vec(&a).unwrap();
+        let hashed: [u8; 32] = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&as_text).into()
+        };
+        assert_eq!(state_fingerprint(&a), Some(hashed));
+        b["table"][1] = serde_json::json!(0.25);
+        assert_ne!(state_fingerprint(&a), state_fingerprint(&b), "one sample changed");
     }
 
     #[test]

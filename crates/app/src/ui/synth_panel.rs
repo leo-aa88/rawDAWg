@@ -760,6 +760,7 @@ pub(crate) fn commit_preset(app: &mut App, instance_id: InstanceId, patch: rawda
         app.status_line = format!("Patch rejected: {e}");
         return false;
     }
+    end_audition(app, instance_id);
     // the loaded sound plays at its own level (an Evolve level match was for its card only)
     app.synth_panel.evolve.preview_trim_db = None;
     let state: serde_json::Value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
@@ -770,6 +771,29 @@ pub(crate) fn commit_preset(app: &mut App, instance_id: InstanceId, patch: rawda
     app.try_apply(Command::Batch { commands: vec![Command::SetInstanceState { instance_id, state_version: 1, state }, Command::SetInstancePreset { instance_id, preset }] })
 }
 
+/// A sound committed on `instance` ends the preview playing on it (a preset's or an Evolve one,
+/// whichever holds it), before the undo step is formed: the project gets back the sound from
+/// before the preview, so undo returns to it, and no Cancel preview can later put that sound back
+/// over the committed one, outside the history.
+fn end_audition(app: &mut App, instance: InstanceId) {
+    let presets = &mut app.synth_panel.presets;
+    let evolve = &mut app.synth_panel.evolve;
+    // (an Evolve card stays selected: kept or not, Evolve selected and Favorite work on it)
+    let before = match presets.preview_backup.take_if(|(i, _)| *i == instance) {
+        Some((_, before)) => {
+            presets.previewing = None;
+            Some(before)
+        }
+        None => evolve.preview_backup.take_if(|(i, _)| *i == instance).map(|(_, before)| before),
+    };
+    if let Some(before) = before
+        && let Ok(p) = rawdawg_synthesizer::Patch::from_json(&before)
+        && let Some(ch) = app.project.channels.iter_mut().find(|c| c.instrument.id == instance)
+    {
+        ch.instrument.state = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+    }
+}
+
 /// Replace the whole patch (structure change, reset, a kept Evolve card): undoable, rebuilds the
 /// mirror and the plan (the live instance is replaced). A sound edit: the instrument's link to the
 /// preset it was loaded from stays (preset loads go through `commit_preset`).
@@ -778,6 +802,7 @@ pub(crate) fn commit_patch(app: &mut App, instance_id: InstanceId, patch: rawdaw
         app.status_line = format!("Patch rejected: {e}");
         return;
     }
+    end_audition(app, instance_id);
     // the committed sound plays at its own level (an Evolve level match was for its card only)
     app.synth_panel.evolve.preview_trim_db = None;
     let value: serde_json::Value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
