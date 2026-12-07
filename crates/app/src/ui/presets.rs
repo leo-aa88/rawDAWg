@@ -594,6 +594,11 @@ pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
     };
     st.save = None;
     let close = std::mem::take(&mut st.close_after_save);
+    // a close waiting for this save (and for a project Save As running beside it: a close request
+    // while both run is held for both in its frame): an answer that needs the user (a question, a
+    // taken name, a failure) takes the close back for both, so the Save As finishing later does
+    // not close the window over it
+    let needs_the_user = !matches!(outcome, SaveOutcome::Saved(_) | SaveOutcome::Cancelled);
     // the next frame shows the answer (the row, the error, the list)
     ctx.request_repaint();
     // another project was opened meanwhile: the file is what it is (written or not), but the
@@ -675,6 +680,9 @@ pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
         }
         // a Save as never answers these
         (SaveOutcome::Changed { .. } | SaveOutcome::Gone, SaveKind::New { .. }) => {}
+    }
+    if close && needs_the_user {
+        app.keep_open();
     }
 }
 
@@ -793,7 +801,7 @@ fn load(app: &mut App, instance: InstanceId, patch: &Patch, from: Option<PresetR
     }
 }
 
-fn cancel_preview(app: &mut App) {
+pub(crate) fn cancel_preview(app: &mut App) {
     app.synth_panel.presets.previewing = None;
     if let Some((instance, before)) = app.synth_panel.presets.preview_backup.take()
         && let Ok(p) = Patch::from_json(&before)

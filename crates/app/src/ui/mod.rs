@@ -1297,7 +1297,25 @@ impl App {
         }
     }
 
+    /// Undo and redo step through committed sounds: a preview playing (a preset's or an Evolve
+    /// one) ends first, its sound from before put back, so the step neither keeps the auditioned
+    /// sound as its redo state nor leaves a backup that a later Cancel would put over the step.
+    fn end_previews_for_history(&mut self) {
+        if !self.history.is_held() && !self.history.gesture_active() {
+            presets::cancel_preview(self);
+            if self.synth_panel.evolve.preview_backup.is_some() {
+                evolve::cancel_preview(self);
+                // its card is no longer what plays
+                self.synth_panel.evolve.selected = None;
+            }
+        }
+    }
+
     pub(crate) fn undo(&mut self) {
+        if !self.history.can_undo() {
+            return;
+        }
+        self.end_previews_for_history();
         let before = self.pending_states();
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.undo(&mut self.project) {
@@ -1311,6 +1329,10 @@ impl App {
     }
 
     pub(crate) fn redo(&mut self) {
+        if !self.history.can_redo() {
+            return;
+        }
+        self.end_previews_for_history();
         let before = self.pending_states();
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.redo(&mut self.project) {

@@ -174,7 +174,14 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
   - `ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite headless`: 17 PASS
   - `env -u WAYLAND_DISPLAY ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite plugins`: PL-01/02, GUI-02, E2E-07/08 and QA-01 PASS; PL-03/04/05 BLOCKED as before
 - No GitHub comment was posted on either review (owner's instruction).
-- Open: GUI-01 desktop checks of Save preset on Windows 11 and an Ubuntu desktop (see ADR 0016 Verification). CI of the review 6228537919 fix to record.
+- CI run 47922353740 on `9af6a76` (the review 6228537919 fix) passed.
+- Owner review 6230137826 (2026-12-07, request changes, on `9af6a76`). Both findings were checked in the code and held. Fixed, ADR 0016 amended (decision, Scope must-hold 6 and 8):
+  1. A preset save ending in a question (or a taken name, or a failure) took back only its own wait to close; a project Save As the same close waited for still closed the window when it finished, over the unanswered question. Such an answer now takes back the whole close (`App::keep_open`).
+  2. Undo and Redo left a preview armed: Load A, Load B, preview C, Undo gave A's sound and link with B still in the preview backup, so Cancel put B under A's link, and the Undo kept C as Load B's redo state. Undo and Redo now end every preview first (`App::end_previews_for_history`: the sound from before it put back, the Evolve card deselected).
+- New tests: `undo_during_a_preview_steps_through_the_committed_sounds` (the review's sequence, Redo during a preview, an Evolve preview), `a_preset_question_takes_back_a_close_that_also_waited_for_a_project_save_as` (both workers held, close requested while both run, the preset answering first with a question, the Save As last).
+- Mutation checks: 5 mutations. Caught: no close taken back on a question, Undo not ending the preview, Redo not ending it, the Evolve card left selected. Survived: also taking back the close when only the Save As waited (`|| files.close_after_save`); that state cannot arise (a close request while both saves run holds the close for both in its frame, and the Save As window blocks starting a preset save), so the condition was removed rather than kept untested.
+- Commands (WSL2, 2026-12-07), each exit 0: `cargo fmt --all -- --check`, both clippy runs, `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast` (972 passed, 0 failed, 6 ignored), `cargo xtask verify --suite headless` (17 PASS), `env -u WAYLAND_DISPLAY ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite plugins` (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED as before).
+- Open: GUI-01 desktop checks of Save preset on Windows 11 and an Ubuntu desktop (see ADR 0016 Verification). CI of the review 6230137826 fix to record.
 
 ### Unique user preset names (2026-11-29, SYN-08, issue #39)
 

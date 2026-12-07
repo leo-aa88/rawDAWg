@@ -81,7 +81,11 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   Load, Import, Use sound, Freeze, a structure change) first ends the preview playing on it,
   whichever panel started it, putting back the sound from before it so the undo step's inverse is
   that sound (review 6228537919: Import during an Evolve preview, and Use sound during a preset
-  preview, left the other preview armed).
+  preview, left the other preview armed). **Undo** and **Redo** step through committed sounds
+  only: a preview playing (on any instrument, either panel) ends first, its sound from before put
+  back, so the step never keeps an auditioned sound as its redo state and no Cancel can later put
+  a sound over the step's link (review 6230137826: Load A, Load B, preview C, Undo, Cancel paired
+  A's link with B's sound).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -118,7 +122,8 @@ preset id, author, description and embedded assets. Factory presets stay read-on
 - **The header** shows "Current: 👤 My Bass", with "• changed" or "(not found)" when they apply.
   The label is capped at 180 points, so the row fits a 1024-point window.
 - **Closing** waits for a running Save preset as it does for Save as. An answer other than Saved
-  never closes the window.
+  never closes the window, and it takes back the whole close: a project Save As that the same
+  close waited for no longer closes the window when it finishes (review 6230137826).
 
 ## Scope
 
@@ -140,11 +145,12 @@ Must hold (a counter-example is a defect):
    the one the user chose to replace.
 6. Loading sets the link, a factory Load and Import clear it, and sound edits keep it. Undo and
    redo restore it, revision included, with the sound. Cancelling a preview never changes the
-   sound or link a commit made, and a commit's undo returns to the sound from before any preview.
+   sound or link a commit made, a commit's undo returns to the sound from before any preview,
+   and undo and redo never leave a preview playing.
 7. Save preset is enabled only under the conditions above; a listing refreshed after another
    window's save never makes an untouched sound read as changed.
 8. Closing waits for a running Save preset by the Save as rules, and a save that ends in a
-   question never closes the window.
+   question never closes the window, also not through a project Save As that finishes later.
 9. A project with no link serializes as before (no `preset` key).
 10. No preset file is read or written on the UI thread.
 11. A save's answer changes only the project session it was started in, never a project a Save
@@ -272,7 +278,9 @@ the code restored); `PROGRESS.md` records the runs.
   `a_question_row_from_another_project_is_not_shown`,
   `a_preset_save_that_finishes_during_a_project_save_as_leaves_the_project_unsaved`,
   `a_close_that_waited_for_save_preset_asks_about_the_project_it_left_unsaved`,
-  `the_sound_cache_keeps_a_print_per_revision_not_the_sound`.
+  `the_sound_cache_keeps_a_print_per_revision_not_the_sound`,
+  `undo_during_a_preview_steps_through_the_committed_sounds`,
+  `a_preset_question_takes_back_a_close_that_also_waited_for_a_project_save_as`.
 - Manual (GUI-01, open): on Windows 11 and an Ubuntu desktop, load a 👤 preset, change it, Save
   preset and Replace, then reload it and hear the change. With two windows on one preset, the
   second save asks. A file renamed or deleted in Explorer or Files is refused with Save as preset
