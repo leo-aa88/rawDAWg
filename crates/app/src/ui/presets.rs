@@ -2,9 +2,9 @@
 //! per-user data dir, audition on click (live preview), save / rename /
 //! favorite, import/export as `.rawdawgpreset`.
 
+use super::synth_panel::AuditionSource;
 use super::{App, EditorView};
 use crate::theme;
-use rawdawg_dsp::processor::Processor;
 use rawdawg_project::{Command, PresetRef};
 use rawdawg_synthesizer::Patch;
 use rawdawg_synthesizer::presets::{Character, factory_presets};
@@ -212,7 +212,6 @@ pub(crate) struct PresetBrowserState {
     pub save_error: Option<String>,
     pub import_path: String,
     pub export_path: String,
-    pub preview_backup: Option<(InstanceId, Vec<u8>)>,
     /// The library read in progress (off the UI thread); the list shown is the previous one.
     /// One at a time: every archive is read whole, so reads are not stacked up.
     pub scan_rx: Option<Receiver<Library>>,
@@ -238,9 +237,6 @@ pub(crate) struct PresetBrowserState {
     /// The print of the instrument sound last compared, with that sound: worked out again only
     /// when the sound changes (a large wavetable is not hashed every frame).
     pub sound_print_memo: Option<(InstanceId, Patch, Option<SoundPrint>)>,
-    /// The 👤 preset being previewed, and on which instrument: the preview bar's Load links it
-    /// there.
-    pub previewing: Option<(InstanceId, PresetRef)>,
     /// The Save preset row (the question before replacing, or an answer that needs one), and the
     /// project session it was opened in (another project open now does not show it).
     pub confirm: Option<ConfirmRow>,
@@ -593,7 +589,9 @@ pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
         },
     };
     st.save = None;
-    let close = std::mem::take(&mut st.close_after_save);
+    // a close waiting for this save stays asked for (`App::decide_close` closes once nothing it
+    // waited for runs) unless this answer needs the user
+    let close = st.close_after_save;
     // a close waiting for this save (and for a project Save As running beside it: a close request
     // while both run is held for both in its frame): an answer that needs the user (a question, a
     // taken name, a failure) takes the close back for both, so the Save As finishing later does
@@ -639,14 +637,9 @@ pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
                 app.status_line.push_str(" (another project is open now: it is unchanged)");
             }
             scan_user_presets(st);
-            // the link changes are in the project before a close is decided: a project the
-            // revision advance left unsaved is asked about when the close comes back
+            // the link changes are in the project before the close is decided: a project the
+            // revision advance left unsaved is asked about when the close comes
             settle_saved_presets(app);
-            // with the unsaved-project question open, or the Save As it opened for the close,
-            // that decides the close
-            if close && !app.files.close_prompt && !app.files.close_after_save {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         }
         (SaveOutcome::Taken, _) => {
             st.save_error = Some(DUPLICATE_NAME.to_owned());
@@ -755,32 +748,8 @@ pub(crate) fn close_wait_id() -> egui::Id {
 /// Play `patch` on `instance` without keeping it (Load keeps it); `from` is the 👤 preset it is,
 /// if it is one.
 pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch, from: Option<PresetRef>) {
-    // a different sound now plays: an Evolve card's level match no longer applies
-    app.synth_panel.evolve.preview_trim_db = None;
-    if app.synth_panel.presets.preview_backup.is_none() {
-        // one audition per instrument: an Evolve preview playing on it hands over the sound from
-        // before it (cancelling that preview after a Load would otherwise bring the old sound
-        // back under the link just loaded), and its card is no longer the one playing (Use sound
-        // would keep a sound that is not heard)
-        let before = match app.synth_panel.evolve.preview_backup.take_if(|(i, _)| *i == instance) {
-            Some((_, before)) => {
-                app.synth_panel.evolve.selected = None;
-                before
-            }
-            None => app.synth_mirrors[&instance].save_state(),
-        };
-        app.synth_panel.presets.preview_backup = Some((instance, before));
-    }
-    let value = serde_json::to_value(patch).unwrap_or(serde_json::Value::Null);
-    if let Some(m) = app.synth_mirrors.get_mut(&instance) {
-        let _ = m.set_patch(patch.clone());
-    }
-    if let Some(ch) = app.project.channels.iter_mut().find(|c| c.instrument.id == instance) {
-        ch.instrument.state = value;
-    }
-    app.recompile();
     // the preview bar's Load links a 👤 preset (a factory one clears the link)
-    app.synth_panel.presets.previewing = from.map(|f| (instance, f));
+    super::synth_panel::start_audition(app, instance, patch.clone(), AuditionSource::Preset(from));
     app.status_line = format!("Previewing “{}” — play to hear it; Load keeps it (undoable)", patch.name);
 }
 
@@ -794,26 +763,15 @@ fn load(app: &mut App, instance: InstanceId, patch: &Patch, from: Option<PresetR
         // the sound of the revision loaded: the instrument is unchanged against it
         app.synth_panel.presets.prints.insert(link.revision.clone(), print);
     }
-    // (the commit ends the preview playing on the instrument: its undo step goes back to the
-    // sound from before it)
+    // (the commit ends the audition on the instrument; the project never had the auditioned
+    // sound, so the undo step goes back to the sound kept before it)
     if super::synth_panel::commit_preset(app, instance, patch.clone(), from) {
         app.status_line = format!("Loaded “{}”", patch.name);
     }
 }
 
 pub(crate) fn cancel_preview(app: &mut App) {
-    app.synth_panel.presets.previewing = None;
-    if let Some((instance, before)) = app.synth_panel.presets.preview_backup.take()
-        && let Ok(p) = Patch::from_json(&before)
-    {
-        if let Some(m) = app.synth_mirrors.get_mut(&instance) {
-            let _ = m.set_patch(p.clone());
-        }
-        if let Some(ch) = app.project.channels.iter_mut().find(|c| c.instrument.id == instance) {
-            ch.instrument.state = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
-        }
-        app.recompile();
-    }
+    super::synth_panel::cancel_audition(app);
 }
 
 /// The save row's Save button: save the current sound under the typed name on the library
@@ -906,9 +864,9 @@ pub(crate) fn save_into_target(app: &mut App, instance: InstanceId) -> Result<(P
             link.name
         ));
     }
-    // any preview, on any instrument: the window keeps one preview backup, so a preview started
-    // on another instrument may have put a sound on this one that is not its own
-    if st.preview_backup.is_some() || app.synth_panel.evolve.preview_backup.is_some() {
+    // an audition: the sound heard is not the instrument's (one on another instrument holds this
+    // too: Load or Cancel it first)
+    if app.synth_panel.audition.is_some() {
         return Err("Load or cancel the preview first".into());
     }
     if st.save.is_some() {
@@ -1005,7 +963,7 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui, instance: InstanceId, saving: b
         Some(Act::ReplaceAnyway) => {
             // (the row was dropped above unless the instrument still has the link it names)
             let ConfirmRow::Changed { link, found, .. } = row else { return };
-            if app.synth_panel.presets.preview_backup.is_some() || app.synth_panel.evolve.preview_backup.is_some() {
+            if app.synth_panel.audition.is_some() {
                 app.synth_panel.presets.confirm = None;
                 app.status_line = "Not saved: load or cancel the preview first".into();
                 return;
@@ -1021,6 +979,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
         scan_user_presets(&mut app.synth_panel.presets);
     }
     let saving = app.synth_panel.presets.save.is_some();
+    // an auditioned sound is not the instrument's: Save as preset would link the instrument to a
+    // preset of a sound it does not have (Load it first)
+    let held = super::synth_panel::auditioned(app) == Some(instance);
     let target = save_into_target(app, instance);
     let link = app.project.instance(instance).and_then(|i| i.preset.clone());
     let changed = link.as_ref().and_then(|l| changed_since_source(app, instance, l));
@@ -1029,7 +990,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
         ui.label(egui::RichText::new("Presets").strong());
         if let Some(link) = &link {
             let st = &app.synth_panel.presets;
-            let previewing = st.preview_backup.is_some() || app.synth_panel.evolve.preview_backup.is_some();
+            let previewing = app.synth_panel.audition.is_some();
             let text = if st.listed && resolve(&st.user, link).is_none() {
                 format!("Current: 👤 {} (not found)", link.name)
             } else if !previewing && changed == Some(true) {
@@ -1063,7 +1024,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
         {
             ask_replace = Some(link.clone());
         }
-        if ui.add_enabled(!saving, egui::Button::new("Save as preset…")).clicked() {
+        let r = ui.add_enabled(!saving && !held, egui::Button::new("Save as preset…"));
+        if held {
+            r.clone().on_disabled_hover_text("Load or Cancel the preview first: Save as preset saves this instrument's sound");
+        }
+        if r.clicked() {
             st.show_save = !st.show_save;
             st.save_name = app.synth_mirrors[&instance].patch().name.clone();
             st.save_error = None;
@@ -1093,7 +1058,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                     ui.selectable_value(&mut st.save_character, i, c.label());
                 }
             });
-            save = ui.add_enabled(!st.save_name.trim().is_empty(), egui::Button::new("Save")).clicked();
+            save = ui.add_enabled(!st.save_name.trim().is_empty() && !held, egui::Button::new("Save")).clicked();
         });
         if save {
             save_user_preset(app, instance);
@@ -1204,14 +1169,14 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
     if let Some(e) = &app.synth_panel.presets.library_error {
         ui.label(egui::RichText::new(format!("{e} (Rescan to try again)")).small().color(theme::WARNING));
     }
-    if app.synth_panel.presets.preview_backup.is_some() {
+    if let Some(a) = app.synth_panel.audition.clone()
+        && let AuditionSource::Preset(from) = a.source
+    {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Previewing a preset").color(theme::WARNING));
+            // onto the instrument it plays on (shown in its panel or another one)
             if ui.button("Load").clicked() {
-                let patch = app.synth_mirrors[&instance].patch().clone();
-                // a preview started on another instrument links nothing here
-                let from = app.synth_panel.presets.previewing.clone().filter(|(i, _)| *i == instance).map(|(_, f)| f);
-                load(app, instance, &patch, from);
+                load(app, a.instance, &a.patch, from);
             }
             if ui.button("Cancel").clicked() {
                 cancel_preview(app);

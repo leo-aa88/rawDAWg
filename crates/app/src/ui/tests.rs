@@ -2691,11 +2691,11 @@ fn previewing_does_not_link_but_the_preview_bars_load_does() {
     pause(&mut h);
     let at = h.scroll_into_view("👤 My Bass", |h| h.node("👤 My Bass")).center();
     h.click_at(at, egui::PointerButton::Primary);
-    assert!(h.app.synth_panel.presets.preview_backup.is_some(), "previewing");
+    assert!(h.app.synth_panel.audition.is_some(), "previewing");
     assert_eq!(current_link(&h), None, "a preview links nothing");
     // the preview bar's Load keeps the previewed preset, link included
     press(&mut h, "Load");
-    assert!(h.app.synth_panel.presets.preview_backup.is_none());
+    assert!(h.app.synth_panel.audition.is_none());
     assert_eq!(current_link(&h).map(|l| (l.name, l.file)), Some(("My Bass".to_owned(), "My Bass.rawdawgpreset".to_owned())));
     assert_eq!(h.app.history.undo_label(), Some("Load preset"));
     // a factory preset loaded the same way clears it
@@ -2758,7 +2758,7 @@ fn a_preview_on_another_channel_blocks_save_preset_and_links_nothing_there() {
     pause(&mut h);
     let at = h.scroll_into_view("👤 Pad", |h| h.node("👤 Pad")).center();
     h.click_at(at, egui::PointerButton::Primary);
-    assert!(h.app.synth_panel.presets.preview_backup.is_some());
+    assert!(h.app.synth_panel.audition.is_some());
     assert_eq!(super::presets::save_into_target(&mut h.app, b_instance).err().as_deref(), Some("Load or cancel the preview first"), "any preview holds Save preset");
     // the preview bar's Load on the copy's panel does not link the copy to the previewed preset
     h.app.selected_channel = Some(b);
@@ -3083,18 +3083,19 @@ fn committing_a_sound_ends_the_preview_playing_on_its_instrument() {
     let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
     let mut variation = first.clone();
     variation.master_db -= 9.0;
-    // an Evolve variation auditioned, then a preset file imported with the panel's Import
+    // the Import row (under the save row) open, an Evolve variation auditioned, then a preset
+    // file imported with the panel's Import (an explicit commit)
+    press(&mut h, "Save as preset…");
     super::evolve::preview(&mut h.app, instance, &variation);
     h.frame(vec![]);
     h.app.synth_panel.presets.import_path = path.display().to_string();
-    // the Import row is under the save row; its button is right of its label
-    press(&mut h, "Save as preset…");
     h.frame(vec![]);
+    // its button is right of its label
     let button = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Import").map(|(_, r)| r).max_by(|a, b| a.left().total_cmp(&b.left())).expect("Import");
     h.click_at(button.center(), egui::PointerButton::Primary);
     let imported = preset_sound(&path);
     assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &imported), "the import plays");
-    assert!(h.app.synth_panel.evolve.preview_backup.is_none(), "the variation's preview ended with the import");
+    assert!(h.app.synth_panel.audition.is_none(), "the variation's preview ended with the import");
     // Cancel preview has nothing to put back over the import
     super::evolve::cancel_preview(&mut h.app);
     h.frame(vec![]);
@@ -3113,7 +3114,7 @@ fn committing_a_sound_ends_the_preview_playing_on_its_instrument() {
     // a variation kept all the same (the morph pad's Freeze, say) ends the preset preview
     super::evolve::use_sound(&mut h.app, instance, &variation);
     h.frame(vec![]);
-    assert!(h.app.synth_panel.presets.preview_backup.is_none() && h.app.synth_panel.presets.previewing.is_none(), "the preset preview ended");
+    assert!(h.app.synth_panel.audition.is_none(), "the preset preview ended");
     assert!(!h.drawn_texts().iter().any(|t| t == "Previewing a preset"));
     assert!(super::presets::same_sound(&state(&h), &variation), "the variation is kept");
     h.app.undo();
@@ -3145,7 +3146,7 @@ fn undo_during_a_preview_steps_through_the_committed_sounds() {
     assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &c), "C plays");
     h.app.undo();
     h.frame(vec![]);
-    assert!(h.app.synth_panel.presets.preview_backup.is_none(), "the preview ended: no Cancel can put B back later");
+    assert!(h.app.synth_panel.audition.is_none(), "the preview ended: no Cancel can put B back later");
     assert!(!h.drawn_texts().iter().any(|t| t == "Previewing a preset"));
     assert_eq!(linked(&h).as_deref(), Some("Preset A"));
     assert!(super::presets::same_sound(&state(&h), &a) && super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &a), "A's sound with A's link");
@@ -3156,7 +3157,7 @@ fn undo_during_a_preview_steps_through_the_committed_sounds() {
     h.click_at(at, egui::PointerButton::Primary);
     h.app.redo();
     h.frame(vec![]);
-    assert!(h.app.synth_panel.presets.preview_backup.is_none(), "the preview ended");
+    assert!(h.app.synth_panel.audition.is_none(), "the preview ended");
     assert_eq!(linked(&h).as_deref(), Some("Preset B"));
     assert!(super::presets::same_sound(&state(&h), &b), "B's sound with B's link");
     // an Evolve variation auditioned, then Undo: the same
@@ -3166,12 +3167,177 @@ fn undo_during_a_preview_steps_through_the_committed_sounds() {
     h.app.synth_panel.evolve.selected = Some(0);
     h.app.undo();
     h.frame(vec![]);
-    assert!(h.app.synth_panel.evolve.preview_backup.is_none() && h.app.synth_panel.evolve.selected.is_none(), "the variation's preview ended");
+    assert!(h.app.synth_panel.audition.is_none() && h.app.synth_panel.evolve.selected.is_none(), "the variation's preview ended");
     assert_eq!(linked(&h).as_deref(), Some("Preset A"));
     assert!(super::presets::same_sound(&state(&h), &a));
     super::evolve::cancel_preview(&mut h.app);
     h.frame(vec![]);
     assert!(super::presets::same_sound(&state(&h), &a), "Cancel has nothing to put back");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Two user presets, `Preset A` and `Preset B`, with sounds of their own (output gains -1 and
+/// -2 dB), listed; their sounds.
+fn two_presets(h: &mut Harness) -> (rawdawg_synthesizer::Patch, rawdawg_synthesizer::Patch) {
+    let sound_of = |h: &Harness, name: &str, db: f32| {
+        let path = put_user_preset(h, &format!("{name}.rawdawgpreset"), name);
+        another_window_saves_into(&path, db);
+        preset_sound(&path)
+    };
+    let sounds = (sound_of(h, "Preset A", -1.0), sound_of(h, "Preset B", -2.0));
+    rescan_presets(h);
+    sounds
+}
+
+/// Click a 👤 preset once: it is auditioned.
+fn audition_user_preset(h: &mut Harness, name: &str) {
+    pause(h);
+    let label = format!("👤 {name}");
+    let at = h.scroll_into_view(&label, |h| h.node(&label)).center();
+    h.click_at(at, egui::PointerButton::Primary);
+}
+
+#[test]
+fn an_audition_is_never_saved_with_the_project() {
+    let music = save_as_fixture("audition-not-saved");
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    let (a, b) = two_presets(&mut h);
+    load_user_preset(&mut h, "Preset A", None);
+    h.app.save_project_as(music.join("Song"));
+    // Preset B auditioned, then the project saved (Ctrl+S), saved as a copy, and autosaved
+    audition_user_preset(&mut h, "Preset B");
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &b), "B plays and shows");
+    let engine = h.app.engine_project();
+    assert!(
+        super::presets::same_sound(&rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&engine.channels[0].instrument.state).unwrap()).unwrap(), &b),
+        "the engine plays B"
+    );
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    h.app.save_project_as(music.join("Copy"));
+    let saved = |dir: &std::path::Path| {
+        let p = rawdawg_project::persist::load_project_dir(dir).unwrap();
+        let i = &p.channels[0].instrument;
+        (rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&i.state).unwrap()).unwrap(), i.preset.as_ref().map(|l| l.name.clone()))
+    };
+    for dir in [music.join("Song.rawdawg"), music.join("Copy.rawdawg")] {
+        let (sound, link) = saved(&dir);
+        assert!(super::presets::same_sound(&sound, &a), "A's sound is saved, never the audition ({})", dir.display());
+        assert_eq!(link.as_deref(), Some("Preset A"));
+    }
+    assert!(
+        super::presets::same_sound(&rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap(), &a),
+        "the document holds A"
+    );
+    // reopened: A with A's link, nothing to save into A
+    discard_and_open(&mut h, &music.join("Copy.rawdawg"));
+    assert!(h.app.synth_panel.audition.is_none(), "an audition belongs to the project it was started in");
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &a));
+    assert_eq!(current_link(&h).map(|l| l.name).as_deref(), Some("Preset A"));
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "unchanged");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn an_auditioned_synth_cannot_be_edited_until_it_is_kept_or_cancelled() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    let (a, b) = two_presets(&mut h);
+    load_user_preset(&mut h, "Preset A", None);
+    // a controller mapped to the synth's cutoff
+    let cutoff = rawdawg_synthesizer::params::FILTER_CUTOFF;
+    h.app.arm_midi_learn(instance, cutoff);
+    let cc = |value: f32| TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 74, value });
+    assert!(h.app.handle_midi_control(&cc(0.3)), "learned");
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 Preset B", |h| h.node("👤 Preset B")).center();
+    assert!(h.app.handle_midi_control(&cc(0.4)), "moved");
+    let before = h.app.synth_mirrors[&instance].param(rawdawg_types::ParamId(cutoff)).unwrap();
+    assert!((before - 0.4).abs() < 1e-6);
+    // the controller's change is not committed yet when Preset B is auditioned
+    assert!(h.app.midi_dirty.contains_key(&instance));
+    h.click_at(at, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    let undo_steps = h.app.history.undo_len();
+    // what a save meanwhile commits (controllers' changes) is never the audition
+    h.app.commit_deferred_edits();
+    let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    assert!(!super::presets::same_sound(&state(&h), &b), "the project never takes the audition");
+    assert_eq!(rawdawg_synthesizer::Synth::new(state(&h)).param(rawdawg_types::ParamId(cutoff)), Some(before), "it has the controller's change");
+    // its sound controls are held, the browser is not
+    assert!(says(&mut h, super::synth_panel::HELD));
+    for control in ["Reset to Init", "Randomize sound", "Save as preset…"] {
+        assert_eq!(drawn_disabled(&mut h, control), Some(true), "{control} is held");
+    }
+    assert_eq!(drawn_disabled(&mut h, "Rescan"), Some(false));
+    let heard = h.app.synth_mirrors[&instance].param(rawdawg_types::ParamId(cutoff)).unwrap();
+    // the controller is ignored, not kept for later
+    assert!(h.app.handle_midi_control(&cc(0.9)), "consumed");
+    assert_eq!(h.app.synth_mirrors[&instance].param(rawdawg_types::ParamId(cutoff)), Some(heard), "the audition does not move");
+    assert!(!h.app.midi_dirty.contains_key(&instance), "nothing waits to be committed");
+    // Cancel: A as it was kept, and nothing is replayed onto it
+    press(&mut h, "Cancel");
+    h.app.commit_deferred_edits();
+    h.frame(vec![]);
+    assert!(h.app.synth_panel.audition.is_none());
+    let kept = rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &kept), "the controls show the kept sound");
+    assert!(!super::presets::same_sound(&kept, &b), "never B");
+    assert_eq!(h.app.synth_mirrors[&instance].param(rawdawg_types::ParamId(cutoff)), Some(before), "A's cutoff, untouched");
+    assert_eq!(h.app.history.undo_len(), undo_steps, "no step was made");
+    assert_eq!(drawn_disabled(&mut h, "Reset to Init"), Some(false), "editable again");
+    let _ = a;
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_save_as_and_a_preset_question_answered_in_one_frame_do_not_close_the_window() {
+    let music = save_as_fixture("same-frame-close");
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    h.app.save_project_as(music.join("Current"));
+    change_sound(&mut h);
+    // another window changes the preset: this save will end in a question
+    another_window_saves_into(&path, -20.0);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Song");
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    assert!(h.app.files.close_after_save && h.app.synth_panel.presets.close_after_save, "both saves hold the close");
+    // both saves finish between two frames: the preset's answer is in its channel and the Save
+    // As worker is done before the next frame starts
+    drop(other_window);
+    release.send(()).unwrap();
+    let pending = h.app.synth_panel.presets.save.as_mut().unwrap();
+    let answer = pending.rx.recv().unwrap();
+    assert!(matches!(answer, super::presets::SaveOutcome::Changed { .. }));
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(answer).unwrap();
+    pending.rx = rx;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !h.app.files.save_job.as_ref().is_some_and(|j| j.worker_ended()) {
+        assert!(std::time::Instant::now() < until, "the Save As never finished");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // one frame takes both answers: no Close goes out, the question stays
+    h.frame(vec![]);
+    assert!(h.app.files.save_job.is_none() && h.app.synth_panel.presets.save.is_none(), "both answered in that frame");
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert!(music.join("Song.rawdawg/project.json").is_file());
+    assert!(!h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close), "not closed");
+    assert!(!h.app.files.closing);
+    assert!(says(&mut h, "👤 My Bass was changed elsewhere since you loaded it"), "the question is there to answer");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
@@ -4052,8 +4218,12 @@ fn evolve_previews_are_level_matched_for_listening_only() {
     assert_eq!(h.app.project.channels[0].gain_db, ch.gain_db);
     let heard = loudness(&h.app.engine_project());
     assert!((heard - original).abs() < 0.5, "the preview plays as loud as the original: {heard:.2} vs {original:.2} dBFS");
-    let unmatched = loudness(&h.app.project);
+    let trim_now = h.app.synth_panel.evolve.preview_trim_db.take();
+    let unmatched = loudness(&h.app.engine_project());
+    h.app.synth_panel.evolve.preview_trim_db = trim_now;
     assert!((unmatched - original - 9.0).abs() < 0.5, "without the match it is 9 dB louder: {unmatched:.2}");
+    // an audition: the document keeps its own sound
+    assert!((loudness(&h.app.project) - original).abs() < 0.5, "the document still sounds as before");
     // bounded: a 40 dB drop is lifted by at most 12 dB
     let mut quiet = h.app.synth_mirrors[&instance].patch().clone();
     quiet.master_db -= 40.0;

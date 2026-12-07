@@ -3,6 +3,7 @@
 //! into the instrument as a preview; "Use sound" commits one undo entry.
 
 use super::App;
+use super::synth_panel::AuditionSource;
 use crate::theme;
 use rawdawg_dsp::processor::Processor;
 use rawdawg_synthesizer::audition::{AuditionSpec, SoundFeatures, patch_hash, render_patch};
@@ -39,8 +40,6 @@ pub(crate) struct EvolveState {
     pub cursor: usize,
     pub selected: Option<usize>,
     pub second: Option<usize>,
-    /// State before a live preview started, restored on Cancel.
-    pub preview_backup: Option<(InstanceId, Vec<u8>)>,
     pub favorites: Vec<Patch>,
     pub cache: HashMap<u64, Vec<f32>>,
     pub seed_counter: u64,
@@ -106,12 +105,10 @@ fn refresh_trim(app: &mut App, instance: InstanceId) {
     if !st.match_levels {
         return;
     }
-    let Some((backup_instance, before)) = st.preview_backup.as_ref() else { return };
-    if *backup_instance != instance {
-        return;
-    }
-    let Ok(reference) = Patch::from_json(before) else { return };
-    let Some(current) = app.synth_mirrors.get(&instance).map(|m| m.patch().clone()) else { return };
+    let Some(current) = app.synth_panel.audition.as_ref().filter(|a| a.instance == instance && a.source == AuditionSource::Evolve).map(|a| a.patch.clone()) else { return };
+    // against the sound kept in the project
+    let Some(state) = app.project.instance(instance).map(|i| i.state.clone()) else { return };
+    let Ok(reference) = Patch::from_json(&serde_json::to_vec(&state).unwrap_or_default()) else { return };
     let st = &mut app.synth_panel.evolve;
     if let (Some(r), Some(c)) = (audition_rms(st, &reference), audition_rms(st, &current)) {
         st.preview_trim_db = Some(match_gain_db(r, c));
@@ -131,62 +128,36 @@ pub(crate) fn next_seed(st: &mut EvolveState) -> u64 {
     st.seed_counter
 }
 
-/// Load a patch live without committing (restores on cancel), level-matched to the sound
-/// before the preview when "Match levels" is on.
+/// Audition a patch (never written to the project; Cancel drops it), level-matched to the sound
+/// kept in the project when "Match levels" is on.
 pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch) {
-    if app.synth_panel.evolve.preview_backup.is_none() {
-        // one audition per instrument: a preset preview playing on it hands over the sound from
-        // before it, so cancelling either never brings back a sound another one replaced
-        let before = match app.synth_panel.presets.preview_backup.take_if(|(i, _)| *i == instance) {
-            Some((_, before)) => {
-                app.synth_panel.presets.previewing = None;
-                before
-            }
-            None => app.synth_mirrors[&instance].save_state(),
-        };
-        app.synth_panel.evolve.preview_backup = Some((instance, before));
-    }
-    let value = serde_json::to_value(patch).unwrap_or(serde_json::Value::Null);
-    if let Some(m) = app.synth_mirrors.get_mut(&instance) {
-        let _ = m.set_patch(patch.clone());
-    }
-    if let Some(ch) = app.project.channels.iter_mut().find(|c| c.instrument.id == instance) {
-        ch.instrument.state = value;
-    }
+    super::synth_panel::start_audition(app, instance, patch.clone(), AuditionSource::Evolve);
     refresh_trim(app, instance);
-    app.recompile();
-}
-
-pub(crate) fn cancel_preview(app: &mut App) {
-    app.synth_panel.evolve.preview_trim_db = None;
-    if let Some((instance, before)) = app.synth_panel.evolve.preview_backup.take() {
-        if let Ok(p) = Patch::from_json(&before) {
-            let value = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
-            if let Some(m) = app.synth_mirrors.get_mut(&instance) {
-                let _ = m.set_patch(p);
-            }
-            if let Some(ch) = app.project.channels.iter_mut().find(|c| c.instrument.id == instance) {
-                ch.instrument.state = value;
-            }
-        }
+    if app.synth_panel.evolve.preview_trim_db.is_some() {
         app.recompile();
     }
 }
 
-/// Commit the previewed patch as one undo entry. The level match ends: the sound plays at its
-/// own level, as it will everywhere else.
+/// Cancel preview: drop the audition (the sound kept in the project plays again).
+pub(crate) fn cancel_preview(app: &mut App) {
+    super::synth_panel::cancel_audition(app);
+}
+
+/// Commit the auditioned patch as one undo entry (the commit ends the audition). The level match
+/// ends: the sound plays at its own level, as it will everywhere else.
 pub(crate) fn use_sound(app: &mut App, instance: InstanceId, patch: &Patch) {
     app.synth_panel.evolve.preview_trim_db = None;
-    // the commit ends the preview on the instrument (this one, or a preset preview that took
-    // over from it): the undo step goes back to the sound from before it
     super::synth_panel::commit_patch(app, instance, patch.clone());
 }
 
 pub(crate) fn randomize_bar(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
+    // an audition is read-only: Randomize would edit the instrument's sound
+    let held = super::synth_panel::auditioned(app) == Some(instance);
     ui.horizontal(|ui| {
         if ui
-            .add(egui::Button::new(egui::RichText::new("Randomize sound").strong()).fill(theme::ACCENT.linear_multiply(0.35)))
+            .add_enabled(!held, egui::Button::new(egui::RichText::new("Randomize sound").strong()).fill(theme::ACCENT.linear_multiply(0.35)))
             .on_hover_text("One click: a new, usable variation (undo restores exactly)")
+            .on_disabled_hover_text(super::synth_panel::HELD)
             .clicked()
         {
             let parent = app.synth_mirrors[&instance].patch().clone();
@@ -377,9 +348,8 @@ fn evolve_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 preview(app, instance, &p);
                 app.synth_panel.evolve.selected = None;
             }
-            if ui.add_enabled(app.synth_panel.evolve.preview_backup.is_some(), egui::Button::new("Cancel preview")).clicked() {
+            if ui.add_enabled(evolve_audition(app), egui::Button::new("Cancel preview")).clicked() {
                 cancel_preview(app);
-                app.synth_panel.evolve.selected = None;
             }
             let mut matched = app.synth_panel.evolve.match_levels;
             if ui
@@ -390,13 +360,13 @@ fn evolve_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 .changed()
             {
                 app.synth_panel.evolve.match_levels = matched;
-                if app.synth_panel.evolve.preview_backup.is_some() {
+                if evolve_audition(app) {
                     refresh_trim(app, instance);
                     app.recompile();
                 }
             }
             if let Some(t) = app.synth_panel.evolve.preview_trim_db
-                && app.synth_panel.evolve.preview_backup.is_some()
+                && evolve_audition(app)
             {
                 ui.label(egui::RichText::new(format!("preview {t:+.1} dB")).small().color(theme::TEXT_SECONDARY))
                     .on_hover_text("Level match for listening only: Use sound keeps the variation at its own level");
@@ -486,10 +456,13 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             if let Some(m) = morph::morph(&refs, nx, ny) {
                 // live: the structure is compatible, so parameters go through Param events and
                 // the waveforms through the table path (no processor rebuild)
-                apply_morph_live(app, instance, &m);
-                if app.synth_panel.evolve.preview_backup.is_none() {
-                    app.synth_panel.evolve.preview_backup = Some((instance, app.synth_mirrors[&instance].save_state()));
+                // the pad auditions what it plays: the first move starts the audition, later moves
+                // reach the engine live
+                match app.synth_panel.audition.as_mut() {
+                    Some(a) if a.instance == instance && a.source == AuditionSource::Evolve => a.patch = m.clone(),
+                    _ => super::synth_panel::start_audition(app, instance, m.clone(), AuditionSource::Evolve),
                 }
+                apply_morph_live(app, instance, &m);
                 app.synth_panel.evolve.morph_last = Some(m);
                 let t = ui.input(|i| i.time);
                 app.synth_panel.evolve.morph_recording.push((nx, ny, t));
@@ -535,10 +508,8 @@ pub(crate) fn make_morph_rack(app: &mut App, instance: InstanceId, corners: [&Pa
         app.status_line = format!("No morph rack: {e}");
         return;
     }
-    // a live preview ends here; the rack starts from the saved sound's corners
-    if app.synth_panel.evolve.preview_backup.is_some() {
-        cancel_preview(app);
-    }
+    // an audition ends here; the rack starts from the saved sound's corners
+    cancel_preview(app);
     let value = serde_json::to_value(&state).unwrap_or(serde_json::Value::Null);
     let rack = rawdawg_project::Instance::native(rawdawg_types::ids::native_types::MORPH, value);
     app.apply(rawdawg_project::Command::SetInstrument { channel_id, instance: rack });
@@ -588,6 +559,11 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) {
         }
     }
     let _ = (EventKind::Reset, EventSource::Mouse, TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Reset));
+}
+
+/// Whether the audition playing is Evolve's (a card, the parent or the morph pad).
+fn evolve_audition(app: &App) -> bool {
+    app.synth_panel.audition.as_ref().is_some_and(|a| a.source == AuditionSource::Evolve)
 }
 
 fn app_send_param(audio: &mut super::AudioState, channel: rawdawg_types::ChannelId, id: rawdawg_types::ParamId, value: f32) -> bool {

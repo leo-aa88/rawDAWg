@@ -73,19 +73,28 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   another window's save may have changed (review 6226219651). When the window has not read that
   revision (a reopened project whose file changed since), the button stays enabled and the save
   asks.
-- **One audition per instrument.** The preset preview and the Evolve preview each kept a backup
-  of the sound before them, so cancelling an Evolve preview after a preset Load brought the old
-  sound back under the new link (review 6226219651). Starting either preview on an instrument
-  takes over the other's backup there, and a preset preview taking over deselects the Evolve card
-  (it no longer plays). Every sound commit on an instrument (`commit_patch`, `commit_preset`: a
-  Load, Import, Use sound, Freeze, a structure change) first ends the preview playing on it,
-  whichever panel started it, putting back the sound from before it so the undo step's inverse is
-  that sound (review 6228537919: Import during an Evolve preview, and Use sound during a preset
-  preview, left the other preview armed). **Undo** and **Redo** step through committed sounds
-  only: a preview playing (on any instrument, either panel) ends first, its sound from before put
-  back, so the step never keeps an auditioned sound as its redo state and no Cancel can later put
-  a sound over the step's link (review 6230137826: Load A, Load B, preview C, Undo, Cancel paired
-  A's link with B's sound).
+- **An audition is not a project change** (owner decision 2026-12-07, review 6230765277). A
+  preview (a preset clicked once, an Evolve card or parent, the morph pad) never writes the
+  project. It is one slot in the window (`SynthPanelState::audition`: the instrument, the sound,
+  the panel that started it); the engine plays it in place of the instrument's sound as a
+  listening-only overlay (`App::engine_project`, like the Evolve level match), and the panel shows
+  it. The project always holds the kept sound, so project Save, Save As, autosave and every undo
+  step see only kept sounds, without knowing about auditions. **Load** and **Use sound** (and
+  Freeze, Import) commit it as one undo step; **Cancel** drops it. There is one audition per
+  window: starting one ends the one playing, on any instrument, and the preview bar's Load acts on
+  the audition's own instrument (which also fixes #72). Undo and Redo end it first; an audition
+  belongs to the document it was started in (opening, New or recovering ends it).
+  - The two earlier designs wrote the audition into the project and kept a backup to restore
+    (reviews 6226219651, 6228537919, 6230137826, 6230765277 found a sound paired with another
+    preset's link through Cancel after a Load, Import, Use sound, Undo, a project Save and a
+    slider's undo baseline).
+- **An audition is read-only** (owner decision 2026-12-07). While it plays, its instrument's sound
+  edits are held: the synth panel's sound controls, Reset to Init, Randomize and Save as preset…
+  are disabled ("Load or Cancel the preview to edit this sound"), and a mapped controller's
+  changes to it are ignored, not kept for later (replayed after the audition they would move the
+  sound unexpectedly). A controller change still waiting to be committed when the audition starts
+  is committed first, from the kept sound. The preset browser, Evolve and the keyboard stay usable,
+  and every other instrument stays fully editable. No edit commits an audition implicitly.
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -111,19 +120,24 @@ preset id, author, description and embedded assets. Factory presets stay read-on
 - **Save preset is enabled only when it would do what it says.** That means:
   - the instrument has a link, there is a preset folder and it has been read, and the link
     resolves in the listing;
-  - no preview (preset or Evolve) plays on any instrument (the window keeps one preview backup,
-    so a preview started elsewhere may have put a sound on this one);
+  - no audition plays (Load or Cancel it first);
   - no preset save is running;
   - the sound differs from the linked revision's sound, or that sound is unknown. Names are
     ignored in that comparison (the print leaves the name out).
 
   Otherwise the button is disabled and its hover text gives the reason. The preview bar's
-  **Load** links only a 👤 preview started on that instrument.
+  **Load** links the 👤 preset auditioned, on the instrument it plays on.
 - **The header** shows "Current: 👤 My Bass", with "• changed" or "(not found)" when they apply.
   The label is capped at 180 points, so the row fits a 1024-point window.
-- **Closing** waits for a running Save preset as it does for Save as. An answer other than Saved
-  never closes the window, and it takes back the whole close: a project Save As that the same
-  close waited for no longer closes the window when it finishes (review 6230137826).
+- **Closing** waits for a running Save preset as it does for Save as. **One place decides a close
+  that waited for saves** (`App::decide_close`, owner decision 2026-12-07, review 6230765277):
+  neither the project Save As nor a preset save sends Close; each reports its outcome. At the end
+  of the frame, after both answers and the frame's input, the close goes on only if it is still
+  asked for, no save it waited for is running (a Save As that is done while a preset answer is
+  unread leaves the close to that answer), and no question or Save As window it opened is open.
+  An answer that needs the user (a question, a taken name, a failure) takes back the whole close
+  (review 6230137826). The close then passes the close guard like any other, so unsaved changes
+  are asked about.
 
 ## Scope
 
@@ -144,13 +158,14 @@ Must hold (a counter-example is a defect):
    revision is the one the instrument's current sound came from (after undo and redo too), or
    the one the user chose to replace.
 6. Loading sets the link, a factory Load and Import clear it, and sound edits keep it. Undo and
-   redo restore it, revision included, with the sound. Cancelling a preview never changes the
-   sound or link a commit made, a commit's undo returns to the sound from before any preview,
-   and undo and redo never leave a preview playing.
+   redo restore it, revision included, with the sound. The project (and so every save, autosave
+   and undo step) never holds an auditioned sound; only Load, Use sound, Freeze and Import commit
+   one, Cancel never changes the project, and an auditioned instrument's sound cannot be edited.
 7. Save preset is enabled only under the conditions above; a listing refreshed after another
    window's save never makes an untouched sound read as changed.
 8. Closing waits for a running Save preset by the Save as rules, and a save that ends in a
-   question never closes the window, also not through a project Save As that finishes later.
+   question never closes the window, whichever save answers first or whether both answer in one
+   frame. Only `App::decide_close` sends the Close a waiting close ends in.
 9. A project with no link serializes as before (no `preset` key).
 10. No preset file is read or written on the UI thread.
 11. A save's answer changes only the project session it was started in, never a project a Save
@@ -190,6 +205,16 @@ Accepted (recorded, not fixed):
     prints (a SHA-256 collision) would read as unchanged.
 
 ## Alternatives
+
+- **Mutate the project for an audition and restore it** (the first two designs). Every path that
+  reads the project (persistence, undo, edits, controllers) had to know about auditions; four
+  review rounds found one more each time. Replaced by the engine-only overlay.
+- **An edit during an audition keeps it first** (an implicit Load or Use sound). It would change
+  the link and the undo history without a click that says so. Rejected for holding the edits.
+- **Controller changes during an audition kept and replayed after it.** They would move the sound
+  unexpectedly after Cancel. Rejected: they are ignored.
+- **Each save sending Close when it finishes, the other taking it back.** A Close already sent
+  cannot be taken back (review 6230765277). Replaced by the one decision at the end of the frame.
 
 - **The link kept for this session only.** It needs no project format change, but undoing a Load
   then leaves Save pointing at the preset unless undo grows bookkeeping of its own. A reopened
@@ -280,7 +305,12 @@ the code restored); `PROGRESS.md` records the runs.
   `a_close_that_waited_for_save_preset_asks_about_the_project_it_left_unsaved`,
   `the_sound_cache_keeps_a_print_per_revision_not_the_sound`,
   `undo_during_a_preview_steps_through_the_committed_sounds`,
-  `a_preset_question_takes_back_a_close_that_also_waited_for_a_project_save_as`.
+  `a_preset_question_takes_back_a_close_that_also_waited_for_a_project_save_as`,
+  `an_audition_is_never_saved_with_the_project`,
+  `an_auditioned_synth_cannot_be_edited_until_it_is_kept_or_cancelled`,
+  `a_save_as_and_a_preset_question_answered_in_one_frame_do_not_close_the_window`;
+  `evolve_previews_are_level_matched_for_listening_only` also checks the document keeps its
+  sound.
 - Manual (GUI-01, open): on Windows 11 and an Ubuntu desktop, load a 👤 preset, change it, Save
   preset and Replace, then reload it and hear the change. With two windows on one preset, the
   second save asks. A file renamed or deleted in Explorer or Files is refused with Save as preset
