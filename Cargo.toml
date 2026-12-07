@@ -24,6 +24,9 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 sha2 = "0.11.1"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 directories = "6.0.0"
+# Full Unicode case folding (CaseFolding.txt, C+F) for comparing user preset names: a name differing
+# only in letter case is the same name, in every script ("Σ" and "ς", "Maße" and "MASSE").
+unicase = "2.10.0"
 # The OS trash for a project Save As replaced (Recycle Bin / freedesktop trash; ADR 0009). No
 # jiff dates or D-Bus portal: only moving a folder to the trash is used.
 trash = { version = "5.4.0", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded"] }
@@ -54,6 +57,10 @@ egui = "0.37.0"
 x11rb = "0.14.0"
 windows-sys = "0.61.2"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+# Windows: the icon resource in rawdawg.exe (crates/app/build.rs, ADR 0014)
+embed-resource = "3.0.12"
+# xtask: reads the icon resources of the built rawdawg.exe (ADR 0014)
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }
 # Plugin ABI
 clack-plugin = "0.2.0"
 clack-host = "0.2.0"

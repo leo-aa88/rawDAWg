@@ -286,7 +286,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
     // "Save and open" go on from there)
     match action {
         None => {}
-        Some(Action::Cancel) => app.close_file_dialog(),
+        Some(Action::Cancel) => app.cancel_file_dialog(),
         Some(Action::AskReplace(target)) => ask_replace(app, target, false),
         Some(Action::Replace) => match app.files.save_as.confirm.take() {
             // the project changed on disk while the question was open: ask again
@@ -350,7 +350,7 @@ pub(crate) fn main_window_waits(app: &mut App, ctx: &egui::Context) {
     let can_cancel = app.files.save_job.is_none();
     match file_window::main_window_waits(ctx, egui::Id::unique("save-as-open"), "Save As is open in its own window.", "Cancel Save As", can_cancel) {
         WaitAnswer::Show => ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus),
-        WaitAnswer::Cancel => app.close_file_dialog(),
+        WaitAnswer::Cancel => app.cancel_file_dialog(),
         WaitAnswer::None => {}
     }
 }

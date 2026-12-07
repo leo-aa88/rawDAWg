@@ -173,7 +173,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
     let action = ctx.show_viewport_immediate(viewport_id(), builder, |ui, class| contents(app, ui, class, just_opened));
     match action {
         None => {}
-        Some(Action::Cancel) => app.close_file_dialog(),
+        Some(Action::Cancel) => app.cancel_file_dialog(),
         Some(Action::Open(path)) => choose(app, path),
         Some(Action::SaveAndOpen(next)) => {
             let known = known_leftovers(app);
@@ -230,7 +230,7 @@ fn after_request(app: &mut App, outcome: OpenRequest, known: &[PathBuf]) {
 pub(crate) fn main_window_waits(app: &mut App, ctx: &egui::Context) {
     match file_window::main_window_waits(ctx, egui::Id::unique("open-window-open"), "Choose a project in the Open window.", "Cancel Open", true) {
         WaitAnswer::Show => ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus),
-        WaitAnswer::Cancel => app.close_file_dialog(),
+        WaitAnswer::Cancel => app.cancel_file_dialog(),
         WaitAnswer::None => {}
     }
 }
