@@ -40,8 +40,11 @@ pub(crate) struct Audition {
 pub(crate) enum AuditionSource {
     /// The preset browser, with the 👤 preset it is (its Load links that preset).
     Preset(Option<rawdawg_project::PresetRef>),
-    /// An Evolve card, the parent, or the morph pad.
+    /// An Evolve card or the parent.
     Evolve,
+    /// The XY morph pad: its moves after the first reach the running processor live, so the pad
+    /// keeps them live only in an audition of its own (its first move installs the whole sound).
+    Morph,
 }
 
 impl Default for SynthPanelState {
@@ -66,11 +69,19 @@ pub(crate) fn auditioned(app: &App) -> Option<InstanceId> {
     app.synth_panel.audition.as_ref().map(|a| a.instance)
 }
 
-/// Audition `patch` on `instance` (the one audition in the window: one playing elsewhere ends).
-/// The project is not changed. A controller change on the instrument not yet committed is
-/// committed first, so it is never later taken from the auditioned sound.
-pub(crate) fn start_audition(app: &mut App, instance: InstanceId, patch: rawdawg_synthesizer::Patch, source: AuditionSource) {
+/// Audition `patch` on `instance` (the one audition in the window: one playing elsewhere ends),
+/// and whether it started. The project is not changed. The instrument's controls are where its
+/// edits are committed from, so an audition starts only when no edit of the instrument waits to
+/// be committed: a controller change is committed first, and if it cannot be now (another edit's
+/// drag or a Save As holds the history), or a drag on its own controls is under way, nothing
+/// changes and the status line says why (review 6231593768).
+pub(crate) fn start_audition(app: &mut App, instance: InstanceId, patch: rawdawg_synthesizer::Patch, source: AuditionSource) -> bool {
     app.commit_deferred_edits();
+    let own_drag = app.synth_panel.gesture.as_ref().is_some_and(|(i, _)| *i == instance) || super::waveform::edit_in_progress(app);
+    if app.midi_dirty.contains_key(&instance) || own_drag {
+        app.status_line = "Not previewed: finish the edit first (a drag, or a controller change waiting to be kept)".into();
+        return false;
+    }
     if let Some(old) = app.synth_panel.audition.take() {
         if old.source == AuditionSource::Evolve && source != AuditionSource::Evolve {
             // its card is no longer what plays (another card selects itself)
@@ -86,6 +97,7 @@ pub(crate) fn start_audition(app: &mut App, instance: InstanceId, patch: rawdawg
     }
     app.synth_panel.audition = Some(Audition { instance, patch, source });
     app.recompile();
+    true
 }
 
 /// Cancel: drop the audition. The instrument plays and shows its sound in the project again.

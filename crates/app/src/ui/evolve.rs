@@ -130,12 +130,15 @@ pub(crate) fn next_seed(st: &mut EvolveState) -> u64 {
 
 /// Audition a patch (never written to the project; Cancel drops it), level-matched to the sound
 /// kept in the project when "Match levels" is on.
-pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch) {
-    super::synth_panel::start_audition(app, instance, patch.clone(), AuditionSource::Evolve);
+pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch) -> bool {
+    if !super::synth_panel::start_audition(app, instance, patch.clone(), AuditionSource::Evolve) {
+        return false;
+    }
     refresh_trim(app, instance);
     if app.synth_panel.evolve.preview_trim_db.is_some() {
         app.recompile();
     }
+    true
 }
 
 /// Cancel preview: drop the audition (the sound kept in the project plays again).
@@ -325,11 +328,12 @@ fn evolve_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             if ctrl && app.synth_panel.evolve.selected.is_some_and(|s| s != i) {
                 app.synth_panel.evolve.second = Some(i);
             } else {
-                app.synth_panel.evolve.selected = Some(i);
-                app.synth_panel.evolve.second = None;
                 let patch = app.synth_panel.evolve.history[gen_idx].cards[i].patch.clone();
-                preview(app, instance, &patch);
-                app.status_line = format!("Previewing variation {} — play keys to hear it; Use sound to keep it", i + 1);
+                if preview(app, instance, &patch) {
+                    app.synth_panel.evolve.selected = Some(i);
+                    app.synth_panel.evolve.second = None;
+                    app.status_line = format!("Previewing variation {} — play keys to hear it; Use sound to keep it", i + 1);
+                }
             }
         }
         ui.horizontal(|ui| {
@@ -344,8 +348,8 @@ fn evolve_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             let parent = app.synth_panel.evolve.history.get(gen_idx).and_then(|g| g.parent.clone());
             if ui.add_enabled(parent.is_some(), egui::Button::new("Compare parent")).on_hover_text("Play the sound these variations came from").clicked()
                 && let Some(p) = parent
+                && preview(app, instance, &p)
             {
-                preview(app, instance, &p);
                 app.synth_panel.evolve.selected = None;
             }
             if ui.add_enabled(evolve_audition(app), egui::Button::new("Cancel preview")).clicked() {
@@ -454,18 +458,27 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
             app.synth_panel.evolve.morph_xy = (nx, ny);
             if let Some(m) = morph::morph(&refs, nx, ny) {
-                // live: the structure is compatible, so parameters go through Param events and
-                // the waveforms through the table path (no processor rebuild)
-                // the pad auditions what it plays: the first move starts the audition, later moves
-                // reach the engine live
-                match app.synth_panel.audition.as_mut() {
-                    Some(a) if a.instance == instance && a.source == AuditionSource::Evolve => a.patch = m.clone(),
-                    _ => super::synth_panel::start_audition(app, instance, m.clone(), AuditionSource::Evolve),
+                // the pad auditions what it plays. Its first move (after any other sound: the
+                // instrument's, a card's, a preset's) installs the whole morphed sound, whose
+                // structure may differ from what played; later moves stay between the compatible
+                // corners, so parameters go live through Param events and waveforms through the
+                // table path, with no processor rebuild
+                let live = match app.synth_panel.audition.as_mut() {
+                    Some(a) if a.instance == instance && a.source == AuditionSource::Morph => {
+                        a.patch = m.clone();
+                        true
+                    }
+                    _ => false,
+                };
+                let playing = live || super::synth_panel::start_audition(app, instance, m.clone(), AuditionSource::Morph);
+                if live {
+                    apply_morph_live(app, instance, &m);
                 }
-                apply_morph_live(app, instance, &m);
-                app.synth_panel.evolve.morph_last = Some(m);
-                let t = ui.input(|i| i.time);
-                app.synth_panel.evolve.morph_recording.push((nx, ny, t));
+                if playing {
+                    app.synth_panel.evolve.morph_last = Some(m);
+                    let t = ui.input(|i| i.time);
+                    app.synth_panel.evolve.morph_recording.push((nx, ny, t));
+                }
             }
         }
         ui.horizontal(|ui| {
@@ -563,7 +576,7 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) {
 
 /// Whether the audition playing is Evolve's (a card, the parent or the morph pad).
 fn evolve_audition(app: &App) -> bool {
-    app.synth_panel.audition.as_ref().is_some_and(|a| a.source == AuditionSource::Evolve)
+    app.synth_panel.audition.as_ref().is_some_and(|a| matches!(a.source, AuditionSource::Evolve | AuditionSource::Morph))
 }
 
 fn app_send_param(audio: &mut super::AudioState, channel: rawdawg_types::ChannelId, id: rawdawg_types::ParamId, value: f32) -> bool {

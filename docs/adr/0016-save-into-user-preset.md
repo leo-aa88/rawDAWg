@@ -92,9 +92,17 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   edits are held: the synth panel's sound controls, Reset to Init, Randomize and Save as preset…
   are disabled ("Load or Cancel the preview to edit this sound"), and a mapped controller's
   changes to it are ignored, not kept for later (replayed after the audition they would move the
-  sound unexpectedly). A controller change still waiting to be committed when the audition starts
-  is committed first, from the kept sound. The preset browser, Evolve and the keyboard stay usable,
-  and every other instrument stays fully editable. No edit commits an audition implicitly.
+  sound unexpectedly). The instrument's controls are where its edits are committed from, so an
+  audition starts only when no edit of the instrument waits to be committed: a controller change
+  is committed first, and if it cannot be now (another edit's drag or a hold has the history), or
+  a drag on the instrument's own controls is under way, the audition does not start and the status
+  line says why (review 6231593768). The preset browser, Evolve and the keyboard stay usable, and
+  every other instrument stays fully editable. No edit commits an audition implicitly.
+- **The morph pad installs what it plays** (review 6231593768). Its audition has a source of its
+  own (`AuditionSource::Morph`). Its first move after any other sound (the instrument's, a card's,
+  a preset's) installs the whole morphed sound, whose structure (layer count, generator kinds) may
+  differ from what played; only moves within its own audition, between compatible corners, reach
+  the running processor live.
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -160,7 +168,9 @@ Must hold (a counter-example is a defect):
 6. Loading sets the link, a factory Load and Import clear it, and sound edits keep it. Undo and
    redo restore it, revision included, with the sound. The project (and so every save, autosave
    and undo step) never holds an auditioned sound; only Load, Use sound, Freeze and Import commit
-   one, Cancel never changes the project, and an auditioned instrument's sound cannot be edited.
+   one, Cancel never changes the project, and an auditioned instrument's sound cannot be edited;
+   an audition never starts over an edit of its instrument still to be committed, and the engine
+   runs the sound the panel says is auditioned.
 7. Save preset is enabled only under the conditions above; a listing refreshed after another
    window's save never makes an untouched sound read as changed.
 8. Closing waits for a running Save preset by the Save as rules, and a save that ends in a
@@ -308,7 +318,10 @@ the code restored); `PROGRESS.md` records the runs.
   `a_preset_question_takes_back_a_close_that_also_waited_for_a_project_save_as`,
   `an_audition_is_never_saved_with_the_project`,
   `an_auditioned_synth_cannot_be_edited_until_it_is_kept_or_cancelled`,
-  `a_save_as_and_a_preset_question_answered_in_one_frame_do_not_close_the_window`;
+  `a_save_as_and_a_preset_question_answered_in_one_frame_do_not_close_the_window`,
+  `an_audition_does_not_start_over_an_edit_waiting_to_be_kept`,
+  `the_morph_pad_installs_the_whole_morphed_sound_when_it_takes_over` (reads the engine's running
+  processor);
   `evolve_previews_are_level_matched_for_listening_only` also checks the document keeps its
   sound.
 - Manual (GUI-01, open): on Windows 11 and an Ubuntu desktop, load a 👤 preset, change it, Save

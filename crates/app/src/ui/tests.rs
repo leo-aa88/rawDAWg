@@ -3293,6 +3293,112 @@ fn an_auditioned_synth_cannot_be_edited_until_it_is_kept_or_cancelled() {
 }
 
 #[test]
+fn an_audition_does_not_start_over_an_edit_waiting_to_be_kept() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    use rawdawg_ui::envelope::{Adsr, AdsrPoint, curve_rect, point_pos};
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let (_, b) = two_presets(&mut h);
+    load_user_preset(&mut h, "Preset A", None);
+    let link = current_link(&h);
+    let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    let cutoff = rawdawg_types::ParamId(rawdawg_synthesizer::params::FILTER_CUTOFF);
+    h.app.arm_midi_learn(instance, cutoff.0);
+    let cc = |value: f32| TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 74, value });
+    assert!(h.app.handle_midi_control(&cc(0.3)), "learned");
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 Preset B", |h| h.node("👤 Preset B")).center();
+    // another edit's drag holds the history (a clip dragged in the playlist): the controller's
+    // change cannot be kept yet when Preset B is clicked
+    h.app.history.begin_gesture().unwrap();
+    assert!(h.app.handle_midi_control(&cc(0.4)), "moved");
+    h.click_at(at, egui::PointerButton::Primary);
+    assert!(h.app.synth_panel.audition.is_none(), "not previewed");
+    assert!(h.app.status_line.starts_with("Not previewed: finish the edit first"), "{}", h.app.status_line);
+    assert!(!super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &b), "the controls keep the instrument's sound");
+    // the drag ends: the controller's change is kept, on A
+    h.app.history.commit_gesture().unwrap();
+    h.app.commit_deferred_edits();
+    assert!(!super::presets::same_sound(&state(&h), &b), "the project never takes B");
+    assert_eq!(rawdawg_synthesizer::Synth::new(state(&h)).param(cutoff), Some(0.4));
+    assert_eq!(current_link(&h), link);
+    // the synth's own drag (its envelope held) holds an audition of it too
+    let rect = h.scroll_into_view("the envelope", |h| {
+        h.frame(vec![]);
+        h.ctx.read_response(super::synth_panel::envelope_id(instance)).map(|r| r.rect)
+    });
+    let env = state(&h).amp_env;
+    let from = point_pos(curve_rect(rect), &Adsr { attack_s: env.attack_s, decay_s: env.decay_s, sustain: env.sustain, release_s: env.release_s }, AdsrPoint::Release);
+    h.move_to(from);
+    h.frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![egui::Event::PointerMoved(from + egui::vec2(40.0, 0.0))]);
+    assert!(super::synth_panel::edit_in_progress(&h.app), "dragging");
+    // (Preset B activated meanwhile, as an accessibility action can)
+    super::presets::preview(&mut h.app, instance, &b, None);
+    assert!(h.app.synth_panel.audition.is_none(), "not previewed during the drag");
+    h.frame(vec![egui::Event::PointerButton { pos: from + egui::vec2(40.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert!(!super::presets::same_sound(&state(&h), &b), "the drag kept A's sound, changed");
+    assert!(state(&h).amp_env.release_s > env.release_s);
+    // with nothing waiting, it starts
+    audition_user_preset(&mut h, "Preset B");
+    assert!(h.app.synth_panel.audition.is_some());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn the_morph_pad_installs_the_whole_morphed_sound_when_it_takes_over() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    // four compatible corners with the instrument's structure, and an Evolve card with a layer more
+    let corners: [rawdawg_synthesizer::Patch; 4] = std::array::from_fn(|i| {
+        let mut c = base.clone();
+        c.master_db = -1.0 - i as f32;
+        c
+    });
+    let mut card = base.clone();
+    card.layers.push(rawdawg_synthesizer::patch::Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw));
+    h.app.synth_panel.evolve.morph_corners = corners.map(Some);
+    h.app.synth_panel.evolve.show_morph = true;
+    h.app.synth_panel.evolve.match_levels = false;
+    // what the engine's running processor holds
+    let running = |h: &Harness| {
+        let (p, _) = h.engine.as_ref().unwrap().plan().processor_of(instance).expect("the synth runs");
+        rawdawg_synthesizer::Patch::from_json(&p.save_state()).unwrap()
+    };
+    assert!(super::evolve::preview(&mut h.app, instance, &card));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(running(&h).layers.len(), card.layers.len(), "the card plays");
+    // the pad is moved: the morph takes over from the card
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let pad = egui::pos2(freeze.left() + 110.0, freeze.top() - 120.0);
+    pause(&mut h);
+    h.click_at(pad, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let m = h.app.synth_panel.evolve.morph_last.clone().expect("the pad played a morph");
+    assert_eq!(m.layers.len(), base.layers.len());
+    assert!(super::presets::same_sound(&running(&h), &m), "the engine runs the morphed sound, not the card's");
+    // a further move reaches the running processor live
+    h.click_at(pad + egui::vec2(60.0, 40.0), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let m2 = h.app.synth_panel.evolve.morph_last.clone().unwrap();
+    assert!(!super::presets::same_sound(&m, &m2), "it moved");
+    assert!((running(&h).master_db - m2.master_db).abs() < 1e-4, "live: {} vs {}", running(&h).master_db, m2.master_db);
+    // Freeze keeps what was heard
+    press(&mut h, "Freeze as current sound");
+    h.frame(vec![]);
+    let kept = rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    assert!(super::presets::same_sound(&kept, &m2), "the morph heard is kept");
+    assert!(h.app.synth_panel.audition.is_none());
+}
+
+#[test]
 fn a_save_as_and_a_preset_question_answered_in_one_frame_do_not_close_the_window() {
     let music = save_as_fixture("same-frame-close");
     let mut h = Harness::new(None);

@@ -749,8 +749,9 @@ pub(crate) fn close_wait_id() -> egui::Id {
 /// if it is one.
 pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch, from: Option<PresetRef>) {
     // the preview bar's Load links a 👤 preset (a factory one clears the link)
-    super::synth_panel::start_audition(app, instance, patch.clone(), AuditionSource::Preset(from));
-    app.status_line = format!("Previewing “{}” — play to hear it; Load keeps it (undoable)", patch.name);
+    if super::synth_panel::start_audition(app, instance, patch.clone(), AuditionSource::Preset(from)) {
+        app.status_line = format!("Previewing “{}” — play to hear it; Load keeps it (undoable)", patch.name);
+    }
 }
 
 /// Load `patch` onto `instance` as one undo step, with the 👤 preset it came from (`from`;
