@@ -1,6 +1,8 @@
 # ADR 0016 — Save changes into an existing user preset
 
-Status: accepted · Date: 2026-12-07 · Owner decisions of 2026-12-06 on issue #67 · Plan:
+Status: accepted · Date: 2026-12-07 · Owner decisions of 2026-12-06 on issue #67 · Amended
+2026-12-07 after the owner's review 6226219651 on PR #69 (file identity by exact name, the source
+revision in the link, one audition per instrument, unchanged against the source sound) · Plan:
 `docs/plans/save-into-user-preset.md` · Amends PROJECT_FORMAT.md §3 (an optional `preset` on an
 instance) · Requirements SYN-08, DATA-02
 
@@ -23,33 +25,50 @@ into the user preset the instrument was loaded from, keeping that preset's file,
 preset id, author, description and embedded assets. Factory presets stay read-only.
 
 - **The link lives in the project** (owner decision 1). `Instance::preset: Option<PresetRef>`
-  (`{preset_id, name, file}`) records the user preset an instance's state was last loaded from
-  or saved as. Loading a 👤 preset (double-click, or the preview bar's **Load**) writes the sound
-  and the link in one batch, one undo step labelled "Load preset". Loading a factory preset,
-  **Import** and opening a `.rawdawgpreset` from outside clear the link. Sound edits (every
-  editor, Randomize, Evolve, Start from, Reset to Init) never change it. The link changes only
-  through `Command::SetInstancePreset`, so undo and redo restore it with the sound, and a
-  reopened project still offers Save preset.
-- **The link is a hint, never a path.** The preset is found by its id among the readable synth
-  presets in the user preset folder. One file carrying the id is the preset, wherever it now sits
-  in the folder (a file renamed there is followed). Several (copies made in a file manager) are
-  told apart by the link's file name. With none it is gone, and with several and no matching name
-  it is ambiguous. In both cases nothing is written.
+  (`{preset_id, name, file, revision}`) records the user preset an instance's state was last
+  loaded from or saved as, and the revision of that file the sound came from. Loading a 👤 preset
+  (double-click, or the preview bar's **Load**) writes the sound and the link in one batch, one
+  undo step labelled "Load preset". Loading a factory preset, **Import** and opening a
+  `.rawdawgpreset` from outside clear the link. Sound edits (every editor, Randomize, Evolve,
+  Start from, Reset to Init) never change it. The link changes through
+  `Command::SetInstancePreset`, so undo and redo restore it, revision included, with the sound
+  (review 6226219651: a revision kept per instrument in the window was overwritten by a later
+  load, and undo did not bring it back). A reopened project still offers Save preset.
+- **The file is named exactly, never by content.** The preset is the file in the user preset
+  folder whose name is exactly the link's `file` (compared as an `OsStr`, never after a lossy
+  conversion) and which carries the link's id. A renamed file and a copy whose original was
+  deleted look alike by id and content, so neither is taken for the preset: if the named file is
+  gone or carries another id, nothing is written (review 6226219651). A file name that is not
+  valid Unicode cannot be named exactly in the project, so such a preset loads without a link.
+  `file` is only compared with listed names, never used as a path.
 - **A preset's revision** is the SHA-256 of its `manifest.json` entry as stored. The manifest holds
   the sound, the name, the tags, the id and every asset's hash. Readers return it
   (`PresetFile::revision`, `read_preset_manifest_with_revision`), and `manifest_revision` gives
   the revision of a written manifest. File times are not used, because they are coarse.
-- **What the window knows.** For each instrument and the preset it links to, the window keeps the
-  revision it last loaded into or saved from that instrument (`PresetBrowserState::known`). A link
-  the window has not loaded or saved (a reopened project, a duplicated channel) takes the revision
-  first listed.
+- **A save advances only its own source.** After a successful save, the instrument's link takes
+  the revision written, in place and without an undo step (the file write cannot be undone, and
+  undoing to before it must not hide the window's own change from a later save), but only if the
+  instrument still has the link the save started from; the project is then marked unsaved. Any
+  other source (a sound an undo or a load brought back meanwhile) keeps its own revision, so a
+  save from it asks first.
+- **Unchanged means: the sound of the linked revision.** The window keeps the sound of every
+  revision it has read or written (`PresetBrowserState::sounds`). The instrument is unchanged when
+  its sound equals its link's revision's sound, never a newer listing of the file, which another
+  window's save may have changed (review 6226219651). When the window has not read that revision
+  (a reopened project whose file changed since), the button stays enabled and the save asks.
+- **One audition per instrument.** The preset preview and the Evolve preview each kept a backup
+  of the sound before them, so cancelling an Evolve preview after a preset Load brought the old
+  sound back under the new link (review 6226219651). Now starting either preview on an instrument
+  takes over the other's backup there: one backup holds the committed sound, and a Load or Use
+  sound captures it as the undo step's inverse.
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
   so its answer never goes to another preset. When Replace is clicked, the conditions are checked
   again.
 - **The save** (`save_into`) runs on the `preset-save` thread under the folder's lock. It finds the
-  preset, reads it whole and compares its revision with the expected one. On a mismatch it
+  file of the link's exact name, reads it whole and compares its revision with the expected one
+  (the link's revision, or the one found for **Replace it anyway**). On a mismatch it
   answers **Changed** with nothing written. Otherwise it writes the old manifest with only
   `state`, `mutation` and `generator` replaced (`PresetManifest::with_synth_state`), carries the
   embedded assets over, and replaces the file with the existing staged write and rename
@@ -57,8 +76,8 @@ preset id, author, description and embedded assets. Factory presets stay read-on
 - **Changed elsewhere: ask, and offer to keep both** (owner decision 3). The row offers **Save as
   new preset…** (the Save as row, with the unique-name rule unchanged), **Replace it anyway** (a
   save that expects the revision just found, so a further change is asked about again) and
-  **Cancel**. When the preset is gone or ambiguous, the row offers **Save as preset…** and
-  **Cancel**, and the link stays.
+  **Cancel**. When the preset is gone, the row offers **Save as preset…** and **Cancel**, and
+  the link stays.
 - **Save as links the new preset** (owner decision 4). A Save as answer links the instrument it
   was for with `SetInstancePreset` (undo label "Current preset"), without touching the sound. It
   does so only if the instrument still has the link it had when the save started, so a preset
@@ -70,14 +89,13 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   - no preview (preset or Evolve) plays on any instrument (the window keeps one preview backup,
     so a preview started elsewhere may have put a sound on this one);
   - no preset save is running;
-  - the sound differs from the listed preset's sound. Names are ignored in that comparison
-    (`same_sound`, an exhaustive destructuring of `Patch`).
+  - the sound differs from the linked revision's sound, or that sound is unknown. Names are
+    ignored in that comparison (`same_sound`, an exhaustive destructuring of `Patch`).
 
   Otherwise the button is disabled and its hover text gives the reason. The preview bar's
   **Load** links only a 👤 preview started on that instrument.
-- **The header** shows "Current: 👤 My Bass", with "• changed", "(not found)" or "(several
-  copies)" when they apply. The label is capped at 180 points, so the row fits a 1024-point
-  window.
+- **The header** shows "Current: 👤 My Bass", with "• changed" or "(not found)" when they apply.
+  The label is capped at 180 points, so the row fits a 1024-point window.
 - **Closing** waits for a running Save preset as it does for Save as. An answer other than Saved
   never closes the window.
 
@@ -85,19 +103,25 @@ preset id, author, description and embedded assets. Factory presets stay read-on
 
 Must hold (a counter-example is a defect):
 
-1. Save preset writes only into an existing file in the user preset folder whose manifest
-   carries the link's preset id, chosen under the folder's lock. It never writes into a factory
-   preset, never creates a file, and never uses a path or file name from the project as a path.
+1. Save preset writes only into the existing file in the user preset folder whose name is
+   exactly the link's and whose manifest carries the link's preset id, chosen under the folder's
+   lock. It never writes into another file (a copy, a renamed file, a file whose name only looks
+   the same), never into a factory preset, never creates a file, and never uses a path or file
+   name from the project as a path.
 2. Only the sound changes (`state`, `mutation`, `generator`). The preset id, name, kind, type,
    tags, author, description and embedded assets are kept, so a save cannot make a second preset
    with a taken name.
 3. The preset's path holds the complete old archive or the complete new one at every moment. A
    failure leaves the old one and no staging file.
 4. Every write follows this window's **Replace** or **Replace it anyway** for that save.
-5. If the revision under the lock differs from the expected one, nothing is written.
+5. If the revision under the lock differs from the expected one, nothing is written. The expected
+   revision is the one the instrument's current sound came from (after undo and redo too), or
+   the one the user chose to replace.
 6. Loading sets the link, a factory Load and Import clear it, and sound edits keep it. Undo and
-   redo restore it with the sound.
-7. Save preset is enabled only under the conditions above.
+   redo restore it, revision included, with the sound. Cancelling a preview never changes the
+   sound or link a Load or Use sound committed.
+7. Save preset is enabled only under the conditions above; a listing refreshed after another
+   window's save never makes an untouched sound read as changed.
 8. Closing waits for a running Save preset by the Save as rules, and a save that ends in a
    question never closes the window.
 9. A project with no link serializes as before (no `preset` key).
@@ -107,16 +131,19 @@ Accepted (recorded, not fixed):
 
 1. **Overwriting a preset cannot be undone.** No backup and no trash copy; the confirmation is
    the guard.
-2. **A change made before this window knew the preset is not reported.** A link this window has
-   neither loaded nor saved (a reopened project, a duplicated channel) takes the preset as first
-   listed to be what was loaded. A change made before then is not reported as a conflict.
+2. **A file renamed outside rawDAWg is no longer the preset.** A renamed file cannot be told from
+   a copy whose original was deleted, so a save into it is refused (Save as preset is offered,
+   or the renamed file can be loaded again).
 3. **Other programs are not locked out.** Another program, which does not take the library lock,
    can change the file between the revision check and the rename (the same kind of limit as
    ADR 0009's Scope).
 4. **Network folders get no extra guarantee.** A preset folder shared by two computers over a
    network drive has only what the OS lock gives there.
-5. **Copies renamed away from the hint stay ambiguous.** Two files with one id, neither carrying
-   the linked file name, are ambiguous until one is removed or Save as preset is used.
+5. **Names that are not Unicode, and undoing past a save, ask more than needed.** A preset whose
+   file name is not valid Unicode loads without a link (Save as preset only). An undo or redo that
+   brings back a link with a revision older than this window's own later save into that file
+   (rare: the link changed while the save ran) asks before saving, as for a change made
+   elsewhere.
 6. **Only the synth is covered.** Links cover the native synth and its user presets, not the
    sampler, SF2, effect, rack or morph presets.
 7. **The Compare view ignores links.** The recovery Compare view lists sound changes, not link
@@ -137,11 +164,18 @@ Accepted (recorded, not fixed):
   every preset file and every exported plugin's state would carry where a sound was loaded from,
   and the sound comparisons would have to ignore it. It mixes bookkeeping into the DSP contract.
   Rejected.
-- **Finding the preset by the path in the link.** A project file could then name any path.
-  Resolving by preset id within the listed folder keeps writes inside it, and follows renames.
-- **The expected revision kept in the project.** The window's own saves would then have to change
-  the project (marking it unsaved) or leave a stale revision that reports false conflicts after
-  reopening. Kept in the window instead (accepted limitation 2).
+- **Finding the preset by the path in the link.** A project file could then name any path. The
+  link's name is only compared with listed names, so writes stay inside the folder.
+- **Following renames by preset id** (the first version). A rename and a copy whose original was
+  deleted are the same to that rule, so it could overwrite a surviving copy without asking
+  (review 6226219651). File system identity (inode, file index) would tell them apart within one
+  session but not after reopening. Rejected for the exact name.
+- **The expected revision kept per instrument in the window** (the first version). A later load
+  of a copy, or of the same file at a newer revision, overwrote it, and undo did not restore it,
+  so a save after undo could overwrite another window's change unasked (review 6226219651).
+  Replaced by the revision in the link, which history restores.
+- **An undo step for each save's revision advance.** Undo would then say it undid "Save preset"
+  while the file stays changed. Rejected for the in-place advance.
 - **File modification times as the revision.** Too coarse (AGENTS.md), and blind to a rewrite
   within the same tick.
 - **Overwriting at once, with the old version moved to the trash.** No question to answer, but the
@@ -150,7 +184,8 @@ Accepted (recorded, not fixed):
 
 ## Compatibility
 
-- `project.json`: an optional `preset` object on an instance (`{"preset_id", "name", "file"}`),
+- `project.json`: an optional `preset` object on an instance (`{"preset_id", "name", "file",
+  "revision"}`; a missing `revision` reads as unknown, and a save from it asks first),
   written only when set, so projects without links are unchanged. rawDAWg versions before this
   one ignore the field on open (the model does not deny unknown fields) and drop it on save.
 - `.rawdawgpreset`: unchanged format. Saving into a preset keeps its `preset_id`, as
@@ -181,8 +216,13 @@ the code restored); `PROGRESS.md` records the runs.
   `undoing_a_load_takes_the_preset_link_back`,
   `a_preset_changed_by_another_window_is_not_overwritten_without_asking`,
   `two_saves_into_one_preset_ask_the_second`, `a_preset_removed_from_the_folder_is_not_recreated`,
-  `a_preset_renamed_in_the_folder_is_still_the_one_saved_into`,
+  `a_preset_renamed_outside_rawdawg_is_not_saved_into`,
   `copies_of_a_preset_save_into_the_one_that_was_loaded`,
+  `deleting_the_loaded_file_never_saves_into_an_identical_copy`,
+  `file_names_that_a_lossy_conversion_makes_equal_are_never_confused` (Linux),
+  `undo_brings_back_the_revision_the_sound_came_from`,
+  `cancelling_an_evolve_preview_after_a_preset_load_changes_nothing`,
+  `rescanning_after_another_window_saved_keeps_an_untouched_sound_clean`,
   `a_hostile_preset_link_never_reaches_outside_the_library`,
   `save_preset_keeps_the_presets_embedded_assets`, `closing_waits_for_a_save_into_a_preset`,
   `a_save_into_a_preset_that_ends_in_a_question_keeps_the_window`,
@@ -191,6 +231,6 @@ the code restored); `PROGRESS.md` records the runs.
   `a_reopened_project_still_offers_save_preset`, `the_preset_header_fits_at_1024_by_720`.
 - Manual (GUI-01, open): on Windows 11 and an Ubuntu desktop, load a 👤 preset, change it, Save
   preset and Replace, then reload it and hear the change. With two windows on one preset, the
-  second save asks. A file renamed in Explorer or Files is still saved into, and a deleted one is
-  refused with Save as preset offered. The hover reasons read well, and the header fits at
+  second save asks. A file renamed or deleted in Explorer or Files is refused with Save as preset
+  offered, and an identical copy of it is never written. The hover reasons read well, and the header fits at
   1024×720 at 100, 150 and 200 %.

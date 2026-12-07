@@ -31,21 +31,24 @@ pub(crate) struct UserPreset {
 }
 
 impl UserPreset {
-    /// The link a Load of this preset records, with the revision its listed sound is.
-    pub(crate) fn linked(&self) -> Linked {
-        Linked { link: PresetRef { preset_id: self.preset_id, name: self.name.clone(), file: file_name(&self.path) }, revision: self.revision.clone() }
+    /// The link a Load of this preset records: this file, at the revision of the listed sound.
+    /// `None` for a file name that is not valid Unicode, which a link cannot name exactly.
+    pub(crate) fn link(&self) -> Option<PresetRef> {
+        Some(PresetRef { preset_id: self.preset_id, name: self.name.clone(), file: exact_file_name(&self.path)?.to_owned(), revision: self.revision.clone() })
     }
 }
 
-/// A 👤 preset as listed: the link a Load records, and the revision of the listed sound.
-#[derive(Clone, Debug)]
-pub(crate) struct Linked {
-    pub link: PresetRef,
-    pub revision: String,
+/// The file name of `path` exactly, or `None` when it is not valid Unicode (a lossy conversion
+/// could make two different names equal).
+fn exact_file_name(path: &Path) -> Option<&str> {
+    path.file_name()?.to_str()
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+/// Whether `path` is the file a link names: exactly its file name, compared without any lossy
+/// conversion (ADR 0016). Nothing else identifies the file: a copy carrying the same id and
+/// content is another preset.
+fn is_linked_file(path: &Path, link: &PresetRef) -> bool {
+    path.file_name() == Some(std::ffi::OsStr::new(&link.file))
 }
 
 /// A preset a save wrote.
@@ -56,6 +59,8 @@ pub(crate) struct SavedPreset {
     pub name: String,
     /// The revision written (`manifest_revision` of its manifest).
     pub revision: String,
+    /// The sound written: what the instrument is unchanged against from now on.
+    pub sound: Box<Patch>,
 }
 
 /// What a save on the library thread came to.
@@ -65,16 +70,14 @@ pub(crate) enum SaveOutcome {
     /// Save as: a factory preset or a preset in the folder already has the name; nothing was
     /// written.
     Taken,
-    /// Save into: the preset is not the revision this window loaded or last saved (it changed
-    /// elsewhere): `revision` is what it is now. Nothing was written.
+    /// Save into: the file is not the revision the sound came from (it changed elsewhere):
+    /// `revision` is what it is now. Nothing was written.
     Changed {
         revision: String,
     },
-    /// Save into: no preset in the folder carries the link's id. Nothing was written.
+    /// Save into: no file of the link's name carrying its id is in the folder (deleted, renamed,
+    /// or replaced by another preset). Nothing was written.
     Gone,
-    /// Save into: several files carry the link's id and none has its file name (copies); their
-    /// file names. Nothing was written.
-    Ambiguous(Vec<String>),
     /// Cancelled (closing the app) before anything was written.
     Cancelled,
     Failed(String),
@@ -87,7 +90,8 @@ pub(crate) enum SaveKind {
     /// instrument still has the link it had when the save started (`linked_before`): a preset
     /// loaded while the save waited is not replaced by it.
     New { instance: InstanceId, linked_before: Option<PresetRef> },
-    /// Save preset: the sound into the preset `link` names.
+    /// Save preset: the sound into the preset `link` names (the instrument's link when the save
+    /// started; its revision advances on the instrument only if it still has that link).
     Into { instance: InstanceId, link: PresetRef },
 }
 
@@ -98,7 +102,7 @@ pub(crate) enum ConfirmRow {
     Replace { instance: InstanceId, link: PresetRef, error: Option<String> },
     /// The preset changed elsewhere since it was loaded (`found`: its revision now).
     Changed { instance: InstanceId, link: PresetRef, found: String },
-    /// The preset cannot be saved into (it is gone, or copies cannot be told apart): why.
+    /// The preset cannot be saved into (its file is gone): why.
     Missing { instance: InstanceId, why: String },
 }
 
@@ -191,13 +195,13 @@ pub(crate) struct PresetBrowserState {
     pub close_after_save: bool,
     /// A library read has completed (until then a link cannot be told to be gone).
     pub listed: bool,
-    /// For each instrument and the preset it links to: the preset's revision this window last
-    /// loaded into, or saved from, that instrument (ADR 0016). A save into the preset expects to
-    /// find it there; a link this window has not loaded takes the revision first listed.
-    pub known: HashMap<(InstanceId, PresetId), String>,
+    /// The sound of each preset revision this window has read or written (revision → sound). An
+    /// instrument is unchanged when its sound is its link's revision's sound: never compared with
+    /// a newer listing, which another window's save may have changed (ADR 0016).
+    pub sounds: HashMap<String, Patch>,
     /// The 👤 preset being previewed, and on which instrument: the preview bar's Load links it
     /// there.
-    pub previewing: Option<(InstanceId, Linked)>,
+    pub previewing: Option<(InstanceId, PresetRef)>,
     /// The Save preset row (the question before replacing, or an answer that needs one).
     pub confirm: Option<ConfirmRow>,
     /// A Save as preset's link, waiting for a frame in which the project takes edits (no slider
@@ -384,7 +388,7 @@ pub(crate) fn save_unique(dir: &Path, patch: &Patch, name: &str, character: &str
     for n in 1..=1000 {
         let path = if n == 1 { dir.join(format!("{stem}.rawdawgpreset")) } else { dir.join(format!("{stem} {n}.rawdawgpreset")) };
         match rawdawg_project::preset::write_preset_new(&path, &manifest, &[]) {
-            Ok(()) => return SaveOutcome::Saved(SavedPreset { path, preset_id: manifest.preset_id, name: name.to_owned(), revision }),
+            Ok(()) => return SaveOutcome::Saved(SavedPreset { path, preset_id: manifest.preset_id, name: name.to_owned(), revision, sound: Box::new(p.clone()) }),
             Err(rawdawg_project::preset::PresetError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return SaveOutcome::Failed(e.to_string()),
         }
@@ -392,47 +396,23 @@ pub(crate) fn save_unique(dir: &Path, patch: &Patch, name: &str, character: &str
     SaveOutcome::Failed(format!("too many presets named like “{name}” in {}", dir.display()))
 }
 
-/// Why a link names no single preset.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Unresolved {
-    /// No readable synth preset carries the link's id.
-    Gone,
-    /// Several do and none has the link's file name: their file names.
-    Ambiguous(Vec<String>),
-}
-
-/// The preset a link names among `candidates`, the readable synth presets carrying its id with
-/// their file names (ADR 0016): the only one, wherever it now sits in the folder; among copies
-/// that share the id, the one with the link's file name.
-pub(crate) fn pick<T>(candidates: Vec<(String, T)>, link: &PresetRef) -> Result<T, Unresolved> {
-    if candidates.len() > 1 {
-        let mut files: Vec<String> = candidates.iter().map(|(f, _)| f.clone()).collect();
-        return match candidates.into_iter().find(|(f, _)| *f == link.file) {
-            Some((_, t)) => Ok(t),
-            None => {
-                files.sort();
-                Err(Unresolved::Ambiguous(files))
-            }
-        };
-    }
-    candidates.into_iter().next().map(|(_, t)| t).ok_or(Unresolved::Gone)
-}
-
-/// The listed preset a link names (the browser's view; a save looks again under the lock).
-pub(crate) fn resolve<'a>(list: &'a [UserPreset], link: &PresetRef) -> Result<&'a UserPreset, Unresolved> {
-    pick(list.iter().filter(|p| p.preset_id == link.preset_id).map(|p| (file_name(&p.path), p)).collect(), link)
+/// The listed preset a link names: the file with exactly the link's name, carrying its id (the
+/// browser's view; a save looks again under the lock).
+pub(crate) fn resolve<'a>(list: &'a [UserPreset], link: &PresetRef) -> Option<&'a UserPreset> {
+    list.iter().find(|p| is_linked_file(&p.path, link) && p.preset_id == link.preset_id)
 }
 
 /// Save `patch` into the user preset `link` names (Save preset, ADR 0016), under the folder's
-/// lock: the preset is found by its id ([`pick`]) and must still be the revision `expected` (the
-/// one this window last loaded or saved, or that the user chose to replace); otherwise nothing is
-/// written. Only the sound changes: the preset keeps its file, id, name, character, author,
-/// description and embedded assets, and no file is ever created. The archive is staged and
-/// renamed over the preset (`write_preset`), so the file is always whole. A `ticket` cancelled
-/// before the writing starts writes nothing; `checked` runs right before it (tests interleave a
-/// second save there).
+/// lock. The preset is the file with exactly the link's name ([`is_linked_file`]), which must
+/// carry the link's id and still be the revision `expected` (the one the sound came from, or the
+/// one the user chose to replace); otherwise nothing is written. A copy under another name, or a
+/// renamed file, is never taken for it: by content the two cannot be told apart. Only the sound
+/// changes: the preset keeps its file, id, name, character, author, description and embedded
+/// assets, and no file is ever created. The archive is staged and renamed over the preset
+/// (`write_preset`), so the file is always whole. A `ticket` cancelled before the writing starts
+/// writes nothing; `checked` runs right before it (tests interleave a second save there).
 pub(crate) fn save_into(dir: &Path, link: &PresetRef, expected: &str, patch: &Patch, ticket: &SaveTicket, checked: impl FnOnce()) -> SaveOutcome {
-    use rawdawg_project::preset::{manifest_revision, read_preset, read_preset_manifest, write_preset};
+    use rawdawg_project::preset::{manifest_revision, read_preset, write_preset};
     let _lock = match rawdawg_project::preset::lock_preset_dir(dir) {
         Ok(l) => l,
         Err(e) => return SaveOutcome::Failed(e.to_string()),
@@ -441,23 +421,7 @@ pub(crate) fn save_into(dir: &Path, link: &PresetRef, expected: &str, patch: &Pa
         Ok(f) => f,
         Err(e) => return SaveOutcome::Failed(e),
     };
-    let mut candidates = Vec::new();
-    let mut unreadable = None;
-    for path in files {
-        match read_preset_manifest(&path) {
-            Ok(m) if m.type_id == rawdawg_synthesizer::TYPE_ID && m.preset_id == link.preset_id => candidates.push((file_name(&path), path)),
-            Ok(_) => {}
-            Err(e) => {
-                unreadable.get_or_insert_with(|| format!("cannot read {}: {e}", path.display()));
-            }
-        }
-    }
-    let path = match pick(candidates, link) {
-        Ok(p) => p,
-        // a file that cannot be read could be the preset: that it is gone cannot be told
-        Err(Unresolved::Gone) => return unreadable.map_or(SaveOutcome::Gone, |e| SaveOutcome::Failed(format!("could not find the preset: {e}"))),
-        Err(Unresolved::Ambiguous(files)) => return SaveOutcome::Ambiguous(files),
-    };
+    let Some(path) = files.into_iter().find(|p| is_linked_file(p, link)) else { return SaveOutcome::Gone };
     // the whole archive (its assets are carried over), and its revision, from one read
     let old = match read_preset(&path) {
         Ok(f) => f,
@@ -481,7 +445,7 @@ pub(crate) fn save_into(dir: &Path, link: &PresetRef, expected: &str, patch: &Pa
         Err(e) => return SaveOutcome::Failed(e.to_string()),
     };
     match write_preset(&path, &manifest, &old.assets) {
-        Ok(()) => SaveOutcome::Saved(SavedPreset { path, preset_id: manifest.preset_id, name: manifest.name, revision }),
+        Ok(()) => SaveOutcome::Saved(SavedPreset { path, preset_id: manifest.preset_id, name: manifest.name, revision, sound: Box::new(sound) }),
         Err(e) => SaveOutcome::Failed(e.to_string()),
     }
 }
@@ -536,6 +500,10 @@ pub(crate) fn poll_library(app: &mut App, ctx: &egui::Context) {
                 st.library_error = error;
                 st.scan_rx = None;
                 st.listed = true;
+                // the sound of every revision read: a link to one of them knows its sound
+                for p in &st.user {
+                    st.sounds.entry(p.revision.clone()).or_insert_with(|| p.patch.clone());
+                }
             }
             Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(30)),
             Err(TryRecvError::Disconnected) => {
@@ -579,17 +547,31 @@ pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
                     app.status_line = format!("Saved preset to {}", saved.path.display());
                     st.show_save = false;
                     st.save_error = None;
-                    st.known.insert((instance, saved.preset_id), saved.revision);
+                    st.sounds.insert(saved.revision.clone(), *saved.sound);
                     // the instrument now saves into the new preset (owner decision 4), unless the
-                    // window closes for this save (accepted limitation 8)
-                    if !close {
-                        st.link_after_save = Some((instance, linked_before, PresetRef { preset_id: saved.preset_id, name: saved.name, file: file_name(&saved.path) }));
+                    // window closes for this save (accepted limitation 8); save_unique names files
+                    // in Unicode, so the exact name is always there
+                    if let (false, Some(file)) = (close, exact_file_name(&saved.path)) {
+                        let link = PresetRef { preset_id: saved.preset_id, name: saved.name, file: file.to_owned(), revision: saved.revision };
+                        st.link_after_save = Some((instance, linked_before, link));
                     }
                 }
                 SaveKind::Into { instance, link } => {
                     app.status_line = format!("Saved your changes into 👤 {}", link.name);
                     st.confirm = None;
-                    st.known.insert((instance, saved.preset_id), saved.revision);
+                    st.sounds.insert(saved.revision.clone(), *saved.sound);
+                    // the instrument's sound now comes from the revision written, if it still
+                    // links to the source the save started from; any other source (a sound an
+                    // undo or a load brought back meanwhile) keeps its own revision, so a later
+                    // save from it asks first. No undo step: the file write itself cannot be
+                    // undone, and undoing to before it must not hide the change from a save.
+                    if let Some(current) = app.project.instance_mut(instance).and_then(|i| i.preset.as_mut())
+                        && *current == link
+                    {
+                        current.revision = saved.revision;
+                        // the project's record of the link changed: saving the project keeps it
+                        app.history.mark_dirty();
+                    }
                 }
             }
             scan_user_presets(st);
@@ -614,13 +596,6 @@ pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
             st.confirm =
                 Some(ConfirmRow::Missing { instance, why: format!("👤 {} is no longer in your preset folder, so nothing was saved. Rescan if you put it back.", link.name) });
         }
-        (SaveOutcome::Ambiguous(files), SaveKind::Into { instance, link }) => {
-            app.status_line = not_closed(&format!("several files are copies of 👤 {}", link.name));
-            st.confirm = Some(ConfirmRow::Missing {
-                instance,
-                why: format!("Several files in your preset folder are copies of 👤 {} ({}), so nothing was saved. Remove the copies you don't want.", link.name, files.join(", ")),
-            });
-        }
         (SaveOutcome::Cancelled, _) => {}
         (SaveOutcome::Failed(e), SaveKind::Into { instance, link }) => {
             app.status_line = not_closed(&e);
@@ -631,7 +606,7 @@ pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
             app.status_line = if close { format!("Not closed: the preset was not saved ({e})") } else { format!("Could not save preset: {e}") };
         }
         // a Save as never answers these
-        (SaveOutcome::Changed { .. } | SaveOutcome::Gone | SaveOutcome::Ambiguous(_), SaveKind::New { .. }) => {}
+        (SaveOutcome::Changed { .. } | SaveOutcome::Gone, SaveKind::New { .. }) => {}
     }
 }
 
@@ -700,11 +675,18 @@ pub(crate) fn close_wait_id() -> egui::Id {
 
 /// Play `patch` on `instance` without keeping it (Load keeps it); `from` is the 👤 preset it is,
 /// if it is one.
-pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch, from: Option<Linked>) {
+pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch, from: Option<PresetRef>) {
     // a different sound now plays: an Evolve card's level match no longer applies
     app.synth_panel.evolve.preview_trim_db = None;
     if app.synth_panel.presets.preview_backup.is_none() {
-        app.synth_panel.presets.preview_backup = Some((instance, app.synth_mirrors[&instance].save_state()));
+        // one audition per instrument: an Evolve preview playing on it hands over the sound from
+        // before it (cancelling that preview after a Load would otherwise bring the old sound
+        // back under the link just loaded)
+        let before = match app.synth_panel.evolve.preview_backup.take_if(|(i, _)| *i == instance) {
+            Some((_, before)) => before,
+            None => app.synth_mirrors[&instance].save_state(),
+        };
+        app.synth_panel.presets.preview_backup = Some((instance, before));
     }
     let value = serde_json::to_value(patch).unwrap_or(serde_json::Value::Null);
     if let Some(m) = app.synth_mirrors.get_mut(&instance) {
@@ -721,7 +703,7 @@ pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch, from: 
 
 /// Load `patch` onto `instance` as one undo step, with the 👤 preset it came from (`from`;
 /// `None`: a factory preset or an imported file, which clears the instrument's link).
-fn load(app: &mut App, instance: InstanceId, patch: &Patch, from: Option<Linked>) {
+fn load(app: &mut App, instance: InstanceId, patch: &Patch, from: Option<PresetRef>) {
     if let Some((_, before)) = app.synth_panel.presets.preview_backup.take()
         && let Ok(p) = Patch::from_json(&before)
         && let Some(ch) = app.project.channels.iter_mut().find(|c| c.instrument.id == instance)
@@ -729,12 +711,11 @@ fn load(app: &mut App, instance: InstanceId, patch: &Patch, from: Option<Linked>
         ch.instrument.state = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
     }
     app.synth_panel.presets.previewing = None;
-    let link = from.as_ref().map(|f| f.link.clone());
-    if super::synth_panel::commit_preset(app, instance, patch.clone(), link) {
-        // what this window loaded: a save into the preset expects to find it
-        if let Some(f) = from {
-            app.synth_panel.presets.known.insert((instance, f.link.preset_id), f.revision);
-        }
+    if let Some(link) = &from {
+        // the sound of the revision loaded: the instrument is unchanged against it
+        app.synth_panel.presets.sounds.entry(link.revision.clone()).or_insert_with(|| patch.clone());
+    }
+    if super::synth_panel::commit_preset(app, instance, patch.clone(), from) {
         app.status_line = format!("Loaded “{}”", patch.name);
     }
 }
@@ -810,35 +791,33 @@ fn start_save_into(app: &mut App, instance: InstanceId, link: PresetRef, expecte
     }
 }
 
+/// Whether the instrument's sound differs from the sound of the revision its link came from:
+/// `None` when this window has not read that revision (a reopened project whose preset file
+/// changed since), which cannot be told. A newer listing of the file is never the reference.
+fn changed_since_source(app: &App, instance: InstanceId, link: &PresetRef) -> Option<bool> {
+    let source = app.synth_panel.presets.sounds.get(&link.revision)?;
+    Some(app.synth_mirrors.get(&instance).is_some_and(|m| !same_sound(m.patch(), source)))
+}
+
 /// Whether Save preset can save `instance`'s sound into its linked preset now: the link and the
-/// revision it expects, or why not (shown on the disabled button).
+/// revision it expects (the one its sound came from), or why not (shown on the disabled button).
 pub(crate) fn save_into_target(app: &mut App, instance: InstanceId) -> Result<(PresetRef, String), String> {
     let Some(link) = app.project.instance(instance).and_then(|i| i.preset.clone()) else {
         return Err("Load one of your presets (👤) to save changes into it. Factory presets can't be changed: use Save as preset…".into());
     };
-    let st = &mut app.synth_panel.presets;
+    let st = &app.synth_panel.presets;
     if st.dir.is_none() {
         return Err("This system has no user data folder for your presets".into());
     }
     if !st.listed {
         return Err("Reading your presets…".into());
     }
-    let listed = match resolve(&st.user, &link) {
-        Ok(p) => p,
-        Err(Unresolved::Gone) => {
-            return Err(format!("👤 {} is no longer in your preset folder, or its file can't be read. Use Save as preset…, or Rescan if you put it back.", link.name));
-        }
-        Err(Unresolved::Ambiguous(files)) => {
-            return Err(format!(
-                "Several files in your preset folder are copies of 👤 {} ({}): remove the copies you don't want, or use Save as preset…",
-                link.name,
-                files.join(", ")
-            ));
-        }
-    };
-    // a link this window has not loaded or saved (a reopened project, a duplicated channel)
-    // takes the preset as first listed to be what was loaded (accepted limitation 2)
-    let expected = st.known.entry((instance, link.preset_id)).or_insert_with(|| listed.revision.clone()).clone();
+    if resolve(&st.user, &link).is_none() {
+        return Err(format!(
+            "👤 {} is no longer in your preset folder (deleted, renamed or replaced), or its file can't be read. Use Save as preset…, or Rescan if you put it back.",
+            link.name
+        ));
+    }
     // any preview, on any instrument: the window keeps one preview backup, so a preview started
     // on another instrument may have put a sound on this one that is not its own
     if st.preview_backup.is_some() || app.synth_panel.evolve.preview_backup.is_some() {
@@ -847,9 +826,11 @@ pub(crate) fn save_into_target(app: &mut App, instance: InstanceId) -> Result<(P
     if st.save.is_some() {
         return Err("A preset is being saved".into());
     }
-    if app.synth_mirrors.get(&instance).is_none_or(|m| same_sound(m.patch(), &listed.patch)) {
+    // a sound whose source this window has not read is offered: the save asks if the file changed
+    if changed_since_source(app, instance, &link) == Some(false) {
         return Err(format!("No changes since 👤 {} was loaded or saved", link.name));
     }
+    let expected = link.revision.clone();
     Ok((link, expected))
 }
 
@@ -933,17 +914,14 @@ fn confirm_row(app: &mut App, ui: &mut egui::Ui, instance: InstanceId, saving: b
             }
         },
         Some(Act::ReplaceAnyway) => {
+            // (the row was dropped above unless the instrument still has the link it names)
             let ConfirmRow::Changed { link, found, .. } = row else { return };
-            let still_linked = app.project.instance(instance).and_then(|i| i.preset.as_ref()).is_some_and(|l| l.preset_id == link.preset_id);
-            let previewing = app.synth_panel.presets.preview_backup.is_some() || app.synth_panel.evolve.preview_backup.is_some();
-            if !still_linked || previewing {
+            if app.synth_panel.presets.preview_backup.is_some() || app.synth_panel.evolve.preview_backup.is_some() {
                 app.synth_panel.presets.confirm = None;
-                app.status_line =
-                    if previewing { "Not saved: load or cancel the preview first".into() } else { format!("Not saved: this sound is no longer linked to 👤 {}", link.name) };
+                app.status_line = "Not saved: load or cancel the preview first".into();
                 return;
             }
-            // the user chose this version to be replaced: a further change is asked about again
-            app.synth_panel.presets.known.insert((instance, link.preset_id), found.clone());
+            // the user chose to replace the version found: a further change is asked about again
             start_save_into(app, instance, link, found);
         }
     }
@@ -961,12 +939,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
         ui.label(egui::RichText::new("Presets").strong());
         if let Some(link) = &link {
             let st = &app.synth_panel.presets;
-            let resolved = if st.listed { Some(resolve(&st.user, link)) } else { None };
-            let text = if let Some(Err(Unresolved::Ambiguous(_))) = resolved {
-                format!("Current: 👤 {} (several copies)", link.name)
-            } else if let Some(Err(Unresolved::Gone)) = resolved {
+            let previewing = st.preview_backup.is_some() || app.synth_panel.evolve.preview_backup.is_some();
+            let text = if st.listed && resolve(&st.user, link).is_none() {
                 format!("Current: 👤 {} (not found)", link.name)
-            } else if target.is_ok() {
+            } else if !previewing && changed_since_source(app, instance, link) == Some(true) {
                 format!("Current: 👤 {} • changed", link.name)
             } else {
                 format!("Current: 👤 {}", link.name)
@@ -1072,8 +1048,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
     let favorites_only = app.synth_panel.presets.favorites_only;
     let fav_names: Vec<String> = app.synth_panel.evolve.favorites.iter().map(|p| p.name.clone()).collect();
     // a sound to preview or load, with the 👤 preset it is (`None`: a factory preset)
-    let mut to_preview: Option<(Patch, Option<Linked>)> = None;
-    let mut to_load: Option<(Patch, Option<Linked>)> = None;
+    let mut to_preview: Option<(Patch, Option<PresetRef>)> = None;
+    let mut to_load: Option<(Patch, Option<PresetRef>)> = None;
     let mut to_fav: Option<Patch> = None;
     egui::ScrollArea::horizontal().id_salt("preset-list").max_height(96.0).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -1115,9 +1091,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                     })
                     .inner;
                 if r.double_clicked() {
-                    to_load = Some((up.patch.clone(), Some(up.linked())));
+                    to_load = Some((up.patch.clone(), up.link()));
                 } else if r.clicked() {
-                    to_preview = Some((up.patch.clone(), Some(up.linked())));
+                    to_preview = Some((up.patch.clone(), up.link()));
                 }
             }
         });

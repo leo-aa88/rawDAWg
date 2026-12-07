@@ -127,7 +127,27 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
   - `env -u WAYLAND_DISPLAY ALSA_CONFIG_PATH=/dev/null cargo xtask verify --suite plugins`: PL-01/02, GUI-02, E2E-07/08 (lintian 0 errors, 0 warnings) and QA-01 PASS; PL-03/04/05 BLOCKED as before.
   - Mutation checks: a script broke each guarded behaviour and ran its test. All 22 failed as required: save on the first click, the link's inverse, the revision check, the lock released before the check, a gone preset recreated (also outside the library), the Save as link during a gesture, names compared, assets dropped, tags reset, the unlinked key written, the revision over other bytes, the header label uncapped, a factory load keeping the link, the preview bar's Load, the file hint ignored, a stale question kept, only this instrument's preview holding the button, a preview from another channel linked, a waited Save as relinking, no folder shown as reading.
 - CI run 47740548750 (the plan-only commit `02e9d6c`, no code change) failed on Ubuntu 24.04 in the existing `a_close_refused_during_a_recording_is_not_taken_up_by_a_preset_save_started_in_its_frame` at "the save started in that frame": the unheld save could be written and answered within the frame that started it. The test now holds the preset folder as another window would while Save is pressed, then lets go (same commit series, PR #69).
-- Open: GUI-01 desktop checks of Save preset on Windows 11 and an Ubuntu desktop (see ADR 0016 Verification). CI of PR #69 to record.
+- CI run 47768524569 on `3b2430f` (merge of `main` with PR #68) passed.
+- Owner review 6226219651 (2026-12-07, request changes, on `3b2430f`). The four findings were checked in the code, and all held. Fixed, ADR 0016 amended:
+  1. A surviving identical copy became the target when the loaded file was deleted, and file names were compared after `to_string_lossy`. The preset is now only the file whose name is exactly the link's (`OsStr`) and which carries its id. Renames are no longer followed (accepted limitation 2), and a name that is not Unicode loads without a link.
+  2. The expected revision was kept per instrument and preset in the window, so a later load of a copy (or a reload at a newer revision) overwrote it and undo did not restore it. `PresetRef` now carries `revision`, the revision the sound came from, which history restores with the sound. A successful save advances it in place (no undo step, project marked unsaved), and only on an instrument still holding the link the save started from.
+  3. Cancelling an Evolve preview after a preset Load restored the old sound under the new link. There is now one audition per instrument: starting either preview takes over the other's backup.
+  4. Rescan made an untouched sound read as changed. "Unchanged" now compares with the sound of the linked revision (`PresetBrowserState::sounds`, every revision read or written), never with a newer listing.
+- New tests:
+  - `a_preset_renamed_outside_rawdawg_is_not_saved_into` (replaces `a_preset_renamed_in_the_folder_is_still_the_one_saved_into`)
+  - `deleting_the_loaded_file_never_saves_into_an_identical_copy`
+  - `file_names_that_a_lossy_conversion_makes_equal_are_never_confused` (Linux)
+  - `undo_brings_back_the_revision_the_sound_came_from`
+  - `cancelling_an_evolve_preview_after_a_preset_load_changes_nothing`
+  - `rescanning_after_another_window_saved_keeps_an_untouched_sound_clean`
+  - `save_preset_writes_the_changed_sound_into_the_loaded_user_preset` gained a step: after a save, undoing the edit and saving asks nothing.
+- Mutation checks: 8 mutations, each made a test fail. They were: lossy name compare; another file taken when the named one is missing (identical copy, rename); expected revision taken from the latest listing; no in-place revision advance; either preview keeping its own backup (two mutations); "changed" computed against the latest listing.
+- Commands (WSL2, 2026-12-07), each exit 0:
+  - `cargo fmt --all -- --check`, both clippy runs
+  - `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked --no-fail-fast`: 961 passed, 0 failed, 6 ignored
+  - `cargo xtask verify --suite headless`: 17 PASS
+  - `cargo xtask verify --suite plugins`: PL-01/02, GUI-02, E2E-07/08 and QA-01 PASS; PL-03/04/05 BLOCKED as before
+- Open: GUI-01 desktop checks of Save preset on Windows 11 and an Ubuntu desktop (see ADR 0016 Verification). CI of the review fix to record.
 
 ### Unique user preset names (2026-11-29, SYN-08, issue #39)
 

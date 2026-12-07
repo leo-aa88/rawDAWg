@@ -517,7 +517,7 @@ mod tests {
         assert!(v["channels"][0]["instrument"].get("preset").is_none(), "{}", v["channels"][0]["instrument"]);
         assert_eq!(parse_project(&unlinked).unwrap(), p);
         // a link is written and read back exactly
-        let link = crate::PresetRef { preset_id: rawdawg_types::PresetId::new(), name: "My Bass".into(), file: "My Bass.rawdawgpreset".into() };
+        let link = crate::PresetRef { preset_id: rawdawg_types::PresetId::new(), name: "My Bass".into(), file: "My Bass.rawdawgpreset".into(), revision: "0f3a".into() };
         p.channels[0].instrument.preset = Some(link.clone());
         let linked = parse_project(&project_to_json(&p)).unwrap();
         assert_eq!(linked.channels[0].instrument.preset, Some(link));

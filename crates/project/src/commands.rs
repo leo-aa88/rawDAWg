@@ -1360,7 +1360,7 @@ mod tests {
         let original = p.clone();
         let mut h = History::new();
         let iid = p.channels[0].instrument.id;
-        let link = |name: &str| Some(PresetRef { preset_id: PresetId::new(), name: name.into(), file: format!("{name}.rawdawgpreset") });
+        let link = |name: &str| Some(PresetRef { preset_id: PresetId::new(), name: name.into(), file: format!("{name}.rawdawgpreset"), revision: format!("{name} r1") });
         let load = |state: Value, preset: Option<PresetRef>| Command::Batch {
             commands: vec![Command::SetInstanceState { instance_id: iid, state_version: 1, state }, Command::SetInstancePreset { instance_id: iid, preset }],
         };

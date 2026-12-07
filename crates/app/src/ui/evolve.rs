@@ -135,7 +135,15 @@ pub(crate) fn next_seed(st: &mut EvolveState) -> u64 {
 /// before the preview when "Match levels" is on.
 pub(crate) fn preview(app: &mut App, instance: InstanceId, patch: &Patch) {
     if app.synth_panel.evolve.preview_backup.is_none() {
-        let before = app.synth_mirrors[&instance].save_state();
+        // one audition per instrument: a preset preview playing on it hands over the sound from
+        // before it, so cancelling either never brings back a sound another one replaced
+        let before = match app.synth_panel.presets.preview_backup.take_if(|(i, _)| *i == instance) {
+            Some((_, before)) => {
+                app.synth_panel.presets.previewing = None;
+                before
+            }
+            None => app.synth_mirrors[&instance].save_state(),
+        };
         app.synth_panel.evolve.preview_backup = Some((instance, before));
     }
     let value = serde_json::to_value(patch).unwrap_or(serde_json::Value::Null);
