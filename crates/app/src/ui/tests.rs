@@ -10897,11 +10897,16 @@ fn a_close_refused_during_a_recording_is_not_taken_up_by_a_preset_save_started_i
     rig.render(10);
     assert!(h.app.recording_session(), "counting in");
     type_preset_name(&mut h, "Recording Pad");
+    // another window holds the preset folder, so the save is still running at the end of the
+    // frame (unheld, it could be written and answered within that frame, and the check below
+    // failed on CI)
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
     release_save_with_close_request(&mut h);
     assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "refused");
     assert!(h.app.recording_session(), "still recording");
     assert!(h.app.synth_panel.presets.save.is_some(), "the save started in that frame");
     assert!(!h.app.synth_panel.presets.close_after_save, "and the refused close does not wait for it");
+    drop(other_window);
     settle_presets(&mut h);
     assert!(user_preset_dir(&h).join("Recording Pad.rawdawgpreset").exists(), "the preset was written");
     assert!(!h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close), "rawDAWg stays open");
