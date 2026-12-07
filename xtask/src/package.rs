@@ -205,6 +205,27 @@ pub fn exe_icon(exe: &[u8]) -> anyhow::Result<Vec<(u32, &[u8])>> {
         let data = sections.pe_data_at(exe, rva).and_then(|d| d.get(..len)).ok_or_else(|| anyhow::anyhow!("resource {kind}/{id} lies outside the file"))?;
         Ok(Some(data))
     };
+    // Explorer shows the first icon group, and named groups sort before numbered ones: the exe
+    // holds one group, numbered RESOURCE_ID, so the group checked here is the one shown
+    let root = rsrc.root()?;
+    let groups = match find(&root, RT_GROUP_ICON)? {
+        Some(ResourceDirectoryEntryData::Table(t)) => t.entries.iter().map(|e| e.name_or_id()).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    match groups.as_slice() {
+        [] => bail!("it has no icon group {}", app_icon::RESOURCE_ID),
+        [ResourceNameOrId::Id(id)] if *id == app_icon::RESOURCE_ID => {}
+        _ => {
+            let names: Vec<String> = groups
+                .iter()
+                .map(|g| match g {
+                    ResourceNameOrId::Id(id) => id.to_string(),
+                    ResourceNameOrId::Name(n) => format!("{:?}", n.to_string_lossy(rsrc).unwrap_or_default()),
+                })
+                .collect();
+            bail!("it has the icon groups [{}]; Explorer shows the first, so it must hold group {} alone", names.join(", "), app_icon::RESOURCE_ID);
+        }
+    }
     let group = resource(RT_GROUP_ICON, app_icon::RESOURCE_ID)?.ok_or_else(|| anyhow::anyhow!("it has no icon group {}", app_icon::RESOURCE_ID))?;
     // GRPICONDIR: reserved, type 1, count; then 14-byte GRPICONDIRENTRY records
     if group.len() < 6 || group[..4] != [0, 0, 1, 0] {
@@ -1041,7 +1062,20 @@ mod tests {
         assert!(err.contains("no icon group 1"), "{err}");
         let mut other_id = images(&ids);
         other_id.push((RT_GROUP_ICON, 2, full_group.2.clone()));
-        assert!(check_exe_icon(&test_pe(&other_id, b"")).unwrap_err().to_string().contains("no icon group 1"));
+        let err = check_exe_icon(&test_pe(&other_id, b"")).unwrap_err().to_string();
+        assert!(err.contains("icon groups [2]"), "{err}");
+
+        // the right group 1, but another group Explorer would show first: a named one (named
+        // entries come first in the table), or a second numbered one
+        let named = [(RT_GROUP_ICON, "AAA", grp_icon_dir(&[(256, 7, icon[6].png.len())]))];
+        let err = check_exe_icon(&test_pe_named(&good, &named, b"")).unwrap_err().to_string();
+        assert!(err.contains(r#"icon groups ["AAA", 1]"#), "{err}");
+        let mut two = good.clone();
+        two.push((RT_GROUP_ICON, 2, full_group.2.clone()));
+        let err = check_exe_icon(&test_pe(&two, b"")).unwrap_err().to_string();
+        assert!(err.contains("icon groups [1, 2]"), "{err}");
+        // a named resource of another type changes nothing
+        check_exe_icon(&test_pe_named(&good, &[(24, "MANIFEST", b"<assembly/>".to_vec())], b"")).unwrap();
 
         // a group whose images are missing, wrong or incomplete
         let err = check_exe_icon(&test_pe(std::slice::from_ref(&full_group), b"")).unwrap_err().to_string();
@@ -1090,9 +1124,14 @@ mod tests {
     /// A minimal 64-bit PE image with `rdata` in a `.rdata` section (where an exe keeps
     /// `include_bytes!` data) and `resources` ((type, id, data), one language each) in `.rsrc`.
     fn test_pe(resources: &[(u16, u16, Vec<u8>)], rdata: &[u8]) -> Vec<u8> {
+        test_pe_named(resources, &[], rdata)
+    }
+
+    /// [`test_pe`] with named resources too ((type, name, data)), as rc.exe writes `AAA ICON …`.
+    fn test_pe_named(resources: &[(u16, u16, Vec<u8>)], named: &[(u16, &str, Vec<u8>)], rdata: &[u8]) -> Vec<u8> {
         let up = |n: usize, a: usize| n.div_ceil(a).max(1) * a;
         let rsrc_va = 0x1000 + up(rdata.len(), 0x1000);
-        let rsrc = test_rsrc(resources, rsrc_va as u32);
+        let rsrc = test_rsrc(resources, named, rsrc_va as u32);
         let mut pe = vec![0u8; 0x200];
         pe[..2].copy_from_slice(b"MZ");
         pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
@@ -1110,7 +1149,7 @@ mod tests {
         put32(&mut pe, opt + 56, (rsrc_va + up(rsrc.len(), 0x1000)) as u32);
         put32(&mut pe, opt + 60, 0x200);
         put32(&mut pe, opt + 108, 16);
-        if !resources.is_empty() {
+        if !resources.is_empty() || !named.is_empty() {
             put32(&mut pe, opt + 128, rsrc_va as u32);
             put32(&mut pe, opt + 132, rsrc.len() as u32);
         }
@@ -1131,8 +1170,11 @@ mod tests {
         pe
     }
 
-    /// A `.rsrc` section at `va`: type → id → language (0x409) directories, data entries, data.
-    fn test_rsrc(resources: &[(u16, u16, Vec<u8>)], va: u32) -> Vec<u8> {
+    /// A `.rsrc` section at `va`: type → name or id → language (0x409) directories (named
+    /// entries first, as in a real table), data entries, names, data.
+    fn test_rsrc(ids: &[(u16, u16, Vec<u8>)], named: &[(u16, &str, Vec<u8>)], va: u32) -> Vec<u8> {
+        // (type, Err(name) | Ok(id), data), named first
+        let resources: Vec<(u16, Result<u16, &str>, &[u8])> = named.iter().map(|r| (r.0, Err(r.1), &r.2[..])).chain(ids.iter().map(|r| (r.0, Ok(r.1), &r.2[..]))).collect();
         let mut kinds: Vec<u16> = resources.iter().map(|r| r.0).collect();
         kinds.sort_unstable();
         kinds.dedup();
@@ -1148,30 +1190,56 @@ mod tests {
         at += dir_len(1) * resources.len();
         let data_entries: Vec<usize> = (0..resources.len()).map(|i| at + 16 * i).collect();
         at += 16 * resources.len();
+        let mut names = vec![0; resources.len()];
+        for (i, r) in resources.iter().enumerate() {
+            if let Err(name) = r.1 {
+                at = at.next_multiple_of(2);
+                names[i] = at;
+                at += 2 + 2 * name.encode_utf16().count();
+            }
+        }
         let mut blobs = Vec::new();
-        for r in resources {
+        for r in &resources {
             at = at.next_multiple_of(8);
             blobs.push(at);
             at += r.2.len();
         }
         let mut out = vec![0u8; at];
         let dir = |out: &mut Vec<u8>, pos: usize, entries: &[(u32, u32)]| {
-            out[pos + 14..pos + 16].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+            let named = entries.iter().filter(|e| e.0 & 0x8000_0000 != 0).count();
+            out[pos + 12..pos + 14].copy_from_slice(&(named as u16).to_le_bytes());
+            out[pos + 14..pos + 16].copy_from_slice(&((entries.len() - named) as u16).to_le_bytes());
             for (i, (name, off)) in entries.iter().enumerate() {
                 out[pos + 16 + 8 * i..pos + 20 + 8 * i].copy_from_slice(&name.to_le_bytes());
                 out[pos + 20 + 8 * i..pos + 24 + 8 * i].copy_from_slice(&off.to_le_bytes());
             }
         };
-        const SUBDIR: u32 = 0x8000_0000;
-        dir(&mut out, 0, &kinds.iter().zip(&kind_dirs).map(|(&k, &d)| (u32::from(k), d as u32 | SUBDIR)).collect::<Vec<_>>());
+        const HIGH: u32 = 0x8000_0000;
+        dir(&mut out, 0, &kinds.iter().zip(&kind_dirs).map(|(&k, &d)| (u32::from(k), d as u32 | HIGH)).collect::<Vec<_>>());
         for (&k, &d) in kinds.iter().zip(&kind_dirs) {
-            dir(&mut out, d, &of_kind(k).map(|i| (u32::from(resources[i].1), lang_dirs[i] as u32 | SUBDIR)).collect::<Vec<_>>());
+            let entries: Vec<(u32, u32)> = of_kind(k)
+                .map(|i| {
+                    let name = match resources[i].1 {
+                        Ok(id) => u32::from(id),
+                        Err(_) => names[i] as u32 | HIGH,
+                    };
+                    (name, lang_dirs[i] as u32 | HIGH)
+                })
+                .collect();
+            dir(&mut out, d, &entries);
         }
         for (i, r) in resources.iter().enumerate() {
+            if let Err(name) = r.1 {
+                let units: Vec<u16> = name.encode_utf16().collect();
+                out[names[i]..names[i] + 2].copy_from_slice(&(units.len() as u16).to_le_bytes());
+                for (j, u) in units.iter().enumerate() {
+                    out[names[i] + 2 + 2 * j..names[i] + 4 + 2 * j].copy_from_slice(&u.to_le_bytes());
+                }
+            }
             dir(&mut out, lang_dirs[i], &[(0x409, data_entries[i] as u32)]);
             out[data_entries[i]..data_entries[i] + 4].copy_from_slice(&(va + blobs[i] as u32).to_le_bytes());
             out[data_entries[i] + 4..data_entries[i] + 8].copy_from_slice(&(r.2.len() as u32).to_le_bytes());
-            out[blobs[i]..blobs[i] + r.2.len()].copy_from_slice(&r.2);
+            out[blobs[i]..blobs[i] + r.2.len()].copy_from_slice(r.2);
         }
         out
     }

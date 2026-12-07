@@ -24,10 +24,6 @@ fn main() {
     std::fs::copy(&ico, out.join("rawdawg.ico")).unwrap_or_else(|e| panic!("copying {} into OUT_DIR: {e}", ico.display()));
     let rc = out.join("rawdawg.rc");
     std::fs::copy(&script, &rc).unwrap_or_else(|e| panic!("copying {} into OUT_DIR: {e}", script.display()));
-    // the resource compiler, for the test that compiles this script from a non-ASCII folder
-    if let Some(rc_exe) = std::env::var_os("RC").map(PathBuf::from).or_else(|| embed_resource::find_windows_sdk_tool("rc.exe")) {
-        println!("cargo:rustc-env=RAWDAWG_RC_EXE={}", rc_exe.display());
-    }
     if let Err(e) = embed_resource::compile_for(&rc, ["rawdawg"], embed_resource::NONE).manifest_required() {
         panic!("{e}: the rawDAWg icon could not be compiled into rawdawg.exe. MSVC builds use rc.exe from the Windows SDK (CONTRIBUTING.md).");
     }
