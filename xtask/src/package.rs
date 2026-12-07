@@ -8,6 +8,7 @@
 //! packages name the display brand only and are unsigned.
 
 use anyhow::{Context, bail};
+use rawdawg_ui::app_icon;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -81,61 +82,58 @@ pub fn build_release(root: &Path) -> anyhow::Result<PathBuf> {
 // ---------------------------------------------------------------------------------------------
 // shared payload: icon, licenses, SBOM
 
-/// Render the application icon (dark rounded square, bright waveform) at `size` pixels.
-pub fn icon_rgba(size: u32) -> image::RgbaImage {
-    let mut img = image::RgbaImage::new(size, size);
-    let s = size as f32;
-    let radius = s * 0.22;
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // rounded square mask
-            let cx = fx.clamp(radius, s - radius);
-            let cy = fy.clamp(radius, s - radius);
-            let inside = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() <= radius;
-            let mut px = if inside { [0x14, 0x16, 0x1a, 0xff] } else { [0, 0, 0, 0] };
-            if inside {
-                // waveform: a bright saw-like trace across the middle
-                let t = fx / s;
-                let wave = 0.5 + 0.28 * ((t * 3.0).fract() * 2.0 - 1.0);
-                let dist = (fy / s - wave).abs();
-                let thick = 0.045;
-                if dist < thick {
-                    let a = (1.0 - dist / thick).clamp(0.0, 1.0);
-                    let accent: [u8; 3] = [0xff, 0x7a, 0x1a];
-                    for (c, &acc) in px.iter_mut().take(3).zip(accent.iter()) {
-                        *c = (f32::from(*c) * (1.0 - a) + f32::from(acc) * a) as u8;
-                    }
-                }
-            }
-            img.put_pixel(x, y, image::Rgba(px));
-        }
-    }
-    img
-}
-
-pub fn write_icon_png(path: &Path, size: u32) -> anyhow::Result<()> {
+/// `cargo xtask icon --source <png>`: write `assets/icons/favicon.ico`, the one committed icon
+/// every window and package uses (ADR 0014), from the owner's master image.
+pub fn make_icon(root: &Path, source: &Path) -> anyhow::Result<PathBuf> {
+    let master = image::open(source).with_context(|| format!("reading {}", source.display()))?.into_rgba8();
+    let ico = ico_from_master(&master)?;
+    let path = root.join("assets").join("icons").join("favicon.ico");
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    icon_rgba(size).save_with_format(path, image::ImageFormat::Png).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    std::fs::write(&path, &ico).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
 }
 
-/// Windows `.ico` holding PNG-compressed images (supported since Windows Vista).
-pub fn write_icon_ico(path: &Path) -> anyhow::Result<()> {
-    let sizes = [16u32, 32, 48, 256];
-    let mut pngs = Vec::new();
-    for s in sizes {
-        let mut bytes = Vec::new();
-        icon_rgba(s).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)?;
-        pngs.push(bytes);
+/// The ICO for a square master at least as large as the largest icon size. A larger master is
+/// first reduced to the largest size, and every smaller entry is reduced (Lanczos3) from that
+/// largest entry's pixels, so the committed file can always be remade from its own largest
+/// entry: that entry is the canonical master. A master of exactly the largest size is used as it
+/// is; nothing is ever upscaled. Only pixels are encoded, so the master's metadata (EXIF, ICC,
+/// XMP) is not carried over. The same master gives the same bytes.
+pub fn ico_from_master(master: &image::RgbaImage) -> anyhow::Result<Vec<u8>> {
+    let (w, h) = master.dimensions();
+    let largest = app_icon::SIZES[app_icon::SIZES.len() - 1];
+    if w != h {
+        bail!("the icon master is {w}×{h}; it must be square");
     }
+    if w < largest {
+        bail!("the icon master is {w}×{h}; it must be at least {largest}×{largest} (icons are never upscaled)");
+    }
+    let reduce = |img: &image::RgbaImage, size: u32| image::imageops::resize(img, size, size, image::imageops::FilterType::Lanczos3);
+    let canonical = if w == largest { master.clone() } else { reduce(master, largest) };
+    let mut pngs = Vec::new();
+    for size in app_icon::SIZES {
+        pngs.push(encode_png(&if size == largest { canonical.clone() } else { reduce(&canonical, size) })?);
+    }
+    Ok(ico_bytes(&app_icon::SIZES, &pngs))
+}
+
+fn encode_png(img: &image::RgbaImage) -> anyhow::Result<Vec<u8>> {
+    use image::ImageEncoder as _;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive).write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)?;
+    Ok(out)
+}
+
+/// A Windows `.ico` holding PNG-compressed images (supported since Windows Vista).
+fn ico_bytes(sizes: &[u32], pngs: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&[0, 0, 1, 0]);
     out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
     let mut offset = 6 + 16 * sizes.len() as u32;
-    for (s, png) in sizes.iter().zip(&pngs) {
+    for (s, png) in sizes.iter().zip(pngs) {
         let dim = if *s >= 256 { 0u8 } else { *s as u8 };
         out.extend_from_slice(&[dim, dim, 0, 0]);
         out.extend_from_slice(&1u16.to_le_bytes()); // colour planes
@@ -144,13 +142,141 @@ pub fn write_icon_ico(path: &Path) -> anyhow::Result<()> {
         out.extend_from_slice(&offset.to_le_bytes());
         offset += png.len() as u32;
     }
-    for png in &pngs {
+    for png in pngs {
         out.extend_from_slice(png);
     }
+    out
+}
+
+/// The committed icon's entries, each decoded in full and checked against its directory size:
+/// the package boundary, where an image that would not display must stop the build.
+pub fn validated_icon() -> anyhow::Result<Vec<app_icon::IcoEntry<'static>>> {
+    let entries = app_icon::entries(app_icon::ICO).map_err(|e| anyhow::anyhow!("assets/icons/favicon.ico: {e}"))?;
+    for e in &entries {
+        let img =
+            image::load_from_memory_with_format(e.png, image::ImageFormat::Png).with_context(|| format!("assets/icons/favicon.ico: the {} px entry does not decode", e.size))?;
+        if img.width() != e.size || img.height() != e.size {
+            bail!("assets/icons/favicon.ico: the {} px entry decodes to {}×{}", e.size, img.width(), img.height());
+        }
+    }
+    Ok(entries)
+}
+
+/// The committed icon's `size` px entry, as it is, once every entry decodes.
+pub fn icon_png(size: u32) -> anyhow::Result<&'static [u8]> {
+    validated_icon()?.into_iter().find(|e| e.size == size).map(|e| e.png).ok_or_else(|| anyhow::anyhow!("assets/icons/favicon.ico has no {size} px entry"))
+}
+
+fn write_icon_png(path: &Path, size: u32) -> anyhow::Result<()> {
+    let png = icon_png(size)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, out)?;
+    std::fs::write(path, png).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+const RT_ICON: u16 = 3;
+const RT_GROUP_ICON: u16 = 14;
+
+fn resource_kind(kind: u16) -> String {
+    match kind {
+        RT_ICON => "icon image".into(),
+        RT_GROUP_ICON => "icon group".into(),
+        other => format!("resource type {other}"),
+    }
+}
+
+/// The icon an executable shows, as Windows loads it: icon group
+/// [`app_icon::RESOURCE_ID`] (`RT_GROUP_ICON`) in the PE resource table and the `RT_ICON` images
+/// it lists, as (size, image bytes) in the group's order.
+pub fn exe_icon(exe: &[u8]) -> anyhow::Result<Vec<(u32, &[u8])>> {
+    use object::LittleEndian as LE;
+    use object::read::pe::{PeFile64, ResourceDirectoryEntryData, ResourceDirectoryTable, ResourceNameOrId};
+    let file = PeFile64::parse(exe).map_err(|e| anyhow::anyhow!("not a 64-bit Windows executable: {e}"))?;
+    let sections = file.section_table();
+    let rsrc = file.data_directories().resource_directory(exe, &sections)?.ok_or_else(|| anyhow::anyhow!("it has no resource table"))?;
+    let find = |table: &ResourceDirectoryTable<'_>, id: u16| -> anyhow::Result<Option<ResourceDirectoryEntryData<'_>>> {
+        match table.entries.iter().find(|e| matches!(e.name_or_id(), ResourceNameOrId::Id(i) if i == id)) {
+            Some(e) => Ok(Some(e.data(rsrc)?)),
+            None => Ok(None),
+        }
+    };
+    // type → id → language → data; any language will do (rc.exe writes one)
+    let resource = |kind: u16, id: u16| -> anyhow::Result<Option<&[u8]>> {
+        let root = rsrc.root()?;
+        let Some(ResourceDirectoryEntryData::Table(of_kind)) = find(&root, kind)? else { return Ok(None) };
+        let Some(ResourceDirectoryEntryData::Table(langs)) = find(&of_kind, id)? else { return Ok(None) };
+        // Windows picks among language versions by the user's UI languages: one version only,
+        // so every user sees the image checked here
+        let [only] = langs.entries else {
+            let versions: Vec<String> = langs.entries.iter().map(|e| format!("{:#06x}", e.name_or_id.get(LE) & 0xFFFF)).collect();
+            bail!("{} {id} has {} language versions [{}]; Windows picks one by the user's language, so it must have one", resource_kind(kind), versions.len(), versions.join(", "));
+        };
+        let ResourceDirectoryEntryData::Data(entry) = only.data(rsrc)? else { bail!("{} {id} nests too deep", resource_kind(kind)) };
+        let (rva, len) = (entry.offset_to_data.get(LE), entry.size.get(LE) as usize);
+        let data = sections.pe_data_at(exe, rva).and_then(|d| d.get(..len)).ok_or_else(|| anyhow::anyhow!("{} {id} lies outside the file", resource_kind(kind)))?;
+        Ok(Some(data))
+    };
+    // Explorer shows the first icon group, and named groups sort before numbered ones: the exe
+    // holds one group, numbered RESOURCE_ID, so the group checked here is the one shown
+    let root = rsrc.root()?;
+    let groups = match find(&root, RT_GROUP_ICON)? {
+        Some(ResourceDirectoryEntryData::Table(t)) => t.entries.iter().map(|e| e.name_or_id()).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    match groups.as_slice() {
+        [] => bail!("it has no icon group {}", app_icon::RESOURCE_ID),
+        [ResourceNameOrId::Id(id)] if *id == app_icon::RESOURCE_ID => {}
+        _ => {
+            let names: Vec<String> = groups
+                .iter()
+                .map(|g| match g {
+                    ResourceNameOrId::Id(id) => id.to_string(),
+                    ResourceNameOrId::Name(n) => format!("{:?}", n.to_string_lossy(rsrc).unwrap_or_default()),
+                })
+                .collect();
+            bail!("it has the icon groups [{}]; Explorer shows the first, so it must hold group {} alone", names.join(", "), app_icon::RESOURCE_ID);
+        }
+    }
+    let group = resource(RT_GROUP_ICON, app_icon::RESOURCE_ID)?.ok_or_else(|| anyhow::anyhow!("it has no icon group {}", app_icon::RESOURCE_ID))?;
+    // GRPICONDIR: reserved, type 1, count; then 14-byte GRPICONDIRENTRY records
+    if group.len() < 6 || group[..4] != [0, 0, 1, 0] {
+        bail!("icon group {} is malformed", app_icon::RESOURCE_ID);
+    }
+    let count = usize::from(u16::from_le_bytes([group[4], group[5]]));
+    let records = group.get(6..6 + 14 * count).ok_or_else(|| anyhow::anyhow!("icon group {} is truncated", app_icon::RESOURCE_ID))?;
+    let mut out = Vec::with_capacity(count);
+    for r in records.as_chunks::<14>().0 {
+        let size = if r[0] == 0 { 256 } else { u32::from(r[0]) };
+        let bytes = u32::from_le_bytes([r[8], r[9], r[10], r[11]]) as usize;
+        let id = u16::from_le_bytes([r[12], r[13]]);
+        let image = resource(RT_ICON, id)?.ok_or_else(|| anyhow::anyhow!("icon group {} lists image {id}, which is missing", app_icon::RESOURCE_ID))?;
+        if image.len() != bytes {
+            bail!("icon image {id} is {} bytes, its group says {bytes}", image.len());
+        }
+        out.push((size, image));
+    }
+    Ok(out)
+}
+
+/// A Windows package's `rawdawg.exe` must show the rawDAWg icon in Explorer and shortcuts:
+/// its icon group must list exactly the committed icon's entries, byte for byte. The icon the
+/// app embeds for its own window does not count, only the resource Windows loads
+/// (`crates/app/build.rs`).
+pub fn require_icon(exe: &Path) -> anyhow::Result<()> {
+    let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    check_exe_icon(&bytes)
+        .with_context(|| format!("{} does not carry the rawDAWg icon resource. crates/app/build.rs compiles it with rc.exe from the Windows SDK (CONTRIBUTING.md)", exe.display()))
+}
+
+fn check_exe_icon(exe: &[u8]) -> anyhow::Result<()> {
+    let found = exe_icon(exe)?;
+    let expected = validated_icon()?;
+    let sizes = |v: &mut dyn Iterator<Item = u32>| v.map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
+    if found.len() != expected.len() || found.iter().zip(&expected).any(|((s, img), e)| *s != e.size || *img != e.png) {
+        bail!("its icon group holds [{}] px, not the committed icon's [{}] px byte for byte", sizes(&mut found.iter().map(|f| f.0)), sizes(&mut expected.iter().map(|e| e.size)));
+    }
     Ok(())
 }
 
@@ -390,7 +516,7 @@ pub fn package_deb(root: &Path) -> anyhow::Result<Produced> {
     let mime = usr.join("share").join("mime").join("packages");
     std::fs::create_dir_all(&mime)?;
     std::fs::write(mime.join(format!("{PACKAGE}.xml")), mime_xml())?;
-    for size in [16u32, 32, 48, 64, 128, 256] {
+    for size in app_icon::SIZES {
         write_icon_png(&usr.join("share").join("icons").join("hicolor").join(format!("{size}x{size}")).join("apps").join(format!("{PACKAGE}.png")), size)?;
     }
     let docs = usr.join("share").join("doc").join(PACKAGE);
@@ -649,13 +775,14 @@ pub fn require_asio(binary: &Path) -> anyhow::Result<()> {
 /// Windows payload directory shared by the MSI and the portable zip.
 fn windows_payload(root: &Path, release: &Path, dir: &Path) -> anyhow::Result<()> {
     require_asio(&release.join(format!("{PACKAGE}.exe")))?;
+    require_icon(&release.join(format!("{PACKAGE}.exe")))?;
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
     std::fs::copy(release.join(format!("{PACKAGE}.exe")), dir.join(format!("{PACKAGE}.exe")))?;
     write_plugin_bundles(release, &dir.join("plugins").join("CLAP"), &dir.join("plugins").join("VST3"))?;
     write_common_docs(root, &dir.join("docs"))?;
     write_icon_png(&dir.join(format!("{PACKAGE}.png")), 256)?;
-    write_icon_ico(&dir.join(format!("{PACKAGE}.ico")))?;
+    std::fs::write(dir.join(format!("{PACKAGE}.ico")), app_icon::ICO)?;
     copy_tree(&root.join("fixtures").join("demo-song.rawdawg"), &dir.join("demos").join("demo-song.rawdawg"))?;
     Ok(())
 }
@@ -875,16 +1002,300 @@ mod tests {
         let synopsis = c.lines().find(|l| l.starts_with("Description: ")).unwrap();
         assert!(!synopsis.to_lowercase().starts_with("description: rawdawg"), "Debian: the synopsis must not start with the package name");
         assert!(!m.contains("project.json"), "never claim generic project.json files");
-        let icon = icon_rgba(32);
-        assert_eq!(icon.get_pixel(0, 0).0[3], 0, "corners are transparent");
-        assert_eq!(icon.get_pixel(16, 16).0[3], 255, "centre is opaque");
-        let dir = std::env::temp_dir().join(format!("rawdawg-ico-{}", std::process::id()));
-        let ico = dir.join("rawdawg.ico");
-        write_icon_ico(&ico).unwrap();
-        let bytes = std::fs::read(&ico).unwrap();
-        assert_eq!(&bytes[..6], &[0, 0, 1, 0, 4, 0], "ICO header with four images");
-        let first_offset = u32::from_le_bytes(bytes[18..22].try_into().unwrap()) as usize;
-        assert_eq!(&bytes[first_offset..first_offset + 8], b"\x89PNG\r\n\x1a\n", "PNG-compressed entries");
+    }
+
+    /// A master with no two neighbouring pixels alike, so any resampling of the full-size entry
+    /// would show.
+    fn test_master(size: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(size, size, |x, y| image::Rgba([(x * 7 + y) as u8, (y * 13 + x * 3) as u8, (x ^ y) as u8, 255]))
+    }
+
+    #[test]
+    fn the_icon_is_made_from_a_square_master_of_at_least_256_px_without_upscaling() {
+        let master = test_master(256);
+        let ico = ico_from_master(&master).unwrap();
+        assert_eq!(ico, ico_from_master(&master).unwrap(), "the same master gives the same bytes");
+        let entries = app_icon::entries(&ico).unwrap();
+        assert_eq!(entries.iter().map(|e| e.size).collect::<Vec<_>>(), app_icon::SIZES);
+        let full = image::load_from_memory(entries.last().unwrap().png).unwrap().into_rgba8();
+        assert!(full == master, "the 256 px entry is the master's own pixels");
+        let small = image::load_from_memory(entries[0].png).unwrap().into_rgba8();
+        assert_eq!(small.dimensions(), (16, 16));
+        let large = ico_from_master(&test_master(512)).unwrap();
+        let canonical = app_icon::entries(&large).unwrap().last().unwrap().png;
+        let canonical = image::load_from_memory(canonical).unwrap().into_rgba8();
+        assert_eq!(canonical.dimensions(), (256, 256), "a larger master is reduced to 256");
+        assert!(ico_from_master(&canonical).unwrap() == large, "an ICO made from a larger master is remade byte for byte from its own 256 px entry");
+        let small_master = ico_from_master(&test_master(128)).unwrap_err().to_string();
+        assert!(small_master.contains("at least 256×256"), "{small_master}");
+        let oblong = ico_from_master(&image::RgbaImage::new(256, 300)).unwrap_err().to_string();
+        assert!(oblong.contains("must be square"), "{oblong}");
+    }
+
+    #[test]
+    fn the_committed_icon_is_exactly_what_xtask_icon_makes_from_its_own_master() {
+        // the 256 px entry is the owner's master (never resampled), so regenerating from it must
+        // reproduce the committed file byte for byte: no hand-edited or stale entry
+        let master = image::load_from_memory(icon_png(256).unwrap()).unwrap().into_rgba8();
+        assert_eq!(master.dimensions(), (256, 256));
+        assert!(ico_from_master(&master).unwrap() == app_icon::ICO, "run `cargo xtask icon --source <master>` and commit assets/icons/favicon.ico");
+    }
+
+    #[test]
+    fn packages_install_the_committed_icon_entries_as_they_are() {
+        let dir = std::env::temp_dir().join(format!("rawdawg-icon-{}", std::process::id()));
+        for size in app_icon::SIZES {
+            let path = dir.join(format!("{size}.png"));
+            write_icon_png(&path, size).unwrap();
+            assert!(std::fs::read(&path).unwrap() == app_icon::png(size).unwrap(), "{size} px");
+        }
+        assert!(write_icon_png(&dir.join("20.png"), 20).unwrap_err().to_string().contains("no 20 px entry"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exe_without_the_icon_resource_is_refused() {
+        let icon = validated_icon().unwrap();
+        let images = |ids: &[u16]| ids.iter().zip(&icon).map(|(&id, e)| (RT_ICON, id, e.png.to_vec())).collect::<Vec<_>>();
+        let ids: Vec<u16> = (1..=icon.len() as u16).collect();
+        let group = |entries: &[(u32, u16, usize)]| (RT_GROUP_ICON, app_icon::RESOURCE_ID, grp_icon_dir(entries));
+        let full_group = group(&icon.iter().zip(&ids).map(|(e, &id)| (e.size, id, e.png.len())).collect::<Vec<_>>());
+
+        // what rc.exe writes: the images and the group listing them
+        let mut good = images(&ids);
+        good.push(full_group.clone());
+        let exe = test_pe(&good, b"code");
+        assert_eq!(exe_icon(&exe).unwrap().iter().map(|e| e.0).collect::<Vec<_>>(), app_icon::SIZES);
+        check_exe_icon(&exe).unwrap();
+
+        // the window icon's bytes are in the image (include_bytes!), but no resource group
+        let err = check_exe_icon(&test_pe(&[], app_icon::ICO)).unwrap_err().to_string();
+        assert!(err.contains("no resource table"), "{err}");
+        let err = check_exe_icon(&test_pe(&images(&ids), app_icon::ICO)).unwrap_err().to_string();
+        assert!(err.contains("no icon group 1"), "{err}");
+        let mut other_id = images(&ids);
+        other_id.push((RT_GROUP_ICON, 2, full_group.2.clone()));
+        let err = check_exe_icon(&test_pe(&other_id, b"")).unwrap_err().to_string();
+        assert!(err.contains("icon groups [2]"), "{err}");
+
+        // the right group 1, but another group Explorer would show first: a named one (named
+        // entries come first in the table), or a second numbered one
+        let named = [(RT_GROUP_ICON, "AAA", grp_icon_dir(&[(256, 7, icon[6].png.len())]))];
+        let err = check_exe_icon(&test_pe_named(&good, &named, b"")).unwrap_err().to_string();
+        assert!(err.contains(r#"icon groups ["AAA", 1]"#), "{err}");
+        let mut two = good.clone();
+        two.push((RT_GROUP_ICON, 2, full_group.2.clone()));
+        let err = check_exe_icon(&test_pe(&two, b"")).unwrap_err().to_string();
+        assert!(err.contains("icon groups [1, 2]"), "{err}");
+        // one group 1 but a second language version Windows may pick instead: of the group, or of
+        // an image; and a single version in another language (any one language is fine)
+        let in_lang = |res: &[(u16, u16, Vec<u8>)], lang: u16| res.iter().map(|r| (r.0, r.1, lang, r.2.clone())).collect::<Vec<_>>();
+        let mut other_art = in_lang(&good, 0x409);
+        other_art.push((RT_GROUP_ICON, 1, 0x411, grp_icon_dir(&[(256, 99, icon[0].png.len())])));
+        other_art.push((RT_ICON, 99, 0x411, icon[0].png.to_vec()));
+        let err = check_exe_icon(&test_pe_langs(&other_art, b"")).unwrap_err().to_string();
+        assert!(err.contains("icon group 1 has 2 language versions [0x0409, 0x0411]"), "{err}");
+        let mut other_image = in_lang(&good, 0x409);
+        other_image.push((RT_ICON, 3, 0x411, icon[0].png.to_vec()));
+        let err = check_exe_icon(&test_pe_langs(&other_image, b"")).unwrap_err().to_string();
+        assert!(err.contains("icon image 3 has 2 language versions"), "{err}");
+        check_exe_icon(&test_pe_langs(&in_lang(&good, 0x411), b"")).unwrap();
+        check_exe_icon(&test_pe_langs(&in_lang(&good, 0), b"")).unwrap();
+        // a named resource of another type changes nothing
+        check_exe_icon(&test_pe_named(&good, &[(24, "MANIFEST", b"<assembly/>".to_vec())], b"")).unwrap();
+
+        // a group whose images are missing, wrong or incomplete
+        let err = check_exe_icon(&test_pe(std::slice::from_ref(&full_group), b"")).unwrap_err().to_string();
+        assert!(err.contains("lists image 1, which is missing"), "{err}");
+        let mut only_large = images(&ids);
+        only_large.push(group(&[(256, 7, icon[6].png.len())]));
+        let err = check_exe_icon(&test_pe(&only_large, b"")).unwrap_err().to_string();
+        assert!(err.contains("holds [256] px"), "{err}");
+        let mut swapped = images(&ids);
+        swapped[0].2 = icon[1].png.to_vec();
+        swapped.push(group(&icon.iter().zip(&ids).map(|(e, &id)| (e.size, id, if id == 1 { icon[1].png.len() } else { e.png.len() })).collect::<Vec<_>>()));
+        assert!(check_exe_icon(&test_pe(&swapped, b"")).unwrap_err().to_string().contains("not the committed icon's"));
+        let mut short = good.clone();
+        short.last_mut().unwrap().2.truncate(6 + 14 * 3);
+        assert!(check_exe_icon(&test_pe(&short, b"")).unwrap_err().to_string().contains("truncated"));
+
+        // not a PE at all, even with the image inside
+        let mut raw = b"MZ".to_vec();
+        raw.extend_from_slice(app_icon::ICO);
+        assert!(check_exe_icon(&raw).unwrap_err().to_string().contains("not a 64-bit Windows executable"));
+
+        let dir = std::env::temp_dir().join(format!("rawdawg-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.exe");
+        std::fs::write(&plain, test_pe(&images(&ids), app_icon::ICO)).unwrap();
+        assert!(format!("{:#}", require_icon(&plain).unwrap_err()).contains("does not carry the rawDAWg icon resource"));
+        let with = dir.join("with.exe");
+        std::fs::write(&with, &exe).unwrap();
+        require_icon(&with).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A GRPICONDIR (the RT_GROUP_ICON resource rc.exe writes) listing (size, image id, bytes).
+    fn grp_icon_dir(entries: &[(u32, u16, usize)]) -> Vec<u8> {
+        let mut out = vec![0, 0, 1, 0];
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(size, id, len) in entries {
+            let dim = if size >= 256 { 0 } else { size as u8 };
+            out.extend_from_slice(&[dim, dim, 0, 0, 1, 0, 32, 0]);
+            out.extend_from_slice(&(len as u32).to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    /// A minimal 64-bit PE image with `rdata` in a `.rdata` section (where an exe keeps
+    /// `include_bytes!` data) and `resources` ((type, id, data), one language each) in `.rsrc`.
+    fn test_pe(resources: &[(u16, u16, Vec<u8>)], rdata: &[u8]) -> Vec<u8> {
+        test_pe_named(resources, &[], rdata)
+    }
+
+    /// [`test_pe`] with named resources too ((type, name, data)), as rc.exe writes `AAA ICON …`.
+    fn test_pe_named(resources: &[(u16, u16, Vec<u8>)], named: &[(u16, &str, Vec<u8>)], rdata: &[u8]) -> Vec<u8> {
+        let all: Vec<TestRes<'_>> = named.iter().map(|r| (r.0, Err(r.1), 0x409, &r.2[..])).chain(resources.iter().map(|r| (r.0, Ok(r.1), 0x409, &r.2[..]))).collect();
+        test_pe_from(&all, rdata)
+    }
+
+    /// [`test_pe`] with each resource's language ((type, id, language, data)): one entry per
+    /// (type, id) in the table, with a language directory listing every language given for it.
+    fn test_pe_langs(resources: &[(u16, u16, u16, Vec<u8>)], rdata: &[u8]) -> Vec<u8> {
+        let all: Vec<TestRes<'_>> = resources.iter().map(|r| (r.0, Ok(r.1), r.2, &r.3[..])).collect();
+        test_pe_from(&all, rdata)
+    }
+
+    /// A resource for the PE builder: type, `Ok(id)` or `Err(name)`, language, data.
+    type TestRes<'a> = (u16, Result<u16, &'a str>, u16, &'a [u8]);
+
+    fn test_pe_from(resources: &[TestRes<'_>], rdata: &[u8]) -> Vec<u8> {
+        let up = |n: usize, a: usize| n.div_ceil(a).max(1) * a;
+        let rsrc_va = 0x1000 + up(rdata.len(), 0x1000);
+        let rsrc = test_rsrc(resources, rsrc_va as u32);
+        let mut pe = vec![0u8; 0x200];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let put16 = |pe: &mut Vec<u8>, at: usize, v: u16| pe[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |pe: &mut Vec<u8>, at: usize, v: u32| pe[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let (file, opt) = (0x44, 0x58);
+        put16(&mut pe, file, 0x8664);
+        put16(&mut pe, file + 2, 2);
+        put16(&mut pe, file + 16, 240);
+        put16(&mut pe, file + 18, 0x22);
+        put16(&mut pe, opt, 0x20b);
+        put32(&mut pe, opt + 32, 0x1000);
+        put32(&mut pe, opt + 36, 0x200);
+        put32(&mut pe, opt + 56, (rsrc_va + up(rsrc.len(), 0x1000)) as u32);
+        put32(&mut pe, opt + 60, 0x200);
+        put32(&mut pe, opt + 108, 16);
+        if !resources.is_empty() {
+            put32(&mut pe, opt + 128, rsrc_va as u32);
+            put32(&mut pe, opt + 132, rsrc.len() as u32);
+        }
+        let rdata_raw = 0x200;
+        let rsrc_raw = rdata_raw + up(rdata.len(), 0x200);
+        for (i, (name, va, data, raw)) in [(b".rdata\0\0", 0x1000, rdata, rdata_raw), (b".rsrc\0\0\0", rsrc_va, &rsrc[..], rsrc_raw)].into_iter().enumerate() {
+            let h = opt + 240 + 40 * i;
+            pe[h..h + 8].copy_from_slice(name);
+            put32(&mut pe, h + 8, data.len() as u32);
+            put32(&mut pe, h + 12, va as u32);
+            put32(&mut pe, h + 16, up(data.len(), 0x200) as u32);
+            put32(&mut pe, h + 20, raw as u32);
+            put32(&mut pe, h + 36, 0x4000_0040);
+            pe.resize(raw, 0);
+            pe.extend_from_slice(data);
+            pe.resize(raw + up(data.len(), 0x200), 0);
+        }
+        pe
+    }
+
+    /// A `.rsrc` section at `va`: type → name or id → language directories (named entries
+    /// first, as in a real table), data entries, names, data.
+    fn test_rsrc(resources: &[TestRes<'_>], va: u32) -> Vec<u8> {
+        let mut kinds: Vec<u16> = resources.iter().map(|r| r.0).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        // the (type, name) slots in order, named first, each with the resources of its languages
+        let mut slots: Vec<(u16, Result<u16, &str>, Vec<usize>)> = Vec::new();
+        for named in [true, false] {
+            for (i, r) in resources.iter().enumerate().filter(|(_, r)| r.1.is_err() == named) {
+                match slots.iter_mut().find(|s| s.0 == r.0 && s.1 == r.1) {
+                    Some(s) => s.2.push(i),
+                    None => slots.push((r.0, r.1, vec![i])),
+                }
+            }
+        }
+        let dir_len = |n: usize| 16 + 8 * n;
+        let of_kind = |k: u16| slots.iter().enumerate().filter(move |(_, s)| s.0 == k).map(|(i, _)| i);
+        let mut kind_dirs = Vec::new();
+        let mut at = dir_len(kinds.len());
+        for &k in &kinds {
+            kind_dirs.push(at);
+            at += dir_len(of_kind(k).count());
+        }
+        let mut lang_dirs = Vec::new();
+        for s in &slots {
+            lang_dirs.push(at);
+            at += dir_len(s.2.len());
+        }
+        let data_entries: Vec<usize> = (0..resources.len()).map(|i| at + 16 * i).collect();
+        at += 16 * resources.len();
+        let mut names = vec![0; slots.len()];
+        for (i, s) in slots.iter().enumerate() {
+            if let Err(name) = s.1 {
+                at = at.next_multiple_of(2);
+                names[i] = at;
+                at += 2 + 2 * name.encode_utf16().count();
+            }
+        }
+        let mut blobs = Vec::new();
+        for r in resources {
+            at = at.next_multiple_of(8);
+            blobs.push(at);
+            at += r.3.len();
+        }
+        let mut out = vec![0u8; at];
+        let dir = |out: &mut Vec<u8>, pos: usize, entries: &[(u32, u32)]| {
+            let named = entries.iter().filter(|e| e.0 & 0x8000_0000 != 0).count();
+            out[pos + 12..pos + 14].copy_from_slice(&(named as u16).to_le_bytes());
+            out[pos + 14..pos + 16].copy_from_slice(&((entries.len() - named) as u16).to_le_bytes());
+            for (i, (name, off)) in entries.iter().enumerate() {
+                out[pos + 16 + 8 * i..pos + 20 + 8 * i].copy_from_slice(&name.to_le_bytes());
+                out[pos + 20 + 8 * i..pos + 24 + 8 * i].copy_from_slice(&off.to_le_bytes());
+            }
+        };
+        const HIGH: u32 = 0x8000_0000;
+        dir(&mut out, 0, &kinds.iter().zip(&kind_dirs).map(|(&k, &d)| (u32::from(k), d as u32 | HIGH)).collect::<Vec<_>>());
+        for (&k, &d) in kinds.iter().zip(&kind_dirs) {
+            let entries: Vec<(u32, u32)> = of_kind(k)
+                .map(|i| {
+                    let name = match slots[i].1 {
+                        Ok(id) => u32::from(id),
+                        Err(_) => names[i] as u32 | HIGH,
+                    };
+                    (name, lang_dirs[i] as u32 | HIGH)
+                })
+                .collect();
+            dir(&mut out, d, &entries);
+        }
+        for (i, s) in slots.iter().enumerate() {
+            if let Err(name) = s.1 {
+                let units: Vec<u16> = name.encode_utf16().collect();
+                out[names[i]..names[i] + 2].copy_from_slice(&(units.len() as u16).to_le_bytes());
+                for (j, u) in units.iter().enumerate() {
+                    out[names[i] + 2 + 2 * j..names[i] + 4 + 2 * j].copy_from_slice(&u.to_le_bytes());
+                }
+            }
+            dir(&mut out, lang_dirs[i], &s.2.iter().map(|&r| (u32::from(resources[r].2), data_entries[r] as u32)).collect::<Vec<_>>());
+        }
+        for (i, r) in resources.iter().enumerate() {
+            out[data_entries[i]..data_entries[i] + 4].copy_from_slice(&(va + blobs[i] as u32).to_le_bytes());
+            out[data_entries[i] + 4..data_entries[i] + 8].copy_from_slice(&(r.3.len() as u32).to_le_bytes());
+            out[blobs[i]..blobs[i] + r.3.len()].copy_from_slice(r.3);
+        }
+        out
     }
 }

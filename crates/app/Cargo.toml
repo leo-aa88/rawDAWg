@@ -38,6 +38,9 @@ serde_json = { workspace = true }
 directories = { workspace = true }
 unicase = { workspace = true }
 
+[build-dependencies]
+embed-resource = { workspace = true }
+
 [features]
 default = []
 jack = ["rawdawg-audio-io/jack"]
@@ -46,3 +49,6 @@ pipewire = ["rawdawg-audio-io/pipewire"]
 [dev-dependencies]
 rawdawg-fixtures = { path = "../fixtures" }
 hound = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
