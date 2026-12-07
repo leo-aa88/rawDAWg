@@ -55,7 +55,7 @@ egui = "0.37.0"
 # Plugin editors: native child windows without a windowing framework (an in-process plugin
 # cannot own a winit event loop inside a host that already runs one)
 x11rb = "0.14.0"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 # Windows: the icon resource in rawdawg.exe (crates/app/build.rs, ADR 0014)
 embed-resource = "3.0.12"
