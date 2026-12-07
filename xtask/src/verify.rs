@@ -2,7 +2,7 @@
 //! evidence, and the run fails (nonzero) if any required check failed.
 
 use crate::Suite;
-use anyhow::bail;
+use anyhow::{Context, bail};
 use rawdawg_audio_engine::offline::{OfflineOptions, WavFormat, render_project, render_project_to_wav};
 use rawdawg_dsp::analysis::dominant_frequency;
 use serde::Serialize;
@@ -1179,6 +1179,19 @@ fn plugin_checks(root: &Path, out: &Path) -> Vec<Check> {
                 let status = Command::new("dpkg-deb").arg("-x").arg(&deb).arg(&base).status()?;
                 if !status.success() {
                     bail!("dpkg-deb -x failed");
+                }
+                // every installed icon decodes at its directory's size and is the committed
+                // icon's entry of that size, byte for byte
+                for size in rawdawg_ui::app_icon::SIZES {
+                    let installed = base.join(format!("usr/share/icons/hicolor/{size}x{size}/apps/rawdawg.png"));
+                    let bytes = std::fs::read(&installed).with_context(|| format!("reading {}", installed.display()))?;
+                    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).with_context(|| format!("{} does not decode", installed.display()))?;
+                    if (img.width(), img.height()) != (size, size) {
+                        bail!("{} is {}×{}, not {size}×{size}", installed.display(), img.width(), img.height());
+                    }
+                    if Some(&bytes[..]) != rawdawg_ui::app_icon::png(size) {
+                        bail!("{} is not the committed icon's {size} px entry", installed.display());
+                    }
                 }
                 // offline launch of the packaged binary: headless render of the packaged demo project
                 let exe = base.join("usr/bin/rawdawg");

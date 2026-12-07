@@ -77,6 +77,12 @@ enum Cmd {
         #[arg(long, value_enum)]
         format: PackageFormat,
     },
+    /// Write assets/icons/favicon.ico, the application icon, from a square master image of at
+    /// least 256×256 px (ADR 0014).
+    Icon {
+        #[arg(long)]
+        source: PathBuf,
+    },
     /// Run fmt check, clippy, tests and release build (what CI runs).
     Ci,
 }
@@ -193,6 +199,11 @@ fn main() -> anyhow::Result<()> {
         Cmd::Soak { minutes, seed } => soak::run(&root, minutes, seed),
         Cmd::Fuzz { target, iterations, seconds, seed, replay } => fuzz(&root, target, iterations, seconds, seed, replay),
         Cmd::Package { format } => package(&root, format),
+        Cmd::Icon { source } => {
+            let path = package::make_icon(&root, &source)?;
+            println!("wrote {} ({} bytes)", path.display(), std::fs::metadata(&path)?.len());
+            Ok(())
+        }
         Cmd::Ci => {
             run(Command::new("cargo").args(["fmt", "--all", "--", "--check"]))?;
             run(Command::new("cargo").args(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]))?;

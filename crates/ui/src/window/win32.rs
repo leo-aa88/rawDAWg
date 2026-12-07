@@ -12,9 +12,10 @@
 
 use super::{Key, Modifiers, MouseButton, Parent, WindowError, WindowEvent};
 use std::cell::{Cell, RefCell};
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, GetDC, GetPixel, PAINTSTRUCT, ReleaseDC, SetDIBitsToDevice};
-use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW};
+use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetModuleHandleW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -51,6 +52,37 @@ fn module_instance() -> HINSTANCE {
     // SAFETY: the address is a function of this module; the out pointer is valid.
     unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, wndproc as *const u16, &mut h) };
     h
+}
+
+/// The rawDAWg icon from the process's executable (resource [`crate::app_icon::RESOURCE_ID`] in
+/// `rawdawg.exe`, ADR 0014) at the big and small system icon sizes, loaded once and kept for the
+/// life of the process (windows only borrow it). Null where the executable has no such resource.
+fn app_icons() -> (isize, isize) {
+    static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    *ICONS.get_or_init(|| {
+        // SAFETY: GetModuleHandleW(null) is the executable's module, valid for the process's life;
+        // the name is an integer resource id (MAKEINTRESOURCEW); LoadImageW returns null when the
+        // resource is missing. Without LR_SHARED each call loads the size it asks for, and the
+        // handles are never destroyed, so no window ever holds a dangling icon.
+        unsafe {
+            let exe = GetModuleHandleW(std::ptr::null());
+            let name = usize::from(crate::app_icon::RESOURCE_ID) as *const u16;
+            let load = |cx, cy| LoadImageW(exe, name, IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), LR_DEFAULTCOLOR) as isize;
+            (load(SM_CXICON, SM_CYICON), load(SM_CXSMICON, SM_CYSMICON))
+        }
+    })
+}
+
+/// Give a top-level window (rawDAWg hosting a plugin's editor) the rawDAWg icon. A process
+/// without the icon resource keeps the default icon.
+fn set_app_icon(hwnd: HWND) {
+    let (big, small) = app_icons();
+    for (which, icon) in [(ICON_BIG, big), (ICON_SMALL, small)] {
+        if icon != 0 {
+            // SAFETY: a live window of this thread; the icon handle outlives it (app_icons).
+            unsafe { SendMessageW(hwnd, WM_SETICON, which as WPARAM, icon as LPARAM) };
+        }
+    }
 }
 
 fn class_name(instance: HINSTANCE) -> Vec<u16> {
@@ -255,6 +287,9 @@ impl Win32Window {
         };
         if hwnd.is_null() {
             return Err(err("CreateWindowExW"));
+        }
+        if parent == Parent::TopLevel {
+            set_app_icon(hwnd);
         }
         Ok(Self { hwnd, state, width: width.max(1), height: height.max(1) })
     }

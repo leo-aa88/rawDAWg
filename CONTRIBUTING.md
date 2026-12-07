@@ -47,7 +47,8 @@ sudo apt install build-essential pkg-config libasound2-dev libjack-jackd2-dev li
   libgtk-3-dev lintian xvfb
 ```
 
-On Windows: the MSVC Build Tools, and the WiX v5 CLI for the MSI (`dotnet tool install --global
+On Windows: the MSVC Build Tools with a Windows SDK (its `rc.exe` compiles the rawDAWg icon
+into `rawdawg.exe`, ADR 0014), and the WiX v5 CLI for the MSI (`dotnet tool install --global
 wix --version 5.0.2`).
 
 Windows builds always include the ASIO audio host (ADR 0010), which needs two more things:

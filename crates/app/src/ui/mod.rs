@@ -24,6 +24,7 @@ macro_rules! test_engine {
     };
 }
 
+mod app_icon;
 mod automation;
 mod channels;
 mod effect_panel;
@@ -85,10 +86,20 @@ pub struct GuiOptions {
 }
 
 pub fn run_gui(opts: GuiOptions) -> anyhow::Result<()> {
-    let viewport = egui::ViewportBuilder::default().with_title(PRODUCT_NAME).with_app_id("rawdawg").with_inner_size([1440.0, 900.0]).with_min_inner_size([1024.0, 720.0]);
-    let native = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    eframe::run_native(PRODUCT_NAME, native, Box::new(move |cc| Ok(Box::new(App::new(cc, opts))))).map_err(|e| anyhow::anyhow!("GUI failed to start: {e}"))?;
+    eframe::run_native(PRODUCT_NAME, native_options(), Box::new(move |cc| Ok(Box::new(App::new(cc, opts))))).map_err(|e| anyhow::anyhow!("GUI failed to start: {e}"))?;
     Ok(())
+}
+
+/// The main window. Its icon is the rawDAWg icon ([`app_icon`]); the Save As and Open windows
+/// inherit it from the main window (eframe gives a child viewport without an icon its parent's).
+fn native_options() -> eframe::NativeOptions {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(PRODUCT_NAME)
+        .with_app_id("rawdawg")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([1024.0, 720.0])
+        .with_icon(app_icon::window_icon());
+    eframe::NativeOptions { viewport, centered: true, ..Default::default() }
 }
 
 /// A parameter change on its way to a processor ([`App::params_in_flight`]).

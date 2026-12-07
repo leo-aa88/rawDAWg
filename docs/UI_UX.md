@@ -2,7 +2,7 @@
 
 ## Brand
 
-Use the exact wordmark `rawDAWg`, optionally highlighting `DAW` in the existing accent color. Tagline: “Less thinking. More noise.” Use the name in the window title, About dialog, first-party plugin editors and project metadata surfaces where appropriate. Original, simple waveform-style icon; dark-only UI remains mandatory. Keep branding unobtrusive and never let it displace musical controls. The proposed wordmark treatment is a design default, not a required final logo asset.
+Use the exact wordmark `rawDAWg`, optionally highlighting `DAW` in the existing accent color. Tagline: “Less thinking. More noise.” Use the name in the window title, About dialog, first-party plugin editors and project metadata surfaces where appropriate. The icon is the owner's rawDAWg icon (`assets/icons/favicon.ico`, ADR 0014): a dog with headphones over a waveform; dark-only UI remains mandatory. Keep branding unobtrusive and never let it displace musical controls. The proposed wordmark treatment is a design default, not a required final logo asset.
 
 ## 1. Non-negotiable principles
 
