@@ -13341,9 +13341,10 @@ fn a_waveform_edit_left_waiting_never_reaches_a_frame_an_import_does_not_have() 
 }
 
 /// Review 6234443166: a waveform edit waiting for the synth (its table queue full) while a
-/// recovery autosave of the sound before it is compared. The autosave plays as saved; leaving the
-/// comparison while the engine has no room for the document's plan, the edit still waits; once
-/// the document plays again, it plays with the edit.
+/// recovery autosave of the sound before it is compared. The autosave plays as saved. Then back
+/// to the document while the engine has no room for its plan, and a stroke drawn meanwhile: its
+/// table waits for the synth that plan builds (from the project, without the stroke), and the
+/// stroke ends after that synth plays. The document plays the stroke.
 #[test]
 fn comparing_an_autosave_holds_a_waiting_waveform_edit_until_the_document_plays_again() {
     use rawdawg_dsp::math::rms;
@@ -13370,6 +13371,9 @@ fn comparing_an_autosave_holds_a_waiting_waveform_edit_until_the_document_plays_
     }
     h.app.listen_to_autosave(false);
     assert!(h.app.recompile_pending, "the document's plan waits");
+    // a stroke back to silence meanwhile
+    let sine = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]);
     for _ in 0..4 {
         h.frame(vec![]);
     }
@@ -13379,5 +13383,73 @@ fn comparing_an_autosave_holds_a_waiting_waveform_edit_until_the_document_plays_
         h.frame(vec![]);
     }
     assert!(!h.app.recompile_pending, "the document plays again");
-    assert!(rms(&h.listen_loop()) > 0.01, "with its sine");
+    // the stroke ends (its release; the synth that plays is recorded as holding it)
+    super::waveform::commit_stroke(&mut h.app, instance, &sine);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the document plays the stroke's silence, not the sine its plan was built with: {heard}");
+}
+
+/// Review 6234620738: the morph pad moved while a recovery autosave is compared. Corners: a
+/// silent wavetable (A, also the kept sound and the autosave's) and a sine one (B, C, D), so
+/// moves between them go live. Started at A, then moved toward D while the autosave plays: the
+/// autosave sounds as saved and its synth's fingerprint is left alone; once the document plays
+/// again, it plays the morph.
+#[test]
+fn the_morph_pad_never_changes_an_autosave_being_compared() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let a = wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0);
+    let b = wavetable_sound(&base, vec![sine_cycle()], 0.0);
+    let corners = [a.clone(), b.clone(), b.clone(), b];
+    let refs: [&rawdawg_synthesizer::Patch; 4] = std::array::from_fn(|i| &corners[i]);
+    super::synth_panel::commit_patch(&mut h.app, instance, rawdawg_synthesizer::morph::morph(&refs, 0.0, 0.0).unwrap());
+    h.app.synth_panel.evolve.morph_corners = corners.map(Some);
+    h.app.synth_panel.evolve.show_morph = true;
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    // the autosave (the kept silent sound) compared and listened to
+    h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+    h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave: h.app.project.clone(), changes: vec![], listen_autosave: false });
+    h.app.listen_to_autosave(true);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let autosave_synth = h.app.live_fingerprints.get(&instance).copied();
+    assert!(autosave_synth.is_some());
+    // the synth that plays it (its address: a carried-over synth keeps it)
+    let playing = |h: &Harness| h.engine.as_ref().unwrap().plan().processor_of(instance).map(|(p, _)| std::ptr::from_ref(p).cast::<u8>() as usize);
+    let compared = playing(&h);
+    // the pad: started past A's corner, then moved toward D on the next gesture
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, toward_d) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 200.0, freeze.top() - 30.0));
+    pause(&mut h);
+    h.move_to(near_a);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![egui::Event::PointerMoved(near_a - egui::vec2(60.0, 60.0))]);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a - egui::vec2(60.0, 60.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.evolve.morph_xy, (0.0, 0.0));
+    pause(&mut h);
+    h.click_at(toward_d, egui::PointerButton::Primary);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let moved = h.app.synth_panel.evolve.morph_last.clone().expect("the pad moved");
+    assert!(!super::presets::same_sound(&moved, &a), "the morph moved off the silent corner");
+    assert_eq!(h.app.live_fingerprints.get(&instance).copied(), autosave_synth, "the autosave's synth is not recorded as holding the morph");
+    assert_eq!(playing(&h), compared, "the autosave's synth plays on: not rebuilt by the moves (its notes are not cut)");
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the autosave plays as saved, not the morph: {heard}");
+    // back to the document: it plays the morph being auditioned
+    h.app.listen_to_autosave(false);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "the document plays the morph");
 }

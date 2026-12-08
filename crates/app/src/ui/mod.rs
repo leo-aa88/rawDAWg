@@ -284,8 +284,8 @@ pub(crate) struct App {
     /// Live wavetable channels into running synth instances.
     pub table_senders: HashMap<rawdawg_types::InstanceId, rawdawg_synthesizer::TableSender>,
     /// The plan the engine took last, whose synths `table_senders` reach, plays a recovery
-    /// autosave being compared: the document's wave editor tables wait until a plan of the
-    /// document is taken (review 6234443166).
+    /// autosave being compared: nothing of the document's goes to them (`document_table_sender`;
+    /// reviews 6234443166, 6234620738).
     pub(crate) senders_play_autosave: bool,
     /// Decoded project assets (samples, SoundFonts), synced to the open project.
     pub assets: rawdawg_audio_engine::ProjectAssetCache,
@@ -686,6 +686,17 @@ impl App {
             }
         }
         project
+    }
+
+    /// The table sender of `instance`'s running synth when that synth plays the document. Every
+    /// live table producer (the wave editor, the morph pad) sends through it: while the plan the
+    /// engine took plays a recovery autosave being compared, its synths are the autosave's, which
+    /// must sound as it was saved, so there is none (reviews 6234443166, 6234620738).
+    pub(crate) fn document_table_sender(&mut self, instance: rawdawg_types::InstanceId) -> Option<&mut rawdawg_synthesizer::TableSender> {
+        if self.senders_play_autosave {
+            return None;
+        }
+        self.table_senders.get_mut(&instance)
     }
 
     /// Whether the engine plays a recovery autosave being compared instead of the document:

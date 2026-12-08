@@ -564,6 +564,12 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
     if !app.live_fingerprints.contains_key(&instance) {
         return false;
     }
+    // nor one playing a recovery autosave being compared, which sounds as it was saved: the
+    // audition holds the morph, and the document's next plan plays it (review 6234620738). Its
+    // fingerprint stays: it describes the autosave's synth
+    if app.document_table_sender(instance).is_none() {
+        return false;
+    }
     // the running synth is changed in place from here: the engine must not take it for the
     // sound it was built from (a Cancel, or a full publish of that sound, would carry it over
     // with the morph's changes in it), so the next plan builds it anew (review 6232015963),
@@ -637,7 +643,7 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
     for (li, frame, cycle, remove_dc) in tables {
         // built as the synth builds its own (voice.rs), so it plays as a rebuild would
         let table = Box::new(app.synth_panel.waveform_builder().build(&rawdawg_synthesizer::voice::normalized_cycle(&cycle), remove_dc));
-        let Some(s) = app.table_senders.get_mut(&instance) else { return false };
+        let Some(s) = app.document_table_sender(instance) else { return false };
         if s.send(li, frame, table).is_err() {
             return false;
         }

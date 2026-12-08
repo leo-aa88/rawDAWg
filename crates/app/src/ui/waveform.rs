@@ -177,17 +177,15 @@ pub(crate) fn apply_cycle_live(app: &mut App, instance: InstanceId, layer: usize
 }
 
 fn send_table(app: &mut App, pending: PendingTable) {
-    // the synths play the autosave being compared: the table waits for the document's (as its
-    // parameter changes do, `settle_params`), so the autosave sounds as it was saved
-    if app.senders_play_autosave {
-        app.synth_panel.waveform.pending_table = Some(pending);
-        return;
-    }
     let PendingTable { instance, layer, frame, table, cycle } = pending;
-    // keep only the newest pending table (coalescing)
-    let refused = match app.table_senders.get_mut(&instance) {
+    // the newest table the synth has not taken waits (coalescing): one its queue refused, and one
+    // with no synth of the document to go to (no plan yet, or the engine plays a recovery
+    // autosave being compared). It is checked against the document when a plan of the document
+    // builds that synth (`forget_superseded_table`): a stroke drawn after Listen to Saved, while
+    // the document's plan waits for room, reaches the synth that plan builds without it
+    let refused = match app.document_table_sender(instance) {
         Some(s) => s.send(layer, frame, table).err(),
-        None => None,
+        None => Some(table),
     };
     app.synth_panel.waveform.pending_table = refused.map(|table| PendingTable { instance, layer, frame, table, cycle });
 }
@@ -199,8 +197,7 @@ fn send_table(app: &mut App, pending: PendingTable) {
 /// moved, another project) has not got that cycle there: the table is dropped, as the new synth
 /// already plays that sound (review 6234247120).
 /// The check is against the document's sound (its controls) even for a plan of an autosave
-/// being compared: a table the document no longer wants is dropped, and the rest waits for the
-/// document's synths (`send_table`; review 6234443166).
+/// being compared: what stays waits for the document's synths (`send_table`).
 pub(crate) fn forget_superseded_table(app: &mut App, rebuilt: &[InstanceId]) {
     let mirrors = &app.synth_mirrors;
     app.synth_panel
