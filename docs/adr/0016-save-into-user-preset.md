@@ -135,7 +135,14 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   reach it (`waveform::drop_pending_table`): the synth is built anew from the auditioned sound, and
   the waiting table (the project's already) would overwrite it (review 6232165594). Dropping it also
   drops the synth's fingerprint: the stroke's commit recorded the synth as holding the edit it
-  never got, so no plan may carry that synth over (review 6232287901).
+  never got, so no plan may carry that synth over (review 6232287901). A waiting table belongs to
+  the sound it was cut from: it keeps the cycle it was built from, and when a plan builds a new
+  synth for its instrument it goes on to that synth only while the instrument's sound still holds
+  that cycle at its layer and frame (`waveform::forget_superseded_table`). That keeps a stroke
+  under way when the synth is rebuilt (the audio device restarting); a sound that replaced it (a
+  preset loaded or imported, Undo or Redo, a frame moved, another project) has not got that cycle
+  there, and the new synth already plays that sound, so the table is dropped. A frame index alone
+  cannot tell them apart: it is valid in both sounds (review 6234247120).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -369,6 +376,10 @@ the code restored); `PROGRESS.md` records the runs.
   `a_table_left_waiting_never_reaches_an_audition`,
   `a_morph_move_on_a_frame_motion_is_not_on_stays_silent` (the audio during the change itself),
   `a_waveform_edit_left_waiting_plays_once_an_audition_of_the_same_sound_starts`,
+  `a_waveform_edit_left_waiting_never_reaches_the_sound_an_import_replaced_it_with` (the
+  panel's Import with a full table queue, rendered audio after the retry),
+  `a_waveform_edit_left_waiting_never_reaches_the_sound_undo_brings_back`,
+  `a_waveform_edit_left_waiting_reaches_a_synth_rebuilt_while_the_stroke_goes_on`,
   `the_morph_pad_installs_its_sound_whole_on_a_synth_that_missed_an_edit`,
   `a_held_note_sounds_on_through_a_morph_move_of_several_frames`; `rawdawg-synthesizer`
   `a_frame_that_motion_does_not_read_is_never_heard_while_it_fades`,

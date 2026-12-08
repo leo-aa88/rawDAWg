@@ -793,9 +793,11 @@ impl App {
                             };
                         }
                         self.slots = out.slots;
+                        let rebuilt: Vec<rawdawg_types::InstanceId> = out.table_senders.iter().map(|(id, _)| *id).collect();
                         for (id, sender) in out.table_senders {
                             self.table_senders.insert(id, sender);
                         }
+                        waveform::forget_superseded_table(self, &rebuilt);
                         self.table_senders.retain(|id, _| self.live_fingerprints.contains_key(id));
                     }
                     Err(_) => {

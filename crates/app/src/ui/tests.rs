@@ -13203,3 +13203,89 @@ fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plan
     // what is kept is the plan the engine plays: the earlier ones and the refused ones are gone
     assert_eq!(h.app.record.plan_tempos.len(), 1, "only the plan playing is kept");
 }
+
+/// A synth with a full table queue, a brush's sine left waiting for it, then a preset whose wave
+/// is silent imported with the panel's Import (review 6234247120).
+fn a_sine_stroke_left_waiting(h: &mut Harness) -> rawdawg_types::InstanceId {
+    use rawdawg_dsp::math::rms;
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![silent.clone()], 0.0));
+    play_a_held_note(h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    // the audio thread falls behind: the queue fills (with silence), and a stroke's sine waits
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&silent, true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    instance
+}
+
+#[test]
+fn a_waveform_edit_left_waiting_never_reaches_the_sound_an_import_replaced_it_with() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let before = {
+        let base = h.app.project.channels[0].instrument.state.clone();
+        serde_json::to_vec(&base).unwrap()
+    };
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    // a preset file whose wave (frame 0, as the stroke's) is silent, imported with the panel
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let quiet = wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0);
+    let dir = user_preset_dir(&h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Quiet.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&path, &rawdawg_project::preset::PresetManifest::new_synth("Quiet", &quiet, &[]), &[]).unwrap();
+    press(&mut h, "Save as preset…");
+    h.app.synth_panel.presets.import_path = path.display().to_string();
+    h.frame(vec![]);
+    // (its button is right of its label)
+    let button = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Import").map(|(_, r)| r).max_by(|a, b| a.left().total_cmp(&b.left())).expect("Import");
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &quiet), "Quiet is imported");
+    // the new plan installs, the UI retries what waits, the engine catches up; a fresh note
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the imported silent wave plays, not the replaced sound's sine: {heard}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_waveform_edit_left_waiting_reaches_a_synth_rebuilt_while_the_stroke_goes_on() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    // mid-stroke, the plan builds the synth anew from the project (which has no stroke yet), as
+    // when the audio device restarts
+    h.app.live_fingerprints.remove(&instance);
+    h.app.recompile();
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "the new synth plays the stroke's sine, which the controls show");
+}
+
+#[test]
+fn a_waveform_edit_left_waiting_never_reaches_the_sound_undo_brings_back() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let silent = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    // the stroke undone before its table got through: the silent wave is back
+    h.app.undo();
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "Undo's silent wave plays, not the undone stroke's sine: {heard}");
+}
