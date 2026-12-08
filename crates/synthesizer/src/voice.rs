@@ -34,6 +34,10 @@ pub struct LayerEngine {
     /// on the new table): frames updated in different callbacks each fade on their own. Room for
     /// one per frame is allocated when the layer is built; finished ones go to the retire queue.
     pub prev_frames: Vec<(usize, Box<MipTable>, f32)>,
+    /// The newest table for a frame that arrived while it was fading: it waits there (one per
+    /// frame, a newer one replaces it) and the frame fades on to it once the running fade ends,
+    /// so the sound never jumps (review 6232603691). Room for one per frame, allocated when built.
+    pub next_frames: Vec<(usize, Box<MipTable>)>,
     pub fading: bool,
     /// The least progress of the frames still fading (1 = settled), and the per-sample step.
     pub xfade: f32,
@@ -81,6 +85,7 @@ impl LayerEngine {
             unison_detune_cents: 0.0,
             unison_spread: 0.0,
             prev_frames: Vec::with_capacity(1),
+            next_frames: Vec::with_capacity(1),
             fading: false,
             xfade: 1.0,
             xfade_step: 0.0,
@@ -116,6 +121,7 @@ impl LayerEngine {
             unison_detune_cents: 0.0,
             unison_spread: 0.0,
             prev_frames: Vec::with_capacity(layer.generator.frames().len().max(1)),
+            next_frames: Vec::with_capacity(layer.generator.frames().len().max(1)),
             fading: false,
             xfade: 1.0,
             xfade_step: 0.0,
@@ -153,9 +159,17 @@ impl LayerEngine {
         }
     }
 
+    /// How many tables this layer's fades will still hand to the retire path: each fading frame's
+    /// old table, and for each table waiting to be faded to, the one it will replace. At most two
+    /// per frame, which the synth reserves room for (`Synth::poll_tables`).
+    pub fn owed_tables(&self) -> usize {
+        self.prev_frames.len() + self.next_frames.len()
+    }
+
     /// RT: install a new table for `frame`, crossfading that frame from its replaced table. A
-    /// frame already fading keeps fading from its oldest table (the one in between is retired).
-    /// Without room to keep the replaced table (never once built: one per frame), it switches.
+    /// table arriving while its frame fades waits for that fade to end (the newest waits: an
+    /// older waiting one is retired), then the frame fades on to it: no jump. Without room for
+    /// either (never once built: one each per frame), the table goes straight to `retire`.
     pub fn install_table(&mut self, frame: usize, table: Box<MipTable>, sample_rate: f32, retire: &mut dyn FnMut(Box<MipTable>)) {
         match &mut self.kind {
             LayerKind::Table { frames, .. } => {
@@ -164,11 +178,19 @@ impl LayerEngine {
                     return;
                 }
                 let f = frame.min(frames.len() - 1);
+                if self.prev_frames.iter().any(|(i, ..)| *i == f) {
+                    if let Some(waiting) = self.next_frames.iter_mut().find(|(i, _)| *i == f) {
+                        retire(std::mem::replace(&mut waiting.1, table));
+                    } else if self.next_frames.len() < self.next_frames.capacity() {
+                        self.next_frames.push((f, table));
+                    } else {
+                        retire(table);
+                    }
+                    return;
+                }
                 // swap the edited frame in place (no allocation) and keep the old one for the fade
                 let replaced = std::mem::replace(&mut frames[f], table);
-                if self.prev_frames.iter().any(|(i, ..)| *i == f) {
-                    retire(replaced);
-                } else if self.prev_frames.len() < self.prev_frames.capacity() {
+                if self.prev_frames.len() < self.prev_frames.capacity() {
                     self.prev_frames.push((f, replaced, 0.0));
                 } else {
                     retire(replaced);
@@ -186,21 +208,47 @@ impl LayerEngine {
         }
     }
 
-    /// RT: advance every frame's crossfade by `samples`; finished sources go to `retire`.
+    /// RT: advance every frame's crossfade by `samples`. A finished fade's old table goes to
+    /// `retire`; a frame with a table waiting then fades on to it from where it is.
     #[inline]
     pub fn tick_xfade(&mut self, samples: usize, retire: &mut dyn FnMut(Box<MipTable>)) {
         if !self.fading {
             return;
         }
         let step = self.xfade_step * samples as f32;
+        let LayerKind::Table { frames, .. } = &mut self.kind else {
+            // (only wavetable layers fade)
+            while let Some((_, t, _)) = self.prev_frames.pop() {
+                retire(t);
+            }
+            while let Some((_, t)) = self.next_frames.pop() {
+                retire(t);
+            }
+            self.fading = false;
+            self.xfade = 1.0;
+            return;
+        };
         let mut k = 0;
         while k < self.prev_frames.len() {
             self.prev_frames[k].2 += step;
-            if self.prev_frames[k].2 >= 1.0 {
-                let (_, t, _) = self.prev_frames.swap_remove(k);
-                retire(t);
-            } else {
+            if self.prev_frames[k].2 < 1.0 {
                 k += 1;
+                continue;
+            }
+            let f = self.prev_frames[k].0;
+            match self.next_frames.iter().position(|(i, _)| *i == f) {
+                Some(n) => {
+                    // fully on the target now: it is the source of the next fade
+                    let (_, waiting) = self.next_frames.swap_remove(n);
+                    let target = std::mem::replace(&mut frames[f], waiting);
+                    retire(std::mem::replace(&mut self.prev_frames[k].1, target));
+                    self.prev_frames[k].2 = 0.0;
+                    k += 1;
+                }
+                None => {
+                    let (_, t, _) = self.prev_frames.swap_remove(k);
+                    retire(t);
+                }
             }
         }
         self.xfade = self.prev_frames.iter().map(|(.., x)| *x).fold(1.0, f32::min);

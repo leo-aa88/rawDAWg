@@ -83,6 +83,10 @@ impl Default for Synth {
     }
 }
 
+/// Room for the tables a synth's fades may park at once: every frame of every layer fading from
+/// an old table, each with a table waiting to fade to (`poll_tables`).
+const RETIRE_ROOM: usize = crate::patch::MAX_LAYERS * crate::patch::MAX_FRAMES * 2;
+
 impl Synth {
     pub fn new(patch: Patch) -> Self {
         let layers = std::array::from_fn(|_| LayerEngine::disabled());
@@ -90,7 +94,8 @@ impl Synth {
             patch,
             layers,
             inbox: None,
-            pending_retire: Vec::with_capacity(crate::tables::TABLE_QUEUE_DEPTH * 4),
+            // every frame of every layer fading with a table waiting: what the synth may owe
+            pending_retire: Vec::with_capacity(RETIRE_ROOM),
             tables: None,
             voices: Vec::new(),
             sustain: SustainTable::new(),
@@ -201,7 +206,11 @@ impl Synth {
         }
     }
 
-    /// RT: apply queued table updates and park finished crossfades for retirement.
+    /// RT: apply queued table updates and park finished crossfades for retirement. Retiring never
+    /// grows `pending_retire` (QUAL-01, review 6232603691): a table is taken only while the retire
+    /// queue has room, so one it replaces outright goes there; only fades park tables, and at most
+    /// one old table per frame fades with at most one waiting to (`LayerEngine::owed_tables`),
+    /// which is the room reserved (`RETIRE_ROOM`).
     fn poll_tables(&mut self) {
         let Some(inbox) = self.inbox.as_mut() else { return };
         while let Some(t) = self.pending_retire.pop() {
@@ -218,15 +227,15 @@ impl Synth {
                 return;
             }
             let Some(update) = inbox.pop() else { return };
-            if update.layer >= layers.len() {
-                let _ = inbox.retire(update.table);
-                continue;
-            }
             let mut retire = |t: Box<MipTable>| {
                 if let Err(t) = inbox.retire(t) {
                     pending.push(t);
                 }
             };
+            if update.layer >= layers.len() {
+                retire(update.table);
+                continue;
+            }
             layers[update.layer].install_table(update.frame, update.table, sr, &mut retire);
         }
     }
