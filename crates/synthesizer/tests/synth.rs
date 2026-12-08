@@ -834,3 +834,207 @@ fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal_and_a_patch_chan
     let buf = h.render(48_000, 256, &[(0, TimedEvent::note_on(0, src, 0, 2, 60, 1.0)), (2_000, TimedEvent::note_off(0, src, 0, 2, 60))]);
     assert!(rms(&buf[40_000..]) > 0.02, "the pedal still holds the note");
 }
+
+/// A wavetable `Layer` of `frames` at Motion `position`.
+fn wavetable_layer(frames: Vec<Vec<f32>>, position: f32) -> Layer {
+    let mut layer = Layer::basic(rawdawg_dsp::oscillator::BasicWave::Sine);
+    layer.generator = Generator::Wavetable { cycle: frames[0].clone(), remove_dc: true, frames, position };
+    layer
+}
+
+/// Samples a table crossfade takes at `SR`.
+fn xfade_samples() -> usize {
+    (rawdawg_synthesizer::voice::TABLE_XFADE_S * SR as f32).ceil() as usize
+}
+
+#[test]
+fn a_frame_that_motion_does_not_read_is_never_heard_while_it_fades() {
+    use rawdawg_dsp::wavetable::{CYCLE_LEN, TableBuilder, cycles};
+    use rawdawg_synthesizer::voice::LayerEngine;
+    let silent = vec![0.0; CYCLE_LEN];
+    let mut e = LayerEngine::build(&wavetable_layer(vec![silent.clone(), cycles::sine()], 0.0));
+    let mut retired = 0;
+    let mut retire = |_t| retired += 1;
+    // the second frame replaced (by a square) while Motion reads the first, silent one
+    let square = Box::new(TableBuilder::new().build(&cycles::square(), true));
+    e.install_table(1, square, SR as f32, &mut retire);
+    assert!(e.fading);
+    for step in 0..xfade_samples() + 8 {
+        for k in 0..16 {
+            let v = e.read_table(0, k as f64 / 16.0, 0.0);
+            assert!(v.abs() < 1e-6, "Motion 0% reads the silent frame only, also while frame 2 fades (sample {step}: {v})");
+        }
+        e.tick_xfade(1, &mut retire);
+    }
+    assert!(!e.fading && e.prev_frames.is_empty());
+    assert_eq!(retired, 1, "the replaced table goes back for deallocation");
+}
+
+#[test]
+fn frames_updated_one_after_the_other_each_fade_from_their_own_table() {
+    use rawdawg_dsp::wavetable::{CYCLE_LEN, TableBuilder, cycles};
+    use rawdawg_synthesizer::voice::LayerEngine;
+    let silent = vec![0.0; CYCLE_LEN];
+    let mut e = LayerEngine::build(&wavetable_layer(vec![silent.clone(), silent.clone()], 1.0));
+    assert!(e.prev_frames.capacity() >= 2, "room for one fade per frame, allocated when built");
+    let mut retire = |_t| {};
+    let sine = TableBuilder::new().build(&cycles::sine(), true);
+    let phase = 0.25;
+    let full = sine.read(0, phase);
+    // frame 1 starts fading to a sine; half way through, frame 2 starts too
+    e.install_table(0, Box::new(sine.clone()), SR as f32, &mut retire);
+    e.tick_xfade(xfade_samples() / 2, &mut retire);
+    e.install_table(1, Box::new(sine.clone()), SR as f32, &mut retire);
+    // at Motion 100% (frame 2): it starts from its own old (silent) table, with no jump
+    assert!(e.read_table(0, phase, 1.0).abs() < 1e-6, "frame 2 starts from silence: {}", e.read_table(0, phase, 1.0));
+    // at Motion 0% (frame 1): half way to the sine, as before frame 2 was replaced
+    let got = e.read_table(0, phase, 0.0);
+    assert!((got - full * 0.5).abs() < 0.05 * full.abs(), "frame 1 keeps its own fade: {got} vs {}", full * 0.5);
+    // a second update of frame 1 while it fades waits for that fade (see the next test)
+    e.install_table(0, Box::new(sine.clone()), SR as f32, &mut retire);
+    assert_eq!((e.prev_frames.len(), e.next_frames.len()), (2, 1), "one fade per frame, one table waiting");
+    // (the waiting table's fade starts once the running one ends, in the next tick)
+    e.tick_xfade(xfade_samples() * 2, &mut retire);
+    e.tick_xfade(xfade_samples() * 2, &mut retire);
+    assert!(!e.fading);
+    assert!((e.read_table(0, phase, 1.0) - full).abs() < 1e-6);
+}
+
+#[test]
+fn a_frame_replaced_again_while_it_fades_moves_on_without_a_jump() {
+    use rawdawg_dsp::wavetable::{CYCLE_LEN, TableBuilder, cycles};
+    use rawdawg_synthesizer::voice::LayerEngine;
+    let silent = vec![0.0; CYCLE_LEN];
+    let mut e = LayerEngine::build(&wavetable_layer(vec![silent.clone(), silent.clone()], 0.0));
+    let mut retired = 0;
+    let mut retire = |_t| retired += 1;
+    let mut b = TableBuilder::new();
+    let phase = 0.25; // the sine's peak
+    // silence fading toward a sine; half way through, silence again (a third, distinct table)
+    e.install_table(0, Box::new(b.build(&cycles::sine(), true)), SR as f32, &mut retire);
+    e.tick_xfade(xfade_samples() / 2, &mut retire);
+    let before = e.read_table(0, phase, 0.0);
+    assert!(before > 0.3, "half way to the sine: {before}");
+    e.install_table(0, Box::new(b.build(&silent, true)), SR as f32, &mut retire);
+    let after = e.read_table(0, phase, 0.0);
+    assert_eq!(after, before, "no jump when the new table arrives");
+    assert_eq!(e.next_frames.len(), 1, "it waits for the running fade");
+    assert_eq!(e.owed_tables(), 2, "at most two tables owed per frame: the old one and the one the waiting table replaces");
+    // the fade goes on to the sine, then on to the silence: never a step larger than a fade's
+    let mut last = after;
+    let mut largest = 0.0f32;
+    for _ in 0..3 * xfade_samples() {
+        e.tick_xfade(1, &mut retire);
+        let v = e.read_table(0, phase, 0.0);
+        largest = largest.max((v - last).abs());
+        last = v;
+    }
+    assert!(largest < 0.01, "smooth all the way: largest step {largest}");
+    assert!(last.abs() < 1e-6, "ends on the last table sent (silence): {last}");
+    assert!(!e.fading && e.next_frames.is_empty());
+    assert_eq!(retired, 2, "the two replaced tables went back");
+}
+
+#[test]
+fn a_burst_of_table_updates_never_allocates_on_the_audio_thread() {
+    use rawdawg_dsp::wavetable::{CYCLE_LEN, TableBuilder, cycles};
+    use rawdawg_synthesizer::patch::{MAX_FRAMES, MAX_LAYERS};
+    use rawdawg_synthesizer::table_channel;
+    // every layer a wavetable of the most frames: the most fades a synth can run
+    let mut patch = Patch::default();
+    let frames: Vec<Vec<f32>> = (0..MAX_FRAMES).map(|_| cycles::sine()).collect();
+    patch.layers = (0..MAX_LAYERS).map(|_| wavetable_layer(frames.clone(), 0.5)).collect();
+    patch.validate().expect("a valid patch");
+    let (mut sender, inbox) = table_channel();
+    let mut synth = Synth::new(patch);
+    synth.set_table_inbox(inbox);
+    synth.prepare(&PrepareSpec::new(SR, 2048, BusLayout::Stereo)).unwrap();
+    let mut h = Harness { synth, l: vec![0.0; 2048], r: vec![0.0; 2048], transport: TransportView::stopped(SR) };
+    h.render(2048, 256, &[(0, on(1, 48, 1.0))]);
+    let mut b = TableBuilder::new();
+    let tables: Vec<rawdawg_dsp::wavetable::MipTable> = [cycles::square(), cycles::saw(), vec![0.0; CYCLE_LEN]].iter().map(|c| b.build(c, true)).collect();
+    // a burst: eight updates to distinct frames before each short callback, nothing collecting
+    // the retired tables, then a long callback in which every fade ends; again and again
+    let sizes = [32usize, 32, 32, 32, 32, 384, 17, 64, 1024, 5];
+    let mut allocs = 0;
+    let mut slot = 0usize;
+    for round in 0..200 {
+        for _ in 0..8 {
+            let (layer, frame) = (slot % MAX_LAYERS, (slot / MAX_LAYERS) % MAX_FRAMES);
+            // (the queue refuses what does not fit: the updates wait, as the app's do)
+            let _ = sender.send(layer, frame, Box::new(tables[slot % tables.len()].clone()));
+            slot += 1;
+        }
+        let n = sizes[round % sizes.len()];
+        let (_, a) = measure_rt(|| {
+            let mut outs: [&mut [f32]; 2] = [&mut h.l[..n], &mut h.r[..n]];
+            let mut ctx = ProcessContext { audio: AudioBlock::output_only(n, &mut outs), events: &[], transport: &h.transport };
+            h.synth.process(&mut ctx);
+        });
+        allocs += a;
+    }
+    assert_eq!(allocs, 0, "no allocation in the callback, whatever the burst");
+    // once the app collects, every table comes back and the queue moves again
+    let mut back = 0;
+    for _ in 0..400 {
+        back += sender.collect_retired();
+        h.block(256, &[]);
+    }
+    assert!(back > 0, "the replaced tables come back for deallocation");
+    assert!(h.l[..256].iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn a_table_update_naming_no_frame_comes_back_instead_of_being_freed_in_the_callback() {
+    use rawdawg_dsp::wavetable::{CYCLE_LEN, TableBuilder};
+    use rawdawg_synthesizer::patch::MAX_FRAMES;
+    use rawdawg_synthesizer::table_channel;
+    let (mut sender, inbox) = table_channel();
+    let mut synth = Synth::new(Patch::default());
+    synth.set_table_inbox(inbox);
+    synth.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    let mut h = Harness { synth, l: vec![0.0; 256], r: vec![0.0; 256], transport: TransportView::stopped(SR) };
+    let silent = TableBuilder::new().build(&vec![0.0; CYCLE_LEN], true);
+    // more than the retire queue holds, nothing collecting: each one's table must wait, not be
+    // freed on the audio thread
+    let mut sent = 0;
+    let mut allocs = 0;
+    for _ in 0..4 {
+        while sender.send(0, MAX_FRAMES, Box::new(silent.clone())).is_ok() {
+            sent += 1;
+        }
+        let (_, a) = measure_rt(|| {
+            let mut outs: [&mut [f32]; 2] = [&mut h.l[..256], &mut h.r[..256]];
+            let mut ctx = ProcessContext { audio: AudioBlock::output_only(256, &mut outs), events: &[], transport: &h.transport };
+            h.synth.process(&mut ctx);
+        });
+        allocs += a;
+    }
+    assert!(sent > 16, "more updates than the retire queue holds: {sent}");
+    assert_eq!(allocs, 0, "no table freed in the callback");
+    let mut back = 0;
+    for _ in 0..20 {
+        back += sender.collect_retired();
+        h.block(256, &[]);
+    }
+    assert_eq!(back, sent, "every table sent came back to be freed off the audio thread");
+}
+
+#[test]
+fn a_table_for_a_frame_the_layer_does_not_have_edits_no_other_frame() {
+    use rawdawg_dsp::wavetable::{CYCLE_LEN, TableBuilder, cycles};
+    use rawdawg_synthesizer::voice::LayerEngine;
+    let silent = vec![0.0; CYCLE_LEN];
+    // two silent frames, Motion on the last
+    let mut e = LayerEngine::build(&wavetable_layer(vec![silent.clone(), silent.clone()], 1.0));
+    let mut retired = 0;
+    let mut retire = |_t| retired += 1;
+    let sine = Box::new(TableBuilder::new().build(&cycles::sine(), true));
+    // a stale update for frame 2 (the sound had three)
+    e.install_table(2, sine, SR as f32, &mut retire);
+    assert!(!e.fading, "no frame fades");
+    e.tick_xfade(xfade_samples() * 2, &mut retire);
+    assert_eq!(retired, 1, "the table goes back");
+    let peak = (0..64).map(|i| e.read_table(0, i as f64 / 64.0, 1.0).abs()).fold(0.0f32, f32::max);
+    assert!(peak < 1e-6, "the last frame is still silent: {peak}");
+}

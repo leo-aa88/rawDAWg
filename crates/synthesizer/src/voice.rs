@@ -30,11 +30,16 @@ pub struct LayerEngine {
     pub unison: usize,
     pub unison_detune_cents: f32,
     pub unison_spread: f32,
-    /// Previous frame table during a crossfade (capacity 1, allocated once; drained
-    /// into the retire queue when the fade completes).
-    pub prev_frames: Vec<Box<MipTable>>,
+    /// The replaced table of each frame still crossfading, with its own progress 0..1 (1 = fully
+    /// on the new table): frames updated in different callbacks each fade on their own. Room for
+    /// one per frame is allocated when the layer is built; finished ones go to the retire queue.
+    pub prev_frames: Vec<(usize, Box<MipTable>, f32)>,
+    /// The newest table for a frame that arrived while it was fading: it waits there (one per
+    /// frame, a newer one replaces it) and the frame fades on to it once the running fade ends,
+    /// so the sound never jumps (review 6232603691). Room for one per frame, allocated when built.
+    pub next_frames: Vec<(usize, Box<MipTable>)>,
     pub fading: bool,
-    /// Crossfade position 0..1 (1 = fully on the new table) and per-sample step.
+    /// The least progress of the frames still fading (1 = settled), and the per-sample step.
     pub xfade: f32,
     pub xfade_step: f32,
 }
@@ -80,6 +85,7 @@ impl LayerEngine {
             unison_detune_cents: 0.0,
             unison_spread: 0.0,
             prev_frames: Vec::with_capacity(1),
+            next_frames: Vec::with_capacity(1),
             fading: false,
             xfade: 1.0,
             xfade_step: 0.0,
@@ -91,8 +97,8 @@ impl LayerEngine {
         let mut b = TableBuilder::new();
         let kind = match &layer.generator {
             Generator::Basic { wave, pulse_width } => LayerKind::Basic { wave: *wave, pulse_width: f64::from(*pulse_width) },
-            Generator::Wavetable { remove_dc, position, .. } => {
-                let frames = layer.generator.frames().iter().map(|c| Box::new(b.build(&normalized_cycle(c), *remove_dc))).collect();
+            Generator::Wavetable { position, .. } => {
+                let frames = (0..layer.generator.frames().len()).filter_map(|i| table_source(&layer.generator, i)).map(|s| Box::new(build_table(&mut b, s))).collect();
                 LayerKind::Table { frames, position: *position }
             }
             Generator::Fm(s) => LayerKind::Fm(*s),
@@ -100,7 +106,10 @@ impl LayerEngine {
                 let cycle = crate::sculpt::synthesize(&crate::sculpt::Harmonics { magnitude: pad_dc(&s.amplitudes), phase: pad_dc(&s.phases) });
                 LayerKind::Additive { settings: s.clone(), table: Box::new(b.build(&normalized_cycle(&cycle), true)) }
             }
-            Generator::Granular { settings, source } => LayerKind::Granular { settings: *settings, source: Box::new(b.build(&normalized_cycle(source), true)) },
+            Generator::Granular { settings, source } => {
+                let source = build_table(&mut b, table_source(&layer.generator, 0).unwrap_or((source, true)));
+                LayerKind::Granular { settings: *settings, source: Box::new(source) }
+            }
             Generator::Pluck(s) => LayerKind::Pluck(*s),
         };
         let mut e = Self {
@@ -114,7 +123,8 @@ impl LayerEngine {
             unison: 1,
             unison_detune_cents: 0.0,
             unison_spread: 0.0,
-            prev_frames: Vec::with_capacity(1),
+            prev_frames: Vec::with_capacity(layer.generator.frames().len().max(1)),
+            next_frames: Vec::with_capacity(layer.generator.frames().len().max(1)),
             fading: false,
             xfade: 1.0,
             xfade_step: 0.0,
@@ -152,31 +162,47 @@ impl LayerEngine {
         }
     }
 
-    /// RT: install a new table for `frame`, starting a crossfade. Returns tables that
-    /// must be retired now (a previous crossfade still running, or a replaced table
-    /// when the layer is not a wavetable).
+    /// How many tables this layer's fades will still hand to the retire path: each fading frame's
+    /// old table, and for each table waiting to be faded to, the one it will replace. At most two
+    /// per frame. The synth counts them against its retirement room (`Synth::poll_tables`).
+    pub fn owed_tables(&self) -> usize {
+        self.prev_frames.len() + self.next_frames.len()
+    }
+
+    /// RT: install a new table for `frame`, crossfading that frame from its replaced table. A
+    /// table arriving while its frame fades waits for that fade to end (the newest waits: an
+    /// older waiting one is retired), then the frame fades on to it: no jump. Without room for
+    /// either (never once built: one each per frame), the table goes straight to `retire`, as does
+    /// one for a frame the layer does not have: a stale index never edits a neighbouring frame
+    /// (review 6234443166).
     pub fn install_table(&mut self, frame: usize, table: Box<MipTable>, sample_rate: f32, retire: &mut dyn FnMut(Box<MipTable>)) {
         match &mut self.kind {
             LayerKind::Table { frames, .. } => {
-                // a fade still running: retire its source first (capacity stays allocated)
-                while let Some(t) = self.prev_frames.pop() {
-                    retire(t);
-                }
-                if frames.is_empty() {
+                if frame >= frames.len() {
                     retire(table);
                     return;
                 }
-                let f = frame.min(frames.len() - 1);
-                // swap the edited frame in place (no allocation) and keep the old one for the fade
-                let replaced = std::mem::replace(&mut frames[f], table);
-                if self.prev_frames.capacity() == 0 {
-                    retire(replaced); // cannot hold it without allocating: hard switch
-                    self.fading = false;
+                let f = frame;
+                if self.prev_frames.iter().any(|(i, ..)| *i == f) {
+                    if let Some(waiting) = self.next_frames.iter_mut().find(|(i, _)| *i == f) {
+                        retire(std::mem::replace(&mut waiting.1, table));
+                    } else if self.next_frames.len() < self.next_frames.capacity() {
+                        self.next_frames.push((f, table));
+                    } else {
+                        retire(table);
+                    }
                     return;
                 }
-                self.prev_frames.push(replaced);
+                // swap the edited frame in place (no allocation) and keep the old one for the fade
+                let replaced = std::mem::replace(&mut frames[f], table);
+                if self.prev_frames.len() < self.prev_frames.capacity() {
+                    self.prev_frames.push((f, replaced, 0.0));
+                } else {
+                    retire(replaced);
+                    return;
+                }
                 self.fading = true;
-                self.xfade = 0.0;
+                self.xfade = self.prev_frames.iter().map(|(.., x)| *x).fold(1.0, f32::min);
                 self.xfade_step = 1.0 / (TABLE_XFADE_S * sample_rate).max(1.0);
             }
             LayerKind::Additive { table: t, .. } | LayerKind::Granular { source: t, .. } => {
@@ -187,33 +213,82 @@ impl LayerEngine {
         }
     }
 
-    /// RT: advance the crossfade by `samples`; finished sources go to `retire`.
+    /// RT: advance every frame's crossfade by `samples`. A finished fade's old table goes to
+    /// `retire`; a frame with a table waiting then fades on to it from where it is.
     #[inline]
     pub fn tick_xfade(&mut self, samples: usize, retire: &mut dyn FnMut(Box<MipTable>)) {
-        if self.fading {
-            self.xfade += self.xfade_step * samples as f32;
-            if self.xfade >= 1.0 {
-                self.xfade = 1.0;
-                self.fading = false;
-                while let Some(t) = self.prev_frames.pop() {
+        if !self.fading {
+            return;
+        }
+        let step = self.xfade_step * samples as f32;
+        let LayerKind::Table { frames, .. } = &mut self.kind else {
+            // (only wavetable layers fade)
+            while let Some((_, t, _)) = self.prev_frames.pop() {
+                retire(t);
+            }
+            while let Some((_, t)) = self.next_frames.pop() {
+                retire(t);
+            }
+            self.fading = false;
+            self.xfade = 1.0;
+            return;
+        };
+        let mut k = 0;
+        while k < self.prev_frames.len() {
+            self.prev_frames[k].2 += step;
+            if self.prev_frames[k].2 < 1.0 {
+                k += 1;
+                continue;
+            }
+            let f = self.prev_frames[k].0;
+            match self.next_frames.iter().position(|(i, _)| *i == f) {
+                Some(n) => {
+                    // fully on the target now: it is the source of the next fade
+                    let (_, waiting) = self.next_frames.swap_remove(n);
+                    let target = std::mem::replace(&mut frames[f], waiting);
+                    retire(std::mem::replace(&mut self.prev_frames[k].1, target));
+                    self.prev_frames[k].2 = 0.0;
+                    k += 1;
+                }
+                None => {
+                    let (_, t, _) = self.prev_frames.swap_remove(k);
                     retire(t);
                 }
             }
         }
+        self.xfade = self.prev_frames.iter().map(|(.., x)| *x).fold(1.0, f32::min);
+        self.fading = !self.prev_frames.is_empty();
     }
 
-    /// RT: read the layer's frames at phase/position, honoring a running crossfade.
+    /// RT: read the layer's frames at phase/position, honoring the crossfades running. Only the
+    /// frames the position reads are heard, each between its old and new table: a frame Motion
+    /// is not on is not heard while it fades.
     #[inline]
     pub fn read_table(&self, level: usize, phase: f64, position: f32) -> f32 {
         let LayerKind::Table { frames, .. } = &self.kind else { return 0.0 };
-        let v = read_frames(frames, level, phase, position);
-        if self.fading
-            && let Some(prev) = self.prev_frames.first()
-        {
-            let a = prev.read(level, phase);
-            a + (v - a) * self.xfade
-        } else {
-            v
+        if !self.fading {
+            return read_frames(frames, level, phase, position);
+        }
+        let read = |i: usize| {
+            let v = frames[i].read(level, phase);
+            match self.prev_frames.iter().find(|(f, ..)| *f == i) {
+                Some((_, old, x)) => {
+                    let a = old.read(level, phase);
+                    a + (v - a) * *x
+                }
+                None => v,
+            }
+        };
+        match frames.len() {
+            0 => 0.0,
+            1 => read(0),
+            n => {
+                let p = position.clamp(0.0, 1.0) * (n - 1) as f32;
+                let i = (p as usize).min(n - 2);
+                let f = p - i as f32;
+                let (a, b) = (read(i), read(i + 1));
+                a + (b - a) * f
+            }
         }
     }
 }
@@ -227,8 +302,26 @@ fn pad_dc(v: &[f32]) -> Vec<f32> {
 }
 
 /// Peak guard: cycles above full scale are scaled down for playback; the stored
-/// cycle stays editable (reversible representation).
-fn normalized_cycle(c: &[f32]) -> Vec<f32> {
+/// cycle stays editable (reversible representation). A table sent to a running synth is built
+/// from this too, so it plays as the table a rebuild makes.
+/// What the table a layer plays at `frame` is built from: the cycle (a wavetable's frame as the
+/// synth reads its frames, or a granular source, whatever the frame) and whether its DC is
+/// removed. `LayerEngine::build` builds every such table from it with [`build_table`], and a live
+/// table update must be built the same way to play as a rebuild would (review 6234939784).
+pub fn table_source(generator: &Generator, frame: usize) -> Option<(&[f32], bool)> {
+    match generator {
+        Generator::Wavetable { remove_dc, .. } => generator.frames().get(frame).map(|c| (*c, *remove_dc)),
+        Generator::Granular { source, .. } => Some((source.as_slice(), true)),
+        _ => None,
+    }
+}
+
+/// Non-RT: the table for a [`table_source`].
+pub fn build_table(builder: &mut TableBuilder, (cycle, remove_dc): (&[f32], bool)) -> MipTable {
+    builder.build(&normalized_cycle(cycle), remove_dc)
+}
+
+pub fn normalized_cycle(c: &[f32]) -> Vec<f32> {
     let peak = rawdawg_dsp::math::peak(c);
     if peak > 1.0 { c.iter().map(|s| s / peak).collect() } else { c.to_vec() }
 }

@@ -746,6 +746,10 @@ impl App {
         let Some(job) = self.files.save_job.take() else { return false };
         // the project can change again
         self.history.release();
+        // a preset save that finished while the project was held changes its link now: it is a
+        // revision after the one just written, so the project stays unsaved and a close waiting
+        // for this save asks about it
+        super::presets::settle_saved_presets(self);
         let finished = self.finish_save(job.plan, outcome);
         // a copy kept for the user to decide about (the replaced project the trash refused, or
         // both projects after a replace that could not be undone): said before anything leaves
@@ -765,13 +769,13 @@ impl App {
                 if leaving {
                     self.commit_deferred_edits();
                 }
-                let note = "Changes came in while saving (a controller or a plugin window); save them too?";
+                let note = "Changes came in while saving (a controller, a plugin window or a preset save); save them too?";
                 if !self.history.is_dirty() {
+                    // the whole operation is done (its trash step too): a close waiting for it is
+                    // decided where every close that waited for saves is (it waits on for a preset
+                    // save still to answer)
                     if self.files.close_after_save {
-                        // the whole operation is done (its trash step too): rawDAWg closes
-                        self.files.close_after_save = false;
-                        self.files.closing = true;
-                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                        self.decide_close(ctx);
                     } else if let Some(next) = self.files.open_after_save.take() {
                         self.open_project_checked(next);
                     }
@@ -918,6 +922,35 @@ impl App {
             self.synth_panel.presets.close_after_save = true;
             ctx.request_repaint();
         }
+    }
+
+    /// The one place a close that waited for saves goes on (ADR 0016), at the end of each frame
+    /// after the saves' answers and the frame's input: once no save it waited for (a project Save
+    /// As, a preset save) is running, no question or Save As window it opened is open, and it is
+    /// still asked for (an answer that needs the user took it back). The saves only report. The
+    /// close then passes `guard_close` like any other, so unsaved changes are asked about.
+    pub(crate) fn decide_close(&mut self, ctx: &egui::Context) {
+        let after_save_as = self.files.close_after_save;
+        if !after_save_as && !self.synth_panel.presets.close_after_save {
+            return;
+        }
+        if self.files.save_job.is_some() || self.files.close_prompt || (after_save_as && self.files.dialog.is_some()) {
+            return;
+        }
+        if self.synth_panel.presets.save.is_some() {
+            // the Save As is done (its window with it): the close waits for the preset save alone,
+            // whose answer is read at the end of the frame
+            if after_save_as {
+                self.files.close_after_save = false;
+                self.synth_panel.presets.close_after_save = true;
+            }
+            return;
+        }
+        self.files.close_after_save = false;
+        self.synth_panel.presets.close_after_save = false;
+        // a Save As that ends a close has taken in the edits made while it wrote
+        self.files.closing = after_save_as;
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
     }
 
     /// The user took the close back (Cancel or Escape on the unsaved-changes question, a Save As

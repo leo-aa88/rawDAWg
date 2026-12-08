@@ -21,11 +21,115 @@ pub(crate) struct SynthPanelState {
     pub evolve: super::evolve::EvolveState,
     pub presets: super::presets::PresetBrowserState,
     pub graph: super::graph_editor::GraphEditorState,
+    /// The sound being auditioned, at most one in the window (ADR 0016).
+    pub audition: Option<Audition>,
+}
+
+/// A sound being auditioned: never part of the project. The engine plays it in place of the
+/// instrument's sound (`App::engine_project`) and the panel shows it, read-only (the instrument's
+/// sound edits are held), until Load or Use sound commits it or Cancel drops it.
+#[derive(Clone, Debug)]
+pub(crate) struct Audition {
+    pub instance: InstanceId,
+    pub patch: rawdawg_synthesizer::Patch,
+    pub source: AuditionSource,
+}
+
+/// Which panel started an audition.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AuditionSource {
+    /// The preset browser, with the 👤 preset it is (its Load links that preset).
+    Preset(Option<rawdawg_project::PresetRef>),
+    /// An Evolve card or the parent.
+    Evolve,
+    /// The XY morph pad: its moves after the first reach the running processor live, so the pad
+    /// keeps them live only in an audition of its own (its first move installs the whole sound).
+    Morph,
 }
 
 impl Default for SynthPanelState {
     fn default() -> Self {
-        Self { gesture: None, advanced: false, waveform: Default::default(), evolve: super::evolve::EvolveState::new(), presets: Default::default(), graph: Default::default() }
+        Self {
+            gesture: None,
+            advanced: false,
+            waveform: Default::default(),
+            evolve: super::evolve::EvolveState::new(),
+            presets: Default::default(),
+            graph: Default::default(),
+            audition: None,
+        }
+    }
+}
+
+/// Why an auditioned instrument's sound controls are held.
+pub(crate) const HELD: &str = "Load or Cancel the preview to edit this sound";
+
+/// The instrument being auditioned, if any: its sound edits are held.
+pub(crate) fn auditioned(app: &App) -> Option<InstanceId> {
+    app.synth_panel.audition.as_ref().map(|a| a.instance)
+}
+
+/// Audition `patch` on `instance` (the one audition in the window: one playing elsewhere ends),
+/// and whether it started. The project is not changed. The instrument's controls are where its
+/// edits are committed from, so an audition starts only when no edit of the instrument waits to
+/// be committed: a controller change is committed first, and if it cannot be now (another edit's
+/// drag or a Save As holds the history), or a drag on its own controls is under way, nothing
+/// changes and the status line says why (review 6231593768).
+pub(crate) fn start_audition(app: &mut App, instance: InstanceId, patch: rawdawg_synthesizer::Patch, source: AuditionSource) -> bool {
+    if !make_way_for_audition(app, instance, &source) {
+        return false;
+    }
+    if let Some(m) = app.synth_mirrors.get_mut(&instance) {
+        let _ = m.set_patch(patch.clone());
+    }
+    app.synth_panel.audition = Some(Audition { instance, patch, source });
+    app.recompile();
+    true
+}
+
+/// What starting an audition on `instance` does before its sound is installed, and whether it may
+/// start (see [`start_audition`]): the edits waiting are settled or the start is refused, the
+/// audition playing ends (on another instrument it shows its kept sound again; the next plan plays
+/// it). The caller then installs the sound: whole (`start_audition`), or live (the morph pad).
+pub(crate) fn make_way_for_audition(app: &mut App, instance: InstanceId, source: &AuditionSource) -> bool {
+    app.commit_deferred_edits();
+    let own_drag = app.synth_panel.gesture.as_ref().is_some_and(|(i, _)| *i == instance) || super::waveform::edit_in_progress(app);
+    if app.midi_dirty.contains_key(&instance) || own_drag {
+        app.status_line = "Not previewed: finish the edit first (a drag, or a controller change waiting to be kept)".into();
+        return false;
+    }
+    super::waveform::drop_pending_table(app, instance);
+    if let Some(old) = app.synth_panel.audition.take() {
+        if old.source == AuditionSource::Evolve && *source != AuditionSource::Evolve {
+            // its card is no longer what plays (another card selects itself)
+            app.synth_panel.evolve.selected = None;
+        }
+        if old.instance != instance {
+            show_committed_sound(app, old.instance);
+        }
+    }
+    app.synth_panel.evolve.preview_trim_db = None;
+    true
+}
+
+/// Cancel: drop the audition. The instrument plays and shows its sound in the project again.
+pub(crate) fn cancel_audition(app: &mut App) {
+    let Some(old) = app.synth_panel.audition.take() else { return };
+    app.synth_panel.evolve.preview_trim_db = None;
+    if old.source == AuditionSource::Evolve {
+        app.synth_panel.evolve.selected = None;
+    }
+    show_committed_sound(app, old.instance);
+    app.recompile();
+}
+
+/// The instrument's controls show its sound in the project again.
+fn show_committed_sound(app: &mut App, instance: InstanceId) {
+    let state = app.project.instance(instance).map(|i| i.state.clone());
+    if let (Some(m), Some(state)) = (app.synth_mirrors.get_mut(&instance), state)
+        && let Ok(p) = rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&state).unwrap_or_default())
+    {
+        let _ = m.set_patch(p);
     }
 }
 
@@ -56,31 +160,47 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.label(format!("{} is not a native synth.", channel.name));
         return;
     }
+    // an audition is read-only until Load / Use sound keeps it or Cancel drops it: the sound
+    // controls of its instrument are held (the preset browser and Evolve stay usable)
+    let held = auditioned(app) == Some(instance_id);
     ui.horizontal(|ui| {
         ui.heading(format!("rawDAWg Synth — {}", channel.name));
         ui.label(egui::RichText::new(app.synth_mirrors[&instance_id].patch().name.clone()).color(theme::TEXT_SECONDARY));
         ui.checkbox(&mut app.synth_panel.advanced, "Advanced");
-        if ui.button("Reset to Init").clicked() {
+        if ui.add_enabled(!held, egui::Button::new("Reset to Init")).on_disabled_hover_text(HELD).clicked() {
             commit_patch(app, instance_id, rawdawg_synthesizer::Patch::default());
         }
     });
     super::presets::show(app, ui, instance_id);
-    let mut basics: Vec<(ParamId, f32, bool, bool)> = Vec::new();
-    if ui.available_width() >= TWO_COLUMNS_FROM {
-        ui.columns(2, |cols| {
-            oscillators(app, &mut cols[0], instance_id, &mut basics);
-            envelope_section(app, &mut cols[1], instance_id, &mut basics);
-        });
-    } else {
-        oscillators(app, ui, instance_id, &mut basics);
-        ui.separator();
-        envelope_section(app, ui, instance_id, &mut basics);
+    if held {
+        ui.label(egui::RichText::new(HELD).color(theme::WARNING));
     }
-    apply_edits(app, instance_id, basics);
-    ui.separator();
-    super::waveform::show(app, ui, instance_id);
+    ui.scope(|ui| {
+        if held {
+            ui.disable();
+        }
+        let mut basics: Vec<(ParamId, f32, bool, bool)> = Vec::new();
+        if ui.available_width() >= TWO_COLUMNS_FROM {
+            ui.columns(2, |cols| {
+                oscillators(app, &mut cols[0], instance_id, &mut basics);
+                envelope_section(app, &mut cols[1], instance_id, &mut basics);
+            });
+        } else {
+            oscillators(app, ui, instance_id, &mut basics);
+            ui.separator();
+            envelope_section(app, ui, instance_id, &mut basics);
+        }
+        apply_edits(app, instance_id, basics);
+        ui.separator();
+        super::waveform::show(app, ui, instance_id);
+    });
     super::evolve::randomize_bar(app, ui, instance_id);
     ui.separator();
+    // (the advanced sections are held below, the output meter and the keyboard are not)
+    ui.scope(|ui| {
+        if held {
+            ui.disable();
+        }
     let descriptors: &'static [ParamDescriptor] = &rawdawg_synthesizer::params::DESCRIPTORS;
     let mut edits: Vec<(ParamId, f32, bool, bool)> = Vec::new();
     if !app.synth_panel.advanced {
@@ -155,6 +275,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     apply_edits(app, instance_id, edits);
+    });
     ui.separator();
     ui.horizontal(|ui| {
         ui.label("Output");
@@ -752,13 +873,40 @@ pub(crate) fn finish_abandoned(app: &mut App) {
     }
 }
 
-/// Replace the whole patch (structure change, preset load, reset): undoable,
-/// rebuilds the mirror and the plan (the live instance is replaced).
+/// Load a whole sound onto a synth with the user preset it came from (`None`: a factory preset or
+/// an imported file, which clears the link) as one undo step, "Load preset" (ADR 0016). Returns
+/// whether the project took it.
+pub(crate) fn commit_preset(app: &mut App, instance_id: InstanceId, patch: rawdawg_synthesizer::Patch, preset: Option<rawdawg_project::PresetRef>) -> bool {
+    if let Err(e) = patch.validate() {
+        app.status_line = format!("Patch rejected: {e}");
+        return false;
+    }
+    end_audition(app, instance_id);
+    // the loaded sound plays at its own level (an Evolve level match was for its card only)
+    app.synth_panel.evolve.preview_trim_db = None;
+    let state: serde_json::Value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
+    // the panel's controls show (and their edits start from) the mirror: it holds the new sound
+    if let Some(m) = app.synth_mirrors.get_mut(&instance_id) {
+        let _ = m.set_patch(patch);
+    }
+    app.try_apply(Command::Batch { commands: vec![Command::SetInstanceState { instance_id, state_version: 1, state }, Command::SetInstancePreset { instance_id, preset }] })
+}
+
+/// A sound committed on `instance` (Load, Use sound, Freeze) ends the audition on it: the commit
+/// sets the project and the controls, and the engine plays the project again.
+fn end_audition(app: &mut App, instance: InstanceId) {
+    app.synth_panel.audition.take_if(|a| a.instance == instance);
+}
+
+/// Replace the whole patch (structure change, reset, a kept Evolve card): undoable, rebuilds the
+/// mirror and the plan (the live instance is replaced). A sound edit: the instrument's link to the
+/// preset it was loaded from stays (preset loads go through `commit_preset`).
 pub(crate) fn commit_patch(app: &mut App, instance_id: InstanceId, patch: rawdawg_synthesizer::Patch) {
     if let Err(e) = patch.validate() {
         app.status_line = format!("Patch rejected: {e}");
         return;
     }
+    end_audition(app, instance_id);
     // the committed sound plays at its own level (an Evolve level match was for its card only)
     app.synth_panel.evolve.preview_trim_db = None;
     let value: serde_json::Value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);

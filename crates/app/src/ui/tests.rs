@@ -1501,6 +1501,14 @@ fn press_preset_save(h: &mut Harness, name: &str) {
     h.click_at(save.center(), egui::PointerButton::Primary);
 }
 
+/// Where a save wrote, or what it answered instead.
+fn saved_path(outcome: super::presets::SaveOutcome) -> Result<PathBuf, Box<super::presets::SaveOutcome>> {
+    match outcome {
+        super::presets::SaveOutcome::Saved(saved) => Ok(saved.path),
+        other => Err(Box::new(other)),
+    }
+}
+
 /// Run frames until the preset library thread has answered (a library read or a save).
 fn settle_presets(h: &mut Harness) {
     for _ in 0..2000 {
@@ -1903,7 +1911,7 @@ fn a_save_refuses_when_the_folder_cannot_show_the_name_is_free() {
             .filter(|n| n.ends_with(".rawdawgpreset"))
             .collect::<std::collections::BTreeSet<_>>()
     };
-    assert_eq!(save("Review Bass"), SaveOutcome::Saved(dir.join("Review Bass.rawdawgpreset")));
+    assert_eq!(saved_path(save("Review Bass")), Ok(dir.join("Review Bass.rawdawgpreset")));
     // a preset file that cannot be read could carry the name: refused, naming the file (a
     // readable preset with the name still settles that it is taken)
     std::fs::write(dir.join("Broken.rawdawgpreset"), b"not a zip").unwrap();
@@ -2483,6 +2491,1811 @@ fn a_readable_preset_settles_a_taken_name_despite_an_unreadable_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- Save preset: saving changes into a loaded user preset (issue #67, ADR 0016) ----
+
+/// The link the first channel's instrument has.
+fn current_link(h: &Harness) -> Option<rawdawg_project::PresetRef> {
+    h.app.project.channels[0].instrument.preset.clone()
+}
+
+/// Whether the widget labelled `text` is drawn disabled (`None`: not drawn).
+fn drawn_disabled(h: &mut Harness, text: &str) -> Option<bool> {
+    h.accessibility_nodes().iter().find(|n| n.label() == Some(text)).map(|n| n.is_disabled())
+}
+
+/// Let more than egui's double-click time pass, so the next click is a single one.
+fn pause(h: &mut Harness) {
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+}
+
+/// Click the widget labelled `text` (scrolled into view first).
+fn press(h: &mut Harness, text: &str) {
+    let r = h.scroll_into_view(text, |h| h.node(text));
+    h.click_at(r.center(), egui::PointerButton::Primary);
+}
+
+/// Read the user preset folder again (Rescan) and wait for the list.
+fn rescan_presets(h: &mut Harness) {
+    settle_presets(h);
+    press(h, "Rescan");
+    settle_presets(h);
+}
+
+/// Double-click the 👤 entry named `name` (the one with the file badge `file`, when several share
+/// the name): it loads, as one undo step.
+fn load_user_preset(h: &mut Harness, name: &str, file: Option<&str>) {
+    let label = format!("👤 {name}");
+    let find = |h: &mut Harness| -> Option<egui::Rect> {
+        let nodes = h.drawn_nodes();
+        nodes
+            .iter()
+            .filter(|(t, _)| *t == label)
+            .find(|(_, r)| {
+                file.is_none_or(|f| {
+                    nodes.iter().any(|(b, br)| b == f && (br.center().y - r.center().y).abs() < 4.0 && br.left() >= r.right() - 1.0 && br.left() < r.right() + 16.0)
+                })
+            })
+            .map(|(_, r)| *r)
+    };
+    pause(h);
+    let at = h.scroll_into_view(&label, find).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    h.click_at(at, egui::PointerButton::Primary);
+    h.frame(vec![]);
+}
+
+/// Make the first channel's sound quieter (a sound edit, one undo step); the new sound.
+fn change_sound(h: &mut Harness) -> rawdawg_synthesizer::Patch {
+    let instance = h.app.project.channels[0].instrument.id;
+    let mut quieter = h.app.synth_mirrors[&instance].patch().clone();
+    quieter.master_db -= 3.0;
+    super::synth_panel::commit_patch(&mut h.app, instance, quieter.clone());
+    h.frame(vec![]);
+    quieter
+}
+
+/// The sound saved in a preset file.
+fn preset_sound(path: &std::path::Path) -> rawdawg_synthesizer::Patch {
+    let m = rawdawg_project::preset::read_preset(path).unwrap().manifest;
+    rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&m.state).unwrap()).unwrap()
+}
+
+/// What another rawDAWg window does when it saves into the preset at `path`: the same preset
+/// with another sound (output gain `db`). The file's bytes afterwards.
+fn another_window_saves_into(path: &std::path::Path, db: f32) -> Vec<u8> {
+    let file = rawdawg_project::preset::read_preset(path).unwrap();
+    let mut theirs = preset_sound(path);
+    theirs.master_db = db;
+    rawdawg_project::preset::write_preset(path, &file.manifest.with_synth_state(&theirs), &file.assets).unwrap();
+    std::fs::read(path).unwrap()
+}
+
+/// Save preset, then Replace, and wait for the answer.
+fn save_into_loaded_preset(h: &mut Harness) {
+    press(h, "Save preset");
+    press(h, "Replace");
+    settle_presets(h);
+}
+
+fn says(h: &mut Harness, start: &str) -> bool {
+    h.drawn_texts().iter().any(|t| t.starts_with(start))
+}
+
+#[test]
+fn save_preset_writes_the_changed_sound_into_the_loaded_user_preset() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    let before = rawdawg_project::preset::read_preset(&path).unwrap();
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let link = current_link(&h).expect("the load links the preset");
+    assert_eq!((link.preset_id, link.name.as_str(), link.file.as_str()), (before.manifest.preset_id, "My Bass", "My Bass.rawdawgpreset"));
+    assert_eq!(h.app.history.undo_label(), Some("Load preset"), "one undo step");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "nothing changed yet");
+    assert!(h.drawn_texts().iter().any(|t| t == "Current: 👤 My Bass"));
+    let quieter = change_sound(&mut h);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(false));
+    assert!(h.drawn_texts().iter().any(|t| t == "Current: 👤 My Bass • changed"));
+    let undo_steps = h.app.history.undo_len();
+    save_into_loaded_preset(&mut h);
+    assert_eq!(h.app.status_line, "Saved your changes into 👤 My Bass");
+    assert_eq!(user_preset_files(&h), vec![path.clone()], "the same file, and no other");
+    let after = rawdawg_project::preset::read_preset(&path).unwrap();
+    assert!(super::presets::same_sound(&preset_sound(&path), &quieter), "the changed sound is saved");
+    let kept = |m: &rawdawg_project::preset::PresetManifest| (m.preset_id, m.name.clone(), m.tags.clone(), m.author.clone(), m.description.clone());
+    assert_eq!(kept(&after.manifest), kept(&before.manifest), "the preset keeps its id, name and character");
+    assert_eq!(h.app.history.undo_len(), undo_steps, "writing the file is no project edit");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "saved: nothing left to save");
+    assert_eq!(user_preset_entries(&mut h), vec![("👤 My Bass".to_owned(), None)], "still one preset");
+    // the save moved the link to the revision written: undoing the edit and saving the sound
+    // from before it is this window's own change, not one made elsewhere, and asks nothing more
+    assert_eq!(current_link(&h).map(|l| l.revision), Some(after.revision.clone()));
+    assert!(h.app.history.is_dirty(), "the project's record of the link changed");
+    h.app.undo();
+    h.frame(vec![]);
+    save_into_loaded_preset(&mut h);
+    assert_eq!(h.app.status_line, "Saved your changes into 👤 My Bass");
+    assert!(super::presets::same_sound(&preset_sound(&path), &before_sound(&before)), "the sound from before the edit is saved");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// The sound saved in a preset as read.
+fn before_sound(file: &rawdawg_project::preset::PresetFile) -> rawdawg_synthesizer::Patch {
+    rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&file.manifest.state).unwrap()).unwrap()
+}
+
+#[test]
+fn save_preset_waits_for_replace_and_cancel_writes_nothing() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    let bytes = std::fs::read(&path).unwrap();
+    press(&mut h, "Save preset");
+    settle_presets(&mut h);
+    assert!(h.drawn_texts().iter().any(|t| t == "Replace the sound saved in 👤 My Bass with this one? This can't be undone."));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing is written before Replace");
+    press(&mut h, "Cancel");
+    settle_presets(&mut h);
+    assert!(!says(&mut h, "Replace the sound saved in"), "the question is gone");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "Cancel writes nothing");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn save_preset_is_not_offered_for_factory_presets_previews_or_unchanged_sounds() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    let reason = |h: &mut Harness| super::presets::save_into_target(&mut h.app, instance).err();
+    // nothing of yours loaded
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    let r = reason(&mut h);
+    assert!(r.as_deref().is_some_and(|r| r.starts_with("Load one of your presets (👤)")), "{r:?}");
+    // one of yours, unchanged, then changed
+    load_user_preset(&mut h, "My Bass", None);
+    assert_eq!(reason(&mut h).as_deref(), Some("No changes since 👤 My Bass was loaded or saved"));
+    change_sound(&mut h);
+    assert_eq!(reason(&mut h), None);
+    // previewing another sound: what plays is not the instrument's sound
+    let factory = rawdawg_synthesizer::presets::factory_presets()[0].name;
+    pause(&mut h);
+    let at = h.scroll_into_view(factory, |h| h.node(factory)).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert_eq!(reason(&mut h).as_deref(), Some("Load or cancel the preview first"));
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    press(&mut h, "Cancel");
+    assert_eq!(reason(&mut h), None, "back to the changed sound");
+    // a factory preset is read-only: loading one clears the link
+    pause(&mut h);
+    h.click_at(at, egui::PointerButton::Primary);
+    h.click_at(at, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert_eq!(current_link(&h), None);
+    let r = reason(&mut h);
+    assert!(r.as_deref().is_some_and(|r| r.starts_with("Load one of your presets (👤)")), "{r:?}");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn previewing_does_not_link_but_the_preview_bars_load_does() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    // a single click previews: that is not a load
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 My Bass", |h| h.node("👤 My Bass")).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert!(h.app.synth_panel.audition.is_some(), "previewing");
+    assert_eq!(current_link(&h), None, "a preview links nothing");
+    // the preview bar's Load keeps the previewed preset, link included
+    press(&mut h, "Load");
+    assert!(h.app.synth_panel.audition.is_none());
+    assert_eq!(current_link(&h).map(|l| (l.name, l.file)), Some(("My Bass".to_owned(), "My Bass.rawdawgpreset".to_owned())));
+    assert_eq!(h.app.history.undo_label(), Some("Load preset"));
+    // a factory preset loaded the same way clears it
+    let factory = rawdawg_synthesizer::presets::factory_presets()[0].name;
+    pause(&mut h);
+    let at = h.scroll_into_view(factory, |h| h.node(factory)).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    press(&mut h, "Load");
+    assert_eq!(current_link(&h), None);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_question_about_one_preset_never_saves_into_another() {
+    let mut h = Harness::new(None);
+    let bass = put_user_preset(&h, "Bass.rawdawgpreset", "Bass");
+    let pad = put_user_preset(&h, "Pad.rawdawgpreset", "Pad");
+    rescan_presets(&mut h);
+    let files = |b: &std::path::Path, p: &std::path::Path| (std::fs::read(b).unwrap(), std::fs::read(p).unwrap());
+    // loading another preset takes the question away
+    load_user_preset(&mut h, "Bass", None);
+    change_sound(&mut h);
+    press(&mut h, "Save preset");
+    assert!(says(&mut h, "Replace the sound saved in 👤 Bass"));
+    load_user_preset(&mut h, "Pad", None);
+    assert!(!says(&mut h, "Replace the sound saved in"), "the question about Bass is gone");
+    // so does an undo back to another preset: the instrument is Bass again, with its changed
+    // sound, while the question named Pad
+    change_sound(&mut h);
+    press(&mut h, "Save preset");
+    assert!(says(&mut h, "Replace the sound saved in 👤 Pad"));
+    let before = files(&bass, &pad);
+    h.app.undo();
+    h.app.undo();
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.name), Some("Bass".to_owned()));
+    assert!(!says(&mut h, "Replace the sound saved in"), "the question about Pad is gone");
+    assert_eq!(files(&bass, &pad), before, "nothing is written");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preview_on_another_channel_blocks_save_preset_and_links_nothing_there() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    put_user_preset(&h, "Pad.rawdawgpreset", "Pad");
+    rescan_presets(&mut h);
+    let a = h.app.project.channels[0].id;
+    h.app.selected_channel = Some(a);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    // a copy of the channel: linked to My Bass too, with the changed sound
+    let (duplicate, b) = super::channels::duplicate_channel(&h.app.project, a, false).unwrap();
+    h.app.apply(duplicate);
+    let b_instance = h.app.project.channel(b).unwrap().instrument.id;
+    h.app.selected_channel = Some(a);
+    h.frame(vec![]);
+    assert_eq!(super::presets::save_into_target(&mut h.app, b_instance).err(), None, "the copy can save");
+    // a 👤 preset previewed on the first channel
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 Pad", |h| h.node("👤 Pad")).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert!(h.app.synth_panel.audition.is_some());
+    assert_eq!(super::presets::save_into_target(&mut h.app, b_instance).err().as_deref(), Some("Load or cancel the preview first"), "any preview holds Save preset");
+    // the preview bar's Load on the copy's panel does not link the copy to the previewed preset
+    h.app.selected_channel = Some(b);
+    h.frame(vec![]);
+    press(&mut h, "Load");
+    let b_link = h.app.project.channel(b).unwrap().instrument.preset.clone();
+    assert_ne!(b_link.map(|l| l.name), Some("Pad".to_owned()), "Pad's sound was never loaded there");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_save_as_that_waited_does_not_relink_a_sound_loaded_meanwhile() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "Pad.rawdawgpreset", "Pad");
+    rescan_presets(&mut h);
+    // the Save as waits for another window that holds the folder; meanwhile Pad is loaded
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Lead");
+    load_user_preset(&mut h, "Pad", None);
+    assert_eq!(current_link(&h).map(|l| l.name), Some("Pad".to_owned()));
+    drop(other_window);
+    settle_presets(&mut h);
+    h.frame(vec![]);
+    assert!(user_preset_dir(&h).join("Lead.rawdawgpreset").exists(), "Lead is saved");
+    assert_eq!(current_link(&h).map(|l| l.name), Some("Pad".to_owned()), "the instrument keeps the preset loaded last");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Double-click the factory preset named `name` in the browser: it loads (clearing the link).
+fn load_factory_preset(h: &mut Harness, name: &str) {
+    pause(h);
+    let at = h.scroll_into_view(name, |h| h.node(name)).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    h.click_at(at, egui::PointerButton::Primary);
+    h.frame(vec![]);
+}
+
+#[test]
+fn a_save_that_waited_links_nothing_after_any_load_even_one_that_leaves_the_link_as_it_was() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    put_user_preset(&h, "Pad.rawdawgpreset", "Pad");
+    rescan_presets(&mut h);
+    let factory = rawdawg_synthesizer::presets::factory_presets();
+    let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    // an unlinked synth: Save as waits for another window; meanwhile a factory preset is loaded
+    // (the link stays None, the sound is replaced)
+    assert_eq!(current_link(&h), None);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Lead");
+    load_factory_preset(&mut h, factory[5].name);
+    assert!(super::presets::same_sound(&state(&h), &factory[5].patch), "the factory sound is loaded");
+    assert_eq!(current_link(&h), None);
+    drop(other_window);
+    settle_presets(&mut h);
+    h.frame(vec![]);
+    assert!(user_preset_dir(&h).join("Lead.rawdawgpreset").exists(), "Lead is saved");
+    assert_eq!(current_link(&h), None, "the factory sound is not linked to Lead, which holds another sound");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "nothing to save into");
+    // a sound edit while it waits still links (the edit reads as a change to the new preset)
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Keys");
+    change_sound(&mut h);
+    drop(other_window);
+    settle_presets(&mut h);
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.name).as_deref(), Some("Keys"));
+    // Save preset: the same preset reloaded while it waits keeps the revision it was loaded at
+    change_sound(&mut h);
+    let reloaded_from = current_link(&h).unwrap().revision;
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    load_user_preset(&mut h, "Keys", None);
+    assert_eq!(current_link(&h).map(|l| l.revision), Some(reloaded_from.clone()), "the same link, reloaded");
+    drop(other_window);
+    settle_presets(&mut h);
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.revision), Some(reloaded_from), "the reloaded sound still comes from the revision it was loaded at");
+    assert!(h.app.history.preset_link_sets(instance) > 0);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn without_a_preset_folder_save_preset_says_so() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    h.app.synth_panel.presets.dir = None;
+    h.app.project.channels[0].instrument.preset =
+        Some(rawdawg_project::PresetRef { preset_id: rawdawg_types::PresetId::new(), name: "Old".into(), file: "Old.rawdawgpreset".into(), revision: String::new() });
+    h.frame(vec![]);
+    assert_eq!(super::presets::save_into_target(&mut h.app, instance).err().as_deref(), Some("This system has no user data folder for your presets"));
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+}
+
+#[test]
+fn undoing_a_load_takes_the_preset_link_back() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let link = current_link(&h);
+    assert!(link.is_some());
+    change_sound(&mut h);
+    // the question is open while the load is undone: it goes, and nothing is written
+    press(&mut h, "Save preset");
+    let bytes = std::fs::read(&path).unwrap();
+    h.app.undo();
+    h.app.undo();
+    h.frame(vec![]);
+    assert_eq!(current_link(&h), None, "undoing the load takes the link back");
+    assert!(!says(&mut h, "Replace the sound saved in"), "no question about a preset the sound no longer comes from");
+    settle_presets(&mut h);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing is written into the preset");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    // redo brings the link back with the sounds
+    h.app.redo();
+    assert_eq!(current_link(&h), link);
+    h.app.redo();
+    h.frame(vec![]);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(false), "the change is back too");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_changed_by_another_window_is_not_overwritten_without_asking() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let ours = change_sound(&mut h);
+    let theirs = another_window_saves_into(&path, -20.0);
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 My Bass was changed elsewhere since you loaded it"), "{:?}", h.drawn_texts());
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "nothing was written");
+    // keep both: this sound becomes a new preset, which the instrument then saves into
+    press(&mut h, "Save as new preset…");
+    assert!(h.app.synth_panel.presets.show_save, "the Save as row opens");
+    save_preset_as(&mut h, "My Bass Two");
+    assert!(h.app.status_line.starts_with("Saved preset"), "{}", h.app.status_line);
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "the other window's version stays");
+    let two = user_preset_dir(&h).join("My Bass Two.rawdawgpreset");
+    assert!(super::presets::same_sound(&preset_sound(&two), &ours));
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.name), Some("My Bass Two".to_owned()));
+    // that one is changed elsewhere too: Replace it anyway puts this sound over it
+    let ours = change_sound(&mut h);
+    another_window_saves_into(&two, -30.0);
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 My Bass Two was changed elsewhere since you loaded it"));
+    press(&mut h, "Replace it anyway");
+    settle_presets(&mut h);
+    assert_eq!(h.app.status_line, "Saved your changes into 👤 My Bass Two");
+    assert!(super::presets::same_sound(&preset_sound(&two), &ours));
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn two_saves_into_one_preset_ask_the_second() {
+    use super::presets::{SaveOutcome, SaveTicket, save_into};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-into-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Pad.rawdawgpreset");
+    let base = rawdawg_synthesizer::presets::factory_presets()[3].patch.clone();
+    let manifest = rawdawg_project::preset::PresetManifest::new_synth("Pad", &base, &["pad".to_owned()]);
+    rawdawg_project::preset::write_preset(&path, &manifest, &[]).unwrap();
+    let link = rawdawg_project::PresetRef { preset_id: manifest.preset_id, name: "Pad".into(), file: "Pad.rawdawgpreset".into(), revision: String::new() };
+    let loaded = rawdawg_project::preset::manifest_revision(&manifest).unwrap();
+    let (mut first_sound, mut second_sound) = (base.clone(), base.clone());
+    first_sound.master_db = -6.0;
+    second_sound.master_db = -12.0;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut early = None;
+    // the first save has checked the revision but not written yet: a second window's save into
+    // the same preset, from the same revision, runs now and gets time to finish
+    let first = save_into(&dir, &link, &loaded, &first_sound, &SaveTicket::default(), || {
+        let (dir, link, loaded) = (dir.clone(), link.clone(), loaded.clone());
+        std::thread::spawn(move || tx.send(save_into(&dir, &link, &loaded, &second_sound, &SaveTicket::default(), || {})).unwrap());
+        early = rx.recv_timeout(std::time::Duration::from_millis(300)).ok();
+    });
+    assert_eq!(early, None, "the second save waited for the first");
+    let second = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the second save answers");
+    let SaveOutcome::Saved(saved) = first else { panic!("{first:?}") };
+    assert_eq!(second, SaveOutcome::Changed { revision: saved.revision }, "the second window is asked, not obeyed");
+    assert_eq!(preset_sound(&path).master_db, -6.0, "the first save's sound stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_preset_removed_from_the_folder_is_not_recreated() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    std::fs::remove_file(&path).unwrap();
+    // the list still shows it; the save looks again
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 My Bass is no longer in your preset folder"), "{:?}", h.drawn_texts());
+    assert!(user_preset_files(&h).is_empty(), "nothing is recreated");
+    assert!(current_link(&h).is_some(), "the link stays: a file put back is saved into again");
+    rescan_presets(&mut h);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    assert!(h.drawn_texts().iter().any(|t| t == "Current: 👤 My Bass (not found)"));
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_renamed_outside_rawdawg_is_not_saved_into() {
+    // a rename and a copy whose original was deleted look alike: neither is taken for the file
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    let renamed = user_preset_dir(&h).join("Renamed.rawdawgpreset");
+    std::fs::rename(&path, &renamed).unwrap();
+    let bytes = std::fs::read(&renamed).unwrap();
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 My Bass is no longer in your preset folder"), "{:?}", h.drawn_texts());
+    assert_eq!(user_preset_files(&h), vec![renamed.clone()], "nothing is created");
+    assert_eq!(std::fs::read(&renamed).unwrap(), bytes, "the renamed file is untouched");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn copies_of_a_preset_save_into_the_one_that_was_loaded() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    // a copy made in a file manager: the same preset id and name
+    let copy = user_preset_dir(&h).join("Copy.rawdawgpreset");
+    std::fs::copy(&path, &copy).unwrap();
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", Some("Copy.rawdawgpreset"));
+    assert_eq!(current_link(&h).map(|l| l.file), Some("Copy.rawdawgpreset".to_owned()));
+    let original = std::fs::read(&path).unwrap();
+    let ours = change_sound(&mut h);
+    save_into_loaded_preset(&mut h);
+    assert!(super::presets::same_sound(&preset_sound(&copy), &ours), "the loaded copy is saved into");
+    assert_eq!(std::fs::read(&path).unwrap(), original, "the other copy is untouched");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn deleting_the_loaded_file_never_saves_into_an_identical_copy() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "Bass.rawdawgpreset", "Bass");
+    // a byte-identical copy: the same id and the same revision
+    let copy = user_preset_dir(&h).join("Copy.rawdawgpreset");
+    std::fs::copy(&path, &copy).unwrap();
+    let copied = std::fs::read(&copy).unwrap();
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "Bass", Some("Bass.rawdawgpreset"));
+    change_sound(&mut h);
+    std::fs::remove_file(&path).unwrap();
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 Bass is no longer in your preset folder"), "{:?}", h.drawn_texts());
+    assert_eq!(std::fs::read(&copy).unwrap(), copied, "the surviving copy is untouched");
+    assert_eq!(user_preset_files(&h), vec![copy.clone()], "nothing is created");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// File names a lossy conversion makes equal ("Bass\u{FFFD}.rawdawgpreset" for both) are told
+/// apart, and a name that is not Unicode cannot be linked at all. (Linux: names are bytes.)
+#[cfg(target_os = "linux")]
+#[test]
+fn file_names_that_a_lossy_conversion_makes_equal_are_never_confused() {
+    use super::presets::{SaveOutcome, SaveTicket, save_into};
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-lossy-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch = rawdawg_synthesizer::presets::factory_presets()[3].patch.clone();
+    let m = rawdawg_project::preset::PresetManifest::new_synth("Bass", &patch, &[]);
+    let (a, b) = (dir.join(std::ffi::OsStr::from_bytes(b"Bass\xff.rawdawgpreset")), dir.join(std::ffi::OsStr::from_bytes(b"Bass\xfe.rawdawgpreset")));
+    for p in [&a, &b] {
+        rawdawg_project::preset::write_preset(p, &m, &[]).unwrap();
+    }
+    let before = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    let revision = rawdawg_project::preset::manifest_revision(&m).unwrap();
+    // a link naming the lossy form of either name names neither file
+    let lossy = a.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(lossy, b.file_name().unwrap().to_string_lossy());
+    let link = rawdawg_project::PresetRef { preset_id: m.preset_id, name: "Bass".into(), file: lossy, revision: revision.clone() };
+    let mut louder = patch.clone();
+    louder.master_db = 0.0;
+    assert_eq!(save_into(&dir, &link, &revision, &louder, &SaveTicket::default(), || {}), SaveOutcome::Gone);
+    assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), before, "neither file is written");
+    // the browser lists both, and links neither
+    let (listed, _) = super::presets::read_library(&dir);
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|p| p.link().is_none()), "a name that is not Unicode cannot be named exactly");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_brings_back_the_revision_the_sound_came_from() {
+    let mut h = Harness::new(None);
+    let bass = put_user_preset(&h, "Bass.rawdawgpreset", "Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "Bass", None);
+    // another window saves into Bass; its version is also copied as Copy, which is then loaded
+    let theirs = another_window_saves_into(&bass, -20.0);
+    std::fs::copy(&bass, user_preset_dir(&h).join("Copy.rawdawgpreset")).unwrap();
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "Bass", Some("Copy.rawdawgpreset"));
+    // undo: Bass's first sound and link again, so a save into Bass is from its first revision
+    h.app.undo();
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.file), Some("Bass.rawdawgpreset".to_owned()));
+    change_sound(&mut h);
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 Bass was changed elsewhere since you loaded it"), "{:?}", h.drawn_texts());
+    assert_eq!(std::fs::read(&bass).unwrap(), theirs, "the other window's version survives");
+    press(&mut h, "Cancel");
+    // the same file loaded again at its newer revision, then undone: the same question
+    load_user_preset(&mut h, "Bass", Some("Bass.rawdawgpreset"));
+    h.app.undo();
+    h.frame(vec![]);
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 Bass was changed elsewhere since you loaded it"), "{:?}", h.drawn_texts());
+    assert_eq!(std::fs::read(&bass).unwrap(), theirs, "still the other window's version");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn cancelling_an_evolve_preview_after_a_preset_load_changes_nothing() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    let first = h.app.synth_mirrors[&instance].patch().clone();
+    let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    // an Evolve variation auditioned, then a user preset previewed and kept with the bar's Load
+    let mut variation = first.clone();
+    variation.master_db -= 9.0;
+    super::evolve::preview(&mut h.app, instance, &variation);
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 My Bass", |h| h.node("👤 My Bass")).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    press(&mut h, "Load");
+    let loaded = h.app.synth_mirrors[&instance].patch().clone();
+    assert!(current_link(&h).is_some());
+    // Evolve's Cancel preview has nothing left to restore
+    super::evolve::cancel_preview(&mut h.app);
+    h.frame(vec![]);
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &loaded), "the loaded sound plays");
+    assert!(super::presets::same_sound(&state(&h), &loaded), "and is the project's");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "nothing changed");
+    // undo goes back to the sound from before both auditions
+    h.app.undo();
+    h.frame(vec![]);
+    assert_eq!(current_link(&h), None);
+    assert!(super::presets::same_sound(&state(&h), &first), "the sound before the auditions");
+    // the other way round: a preset previewed, then an Evolve variation, kept with Use sound
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 My Bass", |h| h.node("👤 My Bass")).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    super::evolve::preview(&mut h.app, instance, &variation);
+    h.frame(vec![]);
+    assert!(!h.drawn_texts().iter().any(|t| t == "Previewing a preset"), "one audition: the preset preview handed over");
+    super::evolve::use_sound(&mut h.app, instance, &variation);
+    h.frame(vec![]);
+    h.app.undo();
+    assert!(super::presets::same_sound(&state(&h), &first), "undo goes back to the sound from before both auditions");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn committing_a_sound_ends_the_preview_playing_on_its_instrument() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    let first = h.app.synth_mirrors[&instance].patch().clone();
+    let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    let mut variation = first.clone();
+    variation.master_db -= 9.0;
+    // the Import row (under the save row) open, an Evolve variation auditioned, then a preset
+    // file imported with the panel's Import (an explicit commit)
+    press(&mut h, "Save as preset…");
+    super::evolve::preview(&mut h.app, instance, &variation);
+    h.frame(vec![]);
+    h.app.synth_panel.presets.import_path = path.display().to_string();
+    h.frame(vec![]);
+    // its button is right of its label
+    let button = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Import").map(|(_, r)| r).max_by(|a, b| a.left().total_cmp(&b.left())).expect("Import");
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    let imported = preset_sound(&path);
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &imported), "the import plays");
+    assert!(h.app.synth_panel.audition.is_none(), "the variation's preview ended with the import");
+    // Cancel preview has nothing to put back over the import
+    super::evolve::cancel_preview(&mut h.app);
+    h.frame(vec![]);
+    assert!(super::presets::same_sound(&state(&h), &imported), "the import stays");
+    // undo goes back to the sound from before the audition, not to the variation
+    h.app.undo();
+    h.frame(vec![]);
+    assert!(super::presets::same_sound(&state(&h), &first), "the sound before the audition");
+    // the other way round: an Evolve card selected (auditioned), then a preset previewed
+    super::evolve::preview(&mut h.app, instance, &variation);
+    h.app.synth_panel.evolve.selected = Some(0);
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 My Bass", |h| h.node("👤 My Bass")).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert_eq!(h.app.synth_panel.evolve.selected, None, "the card is no longer what plays: Use sound has nothing to keep");
+    // a variation kept all the same (the morph pad's Freeze, say) ends the preset preview
+    super::evolve::use_sound(&mut h.app, instance, &variation);
+    h.frame(vec![]);
+    assert!(h.app.synth_panel.audition.is_none(), "the preset preview ended");
+    assert!(!h.drawn_texts().iter().any(|t| t == "Previewing a preset"));
+    assert!(super::presets::same_sound(&state(&h), &variation), "the variation is kept");
+    h.app.undo();
+    h.frame(vec![]);
+    assert!(super::presets::same_sound(&state(&h), &first), "undo goes back to the sound from before both auditions");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn undo_during_a_preview_steps_through_the_committed_sounds() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    // three presets with sounds of their own
+    let sound_of = |h: &Harness, name: &str, db: f32| {
+        let path = put_user_preset(h, &format!("{name}.rawdawgpreset"), name);
+        another_window_saves_into(&path, db);
+        preset_sound(&path)
+    };
+    let (a, b, c) = (sound_of(&h, "Preset A", -1.0), sound_of(&h, "Preset B", -2.0), sound_of(&h, "Preset C", -3.0));
+    rescan_presets(&mut h);
+    let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    let linked = |h: &Harness| current_link(h).map(|l| l.name);
+    load_user_preset(&mut h, "Preset A", None);
+    load_user_preset(&mut h, "Preset B", None);
+    // Preset C auditioned (one click), then Undo
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 Preset C", |h| h.node("👤 Preset C")).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &c), "C plays");
+    h.app.undo();
+    h.frame(vec![]);
+    assert!(h.app.synth_panel.audition.is_none(), "the preview ended: no Cancel can put B back later");
+    assert!(!h.drawn_texts().iter().any(|t| t == "Previewing a preset"));
+    assert_eq!(linked(&h).as_deref(), Some("Preset A"));
+    assert!(super::presets::same_sound(&state(&h), &a) && super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &a), "A's sound with A's link");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "nothing to save into A");
+    // C auditioned again, then Redo: it brings back B (the sound the Load committed)
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 Preset C", |h| h.node("👤 Preset C")).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    h.app.redo();
+    h.frame(vec![]);
+    assert!(h.app.synth_panel.audition.is_none(), "the preview ended");
+    assert_eq!(linked(&h).as_deref(), Some("Preset B"));
+    assert!(super::presets::same_sound(&state(&h), &b), "B's sound with B's link");
+    // an Evolve variation auditioned, then Undo: the same
+    let mut variation = b.clone();
+    variation.master_db -= 9.0;
+    super::evolve::preview(&mut h.app, instance, &variation);
+    h.app.synth_panel.evolve.selected = Some(0);
+    h.app.undo();
+    h.frame(vec![]);
+    assert!(h.app.synth_panel.audition.is_none() && h.app.synth_panel.evolve.selected.is_none(), "the variation's preview ended");
+    assert_eq!(linked(&h).as_deref(), Some("Preset A"));
+    assert!(super::presets::same_sound(&state(&h), &a));
+    super::evolve::cancel_preview(&mut h.app);
+    h.frame(vec![]);
+    assert!(super::presets::same_sound(&state(&h), &a), "Cancel has nothing to put back");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Two user presets, `Preset A` and `Preset B`, with sounds of their own (output gains -1 and
+/// -2 dB), listed; their sounds.
+fn two_presets(h: &mut Harness) -> (rawdawg_synthesizer::Patch, rawdawg_synthesizer::Patch) {
+    let sound_of = |h: &Harness, name: &str, db: f32| {
+        let path = put_user_preset(h, &format!("{name}.rawdawgpreset"), name);
+        another_window_saves_into(&path, db);
+        preset_sound(&path)
+    };
+    let sounds = (sound_of(h, "Preset A", -1.0), sound_of(h, "Preset B", -2.0));
+    rescan_presets(h);
+    sounds
+}
+
+/// Click a 👤 preset once: it is auditioned.
+fn audition_user_preset(h: &mut Harness, name: &str) {
+    pause(h);
+    let label = format!("👤 {name}");
+    let at = h.scroll_into_view(&label, |h| h.node(&label)).center();
+    h.click_at(at, egui::PointerButton::Primary);
+}
+
+#[test]
+fn an_audition_is_never_saved_with_the_project() {
+    let music = save_as_fixture("audition-not-saved");
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    let (a, b) = two_presets(&mut h);
+    load_user_preset(&mut h, "Preset A", None);
+    h.app.save_project_as(music.join("Song"));
+    // Preset B auditioned, then the project saved (Ctrl+S), saved as a copy, and autosaved
+    audition_user_preset(&mut h, "Preset B");
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &b), "B plays and shows");
+    let engine = h.app.engine_project();
+    assert!(
+        super::presets::same_sound(&rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&engine.channels[0].instrument.state).unwrap()).unwrap(), &b),
+        "the engine plays B"
+    );
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    h.app.save_project_as(music.join("Copy"));
+    let saved = |dir: &std::path::Path| {
+        let p = rawdawg_project::persist::load_project_dir(dir).unwrap();
+        let i = &p.channels[0].instrument;
+        (rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&i.state).unwrap()).unwrap(), i.preset.as_ref().map(|l| l.name.clone()))
+    };
+    for dir in [music.join("Song.rawdawg"), music.join("Copy.rawdawg")] {
+        let (sound, link) = saved(&dir);
+        assert!(super::presets::same_sound(&sound, &a), "A's sound is saved, never the audition ({})", dir.display());
+        assert_eq!(link.as_deref(), Some("Preset A"));
+    }
+    assert!(
+        super::presets::same_sound(&rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap(), &a),
+        "the document holds A"
+    );
+    // reopened: A with A's link, nothing to save into A
+    discard_and_open(&mut h, &music.join("Copy.rawdawg"));
+    assert!(h.app.synth_panel.audition.is_none(), "an audition belongs to the project it was started in");
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &a));
+    assert_eq!(current_link(&h).map(|l| l.name).as_deref(), Some("Preset A"));
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "unchanged");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn an_auditioned_synth_cannot_be_edited_until_it_is_kept_or_cancelled() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    let (a, b) = two_presets(&mut h);
+    load_user_preset(&mut h, "Preset A", None);
+    // a controller mapped to the synth's cutoff
+    let cutoff = rawdawg_synthesizer::params::FILTER_CUTOFF;
+    h.app.arm_midi_learn(instance, cutoff);
+    let cc = |value: f32| TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 74, value });
+    assert!(h.app.handle_midi_control(&cc(0.3)), "learned");
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 Preset B", |h| h.node("👤 Preset B")).center();
+    assert!(h.app.handle_midi_control(&cc(0.4)), "moved");
+    let before = h.app.synth_mirrors[&instance].param(rawdawg_types::ParamId(cutoff)).unwrap();
+    assert!((before - 0.4).abs() < 1e-6);
+    // the controller's change is not committed yet when Preset B is auditioned
+    assert!(h.app.midi_dirty.contains_key(&instance));
+    h.click_at(at, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    let undo_steps = h.app.history.undo_len();
+    // what a save meanwhile commits (controllers' changes) is never the audition
+    h.app.commit_deferred_edits();
+    let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    assert!(!super::presets::same_sound(&state(&h), &b), "the project never takes the audition");
+    assert_eq!(rawdawg_synthesizer::Synth::new(state(&h)).param(rawdawg_types::ParamId(cutoff)), Some(before), "it has the controller's change");
+    // its sound controls are held, the browser is not
+    assert!(says(&mut h, super::synth_panel::HELD));
+    for control in ["Reset to Init", "Randomize sound", "Save as preset…"] {
+        assert_eq!(drawn_disabled(&mut h, control), Some(true), "{control} is held");
+    }
+    assert_eq!(drawn_disabled(&mut h, "Rescan"), Some(false));
+    let heard = h.app.synth_mirrors[&instance].param(rawdawg_types::ParamId(cutoff)).unwrap();
+    // the controller is ignored, not kept for later
+    assert!(h.app.handle_midi_control(&cc(0.9)), "consumed");
+    assert_eq!(h.app.synth_mirrors[&instance].param(rawdawg_types::ParamId(cutoff)), Some(heard), "the audition does not move");
+    assert!(!h.app.midi_dirty.contains_key(&instance), "nothing waits to be committed");
+    // Cancel: A as it was kept, and nothing is replayed onto it
+    press(&mut h, "Cancel");
+    h.app.commit_deferred_edits();
+    h.frame(vec![]);
+    assert!(h.app.synth_panel.audition.is_none());
+    let kept = rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &kept), "the controls show the kept sound");
+    assert!(!super::presets::same_sound(&kept, &b), "never B");
+    assert_eq!(h.app.synth_mirrors[&instance].param(rawdawg_types::ParamId(cutoff)), Some(before), "A's cutoff, untouched");
+    assert_eq!(h.app.history.undo_len(), undo_steps, "no step was made");
+    assert_eq!(drawn_disabled(&mut h, "Reset to Init"), Some(false), "editable again");
+    let _ = a;
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn an_audition_does_not_start_over_an_edit_waiting_to_be_kept() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    use rawdawg_ui::envelope::{Adsr, AdsrPoint, curve_rect, point_pos};
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let (_, b) = two_presets(&mut h);
+    load_user_preset(&mut h, "Preset A", None);
+    let link = current_link(&h);
+    let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    let cutoff = rawdawg_types::ParamId(rawdawg_synthesizer::params::FILTER_CUTOFF);
+    h.app.arm_midi_learn(instance, cutoff.0);
+    let cc = |value: f32| TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 74, value });
+    assert!(h.app.handle_midi_control(&cc(0.3)), "learned");
+    pause(&mut h);
+    let at = h.scroll_into_view("👤 Preset B", |h| h.node("👤 Preset B")).center();
+    // another edit's drag holds the history (a clip dragged in the playlist): the controller's
+    // change cannot be kept yet when Preset B is clicked
+    h.app.history.begin_gesture().unwrap();
+    assert!(h.app.handle_midi_control(&cc(0.4)), "moved");
+    h.click_at(at, egui::PointerButton::Primary);
+    assert!(h.app.synth_panel.audition.is_none(), "not previewed");
+    assert!(h.app.status_line.starts_with("Not previewed: finish the edit first"), "{}", h.app.status_line);
+    assert!(!super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &b), "the controls keep the instrument's sound");
+    // the drag ends: the controller's change is kept, on A
+    h.app.history.commit_gesture().unwrap();
+    h.app.commit_deferred_edits();
+    assert!(!super::presets::same_sound(&state(&h), &b), "the project never takes B");
+    assert_eq!(rawdawg_synthesizer::Synth::new(state(&h)).param(cutoff), Some(0.4));
+    assert_eq!(current_link(&h), link);
+    // the synth's own drag (its envelope held) holds an audition of it too
+    let rect = h.scroll_into_view("the envelope", |h| {
+        h.frame(vec![]);
+        h.ctx.read_response(super::synth_panel::envelope_id(instance)).map(|r| r.rect)
+    });
+    let env = state(&h).amp_env;
+    let from = point_pos(curve_rect(rect), &Adsr { attack_s: env.attack_s, decay_s: env.decay_s, sustain: env.sustain, release_s: env.release_s }, AdsrPoint::Release);
+    h.move_to(from);
+    h.frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![egui::Event::PointerMoved(from + egui::vec2(40.0, 0.0))]);
+    assert!(super::synth_panel::edit_in_progress(&h.app), "dragging");
+    // (Preset B activated meanwhile, as an accessibility action can)
+    super::presets::preview(&mut h.app, instance, &b, None);
+    assert!(h.app.synth_panel.audition.is_none(), "not previewed during the drag");
+    h.frame(vec![egui::Event::PointerButton { pos: from + egui::vec2(40.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert!(!super::presets::same_sound(&state(&h), &b), "the drag kept A's sound, changed");
+    assert!(state(&h).amp_env.release_s > env.release_s);
+    // with nothing waiting, it starts
+    audition_user_preset(&mut h, "Preset B");
+    assert!(h.app.synth_panel.audition.is_some());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn the_morph_pad_installs_the_whole_morphed_sound_when_it_takes_over() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    // four compatible corners with the instrument's structure, and an Evolve card with a layer more
+    let corners: [rawdawg_synthesizer::Patch; 4] = std::array::from_fn(|i| {
+        let mut c = base.clone();
+        c.master_db = -1.0 - i as f32;
+        c
+    });
+    let mut card = base.clone();
+    card.layers.push(rawdawg_synthesizer::patch::Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw));
+    h.app.synth_panel.evolve.morph_corners = corners.map(Some);
+    h.app.synth_panel.evolve.show_morph = true;
+    h.app.synth_panel.evolve.match_levels = false;
+    // what the engine's running processor holds
+    let running = |h: &Harness| {
+        let (p, _) = h.engine.as_ref().unwrap().plan().processor_of(instance).expect("the synth runs");
+        rawdawg_synthesizer::Patch::from_json(&p.save_state()).unwrap()
+    };
+    assert!(super::evolve::preview(&mut h.app, instance, &card));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(running(&h).layers.len(), card.layers.len(), "the card plays");
+    // the pad is moved: the morph takes over from the card
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let pad = egui::pos2(freeze.left() + 110.0, freeze.top() - 120.0);
+    pause(&mut h);
+    h.click_at(pad, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let m = h.app.synth_panel.evolve.morph_last.clone().expect("the pad played a morph");
+    assert_eq!(m.layers.len(), base.layers.len());
+    assert!(super::presets::same_sound(&running(&h), &m), "the engine runs the morphed sound, not the card's");
+    // a further move reaches the running processor live
+    h.click_at(pad + egui::vec2(60.0, 40.0), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let m2 = h.app.synth_panel.evolve.morph_last.clone().unwrap();
+    assert!(!super::presets::same_sound(&m, &m2), "it moved");
+    assert!((running(&h).master_db - m2.master_db).abs() < 1e-4, "live: {} vs {}", running(&h).master_db, m2.master_db);
+    // Freeze keeps what was heard
+    press(&mut h, "Freeze as current sound");
+    h.frame(vec![]);
+    let kept = rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    assert!(super::presets::same_sound(&kept, &m2), "the morph heard is kept");
+    assert!(h.app.synth_panel.audition.is_none());
+}
+
+#[test]
+fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
+    use rawdawg_dsp::math::rms;
+    use rawdawg_synthesizer::patch::Generator;
+    let mut h = Harness::with_engine();
+    let instance = h.app.project.channels[0].instrument.id;
+    let pid = h.app.project.selected_pattern.unwrap();
+    let ch = h.app.project.channels[0].id;
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
+    h.app.editor_view = EditorView::Synth;
+    // corners of two wavetable frames, played at Motion 100% (the second frame): silent in A, B and
+    // C, a full sine in D (bottom-right). The first frames are all the same
+    let sine: Vec<f32> = (0..rawdawg_dsp::wavetable::CYCLE_LEN).map(|i| (i as f32 / rawdawg_dsp::wavetable::CYCLE_LEN as f32 * std::f32::consts::TAU).sin()).collect();
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let corner = |second: Vec<f32>| {
+        let mut p = base.clone();
+        p.layers.truncate(1);
+        p.layers[0].generator = Generator::Wavetable { cycle: sine.clone(), remove_dc: true, frames: vec![sine.clone(), second], position: 1.0 };
+        p
+    };
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    h.app.synth_panel.evolve.morph_corners = [Some(corner(silent.clone())), Some(corner(silent.clone())), Some(corner(silent)), Some(corner(sine.clone()))];
+    h.app.synth_panel.evolve.show_morph = true;
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (top_left, bottom_right) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
+    // the first move (next to A) installs the morph: its second frame is all but silent
+    pause(&mut h);
+    h.click_at(top_left, egui::PointerButton::Primary);
+    let near_a = rms(&h.listen_loop());
+    // the next move (next to D) reaches the running synth live: the second frame turns into D's sine
+    pause(&mut h);
+    h.click_at(bottom_right, egui::PointerButton::Primary);
+    let m = h.app.synth_panel.evolve.morph_last.clone().expect("the pad played a morph");
+    assert!(matches!(&m.layers[0].generator, Generator::Wavetable { frames, .. } if frames.len() == 2));
+    let live = rms(&h.listen_loop());
+    assert!(live > near_a * 4.0 && live > 0.01, "the live move is heard: {near_a} → {live}");
+    // Freeze keeps that sound: it plays as loud as it did live
+    press(&mut h, "Freeze as current sound");
+    h.frame(vec![]);
+    let kept = rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    assert!(super::presets::same_sound(&kept, &m), "the morph heard is kept");
+    let frozen = rms(&h.listen_loop());
+    assert_level("the live morph against the frozen one", live, frozen);
+    // additive corners (silent in A, B and C, a fundamental in D): partials cannot go live, so a
+    // move publishes the whole morph
+    let corner = |level: f32| {
+        let mut p = base.clone();
+        p.layers.truncate(1);
+        let mut amplitudes = vec![0.0; 16];
+        amplitudes[0] = level;
+        p.layers[0].generator = Generator::Additive(rawdawg_synthesizer::patch::AdditiveSettings { amplitudes, ..Default::default() });
+        p
+    };
+    h.app.synth_panel.evolve.morph_corners = [Some(corner(0.0)), Some(corner(0.0)), Some(corner(0.0)), Some(corner(1.0))];
+    pause(&mut h);
+    h.click_at(top_left, egui::PointerButton::Primary);
+    let near_a = rms(&h.listen_loop());
+    pause(&mut h);
+    h.click_at(bottom_right, egui::PointerButton::Primary);
+    let live = rms(&h.listen_loop());
+    assert!(live > near_a * 4.0 && live > 0.01, "the move is heard: {near_a} → {live}");
+    press(&mut h, "Freeze as current sound");
+    h.frame(vec![]);
+    assert_level("the additive morph against the frozen one", live, rms(&h.listen_loop()));
+}
+
+#[test]
+fn a_live_morph_reaches_the_running_synth_and_cancel_rebuilds_it() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    // corners: A, and a gain-only edit of it (-12 dB) in B, C and D
+    let a = h.app.synth_mirrors[&instance].patch().clone();
+    let mut b = a.clone();
+    b.master_db = a.master_db - 12.0;
+    let corners = [a.clone(), b.clone(), b.clone(), b];
+    let refs: [&rawdawg_synthesizer::Patch; 4] = std::array::from_fn(|i| &corners[i]);
+    // the sound kept is exactly the morph at A's corner, so the pad's first audition there has
+    // the kept sound's fingerprint
+    let at_a = rawdawg_synthesizer::morph::morph(&refs, 0.0, 0.0).unwrap();
+    super::synth_panel::commit_patch(&mut h.app, instance, at_a.clone());
+    h.app.synth_panel.evolve.morph_corners = corners.map(Some);
+    h.app.synth_panel.evolve.show_morph = true;
+    h.frame(vec![]);
+    let running = |h: &Harness| {
+        let (p, _) = h.engine.as_ref().unwrap().plan().processor_of(instance).expect("the synth runs");
+        rawdawg_synthesizer::Patch::from_json(&p.save_state()).unwrap()
+    };
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, toward_d) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 200.0, freeze.top() - 30.0));
+    // the pad dragged past A's corner: the first audition is exactly A's morph
+    pause(&mut h);
+    h.move_to(near_a);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![egui::Event::PointerMoved(near_a - egui::vec2(60.0, 60.0))]);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a - egui::vec2(60.0, 60.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.evolve.morph_xy, (0.0, 0.0));
+    let kept = h.app.project.channels[0].instrument.state.clone();
+    assert_eq!(
+        h.app.live_fingerprints.get(&instance),
+        Some(&rawdawg_audio_engine::fingerprint_state(rawdawg_synthesizer::TYPE_ID, &kept)),
+        "the audition has the kept sound's fingerprint (what makes a carry-over possible)"
+    );
+    // a live move toward D turns the running synth down
+    pause(&mut h);
+    h.click_at(toward_d, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let moved = h.app.synth_panel.evolve.morph_last.clone().unwrap();
+    assert!(moved.master_db < a.master_db - 6.0);
+    assert!((running(&h).master_db - moved.master_db).abs() < 1e-3, "live: {} vs {}", running(&h).master_db, moved.master_db);
+    // Cancel: the synth plays the kept sound again, not the morphed one carried over
+    super::evolve::cancel_preview(&mut h.app);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!((running(&h).master_db - at_a.master_db).abs() < 1e-3, "after Cancel: {} vs kept {}", running(&h).master_db, at_a.master_db);
+    // a live move while the engine's command queue is full: its change is sent again until the
+    // synth has it
+    pause(&mut h);
+    h.click_at(near_a, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.audio_held = true;
+    if let AudioState::Running(sys) = &mut h.app.audio {
+        while sys.handle.send(rawdawg_audio_engine::EngineCommand::SeekTick(0)).is_ok() {}
+    }
+    pause(&mut h);
+    h.click_at(toward_d, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    let target = h.app.synth_panel.evolve.morph_last.clone().unwrap().master_db;
+    assert!((running(&h).master_db - target).abs() > 1.0, "not delivered yet");
+    h.audio_held = false;
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    assert!((running(&h).master_db - target).abs() < 1e-3, "delivered once the engine took commands again: {} vs {target}", running(&h).master_db);
+}
+
+/// The engine plays the first channel's pattern with one held note (the pattern loops).
+fn play_a_held_note(h: &mut Harness) {
+    let pid = h.app.project.selected_pattern.unwrap();
+    let ch = h.app.project.channels[0].id;
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+}
+
+/// A sine cycle, and the synth `base` with one layer: a wavetable of `frames` at Motion `position`.
+fn sine_cycle() -> Vec<f32> {
+    let n = rawdawg_dsp::wavetable::CYCLE_LEN;
+    (0..n).map(|i| (i as f32 / n as f32 * std::f32::consts::TAU).sin()).collect()
+}
+
+fn wavetable_sound(base: &rawdawg_synthesizer::Patch, frames: Vec<Vec<f32>>, position: f32) -> rawdawg_synthesizer::Patch {
+    let mut p = base.clone();
+    p.layers.truncate(1);
+    let cycle = frames.first().cloned().unwrap_or_default();
+    let frames = if frames.len() > 1 { frames } else { vec![] };
+    p.layers[0].generator = rawdawg_synthesizer::patch::Generator::Wavetable { cycle, remove_dc: true, frames, position };
+    p
+}
+
+#[test]
+fn a_table_left_waiting_never_reaches_an_audition() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    // the kept sound: a one-frame wavetable; a user preset whose wavetable is silent
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![sine_cycle()], 0.0));
+    let dir = user_preset_dir(&h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let quiet = wavetable_sound(&base, vec![silent], 0.0);
+    rawdawg_project::preset::write_preset(&dir.join("Quiet.rawdawgpreset"), &rawdawg_project::preset::PresetManifest::new_synth("Quiet", &quiet, &["pad".to_owned()]), &[])
+        .unwrap();
+    rescan_presets(&mut h);
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) > 0.01, "the kept sound plays");
+    // the audio thread falls behind: the synth's table queue fills, and a brush's table waits
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&sine_cycle(), true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    let square: Vec<f32> = sine_cycle().iter().map(|s| s.signum()).collect();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &square);
+    // Quiet is auditioned before that table could be sent
+    audition_user_preset(&mut h, "Quiet");
+    assert!(h.app.synth_panel.audition.is_some());
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the audition is Quiet's silent wavetable, not the waiting brush table: {heard}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_waveform_edit_left_waiting_plays_once_an_audition_of_the_same_sound_starts() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    // the kept sound: a silent one-frame wavetable
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    // a brush stroke turns it into a sine while the synth's table queue is full: committed (the
+    // commit records that the synth holds it), its table still waiting
+    h.audio_held = true;
+    // (filled with silent tables: only the stroke's own table carries the sine)
+    let table = h.app.synth_panel.waveform_builder().build(&vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN], true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    let before = h.app.synth_mirrors[&instance].save_state();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    let edited = h.app.synth_mirrors[&instance].patch().clone();
+    let kept = h.app.project.channels[0].instrument.state.clone();
+    let committed = rawdawg_audio_engine::fingerprint_state(rawdawg_synthesizer::TYPE_ID, &kept);
+    assert_eq!(h.app.live_fingerprints.get(&instance), Some(&committed), "recorded as held by the synth (which never got it)");
+    // an audition of that very sound. (A stroke's commit writes its state as the synth saves it,
+    // an audition as the patch serializes: their numbers print differently, so the two never share
+    // a fingerprint by themselves. The case where they do, which a carry-over needs, is set up
+    // here: the synth recorded as holding exactly what the audition plays.)
+    let overlay = rawdawg_audio_engine::fingerprint_state(rawdawg_synthesizer::TYPE_ID, &serde_json::to_value(&edited).unwrap());
+    h.app.live_fingerprints.insert(instance, overlay);
+    assert!(super::synth_panel::start_audition(&mut h.app, instance, edited, super::synth_panel::AuditionSource::Evolve));
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "the audition plays the edited sine, not the synth that missed it");
+    super::evolve::cancel_preview(&mut h.app);
+    h.frame(vec![]);
+    assert!(rms(&h.listen_loop()) > 0.01, "and so does the kept sound after Cancel");
+}
+
+#[test]
+fn the_morph_pad_installs_its_sound_whole_on_a_synth_that_missed_an_edit() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    // a stroke turns the wave into a sine while the table queue is full (filled with silence)
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN], true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    let before = h.app.synth_mirrors[&instance].save_state();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    // morph corners with that very wave: the pad's first move changes no frame of it
+    let edited = h.app.synth_mirrors[&instance].patch().clone();
+    h.app.synth_panel.evolve.morph_corners = [Some(edited.clone()), Some(edited.clone()), Some(edited.clone()), Some(edited)];
+    h.app.synth_panel.evolve.show_morph = true;
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    // dragged past A's corner: exactly A's wave (a blend inside the pad differs in the last bits)
+    let near_a = egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0);
+    pause(&mut h);
+    h.move_to(near_a);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![egui::Event::PointerMoved(near_a - egui::vec2(60.0, 60.0))]);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a - egui::vec2(60.0, 60.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    assert_eq!(h.app.synth_panel.evolve.morph_xy, (0.0, 0.0));
+    assert!(h.app.synth_panel.audition.is_some(), "the pad plays");
+    // the brush's waiting table was dropped as the audition started: the synth, which never got
+    // it, is built anew with the morph (nothing to send live would have left it silent)
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "the morph (the sine) is heard");
+}
+
+#[test]
+fn a_held_note_sounds_on_through_a_morph_move_of_several_frames() {
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let channel = h.app.project.channels[0].id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    // two frames at Motion 100%: a sine in A's second frame, a square in the other corners'
+    let square: Vec<f32> = sine_cycle().iter().map(|s| s.signum() * 0.7).collect();
+    let corner = |second: Vec<f32>| Some(wavetable_sound(&base, vec![sine_cycle(), second], 1.0));
+    h.app.synth_panel.evolve.morph_corners = [corner(sine_cycle()), corner(square.clone()), corner(square.clone()), corner(square)];
+    h.app.synth_panel.evolve.show_morph = true;
+    // the kept sound has the corners' structure (it is A's)
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![sine_cycle(), sine_cycle()], 1.0));
+    h.frame(vec![]);
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, near_d) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
+    // a key held on the on-screen keyboard
+    h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 60, 0.9) });
+    let block_rms = |audio: &[f32]| audio.chunks(2 * BLOCK).map(rawdawg_dsp::math::rms).collect::<Vec<f32>>();
+    let held = block_rms(&h.play_blocks(80));
+    let level = held[40..].iter().copied().fold(f32::MAX, f32::min);
+    assert!(level > 0.01, "the note sounds: {level}");
+    // the pad's first move (it starts the audition), then a move toward D that changes the
+    // second frame, then Freeze: the note sounds on through each, without a new Note On
+    for (what, click) in [("the first move", Some(near_a)), ("a move toward D", Some(near_d)), ("Freeze", None)] {
+        pause(&mut h);
+        h.audio_held = true;
+        match click {
+            Some(at) => h.click_at(at, egui::PointerButton::Primary),
+            None => press(&mut h, "Freeze as current sound"),
+        }
+        h.audio_held = false;
+        let through = block_rms(&h.play_blocks(80));
+        let quietest = through.iter().copied().fold(f32::MAX, f32::min);
+        assert!(quietest > level * 0.3, "the note sounds on through {what}: quietest block {quietest} (held at {level})");
+    }
+    assert!(h.app.synth_panel.audition.is_none(), "kept by Freeze");
+}
+
+#[test]
+fn a_morph_move_on_a_frame_motion_is_not_on_stays_silent() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    // two frames at Motion 0%: the first silent in every corner, the second a sine in A only
+    let corner = |second: Vec<f32>| Some(wavetable_sound(&base, vec![silent.clone(), second], 0.0));
+    h.app.synth_panel.evolve.morph_corners = [corner(sine_cycle()), corner(silent.clone()), corner(silent.clone()), corner(silent.clone())];
+    h.app.synth_panel.evolve.show_morph = true;
+    play_a_held_note(&mut h);
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, near_d) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
+    pause(&mut h);
+    h.click_at(near_a, egui::PointerButton::Primary);
+    let _ = h.listen_loop();
+    // a move that changes only the second frame: Motion plays the first, silent, before and after
+    h.audio_held = true;
+    pause(&mut h);
+    h.click_at(near_d, egui::PointerButton::Primary);
+    h.audio_held = false;
+    let during = h.play_blocks(60);
+    let peak = during.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(peak < 1e-3, "silent through the change itself: peak {peak}");
+}
+
+#[test]
+fn a_save_as_and_a_preset_question_answered_in_one_frame_do_not_close_the_window() {
+    let music = save_as_fixture("same-frame-close");
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    h.app.save_project_as(music.join("Current"));
+    change_sound(&mut h);
+    // another window changes the preset: this save will end in a question
+    another_window_saves_into(&path, -20.0);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Song");
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    assert!(h.app.files.close_after_save && h.app.synth_panel.presets.close_after_save, "both saves hold the close");
+    // both saves finish between two frames: the preset's answer is in its channel and the Save
+    // As worker is done before the next frame starts
+    drop(other_window);
+    release.send(()).unwrap();
+    let pending = h.app.synth_panel.presets.save.as_mut().unwrap();
+    let answer = pending.rx.recv().unwrap();
+    assert!(matches!(answer, super::presets::SaveOutcome::Changed { .. }));
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(answer).unwrap();
+    pending.rx = rx;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !h.app.files.save_job.as_ref().is_some_and(|j| j.worker_ended()) {
+        assert!(std::time::Instant::now() < until, "the Save As never finished");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // one frame takes both answers: no Close goes out, the question stays
+    h.frame(vec![]);
+    assert!(h.app.files.save_job.is_none() && h.app.synth_panel.presets.save.is_none(), "both answered in that frame");
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert!(music.join("Song.rawdawg/project.json").is_file());
+    assert!(!h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close), "not closed");
+    assert!(!h.app.files.closing);
+    assert!(says(&mut h, "👤 My Bass was changed elsewhere since you loaded it"), "the question is there to answer");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_question_takes_back_a_close_that_also_waited_for_a_project_save_as() {
+    let music = save_as_fixture("preset-question-close");
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    h.app.save_project_as(music.join("Current"));
+    change_sound(&mut h);
+    // another window changes the preset: this save will end in a question
+    another_window_saves_into(&path, -20.0);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Song");
+    // closing waits for both saves
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    assert!(h.app.files.close_after_save && h.app.synth_panel.presets.close_after_save, "both saves hold the close");
+    // the preset answers first, with a question
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(h.app.status_line.starts_with("Not closed: the preset was not saved"), "{}", h.app.status_line);
+    assert!(!h.app.files.close_after_save, "the Save As no longer closes the window");
+    // the Save As finishes last: the window stays, with the question
+    release.send(()).unwrap();
+    h.settle_workers();
+    h.frame(vec![]);
+    assert!(music.join("Song.rawdawg/project.json").is_file());
+    assert!(!h.app.files.closing && !h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close), "not closed");
+    assert!(says(&mut h, "👤 My Bass was changed elsewhere since you loaded it"), "the question is still there");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// A project saved as `Original`, then saved again as `Copy` (open now): the same instrument, with
+/// the same link to `My Bass`, in both. The copy's sound changed; the preset file, and its folder
+/// held by "another window" (dropping the guard lets the copy's save through).
+fn a_copy_of_a_project_with_a_loaded_preset(h: &mut Harness, music: &std::path::Path) -> (PathBuf, std::fs::File) {
+    let path = put_user_preset(h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(h);
+    load_user_preset(h, "My Bass", None);
+    h.app.save_project_as(music.join("Original"));
+    h.app.save_project_as(music.join("Copy"));
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Copy.rawdawg").as_path()));
+    change_sound(h);
+    (path, rawdawg_project::preset::lock_preset_dir(&user_preset_dir(h)).unwrap())
+}
+
+/// Give up the open project's changes and open `dir` (as Discard, then File › Open, do).
+fn discard_and_open(h: &mut Harness, dir: &std::path::Path) {
+    h.app.history.mark_saved();
+    assert!(h.app.open_project_checked(dir.to_path_buf()));
+    h.frame(vec![]);
+}
+
+#[test]
+fn a_preset_save_from_another_project_leaves_the_project_open_now_alone() {
+    let music = save_as_fixture("preset-save-other-session");
+    let mut h = Harness::new(None);
+    let (path, other_window) = a_copy_of_a_project_with_a_loaded_preset(&mut h, &music);
+    let ours = h.app.synth_mirrors[&h.app.project.channels[0].instrument.id].patch().clone();
+    let link = current_link(&h).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    assert!(h.app.synth_panel.presets.save.is_some(), "waiting for the folder");
+    // the original is opened meanwhile: the same instrument, with the same link
+    discard_and_open(&mut h, &music.join("Original.rawdawg"));
+    assert_eq!(current_link(&h), Some(link.clone()));
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(super::presets::same_sound(&preset_sound(&path), &ours), "the copy's sound is written all the same");
+    assert!(h.app.status_line.starts_with("Saved your changes into 👤 My Bass (another project is open now"), "{}", h.app.status_line);
+    // the original's sound still comes from the revision it was loaded from
+    h.frame(vec![]);
+    assert_eq!(current_link(&h), Some(link), "the link is the original's own");
+    assert!(!h.app.history.is_dirty(), "the original is unchanged");
+    // so its next Save preset asks before replacing what the copy wrote
+    change_sound(&mut h);
+    save_into_loaded_preset(&mut h);
+    assert!(h.app.status_line.contains("was changed elsewhere since you loaded it"), "{}", h.app.status_line);
+    assert!(super::presets::same_sound(&preset_sound(&path), &ours), "nothing was written over it");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_save_as_preset_from_another_project_links_nothing_in_the_project_open_now() {
+    let music = save_as_fixture("preset-save-as-other-session");
+    let mut h = Harness::new(None);
+    let (_, other_window) = a_copy_of_a_project_with_a_loaded_preset(&mut h, &music);
+    let link = current_link(&h).unwrap();
+    press_preset_save(&mut h, "Copy Pad");
+    assert!(h.app.synth_panel.presets.save.is_some(), "waiting for the folder");
+    discard_and_open(&mut h, &music.join("Original.rawdawg"));
+    drop(other_window);
+    settle_presets(&mut h);
+    h.frame(vec![]);
+    assert!(user_preset_dir(&h).join("Copy Pad.rawdawgpreset").exists(), "the new preset is written");
+    assert_eq!(current_link(&h), Some(link), "the original keeps its link");
+    assert!(!h.app.history.is_dirty() && !h.app.history.can_undo(), "and has no new step");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_question_row_from_another_project_is_not_shown() {
+    let music = save_as_fixture("preset-row-other-session");
+    let mut h = Harness::new(None);
+    let (_, other_window) = a_copy_of_a_project_with_a_loaded_preset(&mut h, &music);
+    drop(other_window);
+    press(&mut h, "Save preset");
+    assert!(says(&mut h, "Replace the sound saved in 👤 My Bass"));
+    discard_and_open(&mut h, &music.join("Original.rawdawg"));
+    assert!(!says(&mut h, "Replace the sound saved in"), "the copy's question is not the original's");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_preset_save_that_finishes_during_a_project_save_as_leaves_the_project_unsaved() {
+    let music = save_as_fixture("preset-save-during-save-as");
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    // saved once, so Save As starts in its folder
+    h.app.save_project_as(music.join("Current"));
+    change_sound(&mut h);
+    let loaded = current_link(&h).unwrap().revision;
+    // the preset save waits on the folder, the project Save As on its gate
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Song");
+    assert!(h.app.files.save_job.is_some() && h.app.history.is_held(), "the project is held as Save As found it");
+    // the preset is written first: the project, held, keeps its link meanwhile
+    drop(other_window);
+    settle_presets(&mut h);
+    let written = rawdawg_project::preset::read_preset(&path).unwrap().revision;
+    assert_ne!(written, loaded);
+    assert_eq!(current_link(&h).map(|l| l.revision), Some(loaded.clone()), "nothing changes in a held project");
+    // rawDAWg is asked to close: it waits for the Save As
+    h.request_close();
+    assert!(h.app.files.close_after_save);
+    // the Save As then writes the project as it was held (with the old revision)
+    release.send(()).unwrap();
+    h.settle_workers();
+    let song = music.join("Song.rawdawg");
+    let on_disk = |song: &std::path::Path| rawdawg_project::persist::load_project_dir(song).unwrap().channels[0].instrument.preset.clone().map(|l| l.revision);
+    assert_eq!(on_disk(&song), Some(loaded), "the copy saved has the link as it was held");
+    assert_eq!(current_link(&h).map(|l| l.revision), Some(written.clone()), "the link moves on once the project is let go");
+    assert!(h.app.history.is_dirty(), "which the saved project does not have yet: unsaved");
+    // so the close that waited asks about it instead of closing
+    assert!(!h.app.files.closing && h.app.files.close_prompt, "asked, not closed");
+    assert!(says(&mut h, "Changes came in while saving"));
+    h.app.keep_open();
+    h.app.save_project_checked();
+    assert!(!h.app.history.is_dirty());
+    assert_eq!(on_disk(&song), Some(written), "saved now");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_close_that_waited_for_save_preset_asks_about_the_project_it_left_unsaved() {
+    let music = save_as_fixture("preset-save-close");
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    h.app.save_project_as(music.join("Song"));
+    assert!(!h.app.history.is_dirty(), "the project is saved");
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    assert!(h.app.synth_panel.presets.close_after_save, "the close waits for the preset");
+    drop(other_window);
+    settle_presets(&mut h);
+    // the preset is written and the link advanced: the project has a change to save
+    assert!(h.app.history.is_dirty());
+    assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::Close), "the close goes on");
+    // the window system brings the close back: it asks about the project first
+    h.request_close();
+    assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "not closed");
+    assert!(h.app.files.close_prompt, "the unsaved-changes question");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn the_sound_cache_keeps_a_print_per_revision_not_the_sound() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    for _ in 0..3 {
+        change_sound(&mut h);
+        save_into_loaded_preset(&mut h);
+    }
+    let st = &h.app.synth_panel.presets;
+    let revision = rawdawg_project::preset::read_preset(&path).unwrap().revision;
+    assert_eq!(st.prints.len(), 4, "the loaded revision and three saved ones");
+    let print: &super::presets::SoundPrint = &st.prints[&revision];
+    assert_eq!(Some(*print), super::presets::sound_print(h.app.synth_mirrors[&instance].patch()), "the saved sound's print");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn rescanning_after_another_window_saved_keeps_an_untouched_sound_clean() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    let theirs = another_window_saves_into(&path, -20.0);
+    rescan_presets(&mut h);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "no change was made here");
+    assert!(h.drawn_texts().iter().any(|t| t == "Current: 👤 My Bass"), "{:?}", h.drawn_texts());
+    // an edit is a change, and the save asks about the other window's version
+    change_sound(&mut h);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(false));
+    save_into_loaded_preset(&mut h);
+    assert!(says(&mut h, "👤 My Bass was changed elsewhere since you loaded it"));
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_hostile_preset_link_never_reaches_outside_the_library() {
+    use super::presets::{SaveOutcome, SaveTicket, save_into};
+    let root = std::env::temp_dir().join(format!("rawdawg-test-preset-hostile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (library, outside) = (root.join("presets"), root.join("outside"));
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    // a preset outside the library carries the id a project's link names
+    let patch = rawdawg_synthesizer::presets::factory_presets()[3].patch.clone();
+    let m = rawdawg_project::preset::PresetManifest::new_synth("Target", &patch, &[]);
+    let target = outside.join("Target.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&target, &m, &[]).unwrap();
+    let bytes = std::fs::read(&target).unwrap();
+    let revision = rawdawg_project::preset::manifest_revision(&m).unwrap();
+    let mut louder = patch.clone();
+    louder.master_db = 0.0;
+    let absolute = target.display().to_string();
+    for file in ["../outside/Target.rawdawgpreset", "Target.rawdawgpreset", absolute.as_str()] {
+        let link = rawdawg_project::PresetRef { preset_id: m.preset_id, name: "Target".into(), file: file.into(), revision: String::new() };
+        assert_eq!(save_into(&library, &link, &revision, &louder, &SaveTicket::default(), || {}), SaveOutcome::Gone, "{file}");
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), bytes, "the file outside is untouched");
+    let created = std::fs::read_dir(&library).unwrap().filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|x| x == "rawdawgpreset")).count();
+    assert_eq!(created, 0, "nothing is created");
+    // in the window: such a link is not offered for saving
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    h.app.project.channels[0].instrument.preset =
+        Some(rawdawg_project::PresetRef { preset_id: m.preset_id, name: "Target".into(), file: "../outside/Target.rawdawgpreset".into(), revision: String::new() });
+    h.frame(vec![]);
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_preset_keeps_the_presets_embedded_assets() {
+    use super::presets::{SaveOutcome, SaveTicket, save_into};
+    use rawdawg_project::preset::{PresetAssetRef, sha256_hex};
+    let dir = std::env::temp_dir().join(format!("rawdawg-test-preset-into-assets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch = rawdawg_synthesizer::presets::factory_presets()[3].patch.clone();
+    let data = b"a single cycle".to_vec();
+    let asset = format!("{}.bin", sha256_hex(&data));
+    let mut m = rawdawg_project::preset::PresetManifest::new_synth("Pad", &patch, &["pad".to_owned(), "warm".to_owned()]);
+    m.author = "Me".into();
+    m.description = "Slow and round".into();
+    m.assets.push(PresetAssetRef { name: asset.clone(), sha256: sha256_hex(&data), bytes: data.len() as u64 });
+    let path = dir.join("Pad.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&path, &m, &[(asset.clone(), data.clone())]).unwrap();
+    let link = rawdawg_project::PresetRef { preset_id: m.preset_id, name: "Pad".into(), file: "Pad.rawdawgpreset".into(), revision: String::new() };
+    let mut louder = patch.clone();
+    louder.master_db = -1.0;
+    let revision = rawdawg_project::preset::manifest_revision(&m).unwrap();
+    let SaveOutcome::Saved(saved) = save_into(&dir, &link, &revision, &louder, &SaveTicket::default(), || {}) else { panic!("not saved") };
+    let back = rawdawg_project::preset::read_preset(&path).unwrap();
+    assert_eq!(back.assets, vec![(asset, data)], "the embedded asset is carried over");
+    let kept = |m: &rawdawg_project::preset::PresetManifest| (m.preset_id, m.name.clone(), m.tags.clone(), m.author.clone(), m.description.clone(), m.assets.clone());
+    assert_eq!(kept(&back.manifest), kept(&m));
+    assert_eq!(back.revision, saved.revision);
+    assert_eq!(preset_sound(&path).master_db, -1.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closing_waits_for_a_save_into_a_preset() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let ours = change_sound(&mut h);
+    h.app.history.mark_saved();
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    h.frame(vec![]);
+    assert!(h.root_commands().contains(&egui::ViewportCommand::CancelClose), "{:?}", h.root_commands());
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "{:?}", h.root_commands());
+    assert!(h.drawn_texts().iter().any(|t| t == "rawDAWg closes as soon as the preset “My Bass” is saved."));
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(super::presets::same_sound(&preset_sound(&path), &ours), "the preset was written");
+    let held = h.root_commands().iter().position(|c| *c == egui::ViewportCommand::CancelClose).unwrap();
+    assert!(h.root_commands()[held..].contains(&egui::ViewportCommand::Close), "then the window closes: {:?}", h.root_commands());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_save_into_a_preset_that_ends_in_a_question_keeps_the_window() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    change_sound(&mut h);
+    h.app.history.mark_saved();
+    // another window holds the folder while it saves into the same preset
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    let theirs = another_window_saves_into(&path, -20.0);
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    h.take_commands(egui::ViewportId::ROOT);
+    h.request_close();
+    h.frame(vec![]);
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(!h.root_commands().contains(&egui::ViewportCommand::Close), "the window stays for the question: {:?}", h.root_commands());
+    assert!(h.app.status_line.starts_with("Not closed: the preset was not saved (👤 My Bass was changed elsewhere"), "{}", h.app.status_line);
+    assert!(says(&mut h, "👤 My Bass was changed elsewhere since you loaded it"));
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn save_as_preset_links_the_new_preset_and_undo_takes_it_back() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    save_preset_as(&mut h, "Fresh Pad");
+    h.frame(vec![]);
+    let file = user_preset_dir(&h).join("Fresh Pad.rawdawgpreset");
+    let written = rawdawg_project::preset::read_preset(&file).unwrap();
+    assert_eq!(
+        current_link(&h),
+        Some(rawdawg_project::PresetRef { preset_id: written.manifest.preset_id, name: "Fresh Pad".into(), file: "Fresh Pad.rawdawgpreset".into(), revision: written.revision })
+    );
+    assert_eq!(h.app.history.undo_label(), Some("Current preset"));
+    // the instrument's sound keeps its own name: only the name differs from the file's sound
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "just saved: no changes");
+    let ours = change_sound(&mut h);
+    save_into_loaded_preset(&mut h);
+    assert_eq!(h.app.status_line, "Saved your changes into 👤 Fresh Pad");
+    assert!(super::presets::same_sound(&preset_sound(&file), &ours));
+    // undo the edit, then the link: the file stays
+    h.app.undo();
+    h.app.undo();
+    assert_eq!(current_link(&h), None);
+    assert!(file.exists());
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_save_as_answer_during_a_slider_drag_links_after_the_drag() {
+    let mut h = Harness::new(None);
+    settle_presets(&mut h);
+    // the save waits on the folder (held by "another window") until the drag has begun
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Dragged Pad");
+    // a slider is being dragged as the answer arrives: the project takes no edit meanwhile
+    h.app.history.begin_gesture().unwrap();
+    drop(other_window);
+    settle_presets(&mut h);
+    assert!(user_preset_dir(&h).join("Dragged Pad.rawdawgpreset").exists());
+    assert_eq!(current_link(&h), None, "not while the drag goes on");
+    h.app.history.commit_gesture().unwrap();
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.name), Some("Dragged Pad".to_owned()), "linked right after it");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_reopened_project_still_offers_save_preset() {
+    let mut h = Harness::new(None);
+    let path = put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    rescan_presets(&mut h);
+    load_user_preset(&mut h, "My Bass", None);
+    let root = std::env::temp_dir().join(format!("rawdawg-test-preset-link-reopen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let song = root.join("Song.rawdawg");
+    rawdawg_project::save_project_dir(&song, &h.app.project).unwrap();
+    // another session opens the project, with the same preset folder
+    let mut later = Harness::new(Some(song.to_str().unwrap()));
+    later.app.synth_panel.presets.dir = Some(user_preset_dir(&h));
+    rescan_presets(&mut later);
+    assert_eq!(current_link(&later), current_link(&h), "the link was saved with the project");
+    assert_eq!(drawn_disabled(&mut later, "Save preset"), Some(true), "unchanged");
+    let ours = change_sound(&mut later);
+    save_into_loaded_preset(&mut later);
+    assert_eq!(later.app.status_line, "Saved your changes into 👤 My Bass");
+    assert!(super::presets::same_sound(&preset_sound(&path), &ours));
+    drop(later);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn the_preset_header_fits_at_1024_by_720() {
+    let mut h = Harness::new(None);
+    h.size = egui::vec2(1024.0, 720.0);
+    // a name wider than the room the header has left for it (names have no length limit)
+    let long = "A Very Long Preset Name That Keeps Going Well Beyond Its Room";
+    put_user_preset(&h, "Long.rawdawgpreset", long);
+    rescan_presets(&mut h);
+    // at this width the list shows the factory presets first: search for it, as one would
+    h.app.synth_panel.presets.search = "very long".into();
+    load_user_preset(&mut h, long, None);
+    assert!(current_link(&h).is_some(), "loaded");
+    change_sound(&mut h);
+    assert!(says(&mut h, "Current: 👤 A Very Long"), "the header names the preset");
+    for label in ["Save preset", "Save as preset…", "Rescan"] {
+        let r = h.scroll_into_view(label, |h| h.node(label));
+        let clip = h.app.editor_clip;
+        assert!(r.left() >= clip.left() - 0.5 && r.right() <= clip.right() + 0.5, "{label} at {r:?} is outside the panel {clip:?}");
+    }
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
 #[test]
 fn a_cancelled_save_waiting_for_the_folder_writes_nothing() {
     use super::presets::{SaveOutcome, SaveTicket, save_unique};
@@ -2520,7 +4333,7 @@ fn two_saves_of_one_name_cannot_both_publish_it() {
     });
     assert_eq!(early, None, "the second save waited for the first instead of checking the name meanwhile");
     let second = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the second save finishes");
-    assert_eq!(first, SaveOutcome::Saved(dir.join("Review Bass.rawdawgpreset")));
+    assert_eq!(saved_path(first), Ok(dir.join("Review Bass.rawdawgpreset")));
     assert_eq!(second, SaveOutcome::Taken, "the second save sees the published name");
     let presets: Vec<_> =
         std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".rawdawgpreset")).collect();
@@ -2916,8 +4729,12 @@ fn evolve_previews_are_level_matched_for_listening_only() {
     assert_eq!(h.app.project.channels[0].gain_db, ch.gain_db);
     let heard = loudness(&h.app.engine_project());
     assert!((heard - original).abs() < 0.5, "the preview plays as loud as the original: {heard:.2} vs {original:.2} dBFS");
-    let unmatched = loudness(&h.app.project);
+    let trim_now = h.app.synth_panel.evolve.preview_trim_db.take();
+    let unmatched = loudness(&h.app.engine_project());
+    h.app.synth_panel.evolve.preview_trim_db = trim_now;
     assert!((unmatched - original - 9.0).abs() < 0.5, "without the match it is 9 dB louder: {unmatched:.2}");
+    // an audition: the document keeps its own sound
+    assert!((loudness(&h.app.project) - original).abs() < 0.5, "the document still sounds as before");
     // bounded: a 40 dB drop is lifted by at most 12 dB
     let mut quiet = h.app.synth_mirrors[&instance].patch().clone();
     quiet.master_db -= 40.0;
@@ -3391,7 +5208,7 @@ fn an_evolve_level_match_never_applies_to_another_sound() {
     // a preset from the preset browser is a different sound: its own level
     let mut preset = base.clone();
     preset.master_db -= 3.0;
-    super::presets::preview(&mut h.app, instance, &preset);
+    super::presets::preview(&mut h.app, instance, &preset, None);
     assert_eq!(gain(&h), ch.gain_db.0, "the preset plays at its own level");
     // committing another sound or undoing ends it too
     super::evolve::cancel_preview(&mut h.app);
@@ -11385,4 +13202,533 @@ fn a_take_is_read_with_its_plans_tempo_after_the_handoff_refused_many_newer_plan
     assert_eq!(notes, [(960, 480)], "at 120 BPM, the tempo of the plan it was recorded with");
     // what is kept is the plan the engine plays: the earlier ones and the refused ones are gone
     assert_eq!(h.app.record.plan_tempos.len(), 1, "only the plan playing is kept");
+}
+
+/// A synth with a full table queue, a brush's sine left waiting for it, then a preset whose wave
+/// is silent imported with the panel's Import (review 6234247120).
+fn a_sine_stroke_left_waiting(h: &mut Harness) -> rawdawg_types::InstanceId {
+    use rawdawg_dsp::math::rms;
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![silent.clone()], 0.0));
+    play_a_held_note(h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    // the audio thread falls behind: the queue fills (with silence), and a stroke's sine waits
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&silent, true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    instance
+}
+
+#[test]
+fn a_waveform_edit_left_waiting_never_reaches_the_sound_an_import_replaced_it_with() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let before = {
+        let base = h.app.project.channels[0].instrument.state.clone();
+        serde_json::to_vec(&base).unwrap()
+    };
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    // a preset file whose wave (frame 0, as the stroke's) is silent, imported with the panel
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let quiet = wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0);
+    let dir = user_preset_dir(&h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Quiet.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&path, &rawdawg_project::preset::PresetManifest::new_synth("Quiet", &quiet, &[]), &[]).unwrap();
+    press(&mut h, "Save as preset…");
+    h.app.synth_panel.presets.import_path = path.display().to_string();
+    h.frame(vec![]);
+    // (its button is right of its label)
+    let button = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Import").map(|(_, r)| r).max_by(|a, b| a.left().total_cmp(&b.left())).expect("Import");
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &quiet), "Quiet is imported");
+    // the new plan installs, the UI retries what waits, the engine catches up; a fresh note
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the imported silent wave plays, not the replaced sound's sine: {heard}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_waveform_edit_left_waiting_reaches_a_synth_rebuilt_while_the_stroke_goes_on() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    // mid-stroke, the plan builds the synth anew from the project (which has no stroke yet), as
+    // when the audio device restarts
+    h.app.live_fingerprints.remove(&instance);
+    h.app.recompile();
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "the new synth plays the stroke's sine, which the controls show");
+}
+
+#[test]
+fn a_waveform_edit_left_waiting_never_reaches_the_sound_undo_brings_back() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let silent = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    // the stroke undone before its table got through: the silent wave is back
+    h.app.undo();
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "Undo's silent wave plays, not the undone stroke's sine: {heard}");
+}
+
+/// Review 6234443166: a sine left waiting for frame 2 of a three-frame wave; then a preset with
+/// two silent frames is imported, whose base cycle (unused: it has frames) is that very sine.
+/// The new synth plays the imported frames: Motion at 100% reads the silent frame 1.
+#[test]
+fn a_waveform_edit_left_waiting_never_reaches_a_frame_an_import_does_not_have() {
+    use rawdawg_dsp::math::rms;
+    use rawdawg_synthesizer::patch::Generator;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![silent.clone(); 3], 1.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&silent, true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    let before = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    h.app.synth_panel.waveform.frame = 2;
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    // two silent frames; the base cycle is the sine
+    let mut two = wavetable_sound(&base, vec![silent.clone(); 2], 1.0);
+    two.layers[0].generator = Generator::Wavetable { cycle: sine_cycle(), remove_dc: true, frames: vec![silent.clone(); 2], position: 1.0 };
+    let dir = user_preset_dir(&h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Two.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&path, &rawdawg_project::preset::PresetManifest::new_synth("Two", &two, &[]), &[]).unwrap();
+    press(&mut h, "Save as preset…");
+    h.app.synth_panel.presets.import_path = path.display().to_string();
+    h.frame(vec![]);
+    let button = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Import").map(|(_, r)| r).max_by(|a, b| a.left().total_cmp(&b.left())).expect("Import");
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &two), "Two is imported");
+    // its synth is built (the engine has not taken it yet): the UI's retries send it nothing (the
+    // synth would refuse a frame it does not have too)
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.table_senders.get(&instance).map(|s| s.pending()), Some(0), "nothing sent to the imported sound's synth");
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the imported silent frames play, not the sine on the last one: {heard}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Review 6234443166: a waveform edit waiting for the synth (its table queue full) while a
+/// recovery autosave of the sound before it is compared. The autosave plays as saved. Then back
+/// to the document while the engine has no room for its plan, and a stroke drawn meanwhile: its
+/// table waits for the synth that plan builds (from the project, without the stroke), and the
+/// stroke ends after that synth plays. The document plays the stroke.
+#[test]
+fn comparing_an_autosave_holds_a_waiting_waveform_edit_until_the_document_plays_again() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let autosave = h.app.project.clone();
+    let silent = serde_json::to_vec(&autosave.channels[0].instrument.state).unwrap();
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+    h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave, changes: vec![], listen_autosave: false });
+    h.app.listen_to_autosave(true);
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the autosave plays its silent wave as saved, not the document's waiting sine: {heard}");
+    // back to the document while the engine takes no plan: the plans of four Master moves fill
+    // its handoff, so the document's waits, and its synths are not there yet
+    h.audio_held = true;
+    let strip = h.app.project.channels[0].mixer_id;
+    for db in [-1.0, -2.0, -3.0, -4.0] {
+        h.app.apply(rawdawg_project::Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(db) });
+    }
+    h.app.listen_to_autosave(false);
+    assert!(h.app.recompile_pending, "the document's plan waits");
+    // a stroke back to silence meanwhile
+    let sine = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.table_senders.get(&instance).map(|s| s.pending()), Some(0), "nothing sent to the autosave's synth meanwhile");
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(!h.app.recompile_pending, "the document plays again");
+    // the stroke ends (its release; the synth that plays is recorded as holding it)
+    super::waveform::commit_stroke(&mut h.app, instance, &sine);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the document plays the stroke's silence, not the sine its plan was built with: {heard}");
+}
+
+/// Review 6234620738: the morph pad moved while a recovery autosave is compared. Corners: a
+/// silent wavetable (A, also the kept sound and the autosave's) and a sine one (B, C, D), so
+/// moves between them go live. Started at A, then moved toward D while the autosave plays: the
+/// autosave sounds as saved and its synth's fingerprint is left alone; once the document plays
+/// again, it plays the morph.
+#[test]
+fn the_morph_pad_never_changes_an_autosave_being_compared() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let a = wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0);
+    let b = wavetable_sound(&base, vec![sine_cycle()], 0.0);
+    let corners = [a.clone(), b.clone(), b.clone(), b];
+    let refs: [&rawdawg_synthesizer::Patch; 4] = std::array::from_fn(|i| &corners[i]);
+    super::synth_panel::commit_patch(&mut h.app, instance, rawdawg_synthesizer::morph::morph(&refs, 0.0, 0.0).unwrap());
+    h.app.synth_panel.evolve.morph_corners = corners.map(Some);
+    h.app.synth_panel.evolve.show_morph = true;
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    // the autosave (the kept silent sound) compared and listened to
+    h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+    h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave: h.app.project.clone(), changes: vec![], listen_autosave: false });
+    h.app.listen_to_autosave(true);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let autosave_synth = h.app.live_fingerprints.get(&instance).copied();
+    assert!(autosave_synth.is_some());
+    // the synth that plays it (its address: a carried-over synth keeps it)
+    let playing = |h: &Harness| h.engine.as_ref().unwrap().plan().processor_of(instance).map(|(p, _)| std::ptr::from_ref(p).cast::<u8>() as usize);
+    let compared = playing(&h);
+    // the pad: started past A's corner, then moved toward D on the next gesture
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, toward_d) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 200.0, freeze.top() - 30.0));
+    pause(&mut h);
+    h.move_to(near_a);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![egui::Event::PointerMoved(near_a - egui::vec2(60.0, 60.0))]);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a - egui::vec2(60.0, 60.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.evolve.morph_xy, (0.0, 0.0));
+    pause(&mut h);
+    h.click_at(toward_d, egui::PointerButton::Primary);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let moved = h.app.synth_panel.evolve.morph_last.clone().expect("the pad moved");
+    assert!(!super::presets::same_sound(&moved, &a), "the morph moved off the silent corner");
+    assert_eq!(h.app.live_fingerprints.get(&instance).copied(), autosave_synth, "the autosave's synth is not recorded as holding the morph");
+    assert_eq!(playing(&h), compared, "the autosave's synth plays on: not rebuilt by the moves (its notes are not cut)");
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the autosave plays as saved, not the morph: {heard}");
+    // back to the document: it plays the morph being auditioned
+    h.app.listen_to_autosave(false);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "the document plays the morph");
+}
+
+/// Review 6234939784: a committed stroke whose table still waits (the synth's queue full), then a
+/// recovery autosave compared that has the stroke (and an unrelated change). The synth recorded
+/// as holding the stroke never got it: the autosave is not played on that synth.
+#[test]
+fn comparing_an_autosave_never_plays_it_on_a_synth_a_waiting_edit_has_not_reached() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let silent = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    let mut autosave = h.app.project.clone();
+    autosave.channels[0].name.push_str(" (renamed)");
+    h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+    h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave, changes: vec![], listen_autosave: false });
+    h.app.listen_to_autosave(true);
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the autosave plays its sine: {heard}");
+    h.app.listen_to_autosave(false);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "and so does the document");
+}
+
+/// Review 6234939784: strokes on two frames while the synth's queue is full. Each commit records
+/// the synth as holding its stroke; the table of the first must not be lost to the second's.
+#[test]
+fn waveform_edits_to_two_frames_left_waiting_both_reach_the_synth() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    // two silent frames, Motion on the first
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![silent.clone(); 2], 0.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&silent, true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    for frame in [0, 1] {
+        let before = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+        h.app.synth_panel.waveform.frame = frame;
+        super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+        super::waveform::commit_stroke(&mut h.app, instance, &before);
+    }
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the first frame's sine reached the synth: {heard}");
+}
+
+/// A cycle with a DC offset: half a sine raised by a quarter.
+fn raised_sine() -> Vec<f32> {
+    sine_cycle().iter().map(|s| 0.5 * s + 0.25).collect()
+}
+
+/// The mean of what the engine plays (its DC).
+fn mean(samples: &[f32]) -> f32 {
+    samples.iter().sum::<f32>() / samples.len().max(1) as f32
+}
+
+/// Review 6234939784: a live wave editor table is built as the synth builds its own: a sound that
+/// keeps its DC plays it live as a rebuild of it does.
+#[test]
+fn a_waveform_edit_plays_live_as_a_rebuild_of_its_sound_does() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let mut keeps_dc = wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0);
+    if let rawdawg_synthesizer::patch::Generator::Wavetable { remove_dc, .. } = &mut keeps_dc.layers[0].generator {
+        *remove_dc = false;
+    }
+    super::synth_panel::commit_patch(&mut h.app, instance, keeps_dc);
+    play_a_held_note(&mut h);
+    let before = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &raised_sine());
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let live = mean(&h.listen_loop());
+    // the same sound built anew
+    h.app.live_fingerprints.remove(&instance);
+    h.app.recompile();
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let rebuilt = mean(&h.listen_loop());
+    assert!(rebuilt.abs() > 1e-3, "the sound keeps its DC: {rebuilt}");
+    assert!((live - rebuilt).abs() < 0.1 * rebuilt.abs(), "live {live} as rebuilt {rebuilt}");
+}
+
+/// Review 6234939784: a table left waiting, then a preset imported with the very same samples at
+/// that frame but without DC removal. The new synth keeps the imported sound's DC.
+#[test]
+fn a_waveform_edit_left_waiting_never_reaches_an_import_of_its_samples_built_another_way() {
+    use rawdawg_synthesizer::patch::Generator;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![silent.clone()], 0.0));
+    play_a_held_note(&mut h);
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&silent, true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    // the stroke: the raised sine, its DC removed as this sound does
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &raised_sine());
+    // the import: the same samples, DC kept
+    let mut keeps_dc = wavetable_sound(&base, vec![raised_sine()], 0.0);
+    keeps_dc.layers[0].generator = Generator::Wavetable { cycle: raised_sine(), remove_dc: false, frames: vec![], position: 0.0 };
+    let dir = user_preset_dir(&h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Raised.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&path, &rawdawg_project::preset::PresetManifest::new_synth("Raised", &keeps_dc, &[]), &[]).unwrap();
+    press(&mut h, "Save as preset…");
+    h.app.synth_panel.presets.import_path = path.display().to_string();
+    h.frame(vec![]);
+    let button = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Import").map(|(_, r)| r).max_by(|a, b| a.left().total_cmp(&b.left())).expect("Import");
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &keeps_dc), "Raised is imported");
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = mean(&h.listen_loop());
+    assert!(heard.abs() > 1e-3, "the imported sound keeps its DC: {heard}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Review 6235180368: the audio engine restarts (a device or buffer change) while a stroke's sine
+/// waits for the synth (its queue full). The new engine's synth is built from the project (still
+/// silent: the stroke goes on); the stroke's table reaches that synth, not the retired engine's,
+/// and once the stroke ends the new engine plays the sine.
+#[test]
+fn a_waveform_edit_left_waiting_reaches_the_engine_that_replaced_the_one_it_was_cut_for() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let silent = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    h.restart_engine();
+    h.audio_held = false;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "the table went to the new engine's synth");
+    // the stroke ends
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    play_a_held_note(&mut h);
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
+}
+
+/// Review 6235180368: with no audio, a wave edit waits for a synth that never comes. A new
+/// project, again and again, or the instrument deleted, leaves no table waiting.
+#[test]
+fn waveform_edits_waiting_without_audio_go_with_their_document_and_their_instrument() {
+    let mut h = Harness::new(None);
+    assert!(!matches!(h.app.audio, AudioState::Running(_)), "no audio");
+    for _ in 0..5 {
+        let instance = h.app.project.channels[0].instrument.id;
+        super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+        h.frame(vec![]);
+        assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 1, "the edit waits for a synth");
+        h.app.new_project();
+        h.frame(vec![]);
+        assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "gone with its project");
+    }
+    // another document with the same instruments: a saved copy of this one, opened
+    let dir = std::env::temp_dir().join(format!("rawdawg-ui-waiting-tables-{}", std::process::id())).join("Copy.rawdawg");
+    let _ = std::fs::remove_dir_all(&dir);
+    rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
+    let instance = h.app.project.channels[0].instrument.id;
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 1);
+    assert!(h.app.open_project(dir.clone()));
+    assert_eq!(h.app.project.channels[0].instrument.id, instance, "the same instrument");
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "gone with its document, though its instrument is in the one opened");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    let channel = h.app.project.channels[0].id;
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 1);
+    h.app.apply(rawdawg_project::Command::RemoveChannel { id: channel });
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "gone with its instrument");
+}
+
+/// Review 6235180368: audio stops (a reopen that fails) and a stroke is drawn meanwhile. Its table
+/// waits for the next engine instead of going into the stopped one's queue, and reaches the new
+/// engine's synth once audio is back.
+#[test]
+fn a_waveform_edit_made_while_audio_is_stopped_reaches_the_next_engine() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0));
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    // the device reopened and failed: no engine
+    h.app.audio_opens = Some(Vec::new());
+    h.app.restart_audio(&rawdawg_audio_io::stream::StreamConfigRequest::default());
+    assert!(!matches!(h.app.audio, AudioState::Running(_)), "audio stopped");
+    let silent = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 1, "the stroke's table waits for an engine");
+    // audio back
+    h.restart_engine();
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "sent to the new engine's synth");
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    play_a_held_note(&mut h);
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
+}
+
+/// Review 6235356384: a stroke still under way (the pointer held down) whose tables the old
+/// engine took and played (no table left waiting), then the engine restarts, then the stroke is
+/// released without another dab. The new engine's synth, built from the project (silent: the
+/// stroke is not in it yet), gets the stroke's wave; the release records it as holding it, and
+/// it does.
+#[test]
+fn a_stroke_under_way_keeps_sounding_on_the_engine_that_replaced_the_one_that_played_it() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    let silent = h.app.project.channels[0].instrument.state.clone();
+    // the stroke: its first dab, the button held (off every control) until its release
+    super::waveform::begin_stroke(&mut h.app, instance, &sine_cycle());
+    let held = egui::pos2(-5.0, -5.0);
+    h.frame(vec![egui::Event::PointerButton { pos: held, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(super::waveform::edit_in_progress(&h.app), "the stroke goes on");
+    assert!(rms(&h.listen_loop()) > 0.01, "the old engine plays it");
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "nothing left waiting");
+    h.restart_engine();
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(super::waveform::edit_in_progress(&h.app), "the stroke still goes on");
+    assert_eq!(h.app.project.channels[0].instrument.state, silent, "the project has not got it");
+    // released without another dab
+    h.frame(vec![egui::Event::PointerButton { pos: held, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert!(!super::waveform::edit_in_progress(&h.app), "the stroke ended");
+    assert_ne!(h.app.project.channels[0].instrument.state, silent, "the project has it");
+    play_a_held_note(&mut h);
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
 }
