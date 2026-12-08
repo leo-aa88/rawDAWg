@@ -142,7 +142,14 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   under way when the synth is rebuilt (the audio device restarting); a sound that replaced it (a
   preset loaded or imported, Undo or Redo, a frame moved, another project) has not got that cycle
   there, and the new synth already plays that sound, so the table is dropped. A frame index alone
-  cannot tell them apart: it is valid in both sounds (review 6234247120).
+  cannot tell them apart: it is valid in both sounds (review 6234247120). The frame is the one the
+  synth plays (`Generator::frames`: the base cycle is frame 0 of a wavetable without frames, and
+  no frame of one with them), and the synth retires a table for a frame its layer does not have
+  instead of clamping it onto the last one, so a stale index never edits a neighbouring frame.
+  While the engine's plan plays a recovery autosave being compared (`App::senders_play_autosave`,
+  set when a plan is taken, so it also covers the document's plan still waiting after Compare
+  ends), the document's wave editor tables wait, as its parameter changes do, and are sent to the
+  document's synths once a plan of the document is taken (review 6234443166).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -380,6 +387,9 @@ the code restored); `PROGRESS.md` records the runs.
   panel's Import with a full table queue, rendered audio after the retry),
   `a_waveform_edit_left_waiting_never_reaches_the_sound_undo_brings_back`,
   `a_waveform_edit_left_waiting_reaches_a_synth_rebuilt_while_the_stroke_goes_on`,
+  `a_waveform_edit_left_waiting_never_reaches_a_frame_an_import_does_not_have`,
+  `comparing_an_autosave_holds_a_waiting_waveform_edit_until_the_document_plays_again`;
+  `rawdawg-synthesizer` `a_table_for_a_frame_the_layer_does_not_have_edits_no_other_frame`,
   `the_morph_pad_installs_its_sound_whole_on_a_synth_that_missed_an_edit`,
   `a_held_note_sounds_on_through_a_morph_move_of_several_frames`; `rawdawg-synthesizer`
   `a_frame_that_motion_does_not_read_is_never_heard_while_it_fades`,

@@ -283,6 +283,10 @@ pub(crate) struct App {
     pub live_fingerprints: HashMap<rawdawg_types::InstanceId, u64>,
     /// Live wavetable channels into running synth instances.
     pub table_senders: HashMap<rawdawg_types::InstanceId, rawdawg_synthesizer::TableSender>,
+    /// The plan the engine took last, whose synths `table_senders` reach, plays a recovery
+    /// autosave being compared: the document's wave editor tables wait until a plan of the
+    /// document is taken (review 6234443166).
+    pub(crate) senders_play_autosave: bool,
     /// Decoded project assets (samples, SoundFonts), synced to the open project.
     pub assets: rawdawg_audio_engine::ProjectAssetCache,
     /// Main-thread mirrors for non-synth native instruments.
@@ -464,6 +468,7 @@ impl App {
             synth_mirrors: HashMap::new(),
             live_fingerprints: HashMap::new(),
             table_senders: HashMap::new(),
+            senders_play_autosave: false,
             assets: rawdawg_audio_engine::ProjectAssetCache::new(None),
             other_mirrors: HashMap::new(),
             plugin_editor_edits: HashMap::new(),
@@ -797,6 +802,7 @@ impl App {
                         for (id, sender) in out.table_senders {
                             self.table_senders.insert(id, sender);
                         }
+                        self.senders_play_autosave = auditioning;
                         waveform::forget_superseded_table(self, &rebuilt);
                         self.table_senders.retain(|id, _| self.live_fingerprints.contains_key(id));
                     }

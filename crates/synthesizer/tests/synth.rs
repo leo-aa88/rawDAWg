@@ -1019,3 +1019,22 @@ fn a_table_update_naming_no_frame_comes_back_instead_of_being_freed_in_the_callb
     }
     assert_eq!(back, sent, "every table sent came back to be freed off the audio thread");
 }
+
+#[test]
+fn a_table_for_a_frame_the_layer_does_not_have_edits_no_other_frame() {
+    use rawdawg_dsp::wavetable::{CYCLE_LEN, TableBuilder, cycles};
+    use rawdawg_synthesizer::voice::LayerEngine;
+    let silent = vec![0.0; CYCLE_LEN];
+    // two silent frames, Motion on the last
+    let mut e = LayerEngine::build(&wavetable_layer(vec![silent.clone(), silent.clone()], 1.0));
+    let mut retired = 0;
+    let mut retire = |_t| retired += 1;
+    let sine = Box::new(TableBuilder::new().build(&cycles::sine(), true));
+    // a stale update for frame 2 (the sound had three)
+    e.install_table(2, sine, SR as f32, &mut retire);
+    assert!(!e.fading, "no frame fades");
+    e.tick_xfade(xfade_samples() * 2, &mut retire);
+    assert_eq!(retired, 1, "the table goes back");
+    let peak = (0..64).map(|i| e.read_table(0, i as f64 / 64.0, 1.0).abs()).fold(0.0f32, f32::max);
+    assert!(peak < 1e-6, "the last frame is still silent: {peak}");
+}

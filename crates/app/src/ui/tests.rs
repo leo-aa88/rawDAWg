@@ -13289,3 +13289,95 @@ fn a_waveform_edit_left_waiting_never_reaches_the_sound_undo_brings_back() {
     let heard = rms(&h.listen_loop());
     assert!(heard < 1e-3, "Undo's silent wave plays, not the undone stroke's sine: {heard}");
 }
+
+/// Review 6234443166: a sine left waiting for frame 2 of a three-frame wave; then a preset with
+/// two silent frames is imported, whose base cycle (unused: it has frames) is that very sine.
+/// The new synth plays the imported frames: Motion at 100% reads the silent frame 1.
+#[test]
+fn a_waveform_edit_left_waiting_never_reaches_a_frame_an_import_does_not_have() {
+    use rawdawg_dsp::math::rms;
+    use rawdawg_synthesizer::patch::Generator;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![silent.clone(); 3], 1.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&silent, true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    let before = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    h.app.synth_panel.waveform.frame = 2;
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    // two silent frames; the base cycle is the sine
+    let mut two = wavetable_sound(&base, vec![silent.clone(); 2], 1.0);
+    two.layers[0].generator = Generator::Wavetable { cycle: sine_cycle(), remove_dc: true, frames: vec![silent.clone(); 2], position: 1.0 };
+    let dir = user_preset_dir(&h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Two.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&path, &rawdawg_project::preset::PresetManifest::new_synth("Two", &two, &[]), &[]).unwrap();
+    press(&mut h, "Save as preset…");
+    h.app.synth_panel.presets.import_path = path.display().to_string();
+    h.frame(vec![]);
+    let button = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Import").map(|(_, r)| r).max_by(|a, b| a.left().total_cmp(&b.left())).expect("Import");
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &two), "Two is imported");
+    // its synth is built (the engine has not taken it yet): the UI's retries send it nothing (the
+    // synth would refuse a frame it does not have too)
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.table_senders.get(&instance).map(|s| s.pending()), Some(0), "nothing sent to the imported sound's synth");
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the imported silent frames play, not the sine on the last one: {heard}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+/// Review 6234443166: a waveform edit waiting for the synth (its table queue full) while a
+/// recovery autosave of the sound before it is compared. The autosave plays as saved; leaving the
+/// comparison while the engine has no room for the document's plan, the edit still waits; once
+/// the document plays again, it plays with the edit.
+#[test]
+fn comparing_an_autosave_holds_a_waiting_waveform_edit_until_the_document_plays_again() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let autosave = h.app.project.clone();
+    let silent = serde_json::to_vec(&autosave.channels[0].instrument.state).unwrap();
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+    h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave, changes: vec![], listen_autosave: false });
+    h.app.listen_to_autosave(true);
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the autosave plays its silent wave as saved, not the document's waiting sine: {heard}");
+    // back to the document while the engine takes no plan: the plans of four Master moves fill
+    // its handoff, so the document's waits, and its synths are not there yet
+    h.audio_held = true;
+    let strip = h.app.project.channels[0].mixer_id;
+    for db in [-1.0, -2.0, -3.0, -4.0] {
+        h.app.apply(rawdawg_project::Command::SetMixerGain { id: strip, gain_db: rawdawg_types::units::Db(db) });
+    }
+    h.app.listen_to_autosave(false);
+    assert!(h.app.recompile_pending, "the document's plan waits");
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.table_senders.get(&instance).map(|s| s.pending()), Some(0), "nothing sent to the autosave's synth meanwhile");
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(!h.app.recompile_pending, "the document plays again");
+    assert!(rms(&h.listen_loop()) > 0.01, "with its sine");
+}

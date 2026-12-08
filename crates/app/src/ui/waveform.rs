@@ -139,11 +139,13 @@ struct PendingTable {
     cycle: Vec<f32>,
 }
 
-/// The cycle a wave editor table for `layer` and `frame` is built from in `patch`, placed as
-/// [`apply_cycle_live`] places it.
+/// The cycle `patch` plays at `layer` and `frame`, where a wave editor table for them goes: a
+/// wavetable's frame as the synth reads its frames (the base cycle is frame 0 of a wavetable
+/// without frames, and no frame of one with them; review 6234443166), or a granular source.
 fn source_cycle(patch: &rawdawg_synthesizer::Patch, layer: usize, frame: usize) -> Option<&[f32]> {
-    match &patch.layers.get(layer)?.generator {
-        Generator::Wavetable { cycle, frames, .. } => Some(frames.get(frame).unwrap_or(cycle)),
+    let generator = &patch.layers.get(layer)?.generator;
+    match generator {
+        Generator::Wavetable { .. } => generator.frames().get(frame).copied(),
         Generator::Granular { source, .. } => Some(source),
         _ => None,
     }
@@ -175,6 +177,12 @@ pub(crate) fn apply_cycle_live(app: &mut App, instance: InstanceId, layer: usize
 }
 
 fn send_table(app: &mut App, pending: PendingTable) {
+    // the synths play the autosave being compared: the table waits for the document's (as its
+    // parameter changes do, `settle_params`), so the autosave sounds as it was saved
+    if app.senders_play_autosave {
+        app.synth_panel.waveform.pending_table = Some(pending);
+        return;
+    }
     let PendingTable { instance, layer, frame, table, cycle } = pending;
     // keep only the newest pending table (coalescing)
     let refused = match app.table_senders.get_mut(&instance) {
@@ -190,6 +198,9 @@ fn send_table(app: &mut App, pending: PendingTable) {
 /// the synth was rebuilt). A sound that replaced it (a preset loaded or imported, Undo, a frame
 /// moved, another project) has not got that cycle there: the table is dropped, as the new synth
 /// already plays that sound (review 6234247120).
+/// The check is against the document's sound (its controls) even for a plan of an autosave
+/// being compared: a table the document no longer wants is dropped, and the rest waits for the
+/// document's synths (`send_table`; review 6234443166).
 pub(crate) fn forget_superseded_table(app: &mut App, rebuilt: &[InstanceId]) {
     let mirrors = &app.synth_mirrors;
     app.synth_panel

@@ -169,15 +169,17 @@ impl LayerEngine {
     /// RT: install a new table for `frame`, crossfading that frame from its replaced table. A
     /// table arriving while its frame fades waits for that fade to end (the newest waits: an
     /// older waiting one is retired), then the frame fades on to it: no jump. Without room for
-    /// either (never once built: one each per frame), the table goes straight to `retire`.
+    /// either (never once built: one each per frame), the table goes straight to `retire`, as does
+    /// one for a frame the layer does not have: a stale index never edits a neighbouring frame
+    /// (review 6234443166).
     pub fn install_table(&mut self, frame: usize, table: Box<MipTable>, sample_rate: f32, retire: &mut dyn FnMut(Box<MipTable>)) {
         match &mut self.kind {
             LayerKind::Table { frames, .. } => {
-                if frames.is_empty() {
+                if frame >= frames.len() {
                     retire(table);
                     return;
                 }
-                let f = frame.min(frames.len() - 1);
+                let f = frame;
                 if self.prev_frames.iter().any(|(i, ..)| *i == f) {
                     if let Some(waiting) = self.next_frames.iter_mut().find(|(i, _)| *i == f) {
                         retire(std::mem::replace(&mut waiting.1, table));
