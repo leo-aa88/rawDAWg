@@ -2246,13 +2246,28 @@ impl App {
     }
 
     /// Load the project folder at `path` (no lock, no recovery check: see `open_project_checked`).
-    /// Returns whether it opened.
+    /// Returns whether it opened. (The app opens through `open_project_checked`; tests load
+    /// directly.)
+    #[cfg(test)]
     pub(crate) fn open_project(&mut self, path: PathBuf) -> bool {
+        self.open_project_expecting(path, None)
+    }
+
+    /// `open_project`, refused (nothing switched) when `expected` is given and the project
+    /// loaded from `path` is another one: the one the user chose was replaced at that path.
+    pub(crate) fn open_project_expecting(&mut self, path: PathBuf, expected: Option<rawdawg_types::ProjectId>) -> bool {
         if self.saving_blocks() || self.recording_blocks() {
             return false;
         }
         let path = crate::prefs::absolute(&path);
         match rawdawg_project::load_project_dir(&path) {
+            Ok(p) if expected.is_some_and(|id| id != p.project_id) => {
+                self.status_line = format!(
+                    "Could not open {}: another project is there now, not the one you chose (it was replaced since the folder was read). Nothing changed: choose again.",
+                    path.display()
+                );
+                false
+            }
             Ok(p) => {
                 self.session += 1;
                 self.send(EngineCommand::Panic { source: None });
@@ -2884,8 +2899,16 @@ impl App {
         self.retry_recompile();
         self.settle_params();
         // (each import waits while a Save As writes the project)
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let mut dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let drop_target = self.playlist.drop_target.take();
+        // a file window holds the main window: what is dropped on it is not imported (the
+        // main window takes no edit meanwhile; drop it again once that window is closed). While
+        // a Save As writes, each import below refuses and says why itself.
+        if !dropped.is_empty() && self.file_window_blocks_main_window(ctx) && self.files.save_job.is_none() {
+            let window = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
+            self.status_line = format!("Nothing was imported while {window} is open: close it, then drop the file again");
+            dropped.clear();
+        }
         for p in dropped {
             let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
             let is_audio = matches!(ext.as_str(), "wav" | "flac" | "mp3");

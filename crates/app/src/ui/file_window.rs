@@ -11,6 +11,20 @@ use std::sync::mpsc;
 /// Both windows' size when they open.
 pub(crate) const SIZE: egui::Vec2 = egui::vec2(760.0, 480.0);
 
+/// Where a file window starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartAt {
+    /// This folder; with `then_documents`, the user's documents folder if it cannot be read (a
+    /// remembered folder that is gone).
+    Folder { dir: PathBuf, then_documents: bool },
+    /// The user's documents folder.
+    Documents,
+}
+
+/// What finds the user's documents folder (`file_browser::documents_folder`; tests hold it on a
+/// gate). On Ubuntu it reads the desktop's folder settings from disk: never on the UI thread.
+pub(crate) type DocumentsFn = std::sync::Arc<dyn Fn() -> PathBuf + Send + Sync>;
+
 /// The folder browser of a file window: the folder shown, what it holds, the sidebar's places
 /// and the selection.
 pub(crate) struct Browser {
@@ -23,9 +37,13 @@ pub(crate) struct Browser {
     places_rx: Option<mpsc::Receiver<Vec<Place>>>,
     pub selected: Option<PathBuf>,
     pub show_hidden: bool,
-    /// Where to go instead when the folder the window started in cannot be read (a remembered
-    /// folder that is gone).
-    pub fallback: Option<PathBuf>,
+    /// Go to the documents folder when the folder the window started in cannot be read (a
+    /// remembered folder that is gone).
+    documents_fallback: bool,
+    /// The documents folder being looked up (on a worker thread) as the folder to show; while it
+    /// is, no folder is shown (`starting`). A move by the user before it answers drops it.
+    documents_rx: Option<mpsc::Receiver<PathBuf>>,
+    pub documents: DocumentsFn,
     /// Bring the selected row into view (after moving the selection with the keys).
     pub scroll_to_selected: bool,
     /// The list's scroll position and visible height last frame.
@@ -50,7 +68,9 @@ impl Default for Browser {
             places_rx: None,
             selected: None,
             show_hidden: false,
-            fallback: None,
+            documents_fallback: false,
+            documents_rx: None,
+            documents: std::sync::Arc::new(file_browser::documents_folder),
             scroll_to_selected: false,
             list_offset: 0.0,
             list_height: 0.0,
@@ -64,6 +84,8 @@ impl Default for Browser {
 impl Browser {
     /// Show `dir` (its contents arrive from a worker thread).
     pub fn go(&mut self, dir: PathBuf) {
+        // (the user went somewhere: the documents folder looked up to start in is not wanted)
+        self.documents_rx = None;
         self.moved = true;
         self.dir = dir.clone();
         self.selected = None;
@@ -74,6 +96,9 @@ impl Browser {
 
     /// Read the shown folder again.
     pub fn refresh(&mut self) {
+        if self.starting() {
+            return;
+        }
         let dir = self.dir.clone();
         let selected = self.selected.take();
         self.go(dir);
@@ -87,18 +112,52 @@ impl Browser {
 
     /// A window opens on `dir`: nothing selected, hidden entries not shown, the sidebar's places
     /// looked for on a thread (`recent` projects' folders and the open project's among them).
-    pub fn start(&mut self, dir: PathBuf, fallback: Option<PathBuf>, recent: Vec<PathBuf>, project_parent: Option<PathBuf>) {
+    pub fn start(&mut self, at: StartAt, recent: Vec<PathBuf>, project_parent: Option<PathBuf>) {
         self.show_hidden = false;
-        self.fallback = fallback;
         self.position = None;
         self.has_focus = false;
-        self.go(dir);
+        match at {
+            StartAt::Folder { dir, then_documents } => {
+                self.go(dir);
+                self.documents_fallback = then_documents;
+            }
+            StartAt::Documents => {
+                self.documents_fallback = false;
+                self.go_to_documents();
+            }
+        }
         let (tx, rx) = mpsc::channel();
         let started = std::thread::Builder::new().name("rawdawg-places".into()).spawn(move || {
             let _ = tx.send(file_browser::places(&recent, project_parent.as_deref()));
         });
         // (a thread that cannot be started: the sidebar keeps the places it has, and nothing waits)
         self.places_rx = started.is_ok().then_some(rx);
+    }
+
+    /// Show the documents folder once it is found (on a worker thread); no folder meanwhile.
+    fn go_to_documents(&mut self) {
+        self.moved = true;
+        self.dir = PathBuf::new();
+        self.selected = None;
+        self.list_offset = 0.0;
+        self.listing = None;
+        self.lister.forget();
+        let (tx, rx) = mpsc::channel();
+        let documents = self.documents.clone();
+        let started = std::thread::Builder::new().name("rawdawg-documents".into()).spawn(move || {
+            let _ = tx.send(documents());
+        });
+        match started {
+            Ok(_) => self.documents_rx = Some(rx),
+            // (no thread: the folder rawDAWg was started from, which needs no disk read)
+            Err(_) => self.go(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+        }
+    }
+
+    /// The folder to show is still being looked up (the documents folder): nothing is shown,
+    /// and nothing may be done in "this folder" yet.
+    pub fn starting(&self) -> bool {
+        self.documents_rx.is_some()
     }
 
     /// Take what the worker threads answered. Whether the shown folder's contents arrived.
@@ -108,10 +167,15 @@ impl Browser {
             let unreadable = l.error.is_some();
             self.listing = Some(l);
             arrived = true;
-            match self.fallback.take() {
-                Some(f) if unreadable => self.go(f),
-                _ => {}
+            if std::mem::take(&mut self.documents_fallback) && unreadable {
+                self.go_to_documents();
             }
+        }
+        match self.documents_rx.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(dir)) => self.go(dir),
+            // its thread ended without answering: the folder rawDAWg was started from
+            Some(Err(mpsc::TryRecvError::Disconnected)) => self.go(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
         match self.places_rx.as_ref().map(mpsc::Receiver::try_recv) {
             Some(Ok(p)) => {
@@ -127,13 +191,13 @@ impl Browser {
 
     /// Still reading the folder or the sidebar.
     pub fn busy(&self) -> bool {
-        self.lister.pending || self.places_rx.is_some()
+        self.lister.pending || self.places_rx.is_some() || self.documents_rx.is_some()
     }
 
     /// Which of the browser's worker threads are still out (tests name it when one never answers).
     #[cfg(test)]
     pub fn busy_with(&self) -> String {
-        format!("listing {}, places {}", self.lister.pending, self.places_rx.is_some())
+        format!("listing {}, places {}, documents {}", self.lister.pending, self.places_rx.is_some(), self.documents_rx.is_some())
     }
 
     /// The entries the list shows.

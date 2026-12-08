@@ -5,7 +5,7 @@
 
 use super::App;
 use super::file_browser::{self, EntryKind, OpenTarget};
-use super::file_window::{self, Answered, Browser, ListEvent, WaitAnswer};
+use super::file_window::{self, Answered, Browser, ListEvent, StartAt, WaitAnswer};
 use super::project_files::{FileDialog, OpenRequest};
 use crate::theme;
 use std::path::{Path, PathBuf};
@@ -31,11 +31,34 @@ pub(crate) fn field_id() -> egui::Id {
 /// hold it on a gate).
 pub(crate) type Resolve = std::sync::Arc<dyn Fn(&Path, &str) -> OpenTarget + Send + Sync>;
 
+/// What the window itself put in the field: a listed project (its row's name) or a recent one
+/// (its path), with the project's own path and, for a listed one, the id its manifest had when
+/// the folder was listed. The field opens that path, not what its text would be read as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Chosen {
+    pub text: String,
+    pub path: PathBuf,
+    pub id: Option<rawdawg_types::ProjectId>,
+}
+
+impl Chosen {
+    fn listed(e: &file_browser::Entry) -> Self {
+        Self { text: e.name.clone(), path: e.path.clone(), id: e.project_id }
+    }
+
+    fn recent(p: &Path) -> Self {
+        Self { text: p.display().to_string(), path: p.to_path_buf(), id: None }
+    }
+}
+
 pub(crate) struct OpenState {
     /// The folder browser (the folder shown, its contents, the places, the selection).
     pub browser: Browser,
     /// What is typed: a project's name in the shown folder, or a path.
     pub text: String,
+    /// What the window put in the field, while the field still holds it (an edit, or a move to
+    /// another folder than the chosen project's, lets go of it).
+    pub chosen: Option<Chosen>,
     /// What the typed text means is being looked up (on a worker thread: it reads the disk),
     /// for this folder and text.
     resolve_job: Option<((PathBuf, String), mpsc::Receiver<OpenTarget>)>,
@@ -52,6 +75,7 @@ impl Default for OpenState {
         Self {
             browser: Browser::default(),
             text: String::new(),
+            chosen: None,
             resolve_job: None,
             resolve: std::sync::Arc::new(file_browser::resolve_open),
             question_shown_at: None,
@@ -72,6 +96,11 @@ impl OpenState {
         format!("{}, lookup {}", self.browser.busy_with(), self.resolve_job.is_some())
     }
 
+    /// What the window put in the field, if the field still holds it.
+    fn chosen_now(&self) -> Option<&Chosen> {
+        self.chosen.as_ref().filter(|c| c.text == self.text)
+    }
+
     /// The window closed: a lookup still running is not wanted any more (its thread ends alone).
     pub fn forget_checks(&mut self) {
         self.resolve_job = None;
@@ -80,7 +109,8 @@ impl OpenState {
     /// Open what is typed: look up (on a worker thread) whether it is a folder to go into or
     /// something to open. Why it could not be started, if it could not.
     fn activate(&mut self) -> Result<(), String> {
-        if self.text.trim().is_empty() || self.resolve_job.is_some() {
+        // (no folder yet while the one to start in is looked up: a name would mean nothing)
+        if self.text.trim().is_empty() || self.resolve_job.is_some() || self.browser.starting() {
             return Ok(());
         }
         let key = (self.browser.dir.clone(), self.text.clone());
@@ -122,65 +152,76 @@ impl App {
         if self.saving_blocks() {
             return;
         }
-        let (dir, fallback) = self.open_start_folder();
+        let start = self.open_start_folder();
         let recent = self.prefs.recent_projects.clone();
         let parent = self.project_path.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.parent()).map(Path::to_path_buf);
         let st = &mut self.files.open;
         st.text.clear();
+        st.chosen = None;
         st.resolve_job = None;
         st.question_shown_at = None;
         st.question_focus = true;
-        st.browser.start(dir, fallback, recent, parent);
+        st.browser.start(start, recent, parent);
         st.browser.take_moved();
         self.files.error = None;
         // a question about another project asked before belongs to that choice, not to this window
         self.files.open_prompt = None;
         self.files.prompt_note = None;
+        self.files.open_expected = None;
         self.files.dialog = Some(FileDialog::Open);
         self.files.focus_field = true;
     }
 
     /// Where Open starts: the open project's folder; for a project never saved the folder of
     /// the most recent project, else the folder of the last Save As (the user's documents
-    /// folder if one of those cannot be read), else documents.
-    fn open_start_folder(&self) -> (PathBuf, Option<PathBuf>) {
+    /// folder if one of those cannot be read), else documents (looked up by the browser, off
+    /// the UI thread: on Ubuntu that reads the desktop's folder settings from disk).
+    fn open_start_folder(&self) -> StartAt {
         if let Some(parent) = self.project_path.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.parent()) {
-            return (parent.to_path_buf(), None);
+            return StartAt::Folder { dir: parent.to_path_buf(), then_documents: false };
         }
-        let documents = file_browser::documents_folder();
         let recent = self.prefs.recent_projects.first().and_then(|p| p.parent()).map(Path::to_path_buf);
         // not checked here (a stat of a gone network folder can take seconds): the listing finds out
         match recent.or_else(|| self.prefs.last_save_folder.clone()) {
-            Some(last) => (last, Some(documents)),
-            None => (documents, None),
+            Some(last) => StartAt::Folder { dir: last, then_documents: true },
+            None => StartAt::Documents,
         }
     }
 }
 
-/// What the window asks the app to do (done in the main window's pass, after drawing).
-enum Action {
+/// What the window asks the app to do (done in the main window's pass, after drawing, and only
+/// once the main window's own answer of that frame is known: **Cancel Open** wins).
+pub(crate) enum Action {
     Cancel,
-    /// Open this (a project folder, or whatever the user named: the open says if it cannot be).
-    Open(PathBuf),
+    /// Open this (a project folder, or whatever the user named: the open says if it cannot be),
+    /// with the id the project had when it was listed, when it was.
+    Open(PathBuf, Option<rawdawg_types::ProjectId>),
     /// The answers to the unsaved-changes question about opening this.
     SaveAndOpen(PathBuf),
     DiscardAndOpen(PathBuf),
 }
 
-/// Draw the Open window for this frame and do what it asks.
-pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
+/// Draw the Open window for this frame. What it asks is done by `apply`, after the main window
+/// had its say in the same frame (`main_window_waits`).
+pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) -> Option<Action> {
     let builder = file_window::viewport_builder(ctx, TITLE, &mut app.files.open.browser, just_opened);
-    let action = ctx.show_viewport_immediate(viewport_id(), builder, |ui, class| contents(app, ui, class, just_opened));
+    ctx.show_viewport_immediate(viewport_id(), builder, |ui, class| contents(app, ui, class, just_opened))
+}
+
+/// Do what the Open window asked this frame (its window still open).
+pub(crate) fn apply(app: &mut App, action: Action) {
+    if app.files.dialog != Some(FileDialog::Open) {
+        return;
+    }
     match action {
-        None => {}
-        Some(Action::Cancel) => app.cancel_file_dialog(),
-        Some(Action::Open(path)) => choose(app, path),
-        Some(Action::SaveAndOpen(next)) => {
+        Action::Cancel => app.cancel_file_dialog(),
+        Action::Open(path, expected) => choose(app, path, expected),
+        Action::SaveAndOpen(next) => {
             let known = known_leftovers(app);
             let outcome = app.save_and_open(next);
             after_request(app, outcome, &known);
         }
-        Some(Action::DiscardAndOpen(next)) => {
+        Action::DiscardAndOpen(next) => {
             let known = known_leftovers(app);
             app.files.open_prompt = None;
             app.files.prompt_note = None;
@@ -192,11 +233,12 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
 }
 
 /// A choice made in the window: open it (asking about unsaved changes first), or keep the
-/// window and say why it does not open.
-pub(crate) fn choose(app: &mut App, path: PathBuf) {
+/// window and say why it does not open. `expected`: the project id it had when it was listed
+/// (another project at that path now is refused, also after the question).
+pub(crate) fn choose(app: &mut App, path: PathBuf, expected: Option<rawdawg_types::ProjectId>) {
     app.files.error = None;
     let known = known_leftovers(app);
-    let outcome = app.request_open(path);
+    let outcome = app.request_open_expecting(path, expected);
     after_request(app, outcome, &known);
 }
 
@@ -226,12 +268,19 @@ fn after_request(app: &mut App, outcome: OpenRequest, known: &[PathBuf]) {
 }
 
 /// The main window while Open is open in its own: dimmed, its controls out of reach, a click on
-/// it (or **Show it**) brings the Open window to the front.
-pub(crate) fn main_window_waits(app: &mut App, ctx: &egui::Context) {
+/// it (or **Show it**) brings the Open window to the front. Whether **Cancel Open** (or Escape
+/// there) gave the window up this frame: then nothing it asked in the same frame is done.
+pub(crate) fn main_window_waits(app: &mut App, ctx: &egui::Context) -> bool {
     match file_window::main_window_waits(ctx, egui::Id::unique("open-window-open"), "Choose a project in the Open window.", "Cancel Open", true) {
-        WaitAnswer::Show => ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus),
-        WaitAnswer::Cancel => app.cancel_file_dialog(),
-        WaitAnswer::None => {}
+        WaitAnswer::Show => {
+            ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
+            false
+        }
+        WaitAnswer::Cancel => {
+            app.cancel_file_dialog();
+            true
+        }
+        WaitAnswer::None => false,
     }
 }
 
@@ -252,7 +301,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
             // the field again, for a name in that folder (it lost the keyboard while it waited)
             app.files.focus_field = true;
         }
-        Some(Ok(OpenTarget::Candidate(path))) => action = Some(Action::Open(path)),
+        // (typed: no listed project to compare it with)
+        Some(Ok(OpenTarget::Candidate(path))) => action = Some(Action::Open(path, None)),
         Some(Err(e)) => app.files.error = Some(e),
     }
     let own_window = class != egui::ViewportClass::EmbeddedWindow;
@@ -285,8 +335,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     }
     // while the question is open or a lookup runs, the folder and the text stay as they are
     let browsing = !asking && st.resolve_job.is_none();
+    // (no folder yet while the one to start in is looked up: nothing to go up from)
+    let starting = st.browser.starting();
     egui::Panel::top("open-path").show(ui, |ui| {
-        ui.add_enabled_ui(browsing, |ui| file_window::path_bar(&mut app.files.open.browser, ui, "open", 120.0, |_, _| {}));
+        ui.add_enabled_ui(browsing && !starting, |ui| file_window::path_bar(&mut app.files.open.browser, ui, "open", 120.0, |_, _| {}));
     });
     egui::Panel::bottom("open-project").show(ui, |ui| {
         if let Some(a) = if asking { question_row(app, ui) } else { project_row(app, ui, just_opened, browsing) } {
@@ -294,8 +346,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
         }
     });
     egui::Panel::left("open-places").resizable(true).default_size(180.0).show(ui, |ui| {
-        if ui.add_enabled_ui(browsing, |ui| sidebar(app, ui)).inner {
-            action = activate(app);
+        if let Some(chosen) = ui.add_enabled_ui(browsing, |ui| sidebar(app, ui)).inner {
+            action = Some(Action::Open(chosen.path, chosen.id));
         }
     });
     egui::CentralPanel::default().show(ui, |ui| {
@@ -304,40 +356,35 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
         }
     });
     // a move to another folder leaves the error of what was tried in the one before
-    if app.files.open.browser.take_moved() {
+    let st = &mut app.files.open;
+    if st.browser.take_moved() {
         app.files.error = None;
+    }
+    // and a project chosen in another folder: the field's name is now one in the folder shown
+    if st.chosen.as_ref().is_some_and(|c| c.path.parent() != Some(st.browser.dir.as_path())) {
+        st.chosen = None;
     }
     action
 }
 
-/// Open what the field names. A listed project or a recent one, named there as the window
-/// wrote it, is opened by its own path: what its row shows, whatever its name looks like, and
-/// also when it stopped being a project since it was listed (the open says so). Anything else
-/// was typed and is looked up first (the error line says if that could not start).
+/// Open what the field names. A listed project or a recent one the window put there is opened
+/// by its own path (`Chosen`): what its row shows, whatever its name looks like, and also when
+/// it stopped being a project since it was listed (the open says so). Anything else was typed
+/// and is looked up first (the error line says if that could not start).
 fn activate(app: &mut App) -> Option<Action> {
-    if let Some(path) = named_by_the_window(app) {
-        return Some(Action::Open(path));
+    if let Some(c) = app.files.open.chosen_now() {
+        return Some(Action::Open(c.path.clone(), c.id));
     }
     app.files.error = app.files.open.activate().err();
     None
 }
 
-/// The selected project when the field holds its name, or the recent project whose path the
-/// field holds.
-fn named_by_the_window(app: &App) -> Option<PathBuf> {
-    let st = &app.files.open;
-    if let Some(e) = st.browser.selected_entry().filter(|e| e.kind == EntryKind::Project && e.name == st.text) {
-        return Some(e.path);
-    }
-    app.prefs.recent_projects.iter().find(|p| p.display().to_string() == st.text).cloned()
-}
-
 /// The sidebar: the recent projects (a click shows one in its folder, a double click opens it),
-/// then the places. Whether a recent project was double-clicked.
-fn sidebar(app: &mut App, ui: &mut egui::Ui) -> bool {
+/// then the places. The recent project double-clicked, if one was.
+fn sidebar(app: &mut App, ui: &mut egui::Ui) -> Option<Chosen> {
     let recent = app.prefs.recent_projects.clone();
     let st = &mut app.files.open;
-    let mut open = false;
+    let mut open = None;
     egui::ScrollArea::vertical().id_salt("open-places-scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(4.0);
         if !recent.is_empty() {
@@ -345,7 +392,7 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui) -> bool {
             for p in &recent {
                 let shown = p.display().to_string();
                 let label = file_window::project_stem(&file_browser::folder_label(p)).to_owned();
-                let r = ui.add(egui::Button::selectable(st.text == shown, egui::RichText::new(label)).truncate()).on_hover_text(&shown);
+                let r = ui.add(egui::Button::selectable(st.chosen_now().is_some_and(|c| c.path == *p), egui::RichText::new(label)).truncate()).on_hover_text(&shown);
                 if r.clicked() {
                     // its folder, the project selected in it, its path in the field (a project
                     // that is gone is still named there, and opening it says what happened)
@@ -355,9 +402,11 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui) -> bool {
                     st.browser.selected = Some(p.clone());
                     st.browser.scroll_to_selected = true;
                     st.text = shown;
+                    st.chosen = Some(Chosen::recent(p));
                 }
+                // (this row's own path, whatever another row's name looks like)
                 if r.double_clicked() {
-                    open = true;
+                    open = Some(Chosen::recent(p));
                 }
             }
             ui.add_space(6.0);
@@ -378,11 +427,13 @@ fn list(app: &mut App, ui: &mut egui::Ui, keys: bool) -> bool {
             ListEvent::Picked(e) => {
                 if e.kind == EntryKind::Project {
                     st.text = e.name.clone();
+                    st.chosen = Some(Chosen::listed(&e));
                     app.files.error = None;
                 }
             }
             ListEvent::Activated(e) => {
                 st.text = e.name.clone();
+                st.chosen = (e.kind == EntryKind::Project).then(|| Chosen::listed(&e));
                 open = true;
             }
             ListEvent::Confirm => open = true,
@@ -407,6 +458,8 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool, browsing: bo
         }
         if field.changed() {
             app.files.error = None;
+            // typed: no longer the project the window put there
+            app.files.open.chosen = None;
         }
         // Enter in the field opens (not on the frame the window opened, nor the repeats of a
         // held Enter: held on, it would ask, cancel and ask again)
@@ -415,9 +468,9 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool, browsing: bo
         }
     });
     let st = &app.files.open;
-    let line = match (&st.resolve_job, st.browser.selected_entry()) {
+    let line = match (&st.resolve_job, st.chosen_now()) {
         (Some(((_, text), _)), _) => format!("Looking for “{}”…", text.trim()),
-        (None, Some(e)) if e.kind == EntryKind::Project && e.name == st.text => format!("Opens {}", e.path.display()),
+        (None, Some(c)) => format!("Opens {}", c.path.display()),
         _ => "Double-click a project, or type its name or its path.".to_owned(),
     };
     ui.add(egui::Label::new(egui::RichText::new(line).color(theme::TEXT_SECONDARY)).truncate());
@@ -426,7 +479,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool, browsing: bo
     }
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(browsing && !app.files.open.text.trim().is_empty(), egui::Button::new("Open")).clicked() {
+            if ui.add_enabled(browsing && !app.files.open.browser.starting() && !app.files.open.text.trim().is_empty(), egui::Button::new("Open")).clicked() {
                 open = true;
             }
             if ui.button("Cancel").clicked() {

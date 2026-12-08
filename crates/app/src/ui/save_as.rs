@@ -5,7 +5,7 @@
 
 use super::App;
 use super::file_browser::{self, EntryKind, TargetInfo, TargetState};
-use super::file_window::{self, Answered, Browser, ListEvent, WaitAnswer, modified_label, project_stem};
+use super::file_window::{self, Answered, Browser, ListEvent, StartAt, WaitAnswer, modified_label, project_stem};
 use crate::theme;
 use rawdawg_project::replace::{ReplaceCheck, check_replace};
 use std::path::{Path, PathBuf};
@@ -147,6 +147,10 @@ impl SaveAsState {
     /// What Save does with the typed name in the shown folder; `None` while that is being
     /// checked (on a worker thread: a network folder can take seconds to answer).
     pub fn target(&mut self) -> Option<TargetInfo> {
+        // (no folder yet: the one to start in is being looked up)
+        if self.browser.starting() {
+            return None;
+        }
         let key = self.key();
         if let Some((k, info)) = &self.target
             && *k == key
@@ -228,7 +232,7 @@ impl App {
     /// was never saved), named after the project.
     pub(crate) fn open_save_as(&mut self) {
         self.leave_open_window();
-        let (dir, fallback) = self.save_as_start_folder();
+        let start = self.save_as_start_folder();
         let name = super::export::safe_file_name(&self.project.name);
         let recent = self.prefs.recent_projects.clone();
         let parent = self.project_path.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.parent()).map(Path::to_path_buf);
@@ -239,7 +243,7 @@ impl App {
         st.replace_job = None;
         st.save_when_checked = false;
         st.open_project = parent.as_ref().and(self.project_path.clone());
-        st.browser.start(dir, fallback, recent, parent);
+        st.browser.start(start, recent, parent);
         st.left_folder();
         self.files.error = None;
         self.files.dialog = Some(super::project_files::FileDialog::SaveAs);
@@ -247,16 +251,16 @@ impl App {
     }
 
     /// Where Save As starts: the open project's folder; for a new project the folder of the
-    /// last Save As (the user's documents folder if that one cannot be read), else documents.
-    fn save_as_start_folder(&self) -> (PathBuf, Option<PathBuf>) {
+    /// last Save As (the user's documents folder if that one cannot be read), else documents
+    /// (looked up by the browser, off the UI thread).
+    fn save_as_start_folder(&self) -> StartAt {
         if let Some(parent) = self.project_path.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.parent()) {
-            return (parent.to_path_buf(), None);
+            return StartAt::Folder { dir: parent.to_path_buf(), then_documents: false };
         }
-        let documents = file_browser::documents_folder();
         match &self.prefs.last_save_folder {
             // not checked here (a stat of a gone network folder can take seconds): the listing finds out
-            Some(last) => (last.clone(), Some(documents)),
-            None => (documents, None),
+            Some(last) => StartAt::Folder { dir: last.clone(), then_documents: true },
+            None => StartAt::Documents,
         }
     }
 }
@@ -387,7 +391,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     // while the replace question is open (or being prepared), the folder and name stay as they
     // are, and only the question takes input
     let browsing = !saving && st.confirm.is_none() && st.replace_job.is_none();
-    egui::Panel::top("save-as-path").show(ui, |ui| ui.add_enabled_ui(browsing, |ui| path_bar(app, ui)));
+    // (no folder yet while the one to start in is looked up: nothing to go up from or make in)
+    let starting = st.browser.starting();
+    egui::Panel::top("save-as-path").show(ui, |ui| ui.add_enabled_ui(browsing && !starting, |ui| path_bar(app, ui)));
     egui::Panel::bottom("save-as-name").show(ui, |ui| {
         if saving {
             ui.add_space(6.0);

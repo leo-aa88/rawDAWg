@@ -32,6 +32,10 @@ pub(crate) struct Entry {
     pub kind: EntryKind,
     pub modified: Option<SystemTime>,
     pub hidden: bool,
+    /// A project's id as its manifest said when the folder was read: what the user saw listed
+    /// (an open checks it is still the project at that path). `None` for folders and files, and
+    /// for a manifest that could not be read.
+    pub project_id: Option<rawdawg_types::ProjectId>,
 }
 
 /// One folder's contents, or why they could not be read.
@@ -79,7 +83,8 @@ pub(crate) fn list_dir(dir: &Path) -> Listing {
                 Some(m) if m.is_dir() => EntryKind::Folder,
                 _ => EntryKind::File,
             };
-            Entry { hidden: is_hidden(&name, meta.as_ref()), modified: meta.and_then(|m| m.modified().ok()), name, path, kind }
+            let project_id = if kind == EntryKind::Project { project_id_of(&path) } else { None };
+            Entry { hidden: is_hidden(&name, meta.as_ref()), modified: meta.and_then(|m| m.modified().ok()), name, path, kind, project_id }
         })
         .collect();
     let rank = |k: EntryKind| match k {
@@ -89,6 +94,20 @@ pub(crate) fn list_dir(dir: &Path) -> Listing {
     };
     entries.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.name.cmp(&b.name)));
     Listing { dir: dir.to_path_buf(), entries, error: None }
+}
+
+/// The id of the project in folder `dir`, read from its manifest; `None` when it cannot be read
+/// (missing, larger than a manifest may be, not JSON, no id). Reads the disk: off the UI thread.
+pub(crate) fn project_id_of(dir: &Path) -> Option<rawdawg_types::ProjectId> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        project_id: rawdawg_types::ProjectId,
+    }
+    let file = dir.join(rawdawg_project::persist::PROJECT_FILE);
+    if std::fs::metadata(&file).ok()?.len() > rawdawg_project::MAX_PROJECT_JSON_BYTES as u64 {
+        return None;
+    }
+    serde_json::from_slice::<Manifest>(&std::fs::read(&file).ok()?).ok().map(|m| m.project_id)
 }
 
 pub(crate) type ListFn = Arc<dyn Fn(&Path) -> Listing + Send + Sync>;
@@ -119,6 +138,12 @@ impl Lister {
         if let Err(e) = started {
             let _ = self.tx.send((self.generation, Listing { dir: PathBuf::new(), entries: vec![], error: Some(format!("Could not read the folder: {e}")) }));
         }
+    }
+
+    /// Forget the request running (its answer, when it comes, is dropped).
+    pub fn forget(&mut self) {
+        self.generation += 1;
+        self.pending = false;
     }
 
     /// The latest request's listing, once it arrived.
@@ -361,7 +386,7 @@ pub(crate) enum OpenTarget {
 /// as typed is the project of that name when that one is. Reads the disk (a few metadata
 /// calls): call it off the UI thread.
 pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
-    // ("Song/" is Song: `without_dots` rebuilds the path from its parts, and a root keeps its
+    // ("Song/" is Song: `as_typed` rebuilds the path from its parts, and a root keeps its
     // separator)
     let typed = typed.trim();
     let home = || directories::UserDirs::new().map(|u| u.home_dir().to_path_buf());
@@ -371,10 +396,11 @@ pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
         None if Path::new(typed).is_absolute() => PathBuf::from(typed),
         None => dir.join(typed),
     };
-    let path = without_dots(&path);
+    // `..` stays for the file system to follow: after a link it is the link target's parent
+    let path = as_typed(&path);
     // (follows links: a linked folder is a folder)
     match std::fs::metadata(&path) {
-        Ok(m) if m.is_dir() && !path.join(rawdawg_project::persist::PROJECT_FILE).is_file() => OpenTarget::Folder(path),
+        Ok(m) if m.is_dir() && !path.join(rawdawg_project::persist::PROJECT_FILE).is_file() => OpenTarget::Folder(folder_as_meant(path)),
         Ok(_) => OpenTarget::Candidate(path),
         Err(_) => {
             let named = with_project_suffix(path.clone());
@@ -383,25 +409,18 @@ pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
     }
 }
 
-/// `a/./b/../c` → `a/c` (by the path's text: the browser shows where the user said to go). On
-/// Windows a drive without a root (`C:`, `C:Song`) is that drive's root: the drive's current
-/// folder, which is what Windows means by it, is nothing a file window shows.
-fn without_dots(path: &Path) -> PathBuf {
+/// `a/./b/../c` → `a/b/../c`: the path as typed, without `.` and trailing separators. `..` is
+/// kept: the file system resolves it, and after a link that is the link target's parent, not
+/// the folder the link is in (folding it by the text would open another project). On Windows a
+/// drive without a root (`C:`, `C:Song`) is that drive's root: the drive's current folder,
+/// which is what Windows means by it, is nothing a file window shows.
+fn as_typed(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     let mut parts = path.components().peekable();
     while let Some(c) = parts.next() {
         match c {
             Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                // (the folder above a root is that root)
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                // above where a relative path starts
-                _ => out.push(".."),
-            },
             Component::Prefix(p) => {
                 out.push(p.as_os_str());
                 if matches!(p.kind(), std::path::Prefix::Disk(_)) && !matches!(parts.peek(), Some(Component::RootDir)) {
@@ -412,6 +431,36 @@ fn without_dots(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// A folder to go into, as the path bar shows it: without `..`. On Ubuntu the file system's
+/// own answer (the real path: what `..` after a link meant); on Windows `..` is folded by the
+/// text, which is how Windows itself reads it.
+fn folder_as_meant(path: PathBuf) -> PathBuf {
+    if !path.components().any(|c| c == std::path::Component::ParentDir) {
+        return path;
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::canonicalize(&path).unwrap_or(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut out = PathBuf::new();
+        for c in path.components() {
+            match c {
+                // (the folder above a root is that root)
+                Component::ParentDir => {
+                    if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                        out.pop();
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    }
 }
 
 /// Whether two paths are the same folder (by their real paths where they exist).
@@ -615,9 +664,11 @@ mod tests {
         std::fs::write(root.join("notes.txt"), "x").unwrap();
         let project = root.join("Song.rawdawg");
         // a project by its name, with or without the suffix, and with a slash after it
-        for typed in ["Song", "Song.rawdawg", " Song ", "Song/", "./Song.rawdawg", "Mixes/../Song"] {
+        for typed in ["Song", "Song.rawdawg", " Song ", "Song/", "./Song.rawdawg"] {
             assert_eq!(resolve_open(&root, typed), OpenTarget::Candidate(project.clone()), "{typed:?}");
         }
+        // (`..` is left for the file system to follow)
+        assert_eq!(resolve_open(&root, "Mixes/../Song"), OpenTarget::Candidate(root.join("Mixes").join("..").join("Song.rawdawg")));
         // by a path: relative, absolute, its manifest and its marker (the open resolves those)
         assert_eq!(resolve_open(&root, "Mixes/Deep"), OpenTarget::Candidate(root.join("Mixes").join("Deep.rawdawg")));
         assert_eq!(resolve_open(Path::new("/elsewhere"), &project.display().to_string()), OpenTarget::Candidate(project.clone()));
@@ -642,19 +693,57 @@ mod tests {
     }
 
     #[test]
-    fn dots_in_a_typed_path_are_followed_by_its_text() {
-        for (typed, means) in [("/a/./b/../c", "/a/c"), ("/../a", "/a"), ("a/..", ""), ("a/../../b", "../b"), ("../../b", "../../b"), ("./a/", "a")] {
-            assert_eq!(without_dots(Path::new(typed)), PathBuf::from(means), "{typed:?}");
+    fn a_typed_path_keeps_its_parent_steps_for_the_file_system() {
+        for (typed, means) in [("/a/./b/../c", "/a/b/../c"), ("a/../../b", "a/../../b"), ("../../b", "../../b"), ("./a/", "a"), ("a/", "a")] {
+            assert_eq!(as_typed(Path::new(typed)), PathBuf::from(means), "{typed:?}");
         }
+    }
+
+    /// (Ubuntu: a link to a folder elsewhere, and a project of the same name beside the link and
+    /// beside its target.) `link/../Song` is the one beside the target, as the system reads it.
+    #[cfg(unix)]
+    #[test]
+    fn parent_steps_after_a_link_follow_the_link() {
+        let root = tmp("link-parent");
+        let (work, archive) = (root.join("work"), root.join("archive"));
+        std::fs::create_dir_all(archive.join("set")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::os::unix::fs::symlink(archive.join("set"), work.join("link")).unwrap();
+        song(&work, "Song.rawdawg");
+        song(&archive, "Song.rawdawg");
+        let OpenTarget::Candidate(p) = resolve_open(&work, "link/../Song.rawdawg") else { panic!("a project") };
+        assert_eq!(std::fs::canonicalize(&p).unwrap(), std::fs::canonicalize(archive.join("Song.rawdawg")).unwrap(), "{}", p.display());
+        let OpenTarget::Candidate(p) = resolve_open(&work, "link/../Song") else { panic!("a project by its name") };
+        assert_eq!(std::fs::canonicalize(&p).unwrap(), std::fs::canonicalize(archive.join("Song.rawdawg")).unwrap(), "{}", p.display());
+        // and the folder `link/..` is the target's parent, shown without the `..`
+        assert_eq!(resolve_open(&work, "link/.."), OpenTarget::Folder(std::fs::canonicalize(&archive).unwrap()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_listed_project_carries_the_id_its_manifest_had() {
+        let root = tmp("listed-id");
+        song(&root, "Song.rawdawg");
+        std::fs::create_dir_all(root.join("Folder")).unwrap();
+        std::fs::create_dir_all(root.join("Broken.rawdawg")).unwrap();
+        std::fs::write(root.join("Broken.rawdawg").join("project.json"), "{ not json").unwrap();
+        let id = rawdawg_project::load_project_dir(&root.join("Song.rawdawg")).unwrap().project_id;
+        let listing = list_dir(&root);
+        let of = |n: &str| listing.entries.iter().find(|e| e.name == n).unwrap().project_id;
+        assert_eq!(of("Song.rawdawg"), Some(id));
+        assert_eq!((of("Folder"), of("Broken.rawdawg")), (None, None));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// (Windows only: a drive's root keeps its separator, and a drive alone is its root.)
     #[cfg(windows)]
     #[test]
     fn a_typed_drive_is_its_root() {
-        for (typed, means) in [("C:\\", "C:\\"), ("C:/", "C:\\"), ("C:", "C:\\"), ("C:Song", "C:\\Song"), ("C:\\a\\..\\..\\b", "C:\\b")] {
-            assert_eq!(without_dots(Path::new(typed)).as_os_str(), std::ffi::OsStr::new(means), "{typed:?}");
+        for (typed, means) in [("C:\\", "C:\\"), ("C:/", "C:\\"), ("C:", "C:\\"), ("C:Song", "C:\\Song"), ("C:\\a\\..\\b", "C:\\a\\..\\b")] {
+            assert_eq!(as_typed(Path::new(typed)).as_os_str(), std::ffi::OsStr::new(means), "{typed:?}");
         }
+        // a folder to go into is shown without `..`, folded as Windows reads it (also above the root)
+        assert_eq!(folder_as_meant(PathBuf::from("C:\\a\\..\\..\\b")).as_os_str(), std::ffi::OsStr::new("C:\\b"));
         // the root of the drive the temporary folder is on is a folder to go into, typed either way
         let root = tmp("drive");
         if let Some(std::path::Component::Prefix(p)) = root.components().next()

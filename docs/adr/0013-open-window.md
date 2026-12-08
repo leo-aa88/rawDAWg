@@ -43,12 +43,27 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   to go) from a candidate (everything else, also a path that does not exist; a bare name gains
   `.rawdawg` when the name as typed is not there). Every candidate goes to `request_open`, and
   `open_project_checked` accepts or refuses it with the messages it had. A listed project or a
-  recent one that the field names as the window wrote it (the row's name, the recent project's
-  path) is no typed text: it goes to `request_open` by its own path, without a lookup, so a
-  name that typed text would be read differently (leading blanks, bytes that are no UTF-8)
-  opens what its row shows, and a project that stopped being one since it was listed is
-  refused by the open instead of being gone into. On Windows a typed drive (`C:`, `C:\`) is
-  that drive's root, never the drive's current folder. `resolve_open` reads
+  recent one that the window put in the field (a click on its row) is no typed text: the
+  window keeps that row's own path beside the field's text (`Chosen`) until the field is
+  edited or the browser shows another folder, and opens that path without a lookup. So a name
+  that typed text would be read differently (leading blanks), or that reads the same as
+  another (on Ubuntu, bytes that are no UTF-8), opens what its row shows, and a project that
+  stopped being one since it was listed is refused by the open instead of being gone into.
+  Typed text keeps its `..` for the file system to follow: after a link, `..` is the link
+  target's parent (as the system, `--open` and the recent list read it), never the folder by
+  the text; only `.` and trailing separators are dropped. A folder gone into through `..` is
+  shown without it (Ubuntu: its real path; Windows, which reads `..` by the text itself: folded
+  by the text). On Windows a typed drive (`C:`, `C:\`) is that drive's root, never the drive's
+  current folder.
+- **A listed project is the one opened, or none.** Listing a folder reads each project's id
+  from its manifest (on the listing's worker thread). Opening a listed project hands that id
+  to `request_open_expecting`; it travels with the path through the unsaved-changes question
+  and a "Save and open" that saves through Save As first (`files.open_expected`), and
+  `open_project_checked` compares it with the project it loads: after the new project's lock is
+  taken and before anything switches. Another project at that path (the listed one moved away,
+  another put there) is refused with "another project is there now", and the current project,
+  its unsaved work, lock and autosaves are as they were. A recent project and typed text carry
+  no id: they open what is at that path when they are opened. `resolve_open` reads
   the disk, so it runs on a worker thread once per activation; until it answers the window takes
   only Cancel, Escape and its close button, and an answer is used only for the folder and text
   it was asked for.
@@ -69,9 +84,22 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   that notice (a main-window window, out of reach behind the modal layer) is in front; a notice
   that was already there closes nothing.
 - **The main window meanwhile** waits exactly as for Save As (`file_window_blocks_main_window`):
-  a modal layer with **Show it** and **Cancel Open**, no shortcuts, no typed notes, held notes
-  released, playback on; Escape there closes the Open window; closing the main window gives the
-  Open window up first and then asks about unsaved changes.
+  a modal layer with **Show it** and **Cancel Open**, no shortcuts, no typed notes, no dropped
+  files (one dropped on it is not imported and the status line says so; that holds for Save As
+  too, except while a Save As writes, when each import refuses with its own reason), held
+  notes released, playback on; Escape there closes the Open window; closing the main window
+  gives the Open window up first and then asks about unsaved changes. Each frame the main
+  window answers first: what the Open window asked in the same frame (an open a lookup has
+  just answered) is done only if **Cancel Open** did not give the window up.
+- **The start folder** is looked up without a disk read on the UI thread: the open project's
+  folder, the most recent project's, or the last Save As folder are known; the documents folder
+  (where a never-saved project starts with no recent project, and the fallback when a
+  remembered folder cannot be read) is found by the browser on a worker thread, because on
+  Ubuntu that reads the desktop's folder settings from disk. Until it answers the window shows
+  "Reading folder…", its path bar takes no click and a name means nothing yet (Enter and
+  **Open** do nothing; in Save As no name is checked and Save saves nothing); a folder the user
+  goes to meanwhile wins over the answer. Save As starts the same way (it read that folder on
+  the UI thread too).
 
 ## Scope
 
@@ -97,12 +125,17 @@ the preferences' schema, the project format.
 4. **A choice that does not open changes nothing.** After a cancelled, refused or failed open
    the current project, its path, lock, history, session autosaves and Compare state are what
    they were.
-5. **The window never waits for the disk to draw.** Folder reads, the sidebar's probe and
-   `resolve_open` run on worker threads; only the latest answer is used; an answer for a folder
-   or text the user has left is dropped and opens nothing.
+5. **The window never waits for the disk to draw.** Folder reads (with the listed projects'
+   ids), the sidebar's probe, the documents folder and `resolve_open` run on worker threads;
+   only the latest answer is used; an answer for a folder or text the user has left is dropped
+   and opens nothing.
 6. **The main window waits.** While the Open window is an OS window, the main window takes no
-   edit, shortcut or typed note; held notes are released; playback goes on. At most one file
+   edit, shortcut, typed note or dropped file; held notes are released; playback goes on.
+   **Cancel Open** wins over an open the window asks for in the same frame. At most one file
    window (Open or Save As) exists.
+10. **What the window names is what opens.** A project the window put in the field opens by its
+    own path, and a listed one only if its id is still the one listed; typed text means what
+    the file system makes of it, `..` after a link included.
 7. **Save As is unchanged**, except for three defects of the shared browser that it had on
    `main` and that are fixed for both windows: Enter in the name field was also taken by the
    list (with a folder selected the browser went into it, dropping a Save still waiting for its
@@ -145,6 +178,13 @@ the preferences' schema, the project format.
 - Stacking, the dark title bar, focus hand-over and the taskbar on real desktops are manual
   gates; `--screenshot` captures the main window only (eframe 0.37).
 - Ctrl+O is not bound (no document asks for it).
+- A project's identity is its manifest's id: a copy that keeps the id (a duplicated folder) put
+  at a listed project's path counts as that project and opens. A recent project and a typed
+  path carry no id and open what is at their path then.
+- Listing a folder reads each listed project's manifest for its id (bounded by the largest
+  manifest a project may have): a folder of many large projects lists more slowly.
+- A project opened through `..` after a link keeps that spelling in its path (as `--open` and
+  the recent list always did); the next Open window starts in a folder shown with `..`.
 
 ### Verification
 
@@ -152,8 +192,12 @@ Headless UI tests in `crates/app/src/ui/tests.rs` (the `open_window_*` tests) dr
 window through the harness's OS-window helpers, each mutation-checked; `file_browser`'s unit
 tests cover `resolve_open` (its Windows drive cases run on Windows only, so in CI); the Save As
 suite passes with field-path renames only. An independent review of the first commit against
-this document (2026-12-01) found the defects recorded in `PROGRESS.md` ("File › Open window");
-their fixes are part of this decision's text above. The plan and
+this document (2026-12-01) and the owner's review 6246066074 (2026-12-08: typed `..` after a
+link, a recent project opened by its text, a listed project replaced before it opened, a
+lookup winning over **Cancel Open**, files dropped on the waiting main window, the documents
+folder read on the UI thread) found the defects recorded in `PROGRESS.md` ("File › Open
+window"); their fixes are part of this decision's text above, each with a test that fails
+without it. The plan and
 its test table: `docs/plans/open-project-window.md`.
 
 ## Alternatives

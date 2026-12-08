@@ -40,6 +40,10 @@ pub(crate) struct ProjectFilesState {
     pub close_after_save: bool,
     /// A project to open once the user answered what happens to unsaved changes.
     pub open_prompt: Option<PathBuf>,
+    /// The project the Open window chose at this path, by the id it had when its folder was
+    /// listed: the open of that path (now, or after the question or its Save As) is refused when
+    /// another project is there, checked under the new lock before anything switches.
+    pub open_expected: Option<(PathBuf, rawdawg_types::ProjectId)>,
     /// "Save and open" opened Save As: open this once that save succeeds.
     pub open_after_save: Option<PathBuf>,
     /// The recovery offer is for never-saved projects of an earlier session (found at start).
@@ -194,9 +198,17 @@ impl App {
     /// Open the project the user picked (Projects list, File › Open, Recent): with unsaved
     /// changes, ask first (Save / Discard / Cancel) instead of dropping them.
     pub(crate) fn request_open(&mut self, path: PathBuf) -> OpenRequest {
+        self.request_open_expecting(path, None)
+    }
+
+    /// `request_open` for a project chosen from a listing: `expected` is the id it had there,
+    /// and the open (now, or once the question is answered) is refused if another project has
+    /// taken that path since.
+    pub(crate) fn request_open_expecting(&mut self, path: PathBuf, expected: Option<rawdawg_types::ProjectId>) -> OpenRequest {
         if self.saving_blocks() || self.recording_blocks() {
             return OpenRequest::Refused;
         }
+        self.files.open_expected = expected.map(|id| (path.clone(), id));
         // a controller's or a plugin window's last change counts as unsaved work too
         self.commit_deferred_edits();
         if self.history.is_dirty() {
@@ -333,6 +345,8 @@ impl App {
         if self.saving_blocks() || self.recording_blocks() {
             return false;
         }
+        // the project the Open window chose at this path, if it chose one there
+        let expected = self.files.open_expected.take().filter(|(p, _)| *p == path).map(|(_, id)| id);
         let dir = match rawdawg_project::persist::resolve_project_dir(&path) {
             Ok(d) => crate::prefs::absolute(&d),
             Err(e) => {
@@ -353,7 +367,8 @@ impl App {
         let left_unsaved = self.unsaved_folder().filter(|d| *d != dir);
         // the engine must play the opened project, not an autosave being compared
         let compare = self.files.compare.take();
-        if !self.open_project(dir.clone()) {
+        // (the other project's lock is held from here: what is checked is what is opened)
+        if !self.open_project_expecting(dir.clone(), expected) {
             self.notice_leftovers(&dir);
             self.files.session_autosaves = left_autosaves;
             self.files.compare = compare;
@@ -1350,9 +1365,12 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             state.clear_undoer();
             state.store(ctx, field_id);
         }
-        super::open_window::show(app, ctx, just_opened.is_some());
-        if app.files.dialog == Some(FileDialog::Open) && app.file_window_blocks_main_window(ctx) {
-            super::open_window::main_window_waits(app, ctx);
+        let asked = super::open_window::show(app, ctx, just_opened.is_some());
+        // the main window's answer of this frame first: **Cancel Open** wins over an open the
+        // window asked for in the same frame (a lookup that answered just then)
+        let cancelled = app.file_window_blocks_main_window(ctx) && super::open_window::main_window_waits(app, ctx);
+        if let Some(action) = asked.filter(|_| !cancelled) {
+            super::open_window::apply(app, action);
         }
     } else if let Some(kind) = app.files.dialog {
         let title = file_dialog_title(kind);
