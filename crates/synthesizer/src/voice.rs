@@ -227,8 +227,9 @@ fn pad_dc(v: &[f32]) -> Vec<f32> {
 }
 
 /// Peak guard: cycles above full scale are scaled down for playback; the stored
-/// cycle stays editable (reversible representation).
-fn normalized_cycle(c: &[f32]) -> Vec<f32> {
+/// cycle stays editable (reversible representation). A table sent to a running synth is built
+/// from this too, so it plays as the table a rebuild makes.
+pub fn normalized_cycle(c: &[f32]) -> Vec<f32> {
     let peak = rawdawg_dsp::math::peak(c);
     if peak > 1.0 { c.iter().map(|s| s / peak).collect() } else { c.to_vec() }
 }

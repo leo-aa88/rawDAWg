@@ -178,6 +178,10 @@ pub(crate) struct PendingSave {
     /// The project session it was started in (`App::session`): its answer changes nothing in
     /// another project opened meanwhile (the preset file is written all the same).
     pub session: u64,
+    /// How many times the instrument's preset link had been set when it started
+    /// (`History::preset_link_sets`): a load meanwhile (even a factory one, which leaves no link)
+    /// replaced the sound's source, and the answer does not link it.
+    pub link_sets: u64,
 }
 
 /// What a finished save changes in the instrument's link, at the first frame the project takes
@@ -186,6 +190,8 @@ pub(crate) struct PendingSave {
 #[derive(Clone, Debug)]
 pub(crate) struct AfterSave {
     pub session: u64,
+    /// `PendingSave::link_sets`: the instrument is linked only if its link was not set since.
+    pub link_sets: u64,
     pub instance: InstanceId,
     pub expected: Option<PresetRef>,
     pub link: PresetRef,
@@ -577,15 +583,15 @@ fn ask(app: &mut App, row: ConfirmRow) {
 pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
     settle_saved_presets(app);
     let st = &mut app.synth_panel.presets;
-    let (outcome, kind, session) = match &st.save {
+    let (outcome, kind, session, link_sets) = match &st.save {
         None => return,
         Some(pending) => match pending.rx.try_recv() {
-            Ok(o) => (o, pending.kind.clone(), pending.session),
+            Ok(o) => (o, pending.kind.clone(), pending.session, pending.link_sets),
             Err(TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(30));
                 return;
             }
-            Err(TryRecvError::Disconnected) => (SaveOutcome::Failed("the save stopped unexpectedly".into()), pending.kind.clone(), pending.session),
+            Err(TryRecvError::Disconnected) => (SaveOutcome::Failed("the save stopped unexpectedly".into()), pending.kind.clone(), pending.session, pending.link_sets),
         },
     };
     st.save = None;
@@ -619,7 +625,7 @@ pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
                     // in Unicode, so the exact name is always there
                     if let (false, Some(file)) = (close, exact_file_name(&saved.path)) {
                         let link = PresetRef { preset_id: saved.preset_id, name: saved.name, file: file.to_owned(), revision: saved.revision };
-                        st.after_save.push(AfterSave { session, instance, expected: linked_before, link, undoable: true });
+                        st.after_save.push(AfterSave { session, link_sets, instance, expected: linked_before, link, undoable: true });
                     }
                 }
                 SaveKind::Into { instance, link } => {
@@ -630,7 +636,7 @@ pub(crate) fn take_save_answer(app: &mut App, ctx: &egui::Context) {
                     // undo or a load brought back meanwhile) keeps its own revision, so a later
                     // save from it asks first
                     let advanced = PresetRef { revision: saved.revision, ..link.clone() };
-                    st.after_save.push(AfterSave { session, instance, expected: Some(link), link: advanced, undoable: false });
+                    st.after_save.push(AfterSave { session, link_sets, instance, expected: Some(link), link: advanced, undoable: false });
                 }
             }
             if !here {
@@ -688,9 +694,14 @@ pub(crate) fn settle_saved_presets(app: &mut App) {
         return;
     }
     for change in std::mem::take(&mut app.synth_panel.presets.after_save) {
-        // another project open now, an instrument deleted meanwhile, or one that loaded another
-        // preset (or undid a load) while the save waited: left as it is
-        if change.session != app.session || app.project.instance(change.instance).map(|i| &i.preset) != Some(&change.expected) {
+        // another project open now, an instrument deleted meanwhile, or one whose sound's source
+        // was replaced while the save waited (a load of any preset, a factory one too, an import,
+        // or the undo or redo of one, even back to the same link): left as it is. Sound edits
+        // meanwhile do not count: they read as changes to the preset
+        if change.session != app.session
+            || app.history.preset_link_sets(change.instance) != change.link_sets
+            || app.project.instance(change.instance).map(|i| &i.preset) != Some(&change.expected)
+        {
             continue;
         }
         let cmd = Command::SetInstancePreset { instance_id: change.instance, preset: Some(change.link) };
@@ -797,7 +808,8 @@ fn save_user_preset(app: &mut App, instance: InstanceId) {
     match spawned {
         Ok(_) => {
             let linked_before = app.project.instance(instance).and_then(|i| i.preset.clone());
-            st.save = Some(PendingSave { name: name.clone(), rx, ticket, kind: SaveKind::New { instance, linked_before }, session: app.session });
+            let link_sets = app.history.preset_link_sets(instance);
+            st.save = Some(PendingSave { name: name.clone(), rx, ticket, kind: SaveKind::New { instance, linked_before }, session: app.session, link_sets });
             app.status_line = format!("Saving preset “{name}”…");
         }
         Err(e) => app.status_line = format!("Could not save preset: {e}"),
@@ -825,7 +837,8 @@ fn start_save_into(app: &mut App, instance: InstanceId, link: PresetRef, expecte
     match spawned {
         Ok(_) => {
             app.status_line = format!("Saving your changes into 👤 {}…", link.name);
-            st.save = Some(PendingSave { name: link.name.clone(), rx, ticket, kind: SaveKind::Into { instance, link }, session: app.session });
+            let link_sets = app.history.preset_link_sets(instance);
+            st.save = Some(PendingSave { name: link.name.clone(), rx, ticket, kind: SaveKind::Into { instance, link }, session: app.session, link_sets });
         }
         Err(e) => app.status_line = format!("Could not save preset: {e}"),
     }

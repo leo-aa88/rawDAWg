@@ -2787,6 +2787,61 @@ fn a_save_as_that_waited_does_not_relink_a_sound_loaded_meanwhile() {
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
+/// Double-click the factory preset named `name` in the browser: it loads (clearing the link).
+fn load_factory_preset(h: &mut Harness, name: &str) {
+    pause(h);
+    let at = h.scroll_into_view(name, |h| h.node(name)).center();
+    h.click_at(at, egui::PointerButton::Primary);
+    h.click_at(at, egui::PointerButton::Primary);
+    h.frame(vec![]);
+}
+
+#[test]
+fn a_save_that_waited_links_nothing_after_any_load_even_one_that_leaves_the_link_as_it_was() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    put_user_preset(&h, "Pad.rawdawgpreset", "Pad");
+    rescan_presets(&mut h);
+    let factory = rawdawg_synthesizer::presets::factory_presets();
+    let state = |h: &Harness| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    // an unlinked synth: Save as waits for another window; meanwhile a factory preset is loaded
+    // (the link stays None, the sound is replaced)
+    assert_eq!(current_link(&h), None);
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Lead");
+    load_factory_preset(&mut h, factory[5].name);
+    assert!(super::presets::same_sound(&state(&h), &factory[5].patch), "the factory sound is loaded");
+    assert_eq!(current_link(&h), None);
+    drop(other_window);
+    settle_presets(&mut h);
+    h.frame(vec![]);
+    assert!(user_preset_dir(&h).join("Lead.rawdawgpreset").exists(), "Lead is saved");
+    assert_eq!(current_link(&h), None, "the factory sound is not linked to Lead, which holds another sound");
+    assert_eq!(drawn_disabled(&mut h, "Save preset"), Some(true), "nothing to save into");
+    // a sound edit while it waits still links (the edit reads as a change to the new preset)
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press_preset_save(&mut h, "Keys");
+    change_sound(&mut h);
+    drop(other_window);
+    settle_presets(&mut h);
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.name).as_deref(), Some("Keys"));
+    // Save preset: the same preset reloaded while it waits keeps the revision it was loaded at
+    change_sound(&mut h);
+    let reloaded_from = current_link(&h).unwrap().revision;
+    let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
+    press(&mut h, "Save preset");
+    press(&mut h, "Replace");
+    load_user_preset(&mut h, "Keys", None);
+    assert_eq!(current_link(&h).map(|l| l.revision), Some(reloaded_from.clone()), "the same link, reloaded");
+    drop(other_window);
+    settle_presets(&mut h);
+    h.frame(vec![]);
+    assert_eq!(current_link(&h).map(|l| l.revision), Some(reloaded_from), "the reloaded sound still comes from the revision it was loaded at");
+    assert!(h.app.history.preset_link_sets(instance) > 0);
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
 #[test]
 fn without_a_preset_folder_save_preset_says_so() {
     let mut h = Harness::new(None);
@@ -3396,6 +3451,74 @@ fn the_morph_pad_installs_the_whole_morphed_sound_when_it_takes_over() {
     let kept = rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
     assert!(super::presets::same_sound(&kept, &m2), "the morph heard is kept");
     assert!(h.app.synth_panel.audition.is_none());
+}
+
+#[test]
+fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
+    use rawdawg_dsp::math::rms;
+    use rawdawg_synthesizer::patch::Generator;
+    let mut h = Harness::with_engine();
+    let instance = h.app.project.channels[0].instrument.id;
+    let pid = h.app.project.selected_pattern.unwrap();
+    let ch = h.app.project.channels[0].id;
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
+    h.app.editor_view = EditorView::Synth;
+    // corners of two wavetable frames, played at Motion 100% (the second frame): silent in A, B and
+    // C, a full sine in D (bottom-right). The first frames are all the same
+    let sine: Vec<f32> = (0..rawdawg_dsp::wavetable::CYCLE_LEN).map(|i| (i as f32 / rawdawg_dsp::wavetable::CYCLE_LEN as f32 * std::f32::consts::TAU).sin()).collect();
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let corner = |second: Vec<f32>| {
+        let mut p = base.clone();
+        p.layers.truncate(1);
+        p.layers[0].generator = Generator::Wavetable { cycle: sine.clone(), remove_dc: true, frames: vec![sine.clone(), second], position: 1.0 };
+        p
+    };
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    h.app.synth_panel.evolve.morph_corners = [Some(corner(silent.clone())), Some(corner(silent.clone())), Some(corner(silent)), Some(corner(sine.clone()))];
+    h.app.synth_panel.evolve.show_morph = true;
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (top_left, bottom_right) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
+    // the first move (next to A) installs the morph: its second frame is all but silent
+    pause(&mut h);
+    h.click_at(top_left, egui::PointerButton::Primary);
+    let near_a = rms(&h.listen_loop());
+    // the next move (next to D) reaches the running synth live: the second frame turns into D's sine
+    pause(&mut h);
+    h.click_at(bottom_right, egui::PointerButton::Primary);
+    let m = h.app.synth_panel.evolve.morph_last.clone().expect("the pad played a morph");
+    assert!(matches!(&m.layers[0].generator, Generator::Wavetable { frames, .. } if frames.len() == 2));
+    let live = rms(&h.listen_loop());
+    assert!(live > near_a * 4.0 && live > 0.01, "the live move is heard: {near_a} → {live}");
+    // Freeze keeps that sound: it plays as loud as it did live
+    press(&mut h, "Freeze as current sound");
+    h.frame(vec![]);
+    let kept = rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    assert!(super::presets::same_sound(&kept, &m), "the morph heard is kept");
+    let frozen = rms(&h.listen_loop());
+    assert_level("the live morph against the frozen one", live, frozen);
+    // additive corners (silent in A, B and C, a fundamental in D): partials cannot go live, so a
+    // move publishes the whole morph
+    let corner = |level: f32| {
+        let mut p = base.clone();
+        p.layers.truncate(1);
+        let mut amplitudes = vec![0.0; 16];
+        amplitudes[0] = level;
+        p.layers[0].generator = Generator::Additive(rawdawg_synthesizer::patch::AdditiveSettings { amplitudes, ..Default::default() });
+        p
+    };
+    h.app.synth_panel.evolve.morph_corners = [Some(corner(0.0)), Some(corner(0.0)), Some(corner(0.0)), Some(corner(1.0))];
+    pause(&mut h);
+    h.click_at(top_left, egui::PointerButton::Primary);
+    let near_a = rms(&h.listen_loop());
+    pause(&mut h);
+    h.click_at(bottom_right, egui::PointerButton::Primary);
+    let live = rms(&h.listen_loop());
+    assert!(live > near_a * 4.0 && live > 0.01, "the move is heard: {near_a} → {live}");
+    press(&mut h, "Freeze as current sound");
+    h.frame(vec![]);
+    assert_level("the additive morph against the frozen one", live, rms(&h.listen_loop()));
 }
 
 #[test]

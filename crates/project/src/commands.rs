@@ -1128,6 +1128,9 @@ pub struct History {
     max_depth: usize,
     /// While set (a Save As writing a snapshot of the project), nothing changes the project.
     held: bool,
+    /// How many times each instance's preset link was set, by an edit, an undo or a redo
+    /// (`preset_link_sets`).
+    preset_sets: std::collections::HashMap<InstanceId, u64>,
 }
 
 impl History {
@@ -1211,6 +1214,7 @@ impl History {
         if inverse.is_noop() {
             return Ok(());
         }
+        self.count_preset_sets(&inverse);
         self.push_undo(inverse, label);
         self.redo.clear();
         self.revision += 1;
@@ -1228,11 +1232,29 @@ impl History {
         if self.gesture.is_some() {
             return Err(CommandError::GestureActive);
         }
-        if cmd.apply(p)?.is_noop() {
+        let inverse = cmd.apply(p)?;
+        if inverse.is_noop() {
             return Ok(());
         }
+        self.count_preset_sets(&inverse);
         self.revision += 1;
         Ok(())
+    }
+
+    /// How many times `instance`'s preset link has been set (`SetInstancePreset`, alone or in a
+    /// batch: a preset load, an import or a factory load, even one that leaves the link as it
+    /// was), by an edit, an undo or a redo. A sound edit leaves it. A save that waited compares it
+    /// with the count at its start: another source loaded meanwhile is not linked (ADR 0016).
+    pub fn preset_link_sets(&self, instance: InstanceId) -> u64 {
+        self.preset_sets.get(&instance).copied().unwrap_or(0)
+    }
+
+    fn count_preset_sets(&mut self, cmd: &Command) {
+        match cmd {
+            Command::SetInstancePreset { instance_id, .. } => *self.preset_sets.entry(*instance_id).or_default() += 1,
+            Command::Batch { commands } => commands.iter().for_each(|c| self.count_preset_sets(c)),
+            _ => {}
+        }
     }
 
     fn push_undo(&mut self, inverse: Command, label: &'static str) {
@@ -1304,6 +1326,7 @@ impl History {
                 return Err(e);
             }
         };
+        self.count_preset_sets(&redo);
         self.redo.push((redo, label));
         self.revision += 1;
         Ok(label)
@@ -1324,6 +1347,7 @@ impl History {
                 return Err(e);
             }
         };
+        self.count_preset_sets(&inverse);
         self.undo.push((inverse, label));
         self.revision += 1;
         Ok(label)
@@ -1437,6 +1461,42 @@ mod tests {
         // undo goes to the step before; the change itself is not a step
         h.undo(&mut p).unwrap();
         assert_eq!(p.channels[0].instrument.preset, None);
+    }
+
+    #[test]
+    fn every_set_of_a_preset_link_is_counted_and_sound_edits_are_not() {
+        let mut p = proj();
+        let mut h = History::new();
+        let iid = p.channels[0].instrument.id;
+        let load = |x: i32| Command::Batch {
+            commands: vec![
+                Command::SetInstanceState { instance_id: iid, state_version: 1, state: serde_json::json!({"x": x}) },
+                Command::SetInstancePreset { instance_id: iid, preset: None },
+            ],
+        };
+        assert_eq!(h.preset_link_sets(iid), 0);
+        // a factory load leaves the link None, and still counts
+        h.apply(&mut p, load(1)).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 1);
+        // a sound edit does not
+        h.apply(&mut p, Command::SetInstanceState { instance_id: iid, state_version: 1, state: serde_json::json!({"x": 2}) }).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 1);
+        h.undo(&mut p).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 1, "undoing the edit");
+        // undoing and redoing the load do
+        h.undo(&mut p).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 2);
+        h.redo(&mut p).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 3);
+        h.apply_without_undo(
+            &mut p,
+            Command::SetInstancePreset {
+                instance_id: iid,
+                preset: Some(PresetRef { preset_id: PresetId::new(), name: "B".into(), file: "B.rawdawgpreset".into(), revision: "r".into() }),
+            },
+        )
+        .unwrap();
+        assert_eq!(h.preset_link_sets(iid), 4);
     }
 
     #[test]

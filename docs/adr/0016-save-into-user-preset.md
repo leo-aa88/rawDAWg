@@ -102,7 +102,12 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   own (`AuditionSource::Morph`). Its first move after any other sound (the instrument's, a card's,
   a preset's) installs the whole morphed sound, whose structure (layer count, generator kinds) may
   differ from what played; only moves within its own audition, between compatible corners, reach
-  the running processor live.
+  the running processor live. The live path sends parameters as events and every changed
+  wavetable frame (each into its own slot, built as the synth builds its tables) and granular
+  source as tables; when that would not leave the running synth playing the morph (additive
+  partials, the modular graph, another field, numbers compared up to rounding) or the table queue
+  is full, the whole patch is published instead, so what plays is what Freeze keeps (review
+  6231751933).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -122,8 +127,12 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   the link stays.
 - **Save as links the new preset** (owner decision 4). A Save as answer links the instrument it
   was for with `SetInstancePreset` (undo label "Current preset"), without touching the sound. It
-  does so only if the instrument still has the link it had when the save started, so a preset
-  loaded while the save waited stays. A slider gesture or a Save As hold refuses edits, so the
+  does so only if the instrument's source was not replaced while the save waited: History counts
+  every set of an instance's link (`History::preset_link_sets`: a load of any preset, a factory
+  load that leaves no link, an import, the undo or redo of one), and the answer links only if the
+  count is the one at the save's start (review 6231751933: a factory load is `None → None`). Sound
+  edits meanwhile do not count; they read as changes to the new preset. Save preset's revision
+  advance follows the same rule. A slider gesture or a Save As hold refuses edits, so the
   link waits for the first frame that takes them.
 - **Save preset is enabled only when it would do what it says.** That means:
   - the instrument has a link, there is a preset folder and it has been read, and the link
@@ -321,7 +330,10 @@ the code restored); `PROGRESS.md` records the runs.
   `a_save_as_and_a_preset_question_answered_in_one_frame_do_not_close_the_window`,
   `an_audition_does_not_start_over_an_edit_waiting_to_be_kept`,
   `the_morph_pad_installs_the_whole_morphed_sound_when_it_takes_over` (reads the engine's running
-  processor);
+  processor), `a_live_morph_plays_every_wavetable_frame_freeze_keeps` (listens to the engine:
+  two-frame wavetable and additive corners, live against frozen),
+  `a_save_that_waited_links_nothing_after_any_load_even_one_that_leaves_the_link_as_it_was`;
+  `rawdawg-project` `every_set_of_a_preset_link_is_counted_and_sound_edits_are_not`;
   `evolve_previews_are_level_matched_for_listening_only` also checks the document keeps its
   sound.
 - Manual (GUI-01, open): on Windows 11 and an Ubuntu desktop, load a 👤 preset, change it, Save

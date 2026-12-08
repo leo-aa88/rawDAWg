@@ -471,8 +471,9 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                     _ => false,
                 };
                 let playing = live || super::synth_panel::start_audition(app, instance, m.clone(), AuditionSource::Morph);
-                if live {
-                    apply_morph_live(app, instance, &m);
+                // what the live path cannot deliver is published whole (the audition holds `m`)
+                if live && !apply_morph_live(app, instance, &m) {
+                    app.recompile();
                 }
                 if playing {
                     app.synth_panel.evolve.morph_last = Some(m);
@@ -529,49 +530,97 @@ pub(crate) fn make_morph_rack(app: &mut App, instance: InstanceId, corners: [&Pa
     app.status_line = "Morph rack: drag the pad or automate X and Y (Undo goes back to the synth)".into();
 }
 
-/// Apply a compatible morph result live: parameters as events, waveforms via tables.
-fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) {
+/// Apply a morph result live, and whether that delivered all of it: parameters as Param events,
+/// and every changed wavetable frame (each into its own slot) and granular source as a table.
+/// A change this cannot carry (additive partials, the modular graph, any other field) or a full
+/// table queue returns false: the caller then publishes the whole patch (review 6231593768).
+fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
+    use rawdawg_synthesizer::patch::Generator;
     // the morph is heard at its own level: a variation's level match ends here
     if app.synth_panel.evolve.preview_trim_db.take().is_some() {
         app.recompile();
     }
-    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
-    let Some(ch) = app.project.channels.iter().find(|c| c.instrument.id == instance).map(|c| c.id) else { return };
-    let mut cycles: Vec<(usize, Vec<f32>)> = Vec::new();
-    {
-        let Some(mirror) = app.synth_mirrors.get_mut(&instance) else { return };
-        let current = mirror.patch().clone();
+    let Some(ch) = app.project.channels.iter().find(|c| c.instrument.id == instance).map(|c| c.id) else { return false };
+    // (layer, frame, cycle, remove DC) of each table to send
+    let mut tables: Vec<(usize, usize, Vec<f32>, bool)> = Vec::new();
+    let complete = {
+        let Some(mirror) = app.synth_mirrors.get_mut(&instance) else { return false };
+        let target = rawdawg_synthesizer::Synth::new(m.clone());
         for d in params::DESCRIPTORS.iter() {
             if d.flags.read_only {
                 continue;
             }
-            let target = rawdawg_synthesizer::Synth::new(m.clone()).param(d.id);
-            if let Some(v) = target
+            if let Some(v) = target.param(d.id)
                 && mirror.param(d.id).is_some_and(|c| (c - v).abs() > 1e-6)
             {
                 mirror.set_param(d.id, v);
                 let _ = app_send_param(&mut app.audio, ch, d.id, v);
             }
         }
+        // what plays once the parameters and the tables are in: it must be the morph
+        let mut delivered = mirror.patch().clone();
         for (li, layer) in m.layers.iter().enumerate() {
-            let changed = current.layers.get(li).map(|l| l.generator != layer.generator).unwrap_or(true);
-            if changed {
-                match &layer.generator {
-                    rawdawg_synthesizer::patch::Generator::Wavetable { cycle, frames, .. } => cycles.push((li, frames.first().cloned().unwrap_or_else(|| cycle.clone()))),
-                    rawdawg_synthesizer::patch::Generator::Granular { source, .. } => cycles.push((li, source.clone())),
-                    _ => {}
+            let Some(running) = delivered.layers.get_mut(li) else { continue };
+            match (&mut running.generator, &layer.generator) {
+                (Generator::Wavetable { cycle, frames, remove_dc, .. }, Generator::Wavetable { cycle: c2, frames: f2, remove_dc: dc2, .. })
+                    if frames.len() == f2.len() && remove_dc == dc2 =>
+                {
+                    if f2.is_empty() {
+                        if cycle != c2 {
+                            tables.push((li, 0, c2.clone(), *dc2));
+                        }
+                    } else {
+                        for (fi, (have, want)) in frames.iter().zip(f2).enumerate() {
+                            if have != want {
+                                tables.push((li, fi, want.clone(), *dc2));
+                            }
+                        }
+                    }
+                    cycle.clone_from(c2);
+                    frames.clone_from(f2);
                 }
+                (Generator::Granular { source, .. }, Generator::Granular { source: s2, .. }) => {
+                    if source != s2 {
+                        tables.push((li, 0, s2.clone(), true));
+                    }
+                    source.clone_from(s2);
+                }
+                _ => {}
             }
         }
+        // (a parameter's round trip through its normalized value moves it in the 7th digit, and
+        // one changed by less than an event's resolution is not sent: compared with a tolerance)
+        let complete = same_up_to_rounding(&serde_json::to_value(&delivered).unwrap_or_default(), &serde_json::to_value(m).unwrap_or_default());
         let _ = mirror.set_patch(m.clone());
+        complete
+    };
+    if !complete {
+        return false;
     }
-    for (li, cycle) in cycles {
-        let table = Box::new(app.synth_panel.waveform_builder().build(&cycle, true));
-        if let Some(s) = app.table_senders.get_mut(&instance) {
-            let _ = s.send(li, 0, table);
+    for (li, frame, cycle, remove_dc) in tables {
+        // built as the synth builds its own (voice.rs), so it plays as a rebuild would
+        let table = Box::new(app.synth_panel.waveform_builder().build(&rawdawg_synthesizer::voice::normalized_cycle(&cycle), remove_dc));
+        let Some(s) = app.table_senders.get_mut(&instance) else { return false };
+        if s.send(li, frame, table).is_err() {
+            return false;
         }
     }
-    let _ = (EventKind::Reset, EventSource::Mouse, TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Reset));
+    true
+}
+
+/// Whether two sounds (as JSON) are the same but for their names and numbers that differ only by
+/// rounding (relative 1e-4): what a running synth plays once the live path delivered a morph.
+fn same_up_to_rounding(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= 1e-4 * x.abs().max(y.abs()).max(1.0),
+            _ => x == y,
+        },
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_up_to_rounding(x, y)),
+        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| k == "name" || y.get(k).is_some_and(|w| same_up_to_rounding(v, w))),
+        _ => a == b,
+    }
 }
 
 /// Whether the audition playing is Evolve's (a card, the parent or the morph pad).
