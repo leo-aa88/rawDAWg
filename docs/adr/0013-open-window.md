@@ -55,15 +55,24 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   shown without it (Ubuntu: its real path; Windows, which reads `..` by the text itself: folded
   by the text). On Windows a typed drive (`C:`, `C:\`) is that drive's root, never the drive's
   current folder.
-- **A listed project is the one opened, or none.** Listing a folder reads each project's id
-  from its manifest (on the listing's worker thread). Opening a listed project hands that id
-  to `request_open_expecting`; it travels with the path through the unsaved-changes question
-  and a "Save and open" that saves through Save As first (`files.open_expected`), and
-  `open_project_checked` compares it with the project it loads: after the new project's lock is
-  taken and before anything switches. Another project at that path (the listed one moved away,
-  another put there) is refused with "another project is there now", and the current project,
-  its unsaved work, lock and autosaves are as they were. A recent project and typed text carry
-  no id: they open what is at that path when they are opened. `resolve_open` reads
+- **A listed project is the one opened, or none.** The Open window's listing reads each
+  project's id from its manifest, on the listing's worker thread, at most
+  `MAX_PROJECT_JSON_BYTES` counted on the open file (Save As's listing reads none). A listed
+  project whose id could not be read (a damaged or half-written manifest) is not opened from
+  that listing: the window says why and asks for **Refresh**, which reads it again. Opening a
+  listed project hands its id to `request_open_expecting`; it stays with the path
+  (`files.open_expected`) through the unsaved-changes question, a "Save and open" that saves
+  through Save As first, the question asked again when changes came in during that save, and
+  every retry, until the open succeeds or another choice is made. `open_project_checked`
+  compares it with the project it loads, after the new project's lock is taken and before
+  anything switches: another project at that path (the listed one moved away, another put
+  there) is refused with "another project is there now", every time, and the user chooses again.
+  **Discard and open** then changes nothing. **Save and open** checks the chosen project before
+  it saves anything: replaced, the question ends and nothing is saved. If it is replaced after
+  that check, while the save runs, the save stands (it is what the user asked for) and the
+  open is refused; the status line says "Your project is saved." before the reason. A recent
+  project and typed text carry no id: they open what is at that path when they are opened.
+  `resolve_open` reads
   the disk, so it runs on a worker thread once per activation; until it answers the window takes
   only Cancel, Escape and its close button, and an answer is used only for the folder and text
   it was asked for.
@@ -122,20 +131,20 @@ the preferences' schema, the project format.
    open** or **Save and open**, after the question has been up for `QUESTION_READY_AFTER`,
    answers it; Enter, Escape, a held key, and the later clicks of a double or triple click (on
    **Open** or on a row) do not.
-4. **A choice that does not open changes nothing.** After a cancelled, refused or failed open
-   the current project, its path, lock, history, session autosaves and Compare state are what
-   they were.
+4. **A choice that does not open changes nothing** but the save the user asked for. After a
+   cancelled, refused or failed open the current project, its path, lock, history, session
+   autosaves and Compare state are what they were, except after **Save and open**: its save is
+   done when the chosen project was still there as it began, and then stands (saved, clean, its
+   autosaves cleared; through Save As in its new folder) whether the open follows or not.
 5. **The window never waits for the disk to draw.** Folder reads (with the listed projects'
    ids), the sidebar's probe, the documents folder and `resolve_open` run on worker threads;
    only the latest answer is used; an answer for a folder or text the user has left is dropped
    and opens nothing.
 6. **The main window waits.** While the Open window is an OS window, the main window takes no
-   edit, shortcut, typed note or dropped file; held notes are released; playback goes on.
-   **Cancel Open** wins over an open the window asks for in the same frame. At most one file
-   window (Open or Save As) exists.
-10. **What the window names is what opens.** A project the window put in the field opens by its
-    own path, and a listed one only if its id is still the one listed; typed text means what
-    the file system makes of it, `..` after a link included.
+   edit, shortcut, typed note or dropped file; held notes are released; playback goes on. A
+   frame's input is taken as the main window was when the frame began (a file dropped in the
+   frame whose Escape closes the window is not imported). **Cancel Open** wins over an open the
+   window asks for in the same frame. At most one file window (Open or Save As) exists.
 7. **Save As is unchanged**, except for three defects of the shared browser that it had on
    `main` and that are fixed for both windows: Enter in the name field was also taken by the
    list (with a folder selected the browser went into it, dropping a Save still waiting for its
@@ -144,6 +153,10 @@ the preferences' schema, the project format.
    pass with field-path renames only.
 8. **Enter on the frame the window opens confirms nothing.**
 9. **Dark only**, in the window and its question.
+10. **What the window names is what opens.** A project the window put in the field opens by its
+    own path; a listed one only with the id read when it was listed, and only if that id is
+    still the one at its path, on every try for that choice; typed text means what the file
+    system makes of it, `..` after a link included.
 
 ### Failure model (must be withstood)
 
@@ -181,8 +194,11 @@ the preferences' schema, the project format.
 - A project's identity is its manifest's id: a copy that keeps the id (a duplicated folder) put
   at a listed project's path counts as that project and opens. A recent project and a typed
   path carry no id and open what is at their path then.
-- Listing a folder reads each listed project's manifest for its id (bounded by the largest
-  manifest a project may have): a folder of many large projects lists more slowly.
+- The Open window's listing reads each listed project's manifest for its id (at most the
+  largest manifest a project may have, counted on the open file): a folder of many large
+  projects lists more slowly there. A project whose manifest cannot be read is listed but not
+  opened from the list; the reason shown is the listing's (typing its name lets the open say
+  what is wrong with it).
 - A project opened through `..` after a link keeps that spelling in its path (as `--open` and
   the recent list always did); the next Open window starts in a folder shown with `..`.
 

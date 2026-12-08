@@ -41,8 +41,9 @@ pub(crate) struct ProjectFilesState {
     /// A project to open once the user answered what happens to unsaved changes.
     pub open_prompt: Option<PathBuf>,
     /// The project the Open window chose at this path, by the id it had when its folder was
-    /// listed: the open of that path (now, or after the question or its Save As) is refused when
-    /// another project is there, checked under the new lock before anything switches.
+    /// listed: every open of that path for this choice (now, after the question, after its Save
+    /// As, and every retry) is refused when another project is there, checked under the new lock
+    /// before anything switches. Kept until that open succeeds or another choice is made.
     pub open_expected: Option<(PathBuf, rawdawg_types::ProjectId)>,
     /// "Save and open" opened Save As: open this once that save succeeds.
     pub open_after_save: Option<PathBuf>,
@@ -157,6 +158,11 @@ pub(crate) struct SaveOutcome {
     pub leftovers: Vec<rawdawg_project::replace::Leftover>,
 }
 
+/// Why a project chosen from a listing is not opened: another project is at its path now.
+pub(crate) fn replaced_message(path: &Path) -> String {
+    format!("Could not open {}: another project is there now, not the one you chose (it was moved or replaced since the folder was read). Choose it again.", path.display())
+}
+
 /// A whole Save As, one operation on a worker thread (no app state): staging, checking, the
 /// replace and the replaced project's trash step, then a look for leftovers in that folder. The
 /// app holds the project (and every other save and project switch) until it returns; the new
@@ -232,10 +238,24 @@ impl App {
             self.files.prompt_note = Some(self.status_line.clone());
             return OpenRequest::Waiting;
         }
+        // the project chosen is still the one there, before anything is saved for it (another
+        // project at its path: the question ends, nothing is saved, the user chooses again)
+        if let Err(why) = self.chosen_is_still_there(&next) {
+            self.files.open_prompt = None;
+            self.files.prompt_note = None;
+            self.status_line = why;
+            return OpenRequest::Failed;
+        }
         self.files.open_prompt = None;
         self.save_project_checked();
         if !self.history.is_dirty() {
-            if self.open_project_checked(next) { OpenRequest::Opened } else { OpenRequest::Failed }
+            if self.open_project_checked(next) {
+                OpenRequest::Opened
+            } else {
+                // (replaced between that check and the open: the save is done, as asked)
+                self.status_line = format!("Your project is saved. {}", self.status_line);
+                OpenRequest::Failed
+            }
         } else if self.files.dialog == Some(FileDialog::SaveAs) {
             // a never-saved project: open once Save As succeeds
             self.files.open_after_save = Some(next);
@@ -245,6 +265,18 @@ impl App {
             self.files.open_prompt = Some(next);
             self.files.prompt_note = Some(self.status_line.clone());
             OpenRequest::Waiting
+        }
+    }
+
+    /// Whether `next`, when the Open window chose it from a listing, is still the project listed
+    /// there (read now: the user is about to save for it). Why not, if it is not.
+    fn chosen_is_still_there(&self, next: &Path) -> Result<(), String> {
+        let Some((_, id)) = self.files.open_expected.as_ref().filter(|(p, _)| p == next) else { return Ok(()) };
+        let dir = rawdawg_project::persist::resolve_project_dir(next).map_err(|e| format!("Could not open {}: {e}. Nothing was saved: choose again.", next.display()))?;
+        match super::file_browser::project_id_of(&dir) {
+            Ok(found) if found == *id => Ok(()),
+            Ok(_) => Err(format!("{} Nothing was saved.", replaced_message(next))),
+            Err(why) => Err(format!("Could not open {}: {why}. Nothing was saved: choose again.", next.display())),
         }
     }
 
@@ -346,7 +378,8 @@ impl App {
             return false;
         }
         // the project the Open window chose at this path, if it chose one there
-        let expected = self.files.open_expected.take().filter(|(p, _)| *p == path).map(|(_, id)| id);
+        // (kept until this choice opens: a retry is checked as the first try was)
+        let expected = self.files.open_expected.as_ref().filter(|(p, _)| *p == path).map(|(_, id)| *id);
         let dir = match rawdawg_project::persist::resolve_project_dir(&path) {
             Ok(d) => crate::prefs::absolute(&d),
             Err(e) => {
@@ -400,6 +433,7 @@ impl App {
         self.files.recover_confirm = false;
         self.files.open_prompt = None;
         self.files.prompt_note = None;
+        self.files.open_expected = None;
         self.files.last_autosave = Some(Instant::now());
         self.files.last_autosave_note = None;
         self.files.error = None;
@@ -836,8 +870,11 @@ impl App {
                     // save still to answer)
                     if self.files.close_after_save {
                         self.decide_close(ctx);
-                    } else if let Some(next) = self.files.open_after_save.take() {
-                        self.open_project_checked(next);
+                    } else if let Some(next) = self.files.open_after_save.take()
+                        && !self.open_project_checked(next)
+                    {
+                        // (the save is done, as asked; the open is what did not happen)
+                        self.status_line = format!("Your project is saved. {}", self.status_line);
                     }
                 } else if self.files.close_after_save {
                     // the question again, for the changes saved nowhere yet

@@ -2262,10 +2262,7 @@ impl App {
         let path = crate::prefs::absolute(&path);
         match rawdawg_project::load_project_dir(&path) {
             Ok(p) if expected.is_some_and(|id| id != p.project_id) => {
-                self.status_line = format!(
-                    "Could not open {}: another project is there now, not the one you chose (it was replaced since the folder was read). Nothing changed: choose again.",
-                    path.display()
-                );
+                self.status_line = project_files::replaced_message(&path);
                 false
             }
             Ok(p) => {
@@ -2872,8 +2869,11 @@ impl App {
         self.close_taken_back = false;
         theme::apply(ctx);
         self.deferred_save = mixer::split_save_around_rename_enter(self, ctx);
-        // while Save As or Open is open in its own window, the main window waits for it
+        // while Save As or Open is open in its own window, the main window waits for it: this
+        // frame's input is taken as it was when the frame began (Escape closing the window in
+        // this frame does not let a file dropped in the same frame through)
         let waiting = self.file_window_blocks_main_window(ctx);
+        let waiting_for = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
         if !waiting && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
         }
@@ -2904,9 +2904,8 @@ impl App {
         // a file window holds the main window: what is dropped on it is not imported (the
         // main window takes no edit meanwhile; drop it again once that window is closed). While
         // a Save As writes, each import below refuses and says why itself.
-        if !dropped.is_empty() && self.file_window_blocks_main_window(ctx) && self.files.save_job.is_none() {
-            let window = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
-            self.status_line = format!("Nothing was imported while {window} is open: close it, then drop the file again");
+        if !dropped.is_empty() && waiting && self.files.save_job.is_none() {
+            self.status_line = format!("Nothing was imported while {waiting_for} is open: close it, then drop the file again");
             dropped.clear();
         }
         for p in dropped {

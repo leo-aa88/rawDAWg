@@ -32,10 +32,10 @@ pub(crate) struct Entry {
     pub kind: EntryKind,
     pub modified: Option<SystemTime>,
     pub hidden: bool,
-    /// A project's id as its manifest said when the folder was read: what the user saw listed
-    /// (an open checks it is still the project at that path). `None` for folders and files, and
-    /// for a manifest that could not be read.
-    pub project_id: Option<rawdawg_types::ProjectId>,
+    /// A project's id as its manifest said when the folder was read, or why it could not be read
+    /// (`list_dir_with_ids`, the Open window's listing: an open checks it is still the project at
+    /// that path). `None` for folders and files, and where ids are not read (Save As).
+    pub project_id: Option<Result<rawdawg_types::ProjectId, String>>,
 }
 
 /// One folder's contents, or why they could not be read.
@@ -60,6 +60,16 @@ fn is_hidden(name: &str, _meta: Option<&std::fs::Metadata>) -> bool {
 
 /// Read a folder: folders first, then projects, then other files, each by name (ignoring case).
 pub(crate) fn list_dir(dir: &Path) -> Listing {
+    list(dir, false)
+}
+
+/// `list_dir`, with each listed project's id read from its manifest (the Open window's list:
+/// what is opened from it must be the project that was listed).
+pub(crate) fn list_dir_with_ids(dir: &Path) -> Listing {
+    list(dir, true)
+}
+
+fn list(dir: &Path, ids: bool) -> Listing {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
@@ -83,7 +93,7 @@ pub(crate) fn list_dir(dir: &Path) -> Listing {
                 Some(m) if m.is_dir() => EntryKind::Folder,
                 _ => EntryKind::File,
             };
-            let project_id = if kind == EntryKind::Project { project_id_of(&path) } else { None };
+            let project_id = (ids && kind == EntryKind::Project).then(|| project_id_of(&path));
             Entry { hidden: is_hidden(&name, meta.as_ref()), modified: meta.and_then(|m| m.modified().ok()), name, path, kind, project_id }
         })
         .collect();
@@ -96,18 +106,25 @@ pub(crate) fn list_dir(dir: &Path) -> Listing {
     Listing { dir: dir.to_path_buf(), entries, error: None }
 }
 
-/// The id of the project in folder `dir`, read from its manifest; `None` when it cannot be read
-/// (missing, larger than a manifest may be, not JSON, no id). Reads the disk: off the UI thread.
-pub(crate) fn project_id_of(dir: &Path) -> Option<rawdawg_types::ProjectId> {
+/// The id of the project in folder `dir`, read from its manifest, or why it could not be read
+/// (missing, larger than a manifest may be, not a project file). At most
+/// `MAX_PROJECT_JSON_BYTES` are read, counted on the open file itself (a file that grows while
+/// it is read is refused at that limit). Reads the disk: off the UI thread.
+pub(crate) fn project_id_of(dir: &Path) -> Result<rawdawg_types::ProjectId, String> {
+    use std::io::Read;
     #[derive(serde::Deserialize)]
     struct Manifest {
         project_id: rawdawg_types::ProjectId,
     }
-    let file = dir.join(rawdawg_project::persist::PROJECT_FILE);
-    if std::fs::metadata(&file).ok()?.len() > rawdawg_project::MAX_PROJECT_JSON_BYTES as u64 {
-        return None;
+    let path = dir.join(rawdawg_project::persist::PROJECT_FILE);
+    let file = std::fs::File::open(&path).map_err(|e| format!("its project file could not be read: {e}"))?;
+    let limit = rawdawg_project::MAX_PROJECT_JSON_BYTES as u64;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("its project file could not be read: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err("its project file is larger than a project file may be".into());
     }
-    serde_json::from_slice::<Manifest>(&std::fs::read(&file).ok()?).ok().map(|m| m.project_id)
+    serde_json::from_slice::<Manifest>(&bytes).map(|m| m.project_id).map_err(|e| format!("its project file is not one rawDAWg can read ({e})"))
 }
 
 pub(crate) type ListFn = Arc<dyn Fn(&Path) -> Listing + Send + Sync>;
@@ -728,10 +745,24 @@ mod tests {
         std::fs::create_dir_all(root.join("Broken.rawdawg")).unwrap();
         std::fs::write(root.join("Broken.rawdawg").join("project.json"), "{ not json").unwrap();
         let id = rawdawg_project::load_project_dir(&root.join("Song.rawdawg")).unwrap().project_id;
-        let listing = list_dir(&root);
-        let of = |n: &str| listing.entries.iter().find(|e| e.name == n).unwrap().project_id;
-        assert_eq!(of("Song.rawdawg"), Some(id));
-        assert_eq!((of("Folder"), of("Broken.rawdawg")), (None, None));
+        let listing = list_dir_with_ids(&root);
+        let of = |n: &str| listing.entries.iter().find(|e| e.name == n).unwrap().project_id.clone();
+        assert_eq!(of("Song.rawdawg"), Some(Ok(id)));
+        assert_eq!(of("Folder"), None);
+        assert!(matches!(of("Broken.rawdawg"), Some(Err(why)) if why.contains("not one rawDAWg can read")), "{:?}", of("Broken.rawdawg"));
+        // Save As's listing reads no manifest
+        assert!(list_dir(&root).entries.iter().all(|e| e.project_id.is_none()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_project_file_larger_than_the_limit_is_not_read_past_it() {
+        let root = tmp("id-limit");
+        song(&root, "Big.rawdawg");
+        // (a sparse file: one byte over the limit, nothing written but its last byte)
+        let f = std::fs::OpenOptions::new().write(true).truncate(true).open(root.join("Big.rawdawg").join("project.json")).unwrap();
+        f.set_len(rawdawg_project::MAX_PROJECT_JSON_BYTES as u64 + 1).unwrap();
+        assert_eq!(project_id_of(&root.join("Big.rawdawg")), Err("its project file is larger than a project file may be".into()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

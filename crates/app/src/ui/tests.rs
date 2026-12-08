@@ -11325,6 +11325,22 @@ fn a_listed_project_replaced_before_it_is_opened_is_refused_and_nothing_changes(
     unchanged(&mut h, 2, "Discard and open");
     assert!(h.app.history.is_dirty() && h.app.history.can_undo() == undo, "the unsaved edit is still there");
     assert_eq!(h.app.files.session_autosaves, autosaves, "and its autosaves");
+    // Save and open for a choice replaced while asked: refused before anything is saved
+    h.window_click(open, "Refresh");
+    h.settle_open();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some(), "asked first");
+    std::fs::remove_dir_all(b.with_extension("moved-away")).unwrap();
+    replace_with_another_project(&b);
+    let on_disk = std::fs::read(a.join("project.json")).unwrap();
+    h.window_click(open, "Save and open");
+    h.settle_open();
+    unchanged(&mut h, 2, "Save and open");
+    assert_eq!(std::fs::read(a.join("project.json")).unwrap(), on_disk, "nothing was saved");
+    assert!(h.window_texts(open).iter().any(|t| t.contains("Nothing was saved")), "{:?}", h.window_texts(open));
+    assert!(h.app.history.is_dirty() && h.app.history.can_undo() == undo, "the unsaved edit is still there");
+    assert_eq!(h.app.files.session_autosaves, autosaves, "and its autosaves");
     // a project listed afresh opens
     h.window_click(open, "Refresh");
     h.settle_open();
@@ -11333,6 +11349,107 @@ fn a_listed_project_replaced_before_it_is_opened_is_refused_and_nothing_changes(
     h.settle_open();
     assert_eq!(h.app.project_path.as_deref(), Some(b.as_path()), "{:?}", h.app.files.error);
     assert_eq!(h.app.project.name, "Impostor");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_listed_project_whose_file_could_not_be_read_is_not_opened_from_that_list() {
+    let music = save_as_fixture("open-unread-id");
+    let a = saved_song(&music, "A", 1, 3);
+    let b = music.join("B.rawdawg");
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(b.join("project.json"), "{ half written").unwrap();
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    h.app.show_open_window();
+    h.settle_open();
+    // a valid project put at B after the folder was read: the stale row does not open it
+    std::fs::remove_dir_all(&b).unwrap();
+    let mut other = rawdawg_project::Project::new_default("Arrived later", serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap());
+    other.revision = 2;
+    rawdawg_project::save_project_dir(&b, &other).unwrap();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "A stays open");
+    assert!(!locked(&b), "B was not taken");
+    assert!(h.window_texts(open).iter().any(|t| t.contains("is not opened from this list")), "{:?}", h.window_texts(open));
+    // read again, it is chosen afresh and opens
+    h.window_click(open, "Refresh");
+    h.settle_open();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(b.as_path()), "{:?}", h.app.files.error);
+    assert_eq!(h.app.project.name, "Arrived later");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_choice_replaced_while_its_save_as_runs_stays_refused_on_every_retry() {
+    let music = save_as_fixture("open-replaced-save-as");
+    let b = saved_song(&music, "B", 2, 3);
+    let open = super::open_window::viewport_id();
+    let attack = rawdawg_types::ParamId(rawdawg_synthesizer::params::AMP_ATTACK);
+    // a never-saved project, B chosen from the list, "Save and open": Save As first
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects.clear();
+    h.app.prefs.last_save_folder = Some(music.clone());
+    add_note(&mut h, 0);
+    let synth = *h.app.synth_mirrors.keys().next().expect("the synth channel");
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.files.open_prompt.as_deref(), Some(b.as_path()), "asked first");
+    h.window_click(open, "Save and open");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    h.settle_save_as();
+    // a controller moves while Save As writes: asked again in the main window afterwards
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, &music.join("First").display().to_string());
+    h.app.synth_mirrors.get_mut(&synth).unwrap().set_param(attack, 0.3);
+    h.app.midi_dirty.insert(synth, std::time::Instant::now());
+    release.send(()).unwrap();
+    h.settle_workers();
+    let first = music.join("First.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()));
+    assert_eq!(h.app.files.open_prompt.as_deref(), Some(b.as_path()), "asked again");
+    // B replaced meanwhile: every Discard and open is refused, and the late edit stays
+    replace_with_another_project(&b);
+    for attempt in 0..2 {
+        click(&mut h, "Discard and open");
+        assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()), "attempt {attempt}: {}", h.app.status_line);
+        assert!(h.app.history.is_dirty(), "attempt {attempt}: the late edit is kept");
+        assert!(h.app.status_line.contains("another project is there now"), "attempt {attempt}: {}", h.app.status_line);
+        assert!(!locked(&b), "attempt {attempt}");
+    }
+    // and Save and open saves nothing for it
+    let on_disk = std::fs::read(first.join("project.json")).unwrap();
+    click(&mut h, "Save and open");
+    assert_eq!(std::fs::read(first.join("project.json")).unwrap(), on_disk, "nothing was saved");
+    assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()));
+    assert!(h.app.history.is_dirty() && h.app.files.open_prompt.is_none(), "{}", h.app.status_line);
+    // replaced after the save began: the save is done as asked, the open is not, and it says so
+    drop(h);
+    let b2 = saved_song(&music, "B2", 1, 3);
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects.clear();
+    h.app.prefs.last_save_folder = Some(music.clone());
+    add_note(&mut h, 0);
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_double_click(open, "B2.rawdawg");
+    h.settle_open();
+    h.window_click(open, "Save and open");
+    h.settle_save_as();
+    replace_with_another_project(&b2);
+    h.app.files.save_as.name = music.join("Second").display().to_string();
+    h.window_click(super::save_as::viewport_id(), "Save");
+    h.settle_workers();
+    let second = music.join("Second.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(second.as_path()), "saved as asked");
+    assert!(!h.app.history.is_dirty());
+    assert!(h.app.status_line.starts_with("Your project is saved.") && h.app.status_line.contains("another project is there now"), "{}", h.app.status_line);
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
@@ -11408,6 +11525,21 @@ fn a_file_dropped_on_the_main_window_while_a_file_window_waits_is_not_imported()
         h.key(egui::Key::Escape, egui::Modifiers::NONE);
         assert!(h.app.files.dialog.is_none());
     }
+    // Escape and a drop in the same frame: the window closes, and the file dropped while the main
+    // window still waited is not taken
+    h.app.show_open_window();
+    h.settle_open();
+    let (project, revision) = (h.app.project.clone(), h.app.history.revision());
+    let escape = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+        events: vec![escape(true), escape(false)],
+        dropped_files: vec![std::sync::Arc::new(TestDrop(midi.clone()))],
+        ..Default::default()
+    });
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none(), "Escape closed the Open window");
+    assert_eq!((h.app.project == project, h.app.history.revision()), (true, revision), "and the drop of that frame was not imported: {}", h.app.status_line);
     // with no file window, the same drop imports
     let revision = h.app.history.revision();
     drop_file(&mut h);
@@ -11677,7 +11809,10 @@ fn a_choice_in_the_open_window_that_cannot_be_opened_changes_nothing_and_says_wh
     let a = saved_song(&music, "A", 1, 3);
     let broken = music.join("Broken.rawdawg");
     std::fs::create_dir_all(&broken).unwrap();
-    std::fs::write(broken.join("project.json"), "{ this is not a project").unwrap();
+    // (its id reads, so the list offers it as that project; the open then finds a project file it
+    // cannot load: a manifest unreadable already when listed is not offered, see
+    // `a_listed_project_whose_file_could_not_be_read_is_not_opened_from_that_list`)
+    std::fs::write(broken.join("project.json"), r#"{ "project_id": "3f0e4d2a-8c1b-4e5f-9a6d-7b2c1d0e9f8a", "name": "not a whole project" }"#).unwrap();
     let open = super::open_window::viewport_id();
     let mut h = Harness::new(None);
     h.app.request_open(a.clone());

@@ -32,22 +32,52 @@ pub(crate) fn field_id() -> egui::Id {
 pub(crate) type Resolve = std::sync::Arc<dyn Fn(&Path, &str) -> OpenTarget + Send + Sync>;
 
 /// What the window itself put in the field: a listed project (its row's name) or a recent one
-/// (its path), with the project's own path and, for a listed one, the id its manifest had when
-/// the folder was listed. The field opens that path, not what its text would be read as.
+/// (its path), with the project's own path and what it was when chosen. The field opens that
+/// path, not what its text would be read as.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Chosen {
     pub text: String,
     pub path: PathBuf,
-    pub id: Option<rawdawg_types::ProjectId>,
+    pub identity: Identity,
+}
+
+/// Which project a choice is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Identity {
+    /// A recent project: whatever project is at its path when it is opened.
+    AtPath,
+    /// A listed project, by the id its manifest had when the folder was read: only that project
+    /// is opened (another one at the path is refused).
+    Listed(rawdawg_types::ProjectId),
+    /// A listed project whose id could not be read when the folder was read: not opened from
+    /// that listing (Refresh reads it again).
+    Unknown(String),
 }
 
 impl Chosen {
     fn listed(e: &file_browser::Entry) -> Self {
-        Self { text: e.name.clone(), path: e.path.clone(), id: e.project_id }
+        let identity = match &e.project_id {
+            Some(Ok(id)) => Identity::Listed(*id),
+            Some(Err(why)) => Identity::Unknown(why.clone()),
+            None => Identity::Unknown("its project file was not read when the folder was".into()),
+        };
+        Self { text: e.name.clone(), path: e.path.clone(), identity }
     }
 
     fn recent(p: &Path) -> Self {
-        Self { text: p.display().to_string(), path: p.to_path_buf(), id: None }
+        Self { text: p.display().to_string(), path: p.to_path_buf(), identity: Identity::AtPath }
+    }
+
+    /// Open it, or say why a listed project cannot be opened from this listing.
+    fn open(&self, error: &mut Option<String>) -> Option<Action> {
+        match &self.identity {
+            Identity::AtPath => Some(Action::Open(self.path.clone(), None)),
+            Identity::Listed(id) => Some(Action::Open(self.path.clone(), Some(*id))),
+            Identity::Unknown(why) => {
+                *error = Some(format!("“{}” is not opened from this list: when the folder was read, {why}. Press Refresh to read it again, then choose it.", self.text));
+                None
+            }
+        }
     }
 }
 
@@ -73,7 +103,8 @@ pub(crate) struct OpenState {
 impl Default for OpenState {
     fn default() -> Self {
         Self {
-            browser: Browser::default(),
+            // (its list reads each project's id: what is opened from it is the project listed)
+            browser: Browser::listing_with(std::sync::Arc::new(file_browser::list_dir_with_ids)),
             text: String::new(),
             chosen: None,
             resolve_job: None,
@@ -347,7 +378,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
     });
     egui::Panel::left("open-places").resizable(true).default_size(180.0).show(ui, |ui| {
         if let Some(chosen) = ui.add_enabled_ui(browsing, |ui| sidebar(app, ui)).inner {
-            action = Some(Action::Open(chosen.path, chosen.id));
+            action = chosen.open(&mut app.files.error);
         }
     });
     egui::CentralPanel::default().show(ui, |ui| {
@@ -372,8 +403,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
 /// it stopped being a project since it was listed (the open says so). Anything else was typed
 /// and is looked up first (the error line says if that could not start).
 fn activate(app: &mut App) -> Option<Action> {
-    if let Some(c) = app.files.open.chosen_now() {
-        return Some(Action::Open(c.path.clone(), c.id));
+    if let Some(c) = app.files.open.chosen_now().cloned() {
+        return c.open(&mut app.files.error);
     }
     app.files.error = app.files.open.activate().err();
     None

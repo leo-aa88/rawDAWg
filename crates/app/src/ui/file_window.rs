@@ -82,6 +82,11 @@ impl Default for Browser {
 }
 
 impl Browser {
+    /// A browser whose folders are read by `list` (the Open window's reads each project's id).
+    pub fn listing_with(list: file_browser::ListFn) -> Self {
+        Self { lister: Lister::new(list), ..Self::default() }
+    }
+
     /// Show `dir` (its contents arrive from a worker thread).
     pub fn go(&mut self, dir: PathBuf) {
         // (the user went somewhere: the documents folder looked up to start in is not wanted)
