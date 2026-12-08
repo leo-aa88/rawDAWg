@@ -531,9 +531,10 @@ pub(crate) fn make_morph_rack(app: &mut App, instance: InstanceId, corners: [&Pa
 }
 
 /// Apply a morph result live, and whether that delivered all of it: parameters as Param events,
-/// and every changed wavetable frame (each into its own slot) and granular source as a table.
-/// A change this cannot carry (additive partials, the modular graph, any other field) or a full
-/// table queue returns false: the caller then publishes the whole patch (review 6231593768).
+/// and the table of a changed one-frame wavetable or granular source. A change this cannot carry
+/// (a wavetable of several frames, additive partials, the modular graph, any other field) or a
+/// full table queue returns false: the caller then publishes the whole patch (reviews 6231593768,
+/// 6231751933, 6232165594).
 fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
     use rawdawg_synthesizer::patch::Generator;
     // the morph is heard at its own level: a variation's level match ends here
@@ -569,8 +570,11 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
         for (li, layer) in m.layers.iter().enumerate() {
             let Some(running) = delivered.layers.get_mut(li) else { continue };
             match (&mut running.generator, &layer.generator) {
+                // a wavetable of one frame only: the synth crossfades a replaced table on its own,
+                // whatever Motion plays, so a frame Motion is not on would be heard during the fade
+                // (review 6232165594); a morph of several frames is published whole
                 (Generator::Wavetable { cycle, frames, remove_dc, .. }, Generator::Wavetable { cycle: c2, frames: f2, remove_dc: dc2, .. })
-                    if frames.len() == f2.len() && remove_dc == dc2 =>
+                    if frames.len() == f2.len() && f2.len() <= 1 && remove_dc == dc2 =>
                 {
                     if f2.is_empty() {
                         if cycle != c2 {

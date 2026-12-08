@@ -130,7 +130,7 @@ fn layer_cycle(app: &App, instance: InstanceId, layer: usize) -> Option<(Vec<f32
 }
 
 /// Push a cycle into the live synth (table handoff) and into the mirror patch.
-fn apply_cycle_live(app: &mut App, instance: InstanceId, layer: usize, cycle: &[f32]) {
+pub(crate) fn apply_cycle_live(app: &mut App, instance: InstanceId, layer: usize, cycle: &[f32]) {
     let table = Box::new(app.synth_panel.waveform.builder.build(cycle, true));
     let mut frame = app.synth_panel.waveform.frame;
     if let Some(m) = app.synth_mirrors.get_mut(&instance) {
@@ -161,6 +161,14 @@ fn send_table(app: &mut App, instance: InstanceId, layer: usize, frame: usize, t
         None => None,
     };
     app.synth_panel.waveform.pending_table = table.map(|t| (instance, layer, frame, t));
+}
+
+/// Forget a table still waiting to reach `instance`'s synth: an audition starting there builds
+/// that synth anew from the auditioned sound, which the table (cut from the sound it replaces)
+/// must not reach (review 6232165594). The waiting edit is the project's already (an audition
+/// starts only after a stroke ended), so the synth gets it back when it plays the project again.
+pub(crate) fn drop_pending_table(app: &mut App, instance: InstanceId) {
+    app.synth_panel.waveform.pending_table.take_if(|(i, ..)| *i == instance);
 }
 
 /// Retry a pending table send (called every frame).

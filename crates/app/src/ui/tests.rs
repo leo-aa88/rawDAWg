@@ -3594,6 +3594,93 @@ fn a_live_morph_reaches_the_running_synth_and_cancel_rebuilds_it() {
     assert!((running(&h).master_db - target).abs() < 1e-3, "delivered once the engine took commands again: {} vs {target}", running(&h).master_db);
 }
 
+/// The engine plays the first channel's pattern with one held note (the pattern loops).
+fn play_a_held_note(h: &mut Harness) {
+    let pid = h.app.project.selected_pattern.unwrap();
+    let ch = h.app.project.channels[0].id;
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+}
+
+/// A sine cycle, and the synth `base` with one layer: a wavetable of `frames` at Motion `position`.
+fn sine_cycle() -> Vec<f32> {
+    let n = rawdawg_dsp::wavetable::CYCLE_LEN;
+    (0..n).map(|i| (i as f32 / n as f32 * std::f32::consts::TAU).sin()).collect()
+}
+
+fn wavetable_sound(base: &rawdawg_synthesizer::Patch, frames: Vec<Vec<f32>>, position: f32) -> rawdawg_synthesizer::Patch {
+    let mut p = base.clone();
+    p.layers.truncate(1);
+    let cycle = frames.first().cloned().unwrap_or_default();
+    let frames = if frames.len() > 1 { frames } else { vec![] };
+    p.layers[0].generator = rawdawg_synthesizer::patch::Generator::Wavetable { cycle, remove_dc: true, frames, position };
+    p
+}
+
+#[test]
+fn a_table_left_waiting_never_reaches_an_audition() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    // the kept sound: a one-frame wavetable; a user preset whose wavetable is silent
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![sine_cycle()], 0.0));
+    let dir = user_preset_dir(&h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let quiet = wavetable_sound(&base, vec![silent], 0.0);
+    rawdawg_project::preset::write_preset(&dir.join("Quiet.rawdawgpreset"), &rawdawg_project::preset::PresetManifest::new_synth("Quiet", &quiet, &["pad".to_owned()]), &[])
+        .unwrap();
+    rescan_presets(&mut h);
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) > 0.01, "the kept sound plays");
+    // the audio thread falls behind: the synth's table queue fills, and a brush's table waits
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&sine_cycle(), true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    let square: Vec<f32> = sine_cycle().iter().map(|s| s.signum()).collect();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &square);
+    // Quiet is auditioned before that table could be sent
+    audition_user_preset(&mut h, "Quiet");
+    assert!(h.app.synth_panel.audition.is_some());
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard < 1e-3, "the audition is Quiet's silent wavetable, not the waiting brush table: {heard}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
+#[test]
+fn a_morph_move_on_a_frame_motion_is_not_on_stays_silent() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    // two frames at Motion 0%: the first silent in every corner, the second a sine in A only
+    let corner = |second: Vec<f32>| Some(wavetable_sound(&base, vec![silent.clone(), second], 0.0));
+    h.app.synth_panel.evolve.morph_corners = [corner(sine_cycle()), corner(silent.clone()), corner(silent.clone()), corner(silent.clone())];
+    h.app.synth_panel.evolve.show_morph = true;
+    play_a_held_note(&mut h);
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, near_d) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
+    pause(&mut h);
+    h.click_at(near_a, egui::PointerButton::Primary);
+    let _ = h.listen_loop();
+    // a move that changes only the second frame: Motion plays the first, silent, before and after
+    h.audio_held = true;
+    pause(&mut h);
+    h.click_at(near_d, egui::PointerButton::Primary);
+    h.audio_held = false;
+    let during = h.play_blocks(60);
+    let peak = during.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(peak < 1e-3, "silent through the change itself: peak {peak}");
+}
+
 #[test]
 fn a_save_as_and_a_preset_question_answered_in_one_frame_do_not_close_the_window() {
     let music = save_as_fixture("same-frame-close");

@@ -82,6 +82,7 @@ pub(crate) fn start_audition(app: &mut App, instance: InstanceId, patch: rawdawg
         app.status_line = "Not previewed: finish the edit first (a drag, or a controller change waiting to be kept)".into();
         return false;
     }
+    super::waveform::drop_pending_table(app, instance);
     if let Some(old) = app.synth_panel.audition.take() {
         if old.source == AuditionSource::Evolve && source != AuditionSource::Evolve {
             // its card is no longer what plays (another card selects itself)

@@ -102,16 +102,20 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   own (`AuditionSource::Morph`). Its first move after any other sound (the instrument's, a card's,
   a preset's) installs the whole morphed sound, whose structure (layer count, generator kinds) may
   differ from what played; only moves within its own audition, between compatible corners, reach
-  the running processor live. The live path sends parameters as events and every changed
-  wavetable frame (each into its own slot, built as the synth builds its tables) and granular
-  source as tables; when that would not leave the running synth playing the morph (additive
+  the running processor live. The live path sends parameters as events, and the table of a
+  changed one-frame wavetable or granular source (built as the synth builds its tables); when that
+  would not leave the running synth playing the morph (a wavetable of several frames, additive
   partials, the modular graph, another field, numbers compared up to rounding) or the table queue
   is full, the whole patch is published instead, so what plays is what Freeze keeps (review
-  6231751933). Its parameters go through the reported path (`App::send`, `settle_params`): one the
+  6231751933). Several frames are not sent live: the synth crossfades a replaced table on its own,
+  whatever Motion plays, so a frame Motion is not on would be heard during the fade (review
+  6232165594). Its parameters go through the reported path (`App::send`, `settle_params`): one the
   engine's full queue refuses, or drops, is sent again until the synth reports it applied. A live
   change also drops the synth's fingerprint (`App::live_fingerprints`), so the next plan (Cancel,
   Freeze, a full publish) builds it anew instead of carrying over a synth it changed in place
-  (review 6232015963).
+  (review 6232015963). An audition starting on a synth forgets a wave editor table still waiting to
+  reach it (`waveform::drop_pending_table`): the synth is built anew from the auditioned sound, and
+  the waiting table (the project's already) would overwrite it (review 6232165594).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -338,6 +342,8 @@ the code restored); `PROGRESS.md` records the runs.
   two-frame wavetable and additive corners, live against frozen),
   `a_live_morph_reaches_the_running_synth_and_cancel_rebuilds_it` (the running synth's gain after a
   live move, after Cancel, and after a move made while the engine's queue was full),
+  `a_table_left_waiting_never_reaches_an_audition`,
+  `a_morph_move_on_a_frame_motion_is_not_on_stays_silent` (the audio during the change itself),
   `a_save_that_waited_links_nothing_after_any_load_even_one_that_leaves_the_link_as_it_was`;
   `rawdawg-project` `every_set_of_a_preset_link_is_counted_and_sound_edits_are_not`;
   `evolve_previews_are_level_matched_for_listening_only` also checks the document keeps its
