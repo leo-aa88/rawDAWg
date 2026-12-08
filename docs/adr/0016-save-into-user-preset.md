@@ -154,7 +154,17 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   against the document when a plan of the document builds its synth. The morph pad does not go
   live: before it changes or records anything (a parameter, a table, the synth's fingerprint) it
   leaves the move to its audition, which the document's next plan plays; the autosave's synth
-  keeps its fingerprint and plays on, notes included.
+  keeps its fingerprint and plays on, notes included. A stroke's commit records the running synth
+  as holding it while its last table may still wait, so a waiting table must reach that synth or
+  its synth must not be reused (review 6234939784): tables wait one per instrument, layer and
+  frame (a newer one for the same frame replaces the older; one for another frame no longer
+  does, which lost the older for good), and a synth a table has still to reach is not carried
+  over into the plan of an autosave being compared (its table is held back there). Every table
+  is built from `voice::table_source` (the cycle as the synth reads its frames, normalized, with
+  the layer's DC removal) by `voice::build_table`, the recipe the synth builds its own with: the
+  wave editor's, the morph pad's and the synth's tables are the same, and a waiting table is
+  kept across a rebuild only while the instrument's sound has the same source for it, DC removal
+  included.
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -394,7 +404,11 @@ the code restored); `PROGRESS.md` records the runs.
   `a_waveform_edit_left_waiting_reaches_a_synth_rebuilt_while_the_stroke_goes_on`,
   `a_waveform_edit_left_waiting_never_reaches_a_frame_an_import_does_not_have`,
   `comparing_an_autosave_holds_a_waiting_waveform_edit_until_the_document_plays_again`,
-  `the_morph_pad_never_changes_an_autosave_being_compared`;
+  `the_morph_pad_never_changes_an_autosave_being_compared`,
+  `comparing_an_autosave_never_plays_it_on_a_synth_a_waiting_edit_has_not_reached`,
+  `waveform_edits_to_two_frames_left_waiting_both_reach_the_synth`,
+  `a_waveform_edit_plays_live_as_a_rebuild_of_its_sound_does`,
+  `a_waveform_edit_left_waiting_never_reaches_an_import_of_its_samples_built_another_way`;
   `rawdawg-synthesizer` `a_table_for_a_frame_the_layer_does_not_have_edits_no_other_frame`,
   `the_morph_pad_installs_its_sound_whole_on_a_synth_that_missed_an_edit`,
   `a_held_note_sounds_on_through_a_morph_move_of_several_frames`; `rawdawg-synthesizer`

@@ -9,6 +9,7 @@ use rawdawg_dsp::wavetable::{CYCLE_LEN, MipTable, TableBuilder, cycles};
 use rawdawg_project::Command;
 use rawdawg_synthesizer::patch::{Generator, MAX_FRAMES};
 use rawdawg_synthesizer::sculpt::{self, Brush, BrushSettings, StrokePoint};
+use rawdawg_synthesizer::voice::{build_table, table_source};
 use rawdawg_types::{InstanceId, ParamId};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -52,8 +53,9 @@ pub(crate) struct WaveformState {
     builder: TableBuilder,
     /// Active stroke: instance, pre-stroke state bytes, last pointer sample, dab counter.
     stroke: Option<Stroke>,
-    /// A table built but not yet accepted by the queue (coalesced retry).
-    pending_table: Option<PendingTable>,
+    /// Tables built but not yet accepted by their synth's queue, at most one per instrument,
+    /// layer and frame (the newest: retried every frame; review 6234939784).
+    pending_tables: Vec<PendingTable>,
     scope: Vec<f32>,
     seed: u64,
     pub status_tip: String,
@@ -85,7 +87,7 @@ impl Default for WaveformState {
             harmonics: HarmonicsState::default(),
             builder: TableBuilder::new(),
             stroke: None,
-            pending_table: None,
+            pending_tables: Vec::new(),
             scope: vec![0.0; 1024],
             seed: 0x5CA1_9E57,
             status_tip: Brush::Draw.tip().to_owned(),
@@ -129,91 +131,111 @@ fn layer_cycle(app: &App, instance: InstanceId, layer: usize) -> Option<(Vec<f32
     })
 }
 
-/// A wave editor table the synth's queue has not taken yet, with the cycle it was built from: it
-/// belongs to the sound that holds that cycle at its layer and frame (review 6234247120).
+/// A wave editor table the synth's queue has not taken yet, with what it was built from
+/// (`table_source`: the cycle and whether its DC is removed): it belongs to the sound that builds
+/// the same table at its layer and frame (reviews 6234247120, 6234939784).
 struct PendingTable {
     instance: InstanceId,
     layer: usize,
     frame: usize,
     table: Box<MipTable>,
     cycle: Vec<f32>,
+    remove_dc: bool,
 }
 
-/// The cycle `patch` plays at `layer` and `frame`, where a wave editor table for them goes: a
-/// wavetable's frame as the synth reads its frames (the base cycle is frame 0 of a wavetable
-/// without frames, and no frame of one with them; review 6234443166), or a granular source.
-fn source_cycle(patch: &rawdawg_synthesizer::Patch, layer: usize, frame: usize) -> Option<&[f32]> {
-    let generator = &patch.layers.get(layer)?.generator;
-    match generator {
-        Generator::Wavetable { .. } => generator.frames().get(frame).copied(),
-        Generator::Granular { source, .. } => Some(source),
-        _ => None,
+impl PendingTable {
+    /// Whether `patch` builds this very table at its layer and frame.
+    fn belongs_to(&self, patch: &rawdawg_synthesizer::Patch) -> bool {
+        patch.layers.get(self.layer).and_then(|l| table_source(&l.generator, self.frame)) == Some((self.cycle.as_slice(), self.remove_dc))
+    }
+}
+
+impl WaveformState {
+    /// A table for `instance` waits for its synth's queue.
+    pub(crate) fn has_waiting_table(&self, instance: InstanceId) -> bool {
+        self.pending_tables.iter().any(|p| p.instance == instance)
     }
 }
 
 /// Push a cycle into the live synth (table handoff) and into the mirror patch.
 pub(crate) fn apply_cycle_live(app: &mut App, instance: InstanceId, layer: usize, cycle: &[f32]) {
-    let table = Box::new(app.synth_panel.waveform.builder.build(cycle, true));
     let mut frame = app.synth_panel.waveform.frame;
-    if let Some(m) = app.synth_mirrors.get_mut(&instance) {
-        let mut patch = m.patch().clone();
-        if let Some(l) = patch.layers.get_mut(layer) {
-            match &mut l.generator {
-                Generator::Wavetable { cycle: c, frames, .. } => {
-                    frame = frame.min(frames.len().saturating_sub(1));
-                    if let Some(f) = frames.get_mut(frame) {
-                        *f = cycle.to_vec();
-                    } else {
-                        *c = cycle.to_vec();
-                    }
-                }
-                Generator::Granular { source, .. } => *source = cycle.to_vec(),
-                _ => l.generator = Generator::Wavetable { cycle: cycle.to_vec(), remove_dc: true, frames: vec![], position: 0.0 },
+    let Some(m) = app.synth_mirrors.get_mut(&instance) else { return };
+    let mut patch = m.patch().clone();
+    let Some(l) = patch.layers.get_mut(layer) else { return };
+    match &mut l.generator {
+        Generator::Wavetable { cycle: c, frames, .. } => {
+            frame = frame.min(frames.len().saturating_sub(1));
+            if let Some(f) = frames.get_mut(frame) {
+                *f = cycle.to_vec();
+            } else {
+                *c = cycle.to_vec();
             }
-            let _ = m.set_patch(patch);
+        }
+        Generator::Granular { source, .. } => {
+            *source = cycle.to_vec();
+            frame = 0;
+        }
+        _ => {
+            l.generator = Generator::Wavetable { cycle: cycle.to_vec(), remove_dc: true, frames: vec![], position: 0.0 };
+            frame = 0;
         }
     }
-    send_table(app, PendingTable { instance, layer, frame, table, cycle: cycle.to_vec() });
+    // built from the edited sound as the synth builds its own tables (the layer's DC removal, the
+    // normalized cycle), so it plays as a rebuild of that sound would (review 6234939784)
+    let source = table_source(&patch.layers[layer].generator, frame).map(|(c, dc)| (c.to_vec(), dc));
+    let _ = m.set_patch(patch);
+    let Some((cycle, remove_dc)) = source else { return };
+    let table = Box::new(build_table(&mut app.synth_panel.waveform.builder, (&cycle, remove_dc)));
+    // the newest table for its layer and frame replaces one waiting for them; tables for other
+    // frames go on waiting (one dropped would never reach the synth that its stroke's commit
+    // records as holding it; review 6234939784)
+    app.synth_panel.waveform.pending_tables.retain(|p| (p.instance, p.layer, p.frame) != (instance, layer, frame));
+    app.synth_panel.waveform.pending_tables.push(PendingTable { instance, layer, frame, table, cycle, remove_dc });
+    flush_pending(app);
 }
 
-fn send_table(app: &mut App, pending: PendingTable) {
-    let PendingTable { instance, layer, frame, table, cycle } = pending;
-    // the newest table the synth has not taken waits (coalescing): one its queue refused, and one
-    // with no synth of the document to go to (no plan yet, or the engine plays a recovery
-    // autosave being compared). It is checked against the document when a plan of the document
-    // builds that synth (`forget_superseded_table`): a stroke drawn after Listen to Saved, while
-    // the document's plan waits for room, reaches the synth that plan builds without it
-    let refused = match app.document_table_sender(instance) {
-        Some(s) => s.send(layer, frame, table).err(),
-        None => Some(table),
-    };
-    app.synth_panel.waveform.pending_table = refused.map(|table| PendingTable { instance, layer, frame, table, cycle });
+/// Send the tables waiting for their synths (called every frame, and after each edit). One its
+/// queue refuses waits, and so does one with no synth of the document to go to (no plan yet, or
+/// the engine plays a recovery autosave being compared): it is checked against the document when
+/// a plan of the document builds that synth (`forget_superseded_table`), so a stroke drawn after
+/// Listen to Saved, while the document's plan waits for room, reaches the synth that plan builds.
+pub(crate) fn flush_pending(app: &mut App) {
+    for p in std::mem::take(&mut app.synth_panel.waveform.pending_tables) {
+        let PendingTable { instance, layer, frame, table, cycle, remove_dc } = p;
+        let refused = match app.document_table_sender(instance) {
+            Some(s) => s.send(layer, frame, table).err(),
+            None => Some(table),
+        };
+        if let Some(table) = refused {
+            app.synth_panel.waveform.pending_tables.push(PendingTable { instance, layer, frame, table, cycle, remove_dc });
+        }
+    }
 }
 
 /// A plan built new synths for `rebuilt` (each from its sound in that plan): a table still
 /// waiting for one of them was cut for the synth it replaced. It goes on to the new synth only
-/// while the instrument's sound still holds the cycle it was built from (a stroke under way when
-/// the synth was rebuilt). A sound that replaced it (a preset loaded or imported, Undo, a frame
-/// moved, another project) has not got that cycle there: the table is dropped, as the new synth
-/// already plays that sound (review 6234247120).
-/// The check is against the document's sound (its controls) even for a plan of an autosave
-/// being compared: what stays waits for the document's synths (`send_table`).
+/// while the instrument's sound still builds that very table at its layer and frame (a stroke
+/// under way when the synth was rebuilt). A sound that replaced it (a preset loaded or imported,
+/// Undo, a frame moved, another project, the same samples with another DC removal) does not:
+/// the table is dropped, as the new synth already plays that sound (reviews 6234247120,
+/// 6234939784). The check is against the document's sound (its controls) even for a plan of an
+/// autosave being compared: what stays waits for the document's synths (`flush_pending`).
 pub(crate) fn forget_superseded_table(app: &mut App, rebuilt: &[InstanceId]) {
     let mirrors = &app.synth_mirrors;
-    app.synth_panel
-        .waveform
-        .pending_table
-        .take_if(|p| rebuilt.contains(&p.instance) && mirrors.get(&p.instance).and_then(|m| source_cycle(m.patch(), p.layer, p.frame)) != Some(p.cycle.as_slice()));
+    app.synth_panel.waveform.pending_tables.retain(|p| !rebuilt.contains(&p.instance) || mirrors.get(&p.instance).is_some_and(|m| p.belongs_to(m.patch())));
 }
 
-/// Forget a table still waiting to reach `instance`'s synth: an audition starting there builds
-/// that synth anew from the auditioned sound, which the table (cut from the sound it replaces)
-/// must not reach (review 6232165594). The waiting edit is the project's already (an audition
-/// starts only after a stroke ended), but the running synth never got it, though its commit
+/// Forget the tables still waiting to reach `instance`'s synth: an audition starting there builds
+/// that synth anew from the auditioned sound, which the tables (cut from the sound it replaces)
+/// must not reach (review 6232165594). The waiting edits are the project's already (an audition
+/// starts only after a stroke ended), but the running synth never got them, though their commits
 /// recorded that it did: the synth's fingerprint goes too, so no plan carries it over and the
-/// next one builds it from the sound with the edit (review 6232287901).
+/// next one builds it from the sound with the edits (review 6232287901).
 pub(crate) fn drop_pending_table(app: &mut App, instance: InstanceId) {
-    if app.synth_panel.waveform.pending_table.take_if(|p| p.instance == instance).is_some() {
+    let before = app.synth_panel.waveform.pending_tables.len();
+    app.synth_panel.waveform.pending_tables.retain(|p| p.instance != instance);
+    if app.synth_panel.waveform.pending_tables.len() != before {
         app.live_fingerprints.remove(&instance);
     }
 }
@@ -223,13 +245,6 @@ pub(crate) fn drop_pending_table(app: &mut App, instance: InstanceId) {
 #[cfg(test)]
 pub(crate) fn commit_stroke(app: &mut App, instance: InstanceId, before: &[u8]) {
     commit(app, instance, before);
-}
-
-/// Retry a pending table send (called every frame).
-pub(crate) fn flush_pending(app: &mut App) {
-    if let Some(pending) = app.synth_panel.waveform.pending_table.take() {
-        send_table(app, pending);
-    }
 }
 
 /// Motion-frame strip for wavetable layers: select, add (duplicate), remove, reorder

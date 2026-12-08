@@ -97,8 +97,8 @@ impl LayerEngine {
         let mut b = TableBuilder::new();
         let kind = match &layer.generator {
             Generator::Basic { wave, pulse_width } => LayerKind::Basic { wave: *wave, pulse_width: f64::from(*pulse_width) },
-            Generator::Wavetable { remove_dc, position, .. } => {
-                let frames = layer.generator.frames().iter().map(|c| Box::new(b.build(&normalized_cycle(c), *remove_dc))).collect();
+            Generator::Wavetable { position, .. } => {
+                let frames = (0..layer.generator.frames().len()).filter_map(|i| table_source(&layer.generator, i)).map(|s| Box::new(build_table(&mut b, s))).collect();
                 LayerKind::Table { frames, position: *position }
             }
             Generator::Fm(s) => LayerKind::Fm(*s),
@@ -106,7 +106,10 @@ impl LayerEngine {
                 let cycle = crate::sculpt::synthesize(&crate::sculpt::Harmonics { magnitude: pad_dc(&s.amplitudes), phase: pad_dc(&s.phases) });
                 LayerKind::Additive { settings: s.clone(), table: Box::new(b.build(&normalized_cycle(&cycle), true)) }
             }
-            Generator::Granular { settings, source } => LayerKind::Granular { settings: *settings, source: Box::new(b.build(&normalized_cycle(source), true)) },
+            Generator::Granular { settings, source } => {
+                let source = build_table(&mut b, table_source(&layer.generator, 0).unwrap_or((source, true)));
+                LayerKind::Granular { settings: *settings, source: Box::new(source) }
+            }
             Generator::Pluck(s) => LayerKind::Pluck(*s),
         };
         let mut e = Self {
@@ -301,6 +304,23 @@ fn pad_dc(v: &[f32]) -> Vec<f32> {
 /// Peak guard: cycles above full scale are scaled down for playback; the stored
 /// cycle stays editable (reversible representation). A table sent to a running synth is built
 /// from this too, so it plays as the table a rebuild makes.
+/// What the table a layer plays at `frame` is built from: the cycle (a wavetable's frame as the
+/// synth reads its frames, or a granular source, whatever the frame) and whether its DC is
+/// removed. `LayerEngine::build` builds every such table from it with [`build_table`], and a live
+/// table update must be built the same way to play as a rebuild would (review 6234939784).
+pub fn table_source(generator: &Generator, frame: usize) -> Option<(&[f32], bool)> {
+    match generator {
+        Generator::Wavetable { remove_dc, .. } => generator.frames().get(frame).map(|c| (*c, *remove_dc)),
+        Generator::Granular { source, .. } => Some((source.as_slice(), true)),
+        _ => None,
+    }
+}
+
+/// Non-RT: the table for a [`table_source`].
+pub fn build_table(builder: &mut TableBuilder, (cycle, remove_dc): (&[f32], bool)) -> MipTable {
+    builder.build(&normalized_cycle(cycle), remove_dc)
+}
+
 pub fn normalized_cycle(c: &[f32]) -> Vec<f32> {
     let peak = rawdawg_dsp::math::peak(c);
     if peak > 1.0 { c.iter().map(|s| s / peak).collect() } else { c.to_vec() }

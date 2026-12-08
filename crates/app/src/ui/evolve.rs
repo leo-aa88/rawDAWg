@@ -576,7 +576,8 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
     // unless the change completes (below)
     app.live_fingerprints.remove(&instance);
     // (layer, frame, cycle, remove DC) of each table to send
-    let mut tables: Vec<(usize, usize, Vec<f32>, bool)> = Vec::new();
+    // (layer, frame) of each table to send
+    let mut tables: Vec<(usize, usize)> = Vec::new();
     let mut changed: Vec<(rawdawg_types::ParamId, f32)> = Vec::new();
     let complete = {
         let Some(mirror) = app.synth_mirrors.get_mut(&instance) else { return false };
@@ -605,12 +606,12 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
                 {
                     if f2.is_empty() {
                         if cycle != c2 {
-                            tables.push((li, 0, c2.clone(), *dc2));
+                            tables.push((li, 0));
                         }
                     } else {
                         for (fi, (have, want)) in frames.iter().zip(f2).enumerate() {
                             if have != want {
-                                tables.push((li, fi, want.clone(), *dc2));
+                                tables.push((li, fi));
                             }
                         }
                     }
@@ -619,7 +620,7 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
                 }
                 (Generator::Granular { source, .. }, Generator::Granular { source: s2, .. }) => {
                     if source != s2 {
-                        tables.push((li, 0, s2.clone(), true));
+                        tables.push((li, 0));
                     }
                     source.clone_from(s2);
                 }
@@ -640,9 +641,10 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
     if !complete {
         return false;
     }
-    for (li, frame, cycle, remove_dc) in tables {
-        // built as the synth builds its own (voice.rs), so it plays as a rebuild would
-        let table = Box::new(app.synth_panel.waveform_builder().build(&rawdawg_synthesizer::voice::normalized_cycle(&cycle), remove_dc));
+    for (li, frame) in tables {
+        // built as the synth builds its own (`voice::table_source`), so it plays as a rebuild would
+        let Some(source) = m.layers.get(li).and_then(|l| rawdawg_synthesizer::voice::table_source(&l.generator, frame)) else { return false };
+        let table = Box::new(rawdawg_synthesizer::voice::build_table(app.synth_panel.waveform_builder(), source));
         let Some(s) = app.document_table_sender(instance) else { return false };
         if s.send(li, frame, table).is_err() {
             return false;

@@ -745,7 +745,9 @@ impl App {
             }
         }
         // an autosave is played as it was saved: a native processor holding the document's live
-        // edits is built from the autosave, not carried over into it
+        // edits is built from the autosave, not carried over into it, and so is one a wave editor
+        // table has still to reach (its fingerprint says it holds that edit; the table is held
+        // back while the autosave plays; review 6234939784)
         let fingerprints = if auditioning {
             let mut f = self.live_fingerprints.clone();
             for (instance, _) in &self.live_edits {
@@ -753,6 +755,7 @@ impl App {
                     f.remove(instance);
                 }
             }
+            f.retain(|instance, _| !self.synth_panel.waveform.has_waiting_table(*instance));
             std::borrow::Cow::Owned(f)
         } else {
             std::borrow::Cow::Borrowed(&self.live_fingerprints)

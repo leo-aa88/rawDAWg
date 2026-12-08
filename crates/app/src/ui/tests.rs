@@ -13453,3 +13453,143 @@ fn the_morph_pad_never_changes_an_autosave_being_compared() {
     }
     assert!(rms(&h.listen_loop()) > 0.01, "the document plays the morph");
 }
+
+/// Review 6234939784: a committed stroke whose table still waits (the synth's queue full), then a
+/// recovery autosave compared that has the stroke (and an unrelated change). The synth recorded
+/// as holding the stroke never got it: the autosave is not played on that synth.
+#[test]
+fn comparing_an_autosave_never_plays_it_on_a_synth_a_waiting_edit_has_not_reached() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let silent = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    let mut autosave = h.app.project.clone();
+    autosave.channels[0].name.push_str(" (renamed)");
+    h.app.files.recovery = vec![rawdawg_project::persist::RecoveryCandidate { path: "a.json".into(), dir: ".".into(), revision: 1, saved_unix_ms: 0, autosave: true }];
+    h.app.files.compare = Some(super::project_files::RecoveryCompare { autosave, changes: vec![], listen_autosave: false });
+    h.app.listen_to_autosave(true);
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the autosave plays its sine: {heard}");
+    h.app.listen_to_autosave(false);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "and so does the document");
+}
+
+/// Review 6234939784: strokes on two frames while the synth's queue is full. Each commit records
+/// the synth as holding its stroke; the table of the first must not be lost to the second's.
+#[test]
+fn waveform_edits_to_two_frames_left_waiting_both_reach_the_synth() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    // two silent frames, Motion on the first
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![silent.clone(); 2], 0.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&silent, true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    for frame in [0, 1] {
+        let before = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+        h.app.synth_panel.waveform.frame = frame;
+        super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+        super::waveform::commit_stroke(&mut h.app, instance, &before);
+    }
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the first frame's sine reached the synth: {heard}");
+}
+
+/// A cycle with a DC offset: half a sine raised by a quarter.
+fn raised_sine() -> Vec<f32> {
+    sine_cycle().iter().map(|s| 0.5 * s + 0.25).collect()
+}
+
+/// The mean of what the engine plays (its DC).
+fn mean(samples: &[f32]) -> f32 {
+    samples.iter().sum::<f32>() / samples.len().max(1) as f32
+}
+
+/// Review 6234939784: a live wave editor table is built as the synth builds its own: a sound that
+/// keeps its DC plays it live as a rebuild of it does.
+#[test]
+fn a_waveform_edit_plays_live_as_a_rebuild_of_its_sound_does() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let mut keeps_dc = wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0);
+    if let rawdawg_synthesizer::patch::Generator::Wavetable { remove_dc, .. } = &mut keeps_dc.layers[0].generator {
+        *remove_dc = false;
+    }
+    super::synth_panel::commit_patch(&mut h.app, instance, keeps_dc);
+    play_a_held_note(&mut h);
+    let before = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &raised_sine());
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let live = mean(&h.listen_loop());
+    // the same sound built anew
+    h.app.live_fingerprints.remove(&instance);
+    h.app.recompile();
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let rebuilt = mean(&h.listen_loop());
+    assert!(rebuilt.abs() > 1e-3, "the sound keeps its DC: {rebuilt}");
+    assert!((live - rebuilt).abs() < 0.1 * rebuilt.abs(), "live {live} as rebuilt {rebuilt}");
+}
+
+/// Review 6234939784: a table left waiting, then a preset imported with the very same samples at
+/// that frame but without DC removal. The new synth keeps the imported sound's DC.
+#[test]
+fn a_waveform_edit_left_waiting_never_reaches_an_import_of_its_samples_built_another_way() {
+    use rawdawg_synthesizer::patch::Generator;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    let silent = vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN];
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![silent.clone()], 0.0));
+    play_a_held_note(&mut h);
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&silent, true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    // the stroke: the raised sine, its DC removed as this sound does
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &raised_sine());
+    // the import: the same samples, DC kept
+    let mut keeps_dc = wavetable_sound(&base, vec![raised_sine()], 0.0);
+    keeps_dc.layers[0].generator = Generator::Wavetable { cycle: raised_sine(), remove_dc: false, frames: vec![], position: 0.0 };
+    let dir = user_preset_dir(&h);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Raised.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&path, &rawdawg_project::preset::PresetManifest::new_synth("Raised", &keeps_dc, &[]), &[]).unwrap();
+    press(&mut h, "Save as preset…");
+    h.app.synth_panel.presets.import_path = path.display().to_string();
+    h.frame(vec![]);
+    let button = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Import").map(|(_, r)| r).max_by(|a, b| a.left().total_cmp(&b.left())).expect("Import");
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &keeps_dc), "Raised is imported");
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let heard = mean(&h.listen_loop());
+    assert!(heard.abs() > 1e-3, "the imported sound keeps its DC: {heard}");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
