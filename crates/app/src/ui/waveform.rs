@@ -192,13 +192,51 @@ pub(crate) fn apply_cycle_live(app: &mut App, instance: InstanceId, layer: usize
     let source = table_source(&patch.layers[layer].generator, frame).map(|(c, dc)| (c.to_vec(), dc));
     let _ = m.set_patch(patch);
     let Some((cycle, remove_dc)) = source else { return };
+    enqueue_table(app, instance, layer, frame, cycle, remove_dc);
+    flush_pending(app);
+}
+
+/// Build the table for `cycle` (`table_source`) and queue it for `instance`'s synth. The newest
+/// table for its layer and frame replaces one waiting for them; tables for other frames go on
+/// waiting (one dropped would never reach the synth that its stroke's commit records as holding
+/// it; review 6234939784).
+fn enqueue_table(app: &mut App, instance: InstanceId, layer: usize, frame: usize, cycle: Vec<f32>, remove_dc: bool) {
     let table = Box::new(build_table(&mut app.synth_panel.waveform.builder, (&cycle, remove_dc)));
-    // the newest table for its layer and frame replaces one waiting for them; tables for other
-    // frames go on waiting (one dropped would never reach the synth that its stroke's commit
-    // records as holding it; review 6234939784)
     app.synth_panel.waveform.pending_tables.retain(|p| (p.instance, p.layer, p.frame) != (instance, layer, frame));
     app.synth_panel.waveform.pending_tables.push(PendingTable { instance, layer, frame, table, cycle, remove_dc });
-    flush_pending(app);
+}
+
+/// A plan built new synths for `rebuilt`, from the project. A stroke or a harmonics drag still
+/// under way on one of them is not in the project yet, and the tables the synth it replaced got
+/// for it went with that synth (an engine restart, any rebuild). Every wave the instrument's
+/// controls show and the project has not got is queued for the new synth, so the edit goes on
+/// sounding and its release, which records the synth as holding it, is true (review
+/// 6235356384). (Not for a plan of an autosave being compared: the document's synths come back
+/// with the document's next plan, and this runs again then.)
+pub(crate) fn replay_open_edit(app: &mut App, rebuilt: &[InstanceId]) {
+    if app.senders_play_autosave {
+        return;
+    }
+    let open = [app.synth_panel.waveform.stroke.as_ref().map(|s| s.instance), app.synth_panel.waveform.harmonics.before.as_ref().map(|(i, _)| *i)];
+    for instance in open.into_iter().flatten().filter(|i| rebuilt.contains(i)) {
+        let Some(mirror) = app.synth_mirrors.get(&instance) else { continue };
+        let Some(built) = app.project.instance(instance).and_then(|i| rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&i.state).ok()?).ok()) else {
+            continue;
+        };
+        let mut missing = Vec::new();
+        for (li, layer) in mirror.patch().layers.iter().enumerate() {
+            for frame in 0..layer.generator.frames().len().max(1) {
+                if let Some(shown) = table_source(&layer.generator, frame)
+                    && built.layers.get(li).and_then(|l| table_source(&l.generator, frame)) != Some(shown)
+                {
+                    missing.push((li, frame, shown.0.to_vec(), shown.1));
+                }
+            }
+        }
+        for (layer, frame, cycle, remove_dc) in missing {
+            enqueue_table(app, instance, layer, frame, cycle, remove_dc);
+        }
+    }
 }
 
 /// Send the tables waiting for their synths (called every frame, and after each edit). One its
@@ -258,6 +296,16 @@ pub(crate) fn forget_waiting_tables(app: &mut App) {
     for p in std::mem::take(&mut app.synth_panel.waveform.pending_tables) {
         app.live_fingerprints.remove(&p.instance);
     }
+}
+
+/// Open a stroke on layer 0 of `instance`'s wave whose first dab makes it `cycle`, as the canvas
+/// does when a drag starts (a release no control saw ends it: `finish_abandoned`).
+#[cfg(test)]
+pub(crate) fn begin_stroke(app: &mut App, instance: InstanceId, cycle: &[f32]) {
+    let before = app.synth_mirrors[&instance].save_state();
+    let p = StrokePoint { phase: 0.0, value: 0.0, dphase: 0.0, dvalue: 0.0 };
+    app.synth_panel.waveform.stroke = Some(Stroke { instance, before, last: p, dabs: 1, cycle: cycle.to_vec(), dirty: true });
+    apply_cycle_live(app, instance, 0, cycle);
 }
 
 /// Commit a stroke on `instance`'s wave as a release of the brush does (`before`: the state it

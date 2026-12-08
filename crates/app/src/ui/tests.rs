@@ -13690,3 +13690,45 @@ fn a_waveform_edit_made_while_audio_is_stopped_reaches_the_next_engine() {
     let heard = rms(&h.listen_loop());
     assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
 }
+
+/// Review 6235356384: a stroke still under way (the pointer held down) whose tables the old
+/// engine took and played (no table left waiting), then the engine restarts, then the stroke is
+/// released without another dab. The new engine's synth, built from the project (silent: the
+/// stroke is not in it yet), gets the stroke's wave; the release records it as holding it, and
+/// it does.
+#[test]
+fn a_stroke_under_way_keeps_sounding_on_the_engine_that_replaced_the_one_that_played_it() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    let silent = h.app.project.channels[0].instrument.state.clone();
+    // the stroke: its first dab, the button held (off every control) until its release
+    super::waveform::begin_stroke(&mut h.app, instance, &sine_cycle());
+    let held = egui::pos2(-5.0, -5.0);
+    h.frame(vec![egui::Event::PointerButton { pos: held, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(super::waveform::edit_in_progress(&h.app), "the stroke goes on");
+    assert!(rms(&h.listen_loop()) > 0.01, "the old engine plays it");
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "nothing left waiting");
+    h.restart_engine();
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(super::waveform::edit_in_progress(&h.app), "the stroke still goes on");
+    assert_eq!(h.app.project.channels[0].instrument.state, silent, "the project has not got it");
+    // released without another dab
+    h.frame(vec![egui::Event::PointerButton { pos: held, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert!(!super::waveform::edit_in_progress(&h.app), "the stroke ended");
+    assert_ne!(h.app.project.channels[0].instrument.state, silent, "the project has it");
+    play_a_held_note(&mut h);
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
+}

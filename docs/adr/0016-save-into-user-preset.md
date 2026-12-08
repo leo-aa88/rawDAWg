@@ -171,7 +171,12 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   waiting tables reach those (hosted plugins keep theirs: one live instance outlives engines).
   A waiting table belongs to the document and the instrument it was cut for: it goes when
   another document is opened, created or recovered (with its synth's fingerprint), and when its
-  instrument leaves the project (review 6235180368).
+  instrument leaves the project (review 6235180368). A stroke or harmonics drag still under way is
+  not in the project, and the tables the synth took for it go with that synth: when a plan builds
+  a new synth for its instrument (an engine restart, any rebuild), every wave the controls show
+  and the project has not got is queued for the new synth (`waveform::replay_open_edit`), so the
+  edit goes on sounding and its release, which records the synth as holding it, is true (review
+  6235356384).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -418,7 +423,8 @@ the code restored); `PROGRESS.md` records the runs.
   `a_waveform_edit_left_waiting_never_reaches_an_import_of_its_samples_built_another_way`,
   `a_waveform_edit_left_waiting_reaches_the_engine_that_replaced_the_one_it_was_cut_for`,
   `a_waveform_edit_made_while_audio_is_stopped_reaches_the_next_engine`,
-  `waveform_edits_waiting_without_audio_go_with_their_document_and_their_instrument`;
+  `waveform_edits_waiting_without_audio_go_with_their_document_and_their_instrument`,
+  `a_stroke_under_way_keeps_sounding_on_the_engine_that_replaced_the_one_that_played_it`;
   `rawdawg-synthesizer` `a_table_for_a_frame_the_layer_does_not_have_edits_no_other_frame`,
   `the_morph_pad_installs_its_sound_whole_on_a_synth_that_missed_an_edit`,
   `a_held_note_sounds_on_through_a_morph_move_of_several_frames`; `rawdawg-synthesizer`

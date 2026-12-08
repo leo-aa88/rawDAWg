@@ -832,6 +832,7 @@ impl App {
                         }
                         self.senders_play_autosave = auditioning;
                         waveform::forget_superseded_table(self, &rebuilt);
+                        waveform::replay_open_edit(self, &rebuilt);
                         self.table_senders.retain(|id, _| self.live_fingerprints.contains_key(id));
                     }
                     Err(_) => {
