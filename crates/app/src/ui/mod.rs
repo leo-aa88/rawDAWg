@@ -710,6 +710,7 @@ impl App {
     /// processors and none of its command numbers. Every change still on its way is sent to the
     /// new one, its first plan is checked against every live edit, and it is told how to play.
     pub(crate) fn engine_started(&mut self) {
+        self.forget_engine_bindings();
         self.sync_live_route();
         self.replay_all_edits = true;
         for p in &mut self.params_in_flight {
@@ -722,6 +723,19 @@ impl App {
         for cmd in self.engine_controls() {
             self.send(cmd);
         }
+    }
+
+    /// The engine that played is gone (stopped or replaced): none of its processors is reachable
+    /// any more. Their table senders go, and so do the native processors' fingerprints, so the
+    /// next engine's first plan builds each of them anew and hands out its new sender (a
+    /// carry-over would keep the old engine's sender, whose synth is gone, and the waiting wave
+    /// edits would never reach the new one; review 6235180368). A hosted plugin keeps its
+    /// fingerprint: its one live instance outlives engines.
+    fn forget_engine_bindings(&mut self) {
+        self.table_senders.clear();
+        self.senders_play_autosave = false;
+        let others = &self.other_mirrors;
+        self.live_fingerprints.retain(|id, _| others.get(id).is_some_and(|m| rawdawg_plugin_host::is_hosted(m.as_ref())));
     }
 
     pub(crate) fn recompile(&mut self) {
@@ -1300,6 +1314,8 @@ impl App {
             // instrument of the same id: a Save As copy)
             self.synth_panel.audition = None;
             self.synth_panel.evolve.preview_trim_db = None;
+            // and so do the wave editor's tables waiting for its synths (review 6235180368)
+            waveform::forget_waiting_tables(self);
             self.edits_session = self.session;
         }
     }
@@ -1739,6 +1755,7 @@ impl App {
         // playhead survives the device change, a MIDI take ends at the engine's last frame,
         // an audio take with the input that recorded it (its queue never goes to the new one)
         if let AudioState::Running(sys) = std::mem::replace(&mut self.audio, AudioState::Disabled) {
+            self.forget_engine_bindings();
             let rate = sys.sample_rate;
             let (_, _, end) = sys.retire();
             self.offline_playhead = end.playhead_tick;
@@ -2902,6 +2919,7 @@ impl App {
         if matches!(&self.audio, AudioState::Running(sys) if sys.stream.is_failed())
             && let AudioState::Running(sys) = std::mem::replace(&mut self.audio, AudioState::Disabled)
         {
+            self.forget_engine_bindings();
             // stopped before anything is read: a failed stream may still call back (WASAPI
             // reports a default-device change and goes on), and the recorder needs one cutoff
             let (applied, st, end) = sys.retire();

@@ -13593,3 +13593,100 @@ fn a_waveform_edit_left_waiting_never_reaches_an_import_of_its_samples_built_ano
     assert!(heard.abs() > 1e-3, "the imported sound keeps its DC: {heard}");
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
+
+/// Review 6235180368: the audio engine restarts (a device or buffer change) while a stroke's sine
+/// waits for the synth (its queue full). The new engine's synth is built from the project (still
+/// silent: the stroke goes on); the stroke's table reaches that synth, not the retired engine's,
+/// and once the stroke ends the new engine plays the sine.
+#[test]
+fn a_waveform_edit_left_waiting_reaches_the_engine_that_replaced_the_one_it_was_cut_for() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    let instance = a_sine_stroke_left_waiting(&mut h);
+    let silent = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    h.restart_engine();
+    h.audio_held = false;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "the table went to the new engine's synth");
+    // the stroke ends
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    play_a_held_note(&mut h);
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
+}
+
+/// Review 6235180368: with no audio, a wave edit waits for a synth that never comes. A new
+/// project, again and again, or the instrument deleted, leaves no table waiting.
+#[test]
+fn waveform_edits_waiting_without_audio_go_with_their_document_and_their_instrument() {
+    let mut h = Harness::new(None);
+    assert!(!matches!(h.app.audio, AudioState::Running(_)), "no audio");
+    for _ in 0..5 {
+        let instance = h.app.project.channels[0].instrument.id;
+        super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+        h.frame(vec![]);
+        assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 1, "the edit waits for a synth");
+        h.app.new_project();
+        h.frame(vec![]);
+        assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "gone with its project");
+    }
+    // another document with the same instruments: a saved copy of this one, opened
+    let dir = std::env::temp_dir().join(format!("rawdawg-ui-waiting-tables-{}", std::process::id())).join("Copy.rawdawg");
+    let _ = std::fs::remove_dir_all(&dir);
+    rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
+    let instance = h.app.project.channels[0].instrument.id;
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 1);
+    assert!(h.app.open_project(dir.clone()));
+    assert_eq!(h.app.project.channels[0].instrument.id, instance, "the same instrument");
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "gone with its document, though its instrument is in the one opened");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    let channel = h.app.project.channels[0].id;
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 1);
+    h.app.apply(rawdawg_project::Command::RemoveChannel { id: channel });
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "gone with its instrument");
+}
+
+/// Review 6235180368: audio stops (a reopen that fails) and a stroke is drawn meanwhile. Its table
+/// waits for the next engine instead of going into the stopped one's queue, and reaches the new
+/// engine's synth once audio is back.
+#[test]
+fn a_waveform_edit_made_while_audio_is_stopped_reaches_the_next_engine() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0));
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    // the device reopened and failed: no engine
+    h.app.audio_opens = Some(Vec::new());
+    h.app.restart_audio(&rawdawg_audio_io::stream::StreamConfigRequest::default());
+    assert!(!matches!(h.app.audio, AudioState::Running(_)), "audio stopped");
+    let silent = serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 1, "the stroke's table waits for an engine");
+    // audio back
+    h.restart_engine();
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.synth_panel.waveform.waiting_tables(), 0, "sent to the new engine's synth");
+    super::waveform::commit_stroke(&mut h.app, instance, &silent);
+    play_a_held_note(&mut h);
+    let heard = rms(&h.listen_loop());
+    assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
+}

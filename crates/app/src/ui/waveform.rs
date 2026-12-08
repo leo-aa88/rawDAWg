@@ -155,6 +155,12 @@ impl WaveformState {
     pub(crate) fn has_waiting_table(&self, instance: InstanceId) -> bool {
         self.pending_tables.iter().any(|p| p.instance == instance)
     }
+
+    /// How many tables wait for their synths.
+    #[cfg(test)]
+    pub(crate) fn waiting_tables(&self) -> usize {
+        self.pending_tables.len()
+    }
 }
 
 /// Push a cycle into the live synth (table handoff) and into the mirror patch.
@@ -201,6 +207,11 @@ pub(crate) fn apply_cycle_live(app: &mut App, instance: InstanceId, layer: usize
 /// a plan of the document builds that synth (`forget_superseded_table`), so a stroke drawn after
 /// Listen to Saved, while the document's plan waits for room, reaches the synth that plan builds.
 pub(crate) fn flush_pending(app: &mut App) {
+    // a table waits only for an instrument of the document as it is: one of another document, or
+    // one deleted since, never gets a synth to go to (review 6235180368)
+    app.forget_edits_of_other_documents();
+    let project = &app.project;
+    app.synth_panel.waveform.pending_tables.retain(|p| project.instance(p.instance).is_some());
     for p in std::mem::take(&mut app.synth_panel.waveform.pending_tables) {
         let PendingTable { instance, layer, frame, table, cycle, remove_dc } = p;
         let refused = match app.document_table_sender(instance) {
@@ -237,6 +248,15 @@ pub(crate) fn drop_pending_table(app: &mut App, instance: InstanceId) {
     app.synth_panel.waveform.pending_tables.retain(|p| p.instance != instance);
     if app.synth_panel.waveform.pending_tables.len() != before {
         app.live_fingerprints.remove(&instance);
+    }
+}
+
+/// Forget every table waiting for a synth: the document they were cut for is no longer the one
+/// open (review 6235180368). A synth that never got one is not reused for the document opened
+/// (its fingerprint goes too, as in `drop_pending_table`).
+pub(crate) fn forget_waiting_tables(app: &mut App) {
+    for p in std::mem::take(&mut app.synth_panel.waveform.pending_tables) {
+        app.live_fingerprints.remove(&p.instance);
     }
 }
 

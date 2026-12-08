@@ -164,7 +164,14 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   the layer's DC removal) by `voice::build_table`, the recipe the synth builds its own with: the
   wave editor's, the morph pad's and the synth's tables are the same, and a waiting table is
   kept across a rebuild only while the instrument's sound has the same source for it, DC removal
-  included.
+  included. A table sender and a native processor's fingerprint belong to the engine that built
+  the synth: when that engine stops or another replaces it (a device or buffer change,
+  `App::forget_engine_bindings`), the senders go and so do the native fingerprints, so the next
+  engine's first plan builds every native processor anew and hands out its senders, and the
+  waiting tables reach those (hosted plugins keep theirs: one live instance outlives engines).
+  A waiting table belongs to the document and the instrument it was cut for: it goes when
+  another document is opened, created or recovered (with its synth's fingerprint), and when its
+  instrument leaves the project (review 6235180368).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -408,7 +415,10 @@ the code restored); `PROGRESS.md` records the runs.
   `comparing_an_autosave_never_plays_it_on_a_synth_a_waiting_edit_has_not_reached`,
   `waveform_edits_to_two_frames_left_waiting_both_reach_the_synth`,
   `a_waveform_edit_plays_live_as_a_rebuild_of_its_sound_does`,
-  `a_waveform_edit_left_waiting_never_reaches_an_import_of_its_samples_built_another_way`;
+  `a_waveform_edit_left_waiting_never_reaches_an_import_of_its_samples_built_another_way`,
+  `a_waveform_edit_left_waiting_reaches_the_engine_that_replaced_the_one_it_was_cut_for`,
+  `a_waveform_edit_made_while_audio_is_stopped_reaches_the_next_engine`,
+  `waveform_edits_waiting_without_audio_go_with_their_document_and_their_instrument`;
   `rawdawg-synthesizer` `a_table_for_a_frame_the_layer_does_not_have_edits_no_other_frame`,
   `the_morph_pad_installs_its_sound_whole_on_a_synth_that_missed_an_edit`,
   `a_held_note_sounds_on_through_a_morph_move_of_several_frames`; `rawdawg-synthesizer`
