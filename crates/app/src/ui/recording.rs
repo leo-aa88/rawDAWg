@@ -663,6 +663,11 @@ impl App {
             return false;
         }
         for m in hits {
+            // an auditioned instrument's sound is held: its controllers are ignored, not kept for
+            // later (replayed after the audition, they would move it unexpectedly)
+            if super::synth_panel::auditioned(self) == Some(m.target.instance_id) {
+                continue;
+            }
             let v = if m.invert { m.max - (m.max - m.min) * value } else { m.min + (m.max - m.min) * value };
             let v = v.clamp(0.0, 1.0);
             let id = ParamId(m.target.param_id);

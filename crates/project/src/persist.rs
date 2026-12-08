@@ -509,6 +509,32 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_link_round_trips_and_an_unlinked_instance_saves_as_before() {
+        let mut p = Project::new_default("Song", serde_json::json!({"name": "Bass"}));
+        // no link: the instance is written without the key, as before links existed
+        let unlinked = project_to_json(&p);
+        let v: serde_json::Value = serde_json::from_slice(&unlinked).unwrap();
+        assert!(v["channels"][0]["instrument"].get("preset").is_none(), "{}", v["channels"][0]["instrument"]);
+        assert_eq!(parse_project(&unlinked).unwrap(), p);
+        // a link is written and read back exactly
+        let link = crate::PresetRef { preset_id: rawdawg_types::PresetId::new(), name: "My Bass".into(), file: "My Bass.rawdawgpreset".into(), revision: "0f3a".into() };
+        p.channels[0].instrument.preset = Some(link.clone());
+        let linked = parse_project(&project_to_json(&p)).unwrap();
+        assert_eq!(linked.channels[0].instrument.preset, Some(link));
+        assert_eq!(linked, p);
+    }
+
+    /// The policy that lets a rawDAWg from before links open a linked project: a field the model
+    /// does not know is ignored, not refused.
+    #[test]
+    fn an_unknown_instance_field_is_ignored_on_open() {
+        let p = Project::new_default("Song", serde_json::json!({}));
+        let mut v: serde_json::Value = serde_json::from_slice(&project_to_json(&p)).unwrap();
+        v["channels"][0]["instrument"]["a_field_from_a_newer_version"] = serde_json::json!({"preset_id": "x"});
+        assert_eq!(parse_project(&serde_json::to_vec(&v).unwrap()).unwrap(), p);
+    }
+
+    #[test]
     fn save_as_locked_holds_the_new_folder_from_before_its_manifest_and_hands_the_lock_over() {
         let root = tmpdir("save-as-locked");
         let dst = root.join("Song.rawdawg");

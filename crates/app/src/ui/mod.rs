@@ -285,6 +285,10 @@ pub(crate) struct App {
     pub live_fingerprints: HashMap<rawdawg_types::InstanceId, u64>,
     /// Live wavetable channels into running synth instances.
     pub table_senders: HashMap<rawdawg_types::InstanceId, rawdawg_synthesizer::TableSender>,
+    /// The plan the engine took last, whose synths `table_senders` reach, plays a recovery
+    /// autosave being compared: nothing of the document's goes to them (`document_table_sender`;
+    /// reviews 6234443166, 6234620738).
+    pub(crate) senders_play_autosave: bool,
     /// Decoded project assets (samples, SoundFonts), synced to the open project.
     pub assets: rawdawg_audio_engine::ProjectAssetCache,
     /// Main-thread mirrors for non-synth native instruments.
@@ -466,6 +470,7 @@ impl App {
             synth_mirrors: HashMap::new(),
             live_fingerprints: HashMap::new(),
             table_senders: HashMap::new(),
+            senders_play_autosave: false,
             assets: rawdawg_audio_engine::ProjectAssetCache::new(None),
             other_mirrors: HashMap::new(),
             plugin_editor_edits: HashMap::new(),
@@ -645,24 +650,52 @@ impl App {
                 self.synth_mirrors.insert(c.instrument.id, s);
             }
         }
+        // an audition keeps showing on its instrument; one of another document (open, new,
+        // recover since), or whose instrument is gone, ends
+        if self.edits_session != self.session {
+            self.synth_panel.audition = None;
+        }
+        if let Some(a) = &self.synth_panel.audition {
+            match self.synth_mirrors.get_mut(&a.instance) {
+                Some(m) => {
+                    let _ = m.set_patch(a.patch.clone());
+                }
+                None => self.synth_panel.audition = None,
+            }
+        }
     }
 
     /// Compile the project and hand the plan to the engine (off the audio thread).
     /// The project as the engine plays it: the document plus listening-only adjustments that
-    /// are never saved (an Evolve preview's level match, or an autosave being compared).
+    /// are never saved (a sound being auditioned and an Evolve preview's level match, or an
+    /// autosave being compared).
     pub(crate) fn engine_project(&self) -> rawdawg_project::Project {
         // comparing a recovery candidate: the engine plays the autosave (listening only)
         if let Some(c) = self.files.compare.as_ref().filter(|_| self.auditioning_autosave()) {
             return c.autosave.clone();
         }
         let mut project = self.project.clone();
-        let evolve = &self.synth_panel.evolve;
-        if let (Some(trim), Some((instance, _))) = (evolve.preview_trim_db, evolve.preview_backup.as_ref())
-            && let Some(ch) = project.channels.iter_mut().find(|c| c.instrument.id == *instance)
+        // the audition plays in place of its instrument's sound, which the document keeps
+        if let Some(a) = &self.synth_panel.audition
+            && let Some(ch) = project.channels.iter_mut().find(|c| c.instrument.id == a.instance)
         {
-            ch.gain_db.0 += f64::from(trim);
+            ch.instrument.state = serde_json::to_value(&a.patch).unwrap_or(serde_json::Value::Null);
+            if let Some(trim) = self.synth_panel.evolve.preview_trim_db.filter(|_| a.source == synth_panel::AuditionSource::Evolve) {
+                ch.gain_db.0 += f64::from(trim);
+            }
         }
         project
+    }
+
+    /// The table sender of `instance`'s running synth when that synth plays the document. Every
+    /// live table producer (the wave editor, the morph pad) sends through it: while the plan the
+    /// engine took plays a recovery autosave being compared, its synths are the autosave's, which
+    /// must sound as it was saved, so there is none (reviews 6234443166, 6234620738).
+    pub(crate) fn document_table_sender(&mut self, instance: rawdawg_types::InstanceId) -> Option<&mut rawdawg_synthesizer::TableSender> {
+        if self.senders_play_autosave {
+            return None;
+        }
+        self.table_senders.get_mut(&instance)
     }
 
     /// Whether the engine plays a recovery autosave being compared instead of the document:
@@ -676,6 +709,7 @@ impl App {
     /// processors and none of its command numbers. Every change still on its way is sent to the
     /// new one, its first plan is checked against every live edit, and it is told how to play.
     pub(crate) fn engine_started(&mut self) {
+        self.forget_engine_bindings();
         self.sync_live_route();
         self.replay_all_edits = true;
         for p in &mut self.params_in_flight {
@@ -688,6 +722,19 @@ impl App {
         for cmd in self.engine_controls() {
             self.send(cmd);
         }
+    }
+
+    /// The engine that played is gone (stopped or replaced): none of its processors is reachable
+    /// any more. Their table senders go, and so do the native processors' fingerprints, so the
+    /// next engine's first plan builds each of them anew and hands out its new sender (a
+    /// carry-over would keep the old engine's sender, whose synth is gone, and the waiting wave
+    /// edits would never reach the new one; review 6235180368). A hosted plugin keeps its
+    /// fingerprint: its one live instance outlives engines.
+    fn forget_engine_bindings(&mut self) {
+        self.table_senders.clear();
+        self.senders_play_autosave = false;
+        let others = &self.other_mirrors;
+        self.live_fingerprints.retain(|id, _| others.get(id).is_some_and(|m| rawdawg_plugin_host::is_hosted(m.as_ref())));
     }
 
     pub(crate) fn recompile(&mut self) {
@@ -711,7 +758,9 @@ impl App {
             }
         }
         // an autosave is played as it was saved: a native processor holding the document's live
-        // edits is built from the autosave, not carried over into it
+        // edits is built from the autosave, not carried over into it, and so is one a wave editor
+        // table has still to reach (its fingerprint says it holds that edit; the table is held
+        // back while the autosave plays; review 6234939784)
         let fingerprints = if auditioning {
             let mut f = self.live_fingerprints.clone();
             for (instance, _) in &self.live_edits {
@@ -719,6 +768,7 @@ impl App {
                     f.remove(instance);
                 }
             }
+            f.retain(|instance, _| !self.synth_panel.waveform.has_waiting_table(*instance));
             std::borrow::Cow::Owned(f)
         } else {
             std::borrow::Cow::Borrowed(&self.live_fingerprints)
@@ -775,9 +825,13 @@ impl App {
                             };
                         }
                         self.slots = out.slots;
+                        let rebuilt: Vec<rawdawg_types::InstanceId> = out.table_senders.iter().map(|(id, _)| *id).collect();
                         for (id, sender) in out.table_senders {
                             self.table_senders.insert(id, sender);
                         }
+                        self.senders_play_autosave = auditioning;
+                        waveform::forget_superseded_table(self, &rebuilt);
+                        waveform::replay_open_edit(self, &rebuilt);
                         self.table_senders.retain(|id, _| self.live_fingerprints.contains_key(id));
                     }
                     Err(_) => {
@@ -1256,6 +1310,12 @@ impl App {
         if self.edits_session != self.session {
             self.params_in_flight.clear();
             self.live_edits.clear();
+            // an audition belongs to the document it was started in (another one may have an
+            // instrument of the same id: a Save As copy)
+            self.synth_panel.audition = None;
+            self.synth_panel.evolve.preview_trim_db = None;
+            // and so do the wave editor's tables waiting for its synths (review 6235180368)
+            waveform::forget_waiting_tables(self);
             self.edits_session = self.session;
         }
     }
@@ -1296,7 +1356,19 @@ impl App {
         }
     }
 
+    /// Undo and redo step through the project, which never holds an audition: one playing ends
+    /// first (its instrument shows the sound the step changes).
+    fn end_previews_for_history(&mut self) {
+        if !self.history.is_held() && !self.history.gesture_active() {
+            synth_panel::cancel_audition(self);
+        }
+    }
+
     pub(crate) fn undo(&mut self) {
+        if !self.history.can_undo() {
+            return;
+        }
+        self.end_previews_for_history();
         let before = self.pending_states();
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.undo(&mut self.project) {
@@ -1310,6 +1382,10 @@ impl App {
     }
 
     pub(crate) fn redo(&mut self) {
+        if !self.history.can_redo() {
+            return;
+        }
+        self.end_previews_for_history();
         let before = self.pending_states();
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.redo(&mut self.project) {
@@ -1679,6 +1755,7 @@ impl App {
         // playhead survives the device change, a MIDI take ends at the engine's last frame,
         // an audio take with the input that recorded it (its queue never goes to the new one)
         if let AudioState::Running(sys) = std::mem::replace(&mut self.audio, AudioState::Disabled) {
+            self.forget_engine_bindings();
             let rate = sys.sample_rate;
             let (_, _, end) = sys.retire();
             self.offline_playhead = end.playhead_tick;
@@ -2771,6 +2848,7 @@ impl App {
         // a hidden one carries input of its own
         if self.ui_input_time == Some(ctx.input(|i| i.time)) {
             presets::take_save_answer(self, ctx);
+            self.decide_close(ctx);
         }
     }
 
@@ -2841,6 +2919,7 @@ impl App {
         if matches!(&self.audio, AudioState::Running(sys) if sys.stream.is_failed())
             && let AudioState::Running(sys) = std::mem::replace(&mut self.audio, AudioState::Disabled)
         {
+            self.forget_engine_bindings();
             // stopped before anything is read: a failed stream may still call back (WASAPI
             // reports a default-device change and goes on), and the recorder needs one cutoff
             let (applied, st, end) = sys.retire();
@@ -2954,6 +3033,7 @@ impl App {
         // closes the window only if the close still stands
         self.hold_close_for_new_preset_save(ui.ctx());
         presets::take_save_answer(self, ui.ctx());
+        self.decide_close(ui.ctx());
         self.ui_input_time = Some(ui.ctx().input(|i| i.time));
     }
 
