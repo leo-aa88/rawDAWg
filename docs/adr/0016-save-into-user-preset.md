@@ -107,7 +107,11 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   source as tables; when that would not leave the running synth playing the morph (additive
   partials, the modular graph, another field, numbers compared up to rounding) or the table queue
   is full, the whole patch is published instead, so what plays is what Freeze keeps (review
-  6231751933).
+  6231751933). Its parameters go through the reported path (`App::send`, `settle_params`): one the
+  engine's full queue refuses, or drops, is sent again until the synth reports it applied. A live
+  change also drops the synth's fingerprint (`App::live_fingerprints`), so the next plan (Cancel,
+  Freeze, a full publish) builds it anew instead of carrying over a synth it changed in place
+  (review 6232015963).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -332,6 +336,8 @@ the code restored); `PROGRESS.md` records the runs.
   `the_morph_pad_installs_the_whole_morphed_sound_when_it_takes_over` (reads the engine's running
   processor), `a_live_morph_plays_every_wavetable_frame_freeze_keeps` (listens to the engine:
   two-frame wavetable and additive corners, live against frozen),
+  `a_live_morph_reaches_the_running_synth_and_cancel_rebuilds_it` (the running synth's gain after a
+  live move, after Cancel, and after a move made while the engine's queue was full),
   `a_save_that_waited_links_nothing_after_any_load_even_one_that_leaves_the_link_as_it_was`;
   `rawdawg-project` `every_set_of_a_preset_link_is_counted_and_sound_edits_are_not`;
   `evolve_previews_are_level_matched_for_listening_only` also checks the document keeps its

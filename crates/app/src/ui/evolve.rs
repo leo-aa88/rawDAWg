@@ -540,9 +540,16 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
     if app.synth_panel.evolve.preview_trim_db.take().is_some() {
         app.recompile();
     }
-    let Some(ch) = app.project.channels.iter().find(|c| c.instrument.id == instance).map(|c| c.id) else { return false };
+    if !app.project.channels.iter().any(|c| c.instrument.id == instance) {
+        return false;
+    }
+    // the running synth is changed in place from here: the engine must not take it for the
+    // sound it was built from (a Cancel, or a full publish of that sound, would carry it over
+    // with the morph's changes in it), so the next plan builds it anew (review 6232015963)
+    app.live_fingerprints.remove(&instance);
     // (layer, frame, cycle, remove DC) of each table to send
     let mut tables: Vec<(usize, usize, Vec<f32>, bool)> = Vec::new();
+    let mut changed: Vec<(rawdawg_types::ParamId, f32)> = Vec::new();
     let complete = {
         let Some(mirror) = app.synth_mirrors.get_mut(&instance) else { return false };
         let target = rawdawg_synthesizer::Synth::new(m.clone());
@@ -554,7 +561,7 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
                 && mirror.param(d.id).is_some_and(|c| (c - v).abs() > 1e-6)
             {
                 mirror.set_param(d.id, v);
-                let _ = app_send_param(&mut app.audio, ch, d.id, v);
+                changed.push((d.id, v));
             }
         }
         // what plays once the parameters and the tables are in: it must be the morph
@@ -594,6 +601,11 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
         let _ = mirror.set_patch(m.clone());
         complete
     };
+    // through the reported path: a change the engine's full queue refuses, or one it drops, is
+    // sent again (with the value the controls show then) until the synth reports it applied
+    for (id, value) in changed {
+        app.send(rawdawg_audio_engine::EngineCommand::Param { instance, id, value });
+    }
     if !complete {
         return false;
     }
@@ -626,12 +638,4 @@ fn same_up_to_rounding(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 /// Whether the audition playing is Evolve's (a card, the parent or the morph pad).
 fn evolve_audition(app: &App) -> bool {
     app.synth_panel.audition.as_ref().is_some_and(|a| matches!(a.source, AuditionSource::Evolve | AuditionSource::Morph))
-}
-
-fn app_send_param(audio: &mut super::AudioState, channel: rawdawg_types::ChannelId, id: rawdawg_types::ParamId, value: f32) -> bool {
-    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
-    if let super::AudioState::Running(sys) = audio {
-        return sys.handle.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id, value }) }).is_ok();
-    }
-    false
 }

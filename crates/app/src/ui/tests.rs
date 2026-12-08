@@ -3522,6 +3522,79 @@ fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
 }
 
 #[test]
+fn a_live_morph_reaches_the_running_synth_and_cancel_rebuilds_it() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    // corners: A, and a gain-only edit of it (-12 dB) in B, C and D
+    let a = h.app.synth_mirrors[&instance].patch().clone();
+    let mut b = a.clone();
+    b.master_db = a.master_db - 12.0;
+    let corners = [a.clone(), b.clone(), b.clone(), b];
+    let refs: [&rawdawg_synthesizer::Patch; 4] = std::array::from_fn(|i| &corners[i]);
+    // the sound kept is exactly the morph at A's corner, so the pad's first audition there has
+    // the kept sound's fingerprint
+    let at_a = rawdawg_synthesizer::morph::morph(&refs, 0.0, 0.0).unwrap();
+    super::synth_panel::commit_patch(&mut h.app, instance, at_a.clone());
+    h.app.synth_panel.evolve.morph_corners = corners.map(Some);
+    h.app.synth_panel.evolve.show_morph = true;
+    h.frame(vec![]);
+    let running = |h: &Harness| {
+        let (p, _) = h.engine.as_ref().unwrap().plan().processor_of(instance).expect("the synth runs");
+        rawdawg_synthesizer::Patch::from_json(&p.save_state()).unwrap()
+    };
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, toward_d) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 200.0, freeze.top() - 30.0));
+    // the pad dragged past A's corner: the first audition is exactly A's morph
+    pause(&mut h);
+    h.move_to(near_a);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![egui::Event::PointerMoved(near_a - egui::vec2(60.0, 60.0))]);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a - egui::vec2(60.0, 60.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert_eq!(h.app.synth_panel.evolve.morph_xy, (0.0, 0.0));
+    let kept = h.app.project.channels[0].instrument.state.clone();
+    assert_eq!(
+        h.app.live_fingerprints.get(&instance),
+        Some(&rawdawg_audio_engine::fingerprint_state(rawdawg_synthesizer::TYPE_ID, &kept)),
+        "the audition has the kept sound's fingerprint (what makes a carry-over possible)"
+    );
+    // a live move toward D turns the running synth down
+    pause(&mut h);
+    h.click_at(toward_d, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let moved = h.app.synth_panel.evolve.morph_last.clone().unwrap();
+    assert!(moved.master_db < a.master_db - 6.0);
+    assert!((running(&h).master_db - moved.master_db).abs() < 1e-3, "live: {} vs {}", running(&h).master_db, moved.master_db);
+    // Cancel: the synth plays the kept sound again, not the morphed one carried over
+    super::evolve::cancel_preview(&mut h.app);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!((running(&h).master_db - at_a.master_db).abs() < 1e-3, "after Cancel: {} vs kept {}", running(&h).master_db, at_a.master_db);
+    // a live move while the engine's command queue is full: its change is sent again until the
+    // synth has it
+    pause(&mut h);
+    h.click_at(near_a, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.audio_held = true;
+    if let AudioState::Running(sys) = &mut h.app.audio {
+        while sys.handle.send(rawdawg_audio_engine::EngineCommand::SeekTick(0)).is_ok() {}
+    }
+    pause(&mut h);
+    h.click_at(toward_d, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    let target = h.app.synth_panel.evolve.morph_last.clone().unwrap().master_db;
+    assert!((running(&h).master_db - target).abs() > 1.0, "not delivered yet");
+    h.audio_held = false;
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    assert!((running(&h).master_db - target).abs() < 1e-3, "delivered once the engine took commands again: {} vs {target}", running(&h).master_db);
+}
+
+#[test]
 fn a_save_as_and_a_preset_question_answered_in_one_frame_do_not_close_the_window() {
     let music = save_as_fixture("same-frame-close");
     let mut h = Harness::new(None);
