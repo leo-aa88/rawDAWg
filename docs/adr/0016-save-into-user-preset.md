@@ -120,9 +120,14 @@ preset id, author, description and embedded assets. Factory presets stay read-on
     own table, without a jump. A table arriving for a frame that is still fading waits in a
     one-per-frame slot (a newer one replaces it) and the frame fades on to it once the running
     fade ends, so the sound never jumps (review 6232603691). Retiring never allocates on the audio
-    thread: a table is taken only while the retire queue has room, and the room the synth
-    reserves for tables its fades park (`RETIRE_ROOM`) is the most they can park, one old and one
-    waiting table per frame of every layer (QUAL-01, review 6232603691). Its parameters go through the reported path (`App::send`, `settle_params`): one the
+    thread (QUAL-01, reviews 6232603691 and 6234068339): the tables the synth holds for
+    retirement, parked or still owed by its fades, stay within the room reserved when it is built
+    (`RETIRE_ROOM`, one old and one waiting table per frame of every layer). Fades only move
+    tables from owed to parked and an update adds at most one, so an update is taken only while
+    that one fits; the room the retire queue has does not count, as the collector frees it at any
+    moment. An update that is stale or names no frame comes back the same way instead of being
+    freed in the callback; one the synth has no room for waits in the queue, where the app keeps
+    the newest and sends it again. Its parameters go through the reported path (`App::send`, `settle_params`): one the
   engine's full queue refuses, or drops, is sent again until the synth reports it applied. A live
   change also drops the synth's fingerprint (`App::live_fingerprints`), so the next plan (Cancel,
   Freeze, a full publish) builds it anew instead of carrying over a synth it changed in place
@@ -371,6 +376,10 @@ the code restored); `PROGRESS.md` records the runs.
   `a_frame_replaced_again_while_it_fades_moves_on_without_a_jump`,
   `a_burst_of_table_updates_never_allocates_on_the_audio_thread` (allocation guard, variable
   callbacks, nothing collecting),
+  `a_table_update_naming_no_frame_comes_back_instead_of_being_freed_in_the_callback`,
+  `synth::retire_tests::a_collector_freeing_room_mid_callback_never_grows_the_parked_tables`
+  (review 6234068339's schedule, the collector freeing a queue slot after the callback's
+  hand-on failed),
   `a_save_that_waited_links_nothing_after_any_load_even_one_that_leaves_the_link_as_it_was`;
   `rawdawg-project` `every_set_of_a_preset_link_is_counted_and_sound_edits_are_not`;
   `evolve_previews_are_level_matched_for_listening_only` also checks the document keeps its

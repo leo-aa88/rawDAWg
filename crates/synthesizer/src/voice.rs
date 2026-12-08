@@ -161,7 +161,7 @@ impl LayerEngine {
 
     /// How many tables this layer's fades will still hand to the retire path: each fading frame's
     /// old table, and for each table waiting to be faded to, the one it will replace. At most two
-    /// per frame, which the synth reserves room for (`Synth::poll_tables`).
+    /// per frame. The synth counts them against its retirement room (`Synth::poll_tables`).
     pub fn owed_tables(&self) -> usize {
         self.prev_frames.len() + self.next_frames.len()
     }

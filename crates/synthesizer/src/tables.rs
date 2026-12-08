@@ -52,6 +52,11 @@ impl TableSender {
         }
         n
     }
+    /// Test only: free one retired table, as a collector running alongside the callback may.
+    #[cfg(test)]
+    pub(crate) fn collect_one(&mut self) -> bool {
+        self.retired.pop().is_some()
+    }
     pub fn pending(&self) -> usize {
         TABLE_QUEUE_DEPTH - self.updates.free_slots()
     }
@@ -61,26 +66,18 @@ impl TableSender {
 }
 
 impl TableInbox {
-    /// RT: next update whose generation is newer than the last applied for its layer.
+    /// RT: next update. `Err` carries the table of an update that is stale or names no layer or
+    /// frame: the caller retires it like any replaced table (freeing it here would deallocate on
+    /// the audio thread, QUAL-01).
     #[inline]
-    pub fn pop(&mut self) -> Option<TableUpdate> {
-        while let Some(u) = self.updates.pop() {
-            if u.layer < crate::patch::MAX_LAYERS && u.generation > self.last_generation[u.layer] && u.frame < crate::patch::MAX_FRAMES {
-                self.last_generation[u.layer] = u.generation;
-                return Some(u);
-            }
-            // stale or invalid: must not drop on RT; park it in the retire queue
-            if self.retired.push(u.table).is_err() {
-                // retire queue full: nothing we can do without allocating; leak is
-                // impossible to recover here, so stop draining this block
-                return None;
-            }
+    pub fn pop(&mut self) -> Option<Result<TableUpdate, Box<MipTable>>> {
+        let u = self.updates.pop()?;
+        if u.layer < crate::patch::MAX_LAYERS && u.generation > self.last_generation[u.layer] && u.frame < crate::patch::MAX_FRAMES {
+            self.last_generation[u.layer] = u.generation;
+            Some(Ok(u))
+        } else {
+            Some(Err(u.table))
         }
-        None
-    }
-    #[inline]
-    pub fn can_retire(&self) -> bool {
-        self.retired.free_slots() > 0
     }
     #[inline]
     pub fn retire(&mut self, table: Box<MipTable>) -> Result<(), Box<MipTable>> {

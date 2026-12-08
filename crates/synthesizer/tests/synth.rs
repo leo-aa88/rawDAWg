@@ -983,3 +983,39 @@ fn a_burst_of_table_updates_never_allocates_on_the_audio_thread() {
     assert!(back > 0, "the replaced tables come back for deallocation");
     assert!(h.l[..256].iter().all(|s| s.is_finite()));
 }
+
+#[test]
+fn a_table_update_naming_no_frame_comes_back_instead_of_being_freed_in_the_callback() {
+    use rawdawg_dsp::wavetable::{CYCLE_LEN, TableBuilder};
+    use rawdawg_synthesizer::patch::MAX_FRAMES;
+    use rawdawg_synthesizer::table_channel;
+    let (mut sender, inbox) = table_channel();
+    let mut synth = Synth::new(Patch::default());
+    synth.set_table_inbox(inbox);
+    synth.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    let mut h = Harness { synth, l: vec![0.0; 256], r: vec![0.0; 256], transport: TransportView::stopped(SR) };
+    let silent = TableBuilder::new().build(&vec![0.0; CYCLE_LEN], true);
+    // more than the retire queue holds, nothing collecting: each one's table must wait, not be
+    // freed on the audio thread
+    let mut sent = 0;
+    let mut allocs = 0;
+    for _ in 0..4 {
+        while sender.send(0, MAX_FRAMES, Box::new(silent.clone())).is_ok() {
+            sent += 1;
+        }
+        let (_, a) = measure_rt(|| {
+            let mut outs: [&mut [f32]; 2] = [&mut h.l[..256], &mut h.r[..256]];
+            let mut ctx = ProcessContext { audio: AudioBlock::output_only(256, &mut outs), events: &[], transport: &h.transport };
+            h.synth.process(&mut ctx);
+        });
+        allocs += a;
+    }
+    assert!(sent > 16, "more updates than the retire queue holds: {sent}");
+    assert_eq!(allocs, 0, "no table freed in the callback");
+    let mut back = 0;
+    for _ in 0..20 {
+        back += sender.collect_retired();
+        h.block(256, &[]);
+    }
+    assert_eq!(back, sent, "every table sent came back to be freed off the audio thread");
+}
