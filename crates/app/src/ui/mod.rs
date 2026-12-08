@@ -1476,10 +1476,12 @@ impl App {
         })
     }
 
-    fn handle_typing(&mut self, ctx: &egui::Context) {
+    /// `waiting`: a file window held the main window as this frame began (its keys are not
+    /// played, also when this frame's Escape closed that window).
+    fn handle_typing(&mut self, ctx: &egui::Context, waiting: bool) {
         let text_focused = ctx.memory(|m| m.focused().is_some());
         let modifiers = ctx.input(|i| i.modifiers);
-        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || self.file_window_blocks_main_window(ctx);
+        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || waiting;
         let mut to_send: Vec<TimedEvent> = Vec::new();
         if release_all {
             for (_, (id, pitch)) in self.held.drain() {
@@ -2888,7 +2890,7 @@ impl App {
         self.poll_plugins();
         self.poll_plugin_editors(ctx);
         self.handle_shortcuts(ctx);
-        self.handle_typing(ctx);
+        self.handle_typing(ctx, waiting);
         self.poll_midi();
         self.poll_record();
         self.poll_audio_take();

@@ -11325,7 +11325,8 @@ fn a_listed_project_replaced_before_it_is_opened_is_refused_and_nothing_changes(
     unchanged(&mut h, 2, "Discard and open");
     assert!(h.app.history.is_dirty() && h.app.history.can_undo() == undo, "the unsaved edit is still there");
     assert_eq!(h.app.files.session_autosaves, autosaves, "and its autosaves");
-    // Save and open for a choice replaced while asked: refused before anything is saved
+    // Save and open for a choice replaced while asked: the save is done (as asked), the open is
+    // refused, and the window says both
     h.window_click(open, "Refresh");
     h.settle_open();
     h.window_double_click(open, "B.rawdawg");
@@ -11333,14 +11334,12 @@ fn a_listed_project_replaced_before_it_is_opened_is_refused_and_nothing_changes(
     assert!(h.app.files.open_prompt.is_some(), "asked first");
     std::fs::remove_dir_all(b.with_extension("moved-away")).unwrap();
     replace_with_another_project(&b);
-    let on_disk = std::fs::read(a.join("project.json")).unwrap();
     h.window_click(open, "Save and open");
     h.settle_open();
     unchanged(&mut h, 2, "Save and open");
-    assert_eq!(std::fs::read(a.join("project.json")).unwrap(), on_disk, "nothing was saved");
-    assert!(h.window_texts(open).iter().any(|t| t.contains("Nothing was saved")), "{:?}", h.window_texts(open));
-    assert!(h.app.history.is_dirty() && h.app.history.can_undo() == undo, "the unsaved edit is still there");
-    assert_eq!(h.app.files.session_autosaves, autosaves, "and its autosaves");
+    assert_eq!(rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len(), 2, "A was saved with its edit");
+    assert!(!h.app.history.is_dirty(), "and is clean");
+    assert!(h.window_texts(open).iter().any(|t| t.starts_with("Your project is saved.") && t.contains("another project is there now")), "{:?}", h.window_texts(open));
     // a project listed afresh opens
     h.window_click(open, "Refresh");
     h.settle_open();
@@ -11423,12 +11422,12 @@ fn a_choice_replaced_while_its_save_as_runs_stays_refused_on_every_retry() {
         assert!(h.app.status_line.contains("another project is there now"), "attempt {attempt}: {}", h.app.status_line);
         assert!(!locked(&b), "attempt {attempt}");
     }
-    // and Save and open saves nothing for it
-    let on_disk = std::fs::read(first.join("project.json")).unwrap();
+    // and Save and open saves (as asked) and still does not open it
     click(&mut h, "Save and open");
-    assert_eq!(std::fs::read(first.join("project.json")).unwrap(), on_disk, "nothing was saved");
     assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()));
-    assert!(h.app.history.is_dirty() && h.app.files.open_prompt.is_none(), "{}", h.app.status_line);
+    assert!(!h.app.history.is_dirty(), "the late edit is saved");
+    assert!(h.app.status_line.starts_with("Your project is saved.") && h.app.status_line.contains("another project is there now"), "{}", h.app.status_line);
+    assert!(!locked(&b));
     // replaced after the save began: the save is done as asked, the open is not, and it says so
     drop(h);
     let b2 = saved_song(&music, "B2", 1, 3);
@@ -11450,6 +11449,78 @@ fn a_choice_replaced_while_its_save_as_runs_stays_refused_on_every_retry() {
     assert_eq!(h.app.project_path.as_deref(), Some(second.as_path()), "saved as asked");
     assert!(!h.app.history.is_dirty());
     assert!(h.app.status_line.starts_with("Your project is saved.") && h.app.status_line.contains("another project is there now"), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_second_open_request_leaves_the_first_ones_save_as_and_its_check_alone() {
+    let music = save_as_fixture("open-second-request");
+    let b = saved_song(&music, "B", 2, 3);
+    let c = saved_song(&music, "C", 1, 3);
+    let mut h = Harness::new(None);
+    h.ctx.set_embed_viewports(true);
+    h.app.prefs.recent_projects = vec![c.clone()];
+    h.app.prefs.last_save_folder = Some(music.clone());
+    add_note(&mut h, 0);
+    // a never-saved project: B chosen from the Open window's list (drawn inside the main window,
+    // which then stays usable), "Save and open": Save As waits for a name
+    open_window_from_the_menu(&mut h);
+    click(&mut h, "B.rawdawg");
+    click(&mut h, "Open");
+    h.settle_open();
+    let asked = h.app.files.open_prompt.clone().expect("asked first");
+    assert!(asked.expected.is_some(), "the choice carries B's id");
+    h.app.save_and_open(asked);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    h.settle_save_as();
+    // meanwhile another project is asked for in the main window (Browser › Projects does this),
+    // and that question is cancelled
+    h.app.request_open(c.clone());
+    assert_eq!(h.app.files.open_prompt.as_deref(), Some(c.as_path()));
+    h.app.files.open_prompt = None;
+    // B is replaced, then the Save As finishes: its open is still checked against B's id
+    replace_with_another_project(&b);
+    h.app.files.save_as.name = music.join("First").display().to_string();
+    click(&mut h, "Save");
+    h.settle_workers();
+    let first = music.join("First.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()), "saved as asked: {}", h.app.status_line);
+    assert!(h.app.status_line.starts_with("Your project is saved.") && h.app.status_line.contains("another project is there now"), "{}", h.app.status_line);
+    assert!(!locked(&b), "the replacement was not opened");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn save_and_open_for_a_project_an_interrupted_save_as_left_missing_shows_its_copies() {
+    let music = save_as_fixture("missing-save-and-open");
+    let a = saved_song(&music, "A", 1, 3);
+    let old = music.join("Old.rawdawg");
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    add_note(&mut h, 960);
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_double_click(open, "Old.rawdawg");
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some(), "asked first");
+    // a crash between a replace's renames (another rawDAWg's Save As onto Old): its name is
+    // empty, both copies beside it
+    let aside = music.join(".rawdawg-tx-999999999-1000-0123abcd.replaced");
+    std::fs::rename(&old, &aside).unwrap();
+    let copy = music.join(".rawdawg-tx-999999999-1000-0123abcd.saving");
+    rawdawg_project::save_project_dir(&copy, &rawdawg_project::Project::new_default("Old, newer", serde_json::json!({}))).unwrap();
+    h.window_click(open, "Save and open");
+    h.settle_open();
+    // A is saved as asked, Old does not open, and the notice saying where its copies are is in
+    // front (the Open window gave way to it)
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
+    assert!(!h.app.history.is_dirty() && rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len() == 2);
+    assert!(h.app.files.dialog.is_none() && h.window(open).is_none(), "the Open window closed for the notice");
+    h.frame(vec![]);
+    let texts = h.drawn_texts();
+    assert!(h.node("Left over from an interrupted Save As").is_some() && [&aside, &copy].iter().all(|d| texts.iter().any(|t| t.contains(&d.display().to_string()))), "{texts:?}");
+    assert!(h.app.status_line.starts_with("Your project is saved."), "{}", h.app.status_line);
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
@@ -11661,6 +11732,15 @@ fn while_the_open_window_is_open_the_main_window_waits_for_it() {
     assert!(h.app.show_settings, "Settings, under it, stays open");
     h.key(egui::Key::Escape, egui::Modifiers::NONE);
     assert!(!h.app.show_settings);
+    // Escape and a key of the typing keyboard in one frame: the window closes, and the key, typed
+    // while the main window still waited, plays nothing
+    h.app.show_open_window();
+    h.settle_open();
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame(vec![key(egui::Key::Escape, true), key(egui::Key::Escape, false), key(egui::Key::Z, true)]);
+    assert!(h.app.files.dialog.is_none(), "Escape closed the Open window");
+    assert!(h.app.held.is_empty(), "no note from that frame's key");
+    h.frame(vec![key(egui::Key::Z, false)]);
     // and the main window works again
     h.key_event(egui::Key::Z, true, false, egui::Modifiers::NONE);
     assert!(!h.app.held.is_empty(), "typing plays again");

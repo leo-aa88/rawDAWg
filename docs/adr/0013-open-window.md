@@ -60,18 +60,23 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   `MAX_PROJECT_JSON_BYTES` counted on the open file (Save As's listing reads none). A listed
   project whose id could not be read (a damaged or half-written manifest) is not opened from
   that listing: the window says why and asks for **Refresh**, which reads it again. Opening a
-  listed project hands its id to `request_open_expecting`; it stays with the path
-  (`files.open_expected`) through the unsaved-changes question, a "Save and open" that saves
-  through Save As first, the question asked again when changes came in during that save, and
-  every retry, until the open succeeds or another choice is made. `open_project_checked`
-  compares it with the project it loads, after the new project's lock is taken and before
-  anything switches: another project at that path (the listed one moved away, another put
-  there) is refused with "another project is there now", every time, and the user chooses again.
-  **Discard and open** then changes nothing. **Save and open** checks the chosen project before
-  it saves anything: replaced, the question ends and nothing is saved. If it is replaced after
-  that check, while the save runs, the save stands (it is what the user asked for) and the
-  open is refused; the status line says "Your project is saved." before the reason. A recent
-  project and typed text carry no id: they open what is at that path when they are opened.
+  listed project hands its id to `request_open_expecting`. The request is one value, the path
+  with that id (`OpenChoice`): it is the unsaved-changes question (`files.open_prompt`), the open
+  waiting for a "Save and open" through Save As (`files.open_after_save`), the question asked
+  again when changes came in during that save, and every retry. Another request (Browser ›
+  Projects while an embedded Save As waits, say) is a value of its own: it replaces a question
+  that is up, never the id of a request waiting for its Save As. Every open of the request
+  (`open_choice_checked`) compares the id with the project it loads, after the new project's
+  lock is taken and before anything switches: another project at that path (the listed one
+  moved away, another put there) is refused with "another project is there now", every time,
+  and the user chooses again. **Discard and open** then changes nothing. **Save and open** does
+  what it says in that order: it saves (as asked; through Save As for a project never saved),
+  then opens through the same checked open, which refuses a replaced project and finds the
+  leftovers of an interrupted Save As there; the save stands and the status line says "Your
+  project is saved." before the reason the open did not happen. (Checking the chosen project
+  before saving would read its manifest on the UI thread and keep the open's own failure
+  handling from it; the save is the user's own answer.) A recent project and typed text carry
+  no id: they open what is at that path when they are opened.
   `resolve_open` reads
   the disk, so it runs on a worker thread once per activation; until it answers the window takes
   only Cancel, Escape and its close button, and an answer is used only for the folder and text
@@ -134,16 +139,18 @@ the preferences' schema, the project format.
 4. **A choice that does not open changes nothing** but the save the user asked for. After a
    cancelled, refused or failed open the current project, its path, lock, history, session
    autosaves and Compare state are what they were, except after **Save and open**: its save is
-   done when the chosen project was still there as it began, and then stands (saved, clean, its
-   autosaves cleared; through Save As in its new folder) whether the open follows or not.
+   done first, as asked, and stands (saved, clean, its autosaves cleared; through Save As in its
+   new folder) whether the open follows or not, and the status line says so.
 5. **The window never waits for the disk to draw.** Folder reads (with the listed projects'
    ids), the sidebar's probe, the documents folder and `resolve_open` run on worker threads;
    only the latest answer is used; an answer for a folder or text the user has left is dropped
    and opens nothing.
 6. **The main window waits.** While the Open window is an OS window, the main window takes no
    edit, shortcut, typed note or dropped file; held notes are released; playback goes on. A
-   frame's input is taken as the main window was when the frame began (a file dropped in the
-   frame whose Escape closes the window is not imported). **Cancel Open** wins over an open the
+   frame's keys and dropped files are taken as the main window was when the frame began: a file
+   dropped, or a key of the typing keyboard pressed, in the frame whose Escape closes the window
+   is not imported or played (egui keeps that frame's pointer behind the modal layer of the
+   frame before). **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
 7. **Save As is unchanged**, except for three defects of the shared browser that it had on
    `main` and that are fixed for both windows: Enter in the name field was also taken by the

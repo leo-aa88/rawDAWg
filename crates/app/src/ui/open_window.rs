@@ -6,7 +6,7 @@
 use super::App;
 use super::file_browser::{self, EntryKind, OpenTarget};
 use super::file_window::{self, Answered, Browser, ListEvent, StartAt, WaitAnswer};
-use super::project_files::{FileDialog, OpenRequest};
+use super::project_files::{FileDialog, OpenChoice, OpenRequest};
 use crate::theme;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -198,7 +198,6 @@ impl App {
         // a question about another project asked before belongs to that choice, not to this window
         self.files.open_prompt = None;
         self.files.prompt_note = None;
-        self.files.open_expected = None;
         self.files.dialog = Some(FileDialog::Open);
         self.files.focus_field = true;
     }
@@ -227,9 +226,10 @@ pub(crate) enum Action {
     /// Open this (a project folder, or whatever the user named: the open says if it cannot be),
     /// with the id the project had when it was listed, when it was.
     Open(PathBuf, Option<rawdawg_types::ProjectId>),
-    /// The answers to the unsaved-changes question about opening this.
-    SaveAndOpen(PathBuf),
-    DiscardAndOpen(PathBuf),
+    /// The answers to the unsaved-changes question about opening this (the request as asked:
+    /// with the id it had when listed).
+    SaveAndOpen(OpenChoice),
+    DiscardAndOpen(OpenChoice),
 }
 
 /// Draw the Open window for this frame. What it asks is done by `apply`, after the main window
@@ -257,7 +257,7 @@ pub(crate) fn apply(app: &mut App, action: Action) {
             app.files.open_prompt = None;
             app.files.prompt_note = None;
             // the current work goes only once the other project opened (`open_project_checked`)
-            let outcome = if app.open_project_checked(next) { OpenRequest::Opened } else { OpenRequest::Failed };
+            let outcome = if app.open_choice_checked(next) { OpenRequest::Opened } else { OpenRequest::Failed };
             after_request(app, outcome, &known);
         }
     }

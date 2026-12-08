@@ -24,6 +24,32 @@ pub enum FileDialog {
     New,
 }
 
+/// A project to open, as one request: its path and, when it was chosen from the Open window's
+/// list, the id it had there (`None`: whatever project is at the path when it is opened). The
+/// request is this one value through the unsaved-changes question, a "Save and open" that goes
+/// through Save As, the question asked again after it, and every retry: each open of it checks
+/// the id, and another request never takes the id from it. (It derefs to its path: what is shown
+/// and compared of it is the path.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenChoice {
+    pub path: PathBuf,
+    pub expected: Option<rawdawg_types::ProjectId>,
+}
+
+impl OpenChoice {
+    /// Whatever project is at `path` when it is opened.
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self { path, expected: None }
+    }
+}
+
+impl std::ops::Deref for OpenChoice {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectFilesState {
     pub dialog: Option<FileDialog>,
@@ -39,14 +65,9 @@ pub(crate) struct ProjectFilesState {
     /// "Save and close" opened Save As: close once that save succeeds.
     pub close_after_save: bool,
     /// A project to open once the user answered what happens to unsaved changes.
-    pub open_prompt: Option<PathBuf>,
-    /// The project the Open window chose at this path, by the id it had when its folder was
-    /// listed: every open of that path for this choice (now, after the question, after its Save
-    /// As, and every retry) is refused when another project is there, checked under the new lock
-    /// before anything switches. Kept until that open succeeds or another choice is made.
-    pub open_expected: Option<(PathBuf, rawdawg_types::ProjectId)>,
+    pub open_prompt: Option<OpenChoice>,
     /// "Save and open" opened Save As: open this once that save succeeds.
-    pub open_after_save: Option<PathBuf>,
+    pub open_after_save: Option<OpenChoice>,
     /// The recovery offer is for never-saved projects of an earlier session (found at start).
     pub recovery_unsaved: bool,
     /// Which offered candidate is chosen (the list's selection; Compare shows this one).
@@ -204,23 +225,28 @@ impl App {
     /// Open the project the user picked (Projects list, File › Open, Recent): with unsaved
     /// changes, ask first (Save / Discard / Cancel) instead of dropping them.
     pub(crate) fn request_open(&mut self, path: PathBuf) -> OpenRequest {
-        self.request_open_expecting(path, None)
+        self.request_open_choice(OpenChoice::at(path))
     }
 
     /// `request_open` for a project chosen from a listing: `expected` is the id it had there,
-    /// and the open (now, or once the question is answered) is refused if another project has
-    /// taken that path since.
+    /// and the open (now, or once the question is answered, and on every retry) is refused if
+    /// another project has taken that path since.
     pub(crate) fn request_open_expecting(&mut self, path: PathBuf, expected: Option<rawdawg_types::ProjectId>) -> OpenRequest {
+        self.request_open_choice(OpenChoice { path, expected })
+    }
+
+    /// Open `choice`, asking about unsaved changes first. A question already up is replaced by
+    /// this one; a "Save and open" waiting for its Save As keeps its own request (with its id).
+    pub(crate) fn request_open_choice(&mut self, choice: OpenChoice) -> OpenRequest {
         if self.saving_blocks() || self.recording_blocks() {
             return OpenRequest::Refused;
         }
-        self.files.open_expected = expected.map(|id| (path.clone(), id));
         // a controller's or a plugin window's last change counts as unsaved work too
         self.commit_deferred_edits();
         if self.history.is_dirty() {
-            self.files.open_prompt = Some(path);
+            self.files.open_prompt = Some(choice);
             OpenRequest::Waiting
-        } else if self.open_project_checked(path) {
+        } else if self.open_choice_checked(choice) {
             OpenRequest::Opened
         } else {
             OpenRequest::Failed
@@ -228,9 +254,11 @@ impl App {
     }
 
     /// "Save and open", the answer to the unsaved-changes question about opening `next`: save
-    /// the project, then open the other one. A project never saved goes through Save As first;
-    /// a save that is refused asks again, with the reason.
-    pub(crate) fn save_and_open(&mut self, next: PathBuf) -> OpenRequest {
+    /// the project, then open the other one, in that order. A project never saved goes through
+    /// Save As first; a save that is refused asks again, with the reason. The save is what the
+    /// user asked for and stands whether the open follows or not (another project at the chosen
+    /// path is found by the open, under its lock): the status line then says both.
+    pub(crate) fn save_and_open(&mut self, next: OpenChoice) -> OpenRequest {
         // a recording session that started while the question was up: nothing is saved or opened
         // until its take is in (checked before anything is changed); the question stays, saying why
         if self.recording_blocks() {
@@ -238,26 +266,18 @@ impl App {
             self.files.prompt_note = Some(self.status_line.clone());
             return OpenRequest::Waiting;
         }
-        // the project chosen is still the one there, before anything is saved for it (another
-        // project at its path: the question ends, nothing is saved, the user chooses again)
-        if let Err(why) = self.chosen_is_still_there(&next) {
-            self.files.open_prompt = None;
-            self.files.prompt_note = None;
-            self.status_line = why;
-            return OpenRequest::Failed;
-        }
         self.files.open_prompt = None;
         self.save_project_checked();
         if !self.history.is_dirty() {
-            if self.open_project_checked(next) {
+            if self.open_choice_checked(next) {
                 OpenRequest::Opened
             } else {
-                // (replaced between that check and the open: the save is done, as asked)
+                // (the save is done, as asked; the open is what did not happen)
                 self.status_line = format!("Your project is saved. {}", self.status_line);
                 OpenRequest::Failed
             }
         } else if self.files.dialog == Some(FileDialog::SaveAs) {
-            // a never-saved project: open once Save As succeeds
+            // a never-saved project: open once Save As succeeds (the same request, its id kept)
             self.files.open_after_save = Some(next);
             OpenRequest::Waiting
         } else {
@@ -265,18 +285,6 @@ impl App {
             self.files.open_prompt = Some(next);
             self.files.prompt_note = Some(self.status_line.clone());
             OpenRequest::Waiting
-        }
-    }
-
-    /// Whether `next`, when the Open window chose it from a listing, is still the project listed
-    /// there (read now: the user is about to save for it). Why not, if it is not.
-    fn chosen_is_still_there(&self, next: &Path) -> Result<(), String> {
-        let Some((_, id)) = self.files.open_expected.as_ref().filter(|(p, _)| p == next) else { return Ok(()) };
-        let dir = rawdawg_project::persist::resolve_project_dir(next).map_err(|e| format!("Could not open {}: {e}. Nothing was saved: choose again.", next.display()))?;
-        match super::file_browser::project_id_of(&dir) {
-            Ok(found) if found == *id => Ok(()),
-            Ok(_) => Err(format!("{} Nothing was saved.", replaced_message(next))),
-            Err(why) => Err(format!("Could not open {}: {why}. Nothing was saved: choose again.", next.display())),
         }
     }
 
@@ -371,15 +379,22 @@ impl App {
         }
     }
 
-    /// Open a project folder: lock it, load, then look for newer autosaves. Whether it opened.
+    /// `open_choice_checked` for whatever project is at `path`. (The app opens through requests,
+    /// `OpenChoice`; tests open a folder directly.)
+    #[cfg(test)]
     pub(crate) fn open_project_checked(&mut self, path: PathBuf) -> bool {
+        self.open_choice_checked(OpenChoice::at(path))
+    }
+
+    /// Open a project folder: lock it, load, then look for newer autosaves. Whether it opened.
+    /// With `choice.expected`, another project at its path is refused after the new lock is
+    /// taken and before anything switches.
+    pub(crate) fn open_choice_checked(&mut self, choice: OpenChoice) -> bool {
+        let OpenChoice { path, expected } = choice;
         // (before any lock is touched)
         if self.saving_blocks() || self.recording_blocks() {
             return false;
         }
-        // the project the Open window chose at this path, if it chose one there
-        // (kept until this choice opens: a retry is checked as the first try was)
-        let expected = self.files.open_expected.as_ref().filter(|(p, _)| *p == path).map(|(_, id)| *id);
         let dir = match rawdawg_project::persist::resolve_project_dir(&path) {
             Ok(d) => crate::prefs::absolute(&d),
             Err(e) => {
@@ -433,7 +448,6 @@ impl App {
         self.files.recover_confirm = false;
         self.files.open_prompt = None;
         self.files.prompt_note = None;
-        self.files.open_expected = None;
         self.files.last_autosave = Some(Instant::now());
         self.files.last_autosave_note = None;
         self.files.error = None;
@@ -871,7 +885,7 @@ impl App {
                     if self.files.close_after_save {
                         self.decide_close(ctx);
                     } else if let Some(next) = self.files.open_after_save.take()
-                        && !self.open_project_checked(next)
+                        && !self.open_choice_checked(next)
                     {
                         // (the save is done, as asked; the open is what did not happen)
                         self.status_line = format!("Your project is saved. {}", self.status_line);
@@ -1683,7 +1697,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     app.save_and_open(next.clone());
                 }
                 // the current work goes only once the other project opened (see open_project_checked)
-                if ui.button("Discard and open").clicked() && !app.open_project_checked(next.clone()) {
+                if ui.button("Discard and open").clicked() && !app.open_choice_checked(next.clone()) {
                     app.files.open_prompt = Some(next.clone());
                     app.files.prompt_note = Some(app.status_line.clone());
                 }
