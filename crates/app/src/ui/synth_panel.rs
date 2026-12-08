@@ -76,6 +76,22 @@ pub(crate) fn auditioned(app: &App) -> Option<InstanceId> {
 /// drag or a Save As holds the history), or a drag on its own controls is under way, nothing
 /// changes and the status line says why (review 6231593768).
 pub(crate) fn start_audition(app: &mut App, instance: InstanceId, patch: rawdawg_synthesizer::Patch, source: AuditionSource) -> bool {
+    if !make_way_for_audition(app, instance, &source) {
+        return false;
+    }
+    if let Some(m) = app.synth_mirrors.get_mut(&instance) {
+        let _ = m.set_patch(patch.clone());
+    }
+    app.synth_panel.audition = Some(Audition { instance, patch, source });
+    app.recompile();
+    true
+}
+
+/// What starting an audition on `instance` does before its sound is installed, and whether it may
+/// start (see [`start_audition`]): the edits waiting are settled or the start is refused, the
+/// audition playing ends (on another instrument it shows its kept sound again; the next plan plays
+/// it). The caller then installs the sound: whole (`start_audition`), or live (the morph pad).
+pub(crate) fn make_way_for_audition(app: &mut App, instance: InstanceId, source: &AuditionSource) -> bool {
     app.commit_deferred_edits();
     let own_drag = app.synth_panel.gesture.as_ref().is_some_and(|(i, _)| *i == instance) || super::waveform::edit_in_progress(app);
     if app.midi_dirty.contains_key(&instance) || own_drag {
@@ -84,7 +100,7 @@ pub(crate) fn start_audition(app: &mut App, instance: InstanceId, patch: rawdawg
     }
     super::waveform::drop_pending_table(app, instance);
     if let Some(old) = app.synth_panel.audition.take() {
-        if old.source == AuditionSource::Evolve && source != AuditionSource::Evolve {
+        if old.source == AuditionSource::Evolve && *source != AuditionSource::Evolve {
             // its card is no longer what plays (another card selects itself)
             app.synth_panel.evolve.selected = None;
         }
@@ -93,11 +109,6 @@ pub(crate) fn start_audition(app: &mut App, instance: InstanceId, patch: rawdawg
         }
     }
     app.synth_panel.evolve.preview_trim_db = None;
-    if let Some(m) = app.synth_mirrors.get_mut(&instance) {
-        let _ = m.set_patch(patch.clone());
-    }
-    app.synth_panel.audition = Some(Audition { instance, patch, source });
-    app.recompile();
     true
 }
 

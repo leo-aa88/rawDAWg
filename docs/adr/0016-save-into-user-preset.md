@@ -99,23 +99,34 @@ preset id, author, description and embedded assets. Factory presets stay read-on
   line says why (review 6231593768). The preset browser, Evolve and the keyboard stay usable, and
   every other instrument stays fully editable. No edit commits an audition implicitly.
 - **The morph pad installs what it plays** (review 6231593768). Its audition has a source of its
-  own (`AuditionSource::Morph`). Its first move after any other sound (the instrument's, a card's,
-  a preset's) installs the whole morphed sound, whose structure (layer count, generator kinds) may
-  differ from what played; only moves within its own audition, between compatible corners, reach
-  the running processor live. The live path sends parameters as events, and the table of a
-  changed one-frame wavetable or granular source (built as the synth builds its tables); when that
-  would not leave the running synth playing the morph (a wavetable of several frames, additive
-  partials, the modular graph, another field, numbers compared up to rounding) or the table queue
-  is full, the whole patch is published instead, so what plays is what Freeze keeps (review
-  6231751933). Several frames are not sent live: the synth crossfades a replaced table on its own,
-  whatever Motion plays, so a frame Motion is not on would be heard during the fade (review
-  6232165594). Its parameters go through the reported path (`App::send`, `settle_params`): one the
+  own (`AuditionSource::Morph`). Every move, its first one included (which starts the audition
+  through `make_way_for_audition`), goes live onto the running synth when it can, and the whole
+  morphed sound is installed otherwise: when the synth's state is not known (the engine holds no
+  fingerprint for it, e.g. after a table it never got) or the change is one the live path cannot
+  carry (another structure, such as a card's layer count). After a complete live delivery the
+  synth is recorded as holding the morph, so a plan of the audition (another instrument's audition
+  ending) or of the morph kept by Freeze carries it over: notes sound on through the pad's moves
+  and Freeze (SYN-05, review 6232287901), so a held note sounds on through the move (SYN-05; DSP.md §
+  waveforms: no retrigger). The live path sends parameters as events, and every changed wavetable
+  frame (each into its own slot) and granular source as a table, built as the synth builds its
+  tables; when that would not leave the running synth playing the morph (additive partials, the
+  modular graph, another field, numbers compared up to rounding) or the table queue is full, the
+  whole patch is published instead, so what plays is what Freeze keeps (review 6231751933).
+  - **The synth's table handoff is frame-aware** (`voice.rs`, reviews 6232165594 and 6232287901).
+    Each replaced frame keeps its old table with a fade progress of its own (room for one per
+    frame is allocated when the layer is built: nothing allocates on the audio thread). A read
+    blends old and new only for the frames the Motion position reads, so a frame Motion is not on
+    is never heard while it fades, and frames updated in different callbacks each fade from their
+    own table, without a jump. A frame updated again while it fades keeps fading from its oldest
+    table. Its parameters go through the reported path (`App::send`, `settle_params`): one the
   engine's full queue refuses, or drops, is sent again until the synth reports it applied. A live
   change also drops the synth's fingerprint (`App::live_fingerprints`), so the next plan (Cancel,
   Freeze, a full publish) builds it anew instead of carrying over a synth it changed in place
   (review 6232015963). An audition starting on a synth forgets a wave editor table still waiting to
   reach it (`waveform::drop_pending_table`): the synth is built anew from the auditioned sound, and
-  the waiting table (the project's already) would overwrite it (review 6232165594).
+  the waiting table (the project's already) would overwrite it (review 6232165594). Dropping it also
+  drops the synth's fingerprint: the stroke's commit recorded the synth as holding the edit it
+  never got, so no plan may carry that synth over (review 6232287901).
 - **Save preset asks each time** (owner decision 2): "Replace the sound saved in 👤 My Bass with
   this one? This can't be undone." Nothing is written without **Replace**. The question goes
   away as soon as the instrument no longer links to the preset it names (a Load or an undo since),
@@ -230,6 +241,10 @@ Accepted (recorded, not fixed):
 11. **Prints are kept for the window's life.** One print (32 bytes and its revision's name) per
     revision read or written stays until the window closes. Two different sounds with equal
     prints (a SHA-256 collision) would read as unchanged.
+12. **A morph the live path cannot carry restarts sounding notes.** When the pad's corners differ
+    in additive partials or the modular graph's parameters, a move publishes the whole patch, which
+    rebuilds the synth: notes sounding stop until played again. Wavetable, granular and parameter
+    differences go live (review 6232287901).
 
 ## Alternatives
 
@@ -344,6 +359,11 @@ the code restored); `PROGRESS.md` records the runs.
   live move, after Cancel, and after a move made while the engine's queue was full),
   `a_table_left_waiting_never_reaches_an_audition`,
   `a_morph_move_on_a_frame_motion_is_not_on_stays_silent` (the audio during the change itself),
+  `a_waveform_edit_left_waiting_plays_once_an_audition_of_the_same_sound_starts`,
+  `the_morph_pad_installs_its_sound_whole_on_a_synth_that_missed_an_edit`,
+  `a_held_note_sounds_on_through_a_morph_move_of_several_frames`; `rawdawg-synthesizer`
+  `a_frame_that_motion_does_not_read_is_never_heard_while_it_fades`,
+  `frames_updated_one_after_the_other_each_fade_from_their_own_table`,
   `a_save_that_waited_links_nothing_after_any_load_even_one_that_leaves_the_link_as_it_was`;
   `rawdawg-project` `every_set_of_a_preset_link_is_counted_and_sound_edits_are_not`;
   `evolve_previews_are_level_matched_for_listening_only` also checks the document keeps its

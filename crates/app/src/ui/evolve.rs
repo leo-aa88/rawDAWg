@@ -463,17 +463,31 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 // structure may differ from what played; later moves stay between the compatible
                 // corners, so parameters go live through Param events and waveforms through the
                 // table path, with no processor rebuild
-                let live = match app.synth_panel.audition.as_mut() {
+                let own = match app.synth_panel.audition.as_mut() {
                     Some(a) if a.instance == instance && a.source == AuditionSource::Morph => {
                         a.patch = m.clone();
                         true
                     }
                     _ => false,
                 };
-                let playing = live || super::synth_panel::start_audition(app, instance, m.clone(), AuditionSource::Morph);
-                // what the live path cannot deliver is published whole (the audition holds `m`)
-                if live && !apply_morph_live(app, instance, &m) {
-                    app.recompile();
+                // its first move starts the audition: from what plays now (the kept sound, or
+                // another audition), live too when it can be, so notes sound on (SYN-05)
+                let starting = !own && super::synth_panel::make_way_for_audition(app, instance, &AuditionSource::Morph);
+                if starting {
+                    app.synth_panel.audition = Some(super::synth_panel::Audition { instance, patch: m.clone(), source: AuditionSource::Morph });
+                }
+                let playing = own || starting;
+                // what the live path cannot deliver is published whole (the audition holds `m`);
+                // a first move publishes in any case (an audition ended elsewhere), which carries
+                // this synth over when it took the morph live
+                if playing {
+                    let live = apply_morph_live(app, instance, &m);
+                    if !live && let Some(mirror) = app.synth_mirrors.get_mut(&instance) {
+                        let _ = mirror.set_patch(m.clone());
+                    }
+                    if !live || starting {
+                        app.recompile();
+                    }
                 }
                 if playing {
                     app.synth_panel.evolve.morph_last = Some(m);
@@ -531,10 +545,11 @@ pub(crate) fn make_morph_rack(app: &mut App, instance: InstanceId, corners: [&Pa
 }
 
 /// Apply a morph result live, and whether that delivered all of it: parameters as Param events,
-/// and the table of a changed one-frame wavetable or granular source. A change this cannot carry
-/// (a wavetable of several frames, additive partials, the modular graph, any other field) or a
-/// full table queue returns false: the caller then publishes the whole patch (reviews 6231593768,
-/// 6231751933, 6232165594).
+/// and every changed wavetable frame (each into its own slot) and granular source as a table. A
+/// change this cannot carry (additive partials, the modular graph, any other field) or a full
+/// table queue returns false: the caller then publishes the whole patch, which rebuilds the synth
+/// (sounding notes stop: an accepted limitation of ADR 0016). Reviews 6231593768, 6231751933,
+/// 6232165594, 6232287901.
 fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
     use rawdawg_synthesizer::patch::Generator;
     // the morph is heard at its own level: a variation's level match ends here
@@ -544,9 +559,15 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
     if !app.project.channels.iter().any(|c| c.instrument.id == instance) {
         return false;
     }
+    // only a synth whose state is known is changed in place: one the engine holds no fingerprint
+    // for (a live change that did not complete, a table it never got) is built anew instead
+    if !app.live_fingerprints.contains_key(&instance) {
+        return false;
+    }
     // the running synth is changed in place from here: the engine must not take it for the
     // sound it was built from (a Cancel, or a full publish of that sound, would carry it over
-    // with the morph's changes in it), so the next plan builds it anew (review 6232015963)
+    // with the morph's changes in it), so the next plan builds it anew (review 6232015963),
+    // unless the change completes (below)
     app.live_fingerprints.remove(&instance);
     // (layer, frame, cycle, remove DC) of each table to send
     let mut tables: Vec<(usize, usize, Vec<f32>, bool)> = Vec::new();
@@ -570,11 +591,11 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
         for (li, layer) in m.layers.iter().enumerate() {
             let Some(running) = delivered.layers.get_mut(li) else { continue };
             match (&mut running.generator, &layer.generator) {
-                // a wavetable of one frame only: the synth crossfades a replaced table on its own,
-                // whatever Motion plays, so a frame Motion is not on would be heard during the fade
-                // (review 6232165594); a morph of several frames is published whole
+                // every changed frame into its own slot: the synth fades each frame from its own
+                // old table and plays only the frames Motion reads (voice.rs), so sounding notes
+                // go on through the move (SYN-05; reviews 6232165594, 6232287901)
                 (Generator::Wavetable { cycle, frames, remove_dc, .. }, Generator::Wavetable { cycle: c2, frames: f2, remove_dc: dc2, .. })
-                    if frames.len() == f2.len() && f2.len() <= 1 && remove_dc == dc2 =>
+                    if frames.len() == f2.len() && remove_dc == dc2 =>
                 {
                     if f2.is_empty() {
                         if cycle != c2 {
@@ -621,6 +642,10 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
             return false;
         }
     }
+    // all of it is on its way to the running synth (parameters until a report says applied):
+    // it holds the morph as the engine plays the audition, so a plan of that audition (or of the
+    // morph kept by Freeze) carries it over, with its sounding notes
+    app.live_fingerprints.insert(instance, rawdawg_audio_engine::fingerprint_state(rawdawg_synthesizer::TYPE_ID, &serde_json::to_value(m).unwrap_or_default()));
     true
 }
 

@@ -166,9 +166,20 @@ fn send_table(app: &mut App, instance: InstanceId, layer: usize, frame: usize, t
 /// Forget a table still waiting to reach `instance`'s synth: an audition starting there builds
 /// that synth anew from the auditioned sound, which the table (cut from the sound it replaces)
 /// must not reach (review 6232165594). The waiting edit is the project's already (an audition
-/// starts only after a stroke ended), so the synth gets it back when it plays the project again.
+/// starts only after a stroke ended), but the running synth never got it, though its commit
+/// recorded that it did: the synth's fingerprint goes too, so no plan carries it over and the
+/// next one builds it from the sound with the edit (review 6232287901).
 pub(crate) fn drop_pending_table(app: &mut App, instance: InstanceId) {
-    app.synth_panel.waveform.pending_table.take_if(|(i, ..)| *i == instance);
+    if app.synth_panel.waveform.pending_table.take_if(|(i, ..)| *i == instance).is_some() {
+        app.live_fingerprints.remove(&instance);
+    }
+}
+
+/// Commit a stroke on `instance`'s wave as a release of the brush does (`before`: the state it
+/// started from); tests use it with [`apply_cycle_live`].
+#[cfg(test)]
+pub(crate) fn commit_stroke(app: &mut App, instance: InstanceId, before: &[u8]) {
+    commit(app, instance, before);
 }
 
 /// Retry a pending table send (called every frame).

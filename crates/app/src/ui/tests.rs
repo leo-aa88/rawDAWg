@@ -3655,6 +3655,128 @@ fn a_table_left_waiting_never_reaches_an_audition() {
 }
 
 #[test]
+fn a_waveform_edit_left_waiting_plays_once_an_audition_of_the_same_sound_starts() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    // the kept sound: a silent one-frame wavetable
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    // a brush stroke turns it into a sine while the synth's table queue is full: committed (the
+    // commit records that the synth holds it), its table still waiting
+    h.audio_held = true;
+    // (filled with silent tables: only the stroke's own table carries the sine)
+    let table = h.app.synth_panel.waveform_builder().build(&vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN], true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    let before = h.app.synth_mirrors[&instance].save_state();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    let edited = h.app.synth_mirrors[&instance].patch().clone();
+    let kept = h.app.project.channels[0].instrument.state.clone();
+    let committed = rawdawg_audio_engine::fingerprint_state(rawdawg_synthesizer::TYPE_ID, &kept);
+    assert_eq!(h.app.live_fingerprints.get(&instance), Some(&committed), "recorded as held by the synth (which never got it)");
+    // an audition of that very sound. (A stroke's commit writes its state as the synth saves it,
+    // an audition as the patch serializes: their numbers print differently, so the two never share
+    // a fingerprint by themselves. The case where they do, which a carry-over needs, is set up
+    // here: the synth recorded as holding exactly what the audition plays.)
+    let overlay = rawdawg_audio_engine::fingerprint_state(rawdawg_synthesizer::TYPE_ID, &serde_json::to_value(&edited).unwrap());
+    h.app.live_fingerprints.insert(instance, overlay);
+    assert!(super::synth_panel::start_audition(&mut h.app, instance, edited, super::synth_panel::AuditionSource::Evolve));
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "the audition plays the edited sine, not the synth that missed it");
+    super::evolve::cancel_preview(&mut h.app);
+    h.frame(vec![]);
+    assert!(rms(&h.listen_loop()) > 0.01, "and so does the kept sound after Cancel");
+}
+
+#[test]
+fn the_morph_pad_installs_its_sound_whole_on_a_synth_that_missed_an_edit() {
+    use rawdawg_dsp::math::rms;
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN]], 0.0));
+    play_a_held_note(&mut h);
+    assert!(rms(&h.listen_loop()) < 1e-3, "silent");
+    // a stroke turns the wave into a sine while the table queue is full (filled with silence)
+    h.audio_held = true;
+    let table = h.app.synth_panel.waveform_builder().build(&vec![0.0; rawdawg_dsp::wavetable::CYCLE_LEN], true);
+    while h.app.table_senders.get_mut(&instance).unwrap().send(0, 0, Box::new(table.clone())).is_ok() {}
+    let before = h.app.synth_mirrors[&instance].save_state();
+    super::waveform::apply_cycle_live(&mut h.app, instance, 0, &sine_cycle());
+    super::waveform::commit_stroke(&mut h.app, instance, &before);
+    // morph corners with that very wave: the pad's first move changes no frame of it
+    let edited = h.app.synth_mirrors[&instance].patch().clone();
+    h.app.synth_panel.evolve.morph_corners = [Some(edited.clone()), Some(edited.clone()), Some(edited.clone()), Some(edited)];
+    h.app.synth_panel.evolve.show_morph = true;
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    // dragged past A's corner: exactly A's wave (a blend inside the pad differs in the last bits)
+    let near_a = egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0);
+    pause(&mut h);
+    h.move_to(near_a);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![egui::Event::PointerMoved(near_a - egui::vec2(60.0, 60.0))]);
+    h.frame(vec![egui::Event::PointerButton { pos: near_a - egui::vec2(60.0, 60.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    assert_eq!(h.app.synth_panel.evolve.morph_xy, (0.0, 0.0));
+    assert!(h.app.synth_panel.audition.is_some(), "the pad plays");
+    // the brush's waiting table was dropped as the audition started: the synth, which never got
+    // it, is built anew with the morph (nothing to send live would have left it silent)
+    h.audio_held = false;
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(rms(&h.listen_loop()) > 0.01, "the morph (the sine) is heard");
+}
+
+#[test]
+fn a_held_note_sounds_on_through_a_morph_move_of_several_frames() {
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let channel = h.app.project.channels[0].id;
+    let base = h.app.synth_mirrors[&instance].patch().clone();
+    // two frames at Motion 100%: a sine in A's second frame, a square in the other corners'
+    let square: Vec<f32> = sine_cycle().iter().map(|s| s.signum() * 0.7).collect();
+    let corner = |second: Vec<f32>| Some(wavetable_sound(&base, vec![sine_cycle(), second], 1.0));
+    h.app.synth_panel.evolve.morph_corners = [corner(sine_cycle()), corner(square.clone()), corner(square.clone()), corner(square)];
+    h.app.synth_panel.evolve.show_morph = true;
+    // the kept sound has the corners' structure (it is A's)
+    super::synth_panel::commit_patch(&mut h.app, instance, wavetable_sound(&base, vec![sine_cycle(), sine_cycle()], 1.0));
+    h.frame(vec![]);
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, near_d) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
+    // a key held on the on-screen keyboard
+    h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 60, 0.9) });
+    let block_rms = |audio: &[f32]| audio.chunks(2 * BLOCK).map(rawdawg_dsp::math::rms).collect::<Vec<f32>>();
+    let held = block_rms(&h.play_blocks(80));
+    let level = held[40..].iter().copied().fold(f32::MAX, f32::min);
+    assert!(level > 0.01, "the note sounds: {level}");
+    // the pad's first move (it starts the audition), then a move toward D that changes the
+    // second frame, then Freeze: the note sounds on through each, without a new Note On
+    for (what, click) in [("the first move", Some(near_a)), ("a move toward D", Some(near_d)), ("Freeze", None)] {
+        pause(&mut h);
+        h.audio_held = true;
+        match click {
+            Some(at) => h.click_at(at, egui::PointerButton::Primary),
+            None => press(&mut h, "Freeze as current sound"),
+        }
+        h.audio_held = false;
+        let through = block_rms(&h.play_blocks(80));
+        let quietest = through.iter().copied().fold(f32::MAX, f32::min);
+        assert!(quietest > level * 0.3, "the note sounds on through {what}: quietest block {quietest} (held at {level})");
+    }
+    assert!(h.app.synth_panel.audition.is_none(), "kept by Freeze");
+}
+
+#[test]
 fn a_morph_move_on_a_frame_motion_is_not_on_stays_silent() {
     let mut h = Harness::with_engine();
     h.app.editor_view = EditorView::Synth;
