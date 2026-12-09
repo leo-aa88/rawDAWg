@@ -590,6 +590,14 @@ impl Harness {
         node.bounds().map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))).unwrap_or(egui::Rect::NOTHING)
     }
 
+    /// The label of the main window's widget that has the keyboard, as a screen reader reads it.
+    fn main_focus(&mut self) -> Option<String> {
+        self.ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
+        update.nodes.into_iter().find(|(id, _)| *id == update.focus).and_then(|(_, n)| n.label().map(str::to_owned))
+    }
+
     fn accessibility_nodes(&mut self) -> Vec<egui::accesskit::Node> {
         self.ctx.enable_accesskit();
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
@@ -7352,7 +7360,7 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     assert!(h.app.history.is_dirty() && h.app.history.can_undo());
     // again, discarding: B opens, locked; A's lock is released
     click(&mut h, "B.rawdawg");
-    click(&mut h, "Discard and open");
+    answer(&mut h, "Discard and open");
     assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(b.as_path()), 2));
     assert!(locked(&b), "the project opened from the list is locked");
     assert!(!locked(&a), "the one left is not");
@@ -7377,7 +7385,7 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     h.app.new_project();
     add_note(&mut h, 0);
     h.app.request_open(a.clone());
-    click(&mut h, "Save and open");
+    answer(&mut h, "Save and open");
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
     h.settle_save_as();
     h.app.files.save_as.name = root.join("Fresh").display().to_string();
@@ -7501,7 +7509,7 @@ fn save_as_a_failed_discard_and_open_and_a_failed_reopen_keep_what_they_must() {
     add_note(&mut h, 0);
     h.app.autosave_now(&a);
     h.app.request_open(bad.clone());
-    click(&mut h, "Discard and open");
+    answer(&mut h, "Discard and open");
     assert_eq!(h.app.project_path.as_ref(), Some(&a));
     assert_eq!(note_count(&h), 2, "the edit is still here");
     assert_eq!(autosave_count(&a), 1, "and its autosave");
@@ -7627,7 +7635,7 @@ fn save_and_open_or_close_on_a_read_only_project_keeps_the_prompt_and_says_why()
     h.app.open_project_checked(a.clone());
     add_note(&mut h, 0);
     h.app.request_open(b.clone());
-    click(&mut h, "Save and open");
+    answer(&mut h, "Save and open");
     assert!(h.app.files.open_prompt.is_some(), "the prompt stays");
     assert_eq!(h.app.project_path.as_ref(), Some(&a));
     h.frame(vec![]);
@@ -7782,6 +7790,16 @@ fn click(h: &mut Harness, label: &str) {
     let r = h.drawn_nodes().into_iter().find(|(t, _)| t == label).map(|(_, r)| r).unwrap_or_else(|| panic!("{label:?} not drawn"));
     h.click_at(r.center(), egui::PointerButton::Primary);
     h.settle_workers();
+}
+
+/// Answer the main window's question about opening another project: its two answers that leave
+/// the project are armed `QUESTION_READY_AFTER` after it appeared (frames of 1/60 s until then).
+fn answer(h: &mut Harness, label: &str) {
+    h.settle_workers();
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    click(h, label);
 }
 
 /// This machine's name as the lock records it.
@@ -9661,7 +9679,7 @@ fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() 
     let synth = *h.app.synth_mirrors.keys().next().expect("the synth channel");
     let before = h.app.project.instance(synth).unwrap().state.clone();
     h.app.request_open(old.clone());
-    click(&mut h, "Save and open");
+    answer(&mut h, "Save and open");
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
     h.settle_save_as();
     let release = gated_saves(&mut h);
@@ -9678,7 +9696,49 @@ fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() 
     assert!(h.app.midi_dirty.is_empty() && h.app.history.is_dirty());
     assert_eq!(h.app.files.open_prompt.as_deref(), Some(old.as_path()), "asked again");
     assert!(h.drawn_texts().iter().any(|t| t.starts_with("Changes came in while saving")));
-    click(&mut h, "Save and open");
+    // the question asked again takes the care the first one took: a click on Discard and open
+    // right after it appeared answers nothing, Cancel has the keyboard, and Enter on Discard
+    // and open (Tab to it) answers no
+    let kept = |h: &mut Harness, why: &str| {
+        assert_eq!((h.app.project_path.as_deref(), h.app.history.is_dirty()), (Some(first.as_path()), true), "{why}");
+        assert!(!locked(&old), "{why}");
+    };
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel"), "Cancel has the keyboard");
+    click(&mut h, "Discard and open");
+    kept(&mut h, "a click before the answers were armed");
+    assert!(h.app.files.open_prompt.is_some(), "still asked");
+    click(&mut h, "Cancel");
+    assert!(h.app.files.open_prompt.is_none());
+    let shift_tab = |h: &mut Harness| {
+        h.key_event(egui::Key::Tab, true, false, egui::Modifiers::SHIFT);
+        h.key_event(egui::Key::Tab, false, false, egui::Modifiers::SHIFT);
+        h.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    };
+    h.app.request_open(old.clone());
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel"), "asked afresh: Cancel has the keyboard again");
+    shift_tab(&mut h);
+    assert_eq!(h.main_focus().as_deref(), Some("Discard and open"));
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    kept(&mut h, "Enter on Discard and open");
+    assert!(h.app.files.open_prompt.is_none(), "Enter answered no");
+    // and Enter on Save and open saves nothing
+    let on_disk = std::fs::read(first.join("project.json")).unwrap();
+    h.app.request_open(old.clone());
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    shift_tab(&mut h);
+    shift_tab(&mut h);
+    assert_eq!(h.main_focus().as_deref(), Some("Save and open"));
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    kept(&mut h, "Enter on Save and open");
+    assert_eq!(std::fs::read(first.join("project.json")).unwrap(), on_disk, "nothing was saved");
+    assert!(h.app.files.open_prompt.is_none(), "Enter answered no");
+    h.app.request_open(old.clone());
+    answer(&mut h, "Save and open");
     assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
     let saved = rawdawg_project::load_project_dir(&first).unwrap();
     assert_ne!(saved.instance(synth).unwrap().state, before, "saved with the change");
@@ -11416,14 +11476,14 @@ fn a_choice_replaced_while_its_save_as_runs_stays_refused_on_every_retry() {
     // B replaced meanwhile: every Discard and open is refused, and the late edit stays
     replace_with_another_project(&b);
     for attempt in 0..2 {
-        click(&mut h, "Discard and open");
+        answer(&mut h, "Discard and open");
         assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()), "attempt {attempt}: {}", h.app.status_line);
         assert!(h.app.history.is_dirty(), "attempt {attempt}: the late edit is kept");
         assert!(h.app.status_line.contains("another project is there now"), "attempt {attempt}: {}", h.app.status_line);
         assert!(!locked(&b), "attempt {attempt}");
     }
     // and Save and open saves (as asked) and still does not open it
-    click(&mut h, "Save and open");
+    answer(&mut h, "Save and open");
     assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()));
     assert!(!h.app.history.is_dirty(), "the late edit is saved");
     assert!(h.app.status_line.starts_with("Your project is saved.") && h.app.status_line.contains("another project is there now"), "{}", h.app.status_line);
@@ -11522,6 +11582,37 @@ fn save_and_open_for_a_project_an_interrupted_save_as_left_missing_shows_its_cop
     assert!(h.node("Left over from an interrupted Save As").is_some() && [&aside, &copy].iter().all(|d| texts.iter().any(|t| t.contains(&d.display().to_string()))), "{texts:?}");
     assert!(h.app.status_line.starts_with("Your project is saved."), "{}", h.app.status_line);
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn save_and_open_goes_on_only_after_a_save_that_happened() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-save-and-open-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    let b = saved_song(&root, "B", 2, 3);
+    let mut h = Harness::new(None);
+    // the Open window drawn inside the main window, which then stays usable
+    h.ctx.set_embed_viewports(true);
+    h.app.request_open(a.clone());
+    add_note(&mut h, 960);
+    open_window_from_the_menu(&mut h);
+    click(&mut h, "B.rawdawg");
+    click(&mut h, "Open");
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some(), "asked first");
+    // A saved from the main window meanwhile: clean, and the question still up
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert!(!h.app.history.is_dirty() && h.app.files.open_prompt.is_some(), "{}", h.app.status_line);
+    // A's folder goes away (a drive disconnected), then Save and open: that save fails, so B is
+    // not opened, and nothing says A is saved
+    std::fs::rename(&a, root.join("A, elsewhere")).unwrap();
+    answer(&mut h, "Save and open");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "B was not opened: {}", h.app.status_line);
+    assert!(!locked(&b));
+    assert!(h.app.status_line.starts_with("Save failed") && !h.app.status_line.contains("Your project is saved"), "{}", h.app.status_line);
+    assert!(h.app.files.open_prompt.is_some(), "the question stays, saying why");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

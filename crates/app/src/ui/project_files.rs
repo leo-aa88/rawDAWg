@@ -50,6 +50,17 @@ impl std::ops::Deref for OpenChoice {
     }
 }
 
+/// What a Save (`save_project_checked`) did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveResult {
+    /// Written to the project's folder: what was unsaved is saved.
+    Saved,
+    /// A project never saved: Save As was opened to choose where (it saves later, or not).
+    SaveAsOpened,
+    /// Refused or failed (the status line says why): nothing was written.
+    NotSaved,
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectFilesState {
     pub dialog: Option<FileDialog>,
@@ -66,6 +77,11 @@ pub(crate) struct ProjectFilesState {
     pub close_after_save: bool,
     /// A project to open once the user answered what happens to unsaved changes.
     pub open_prompt: Option<OpenChoice>,
+    /// When the main window's question about `open_prompt` was first drawn (its clock): its two
+    /// answers that leave the project take a deliberate act only `QUESTION_READY_AFTER` later.
+    pub open_prompt_shown_at: Option<f64>,
+    /// Cancel of that question has been given the keyboard (once, when it appears).
+    pub open_prompt_focused: bool,
     /// "Save and open" opened Save As: open this once that save succeeds.
     pub open_after_save: Option<OpenChoice>,
     /// The recovery offer is for never-saved projects of an earlier session (found at start).
@@ -267,24 +283,28 @@ impl App {
             return OpenRequest::Waiting;
         }
         self.files.open_prompt = None;
-        self.save_project_checked();
-        if !self.history.is_dirty() {
-            if self.open_choice_checked(next) {
-                OpenRequest::Opened
-            } else {
-                // (the save is done, as asked; the open is what did not happen)
-                self.status_line = format!("Your project is saved. {}", self.status_line);
-                OpenRequest::Failed
+        // on what this save did, not on a clean history (that may be from an earlier save)
+        match self.save_project_checked() {
+            SaveResult::Saved => {
+                if self.open_choice_checked(next) {
+                    OpenRequest::Opened
+                } else {
+                    // (the save is done, as asked; the open is what did not happen)
+                    self.status_line = format!("Your project is saved. {}", self.status_line);
+                    OpenRequest::Failed
+                }
             }
-        } else if self.files.dialog == Some(FileDialog::SaveAs) {
             // a never-saved project: open once Save As succeeds (the same request, its id kept)
-            self.files.open_after_save = Some(next);
-            OpenRequest::Waiting
-        } else {
+            SaveResult::SaveAsOpened => {
+                self.files.open_after_save = Some(next);
+                OpenRequest::Waiting
+            }
             // not saved (read-only, or the save failed): stay, and say why
-            self.files.open_prompt = Some(next);
-            self.files.prompt_note = Some(self.status_line.clone());
-            OpenRequest::Waiting
+            SaveResult::NotSaved => {
+                self.files.open_prompt = Some(next);
+                self.files.prompt_note = Some(self.status_line.clone());
+                OpenRequest::Waiting
+            }
         }
     }
 
@@ -647,14 +667,14 @@ impl App {
     }
 
     /// Save to the current folder (revision stamped; autosaves cleared on success).
-    pub(crate) fn save_project_checked(&mut self) {
+    pub(crate) fn save_project_checked(&mut self) -> SaveResult {
         // one save at a time: a Save As running (its trash step included) holds every other save
         if self.saving_blocks() || self.recording_blocks() {
-            return;
+            return SaveResult::NotSaved;
         }
         if let Some(r) = &self.files.read_only {
             self.status_line = format!("Read-only: {r} — take over the lock to save");
-            return;
+            return SaveResult::NotSaved;
         }
         // what a controller or a plugin window changed last is saved too
         self.commit_deferred_edits();
@@ -662,7 +682,7 @@ impl App {
         let Some(path) = self.project_path.clone().filter(|_| !self.is_never_saved()) else {
             // never the per-user folder, nor a path typed for something else
             self.open_save_as();
-            return;
+            return if self.files.dialog == Some(FileDialog::SaveAs) { SaveResult::SaveAsOpened } else { SaveResult::NotSaved };
         };
         let revision = self.history.revision();
         self.project.revision = revision;
@@ -673,9 +693,16 @@ impl App {
                 self.forget_session_autosaves();
                 self.files.last_autosave_note = None;
                 self.status_line = format!("Saved {}", path.display());
+                SaveResult::Saved
             }
-            Err(_) if !path.is_dir() => self.status_line = format!("Save failed: the project folder {} is gone; use File › Save As… to keep your work", path.display()),
-            Err(e) => self.status_line = format!("Save failed: {e}"),
+            Err(_) if !path.is_dir() => {
+                self.status_line = format!("Save failed: the project folder {} is gone; use File › Save As… to keep your work", path.display());
+                SaveResult::NotSaved
+            }
+            Err(e) => {
+                self.status_line = format!("Save failed: {e}");
+                SaveResult::NotSaved
+            }
         }
     }
 
@@ -1690,25 +1717,55 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         let name = next.file_name().map_or_else(|| next.display().to_string(), |n| n.to_string_lossy().into_owned());
         egui::Window::new("Unsaved changes").id(egui::Id::unique("open-unsaved-prompt")).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(format!("Save the current project before opening {name}?"));
+            // the rule of the Open window's question (and of Save As's Replace): Cancel has the
+            // keyboard; the two answers that leave the project take only a deliberate act (a
+            // click, Space on the button, an accessibility tool's click), and only a moment
+            // after the question appeared; Enter on them answers no
+            let ready = super::file_window::question_ready(ui, &mut app.files.open_prompt_shown_at);
+            let focus = !std::mem::replace(&mut app.files.open_prompt_focused, true);
+            let mut cancel = false;
             ui.horizontal(|ui| {
-                // a recording that started while the prompt was open: nothing is saved or
-                // opened until it is in (checked before anything is changed)
-                if ui.button("Save and open").clicked() && !prompt_waits_for_recording(app) {
-                    app.save_and_open(next.clone());
+                let save = ui.add_enabled(ready, egui::Button::new("Save and open"));
+                match super::file_window::answered(ui, &save, ready) {
+                    // a recording that started while the prompt was open: nothing is saved or
+                    // opened until it is in (checked before anything is changed)
+                    super::file_window::Answered::Chosen => {
+                        if !prompt_waits_for_recording(app) {
+                            app.save_and_open(next.clone());
+                        }
+                    }
+                    super::file_window::Answered::Declined => cancel = true,
+                    super::file_window::Answered::No => {}
                 }
-                // the current work goes only once the other project opened (see open_project_checked)
-                if ui.button("Discard and open").clicked() && !app.open_choice_checked(next.clone()) {
-                    app.files.open_prompt = Some(next.clone());
-                    app.files.prompt_note = Some(app.status_line.clone());
+                // the current work goes only once the other project opened (see open_choice_checked)
+                let discard = ui.add_enabled(ready, egui::Button::new("Discard and open"));
+                match super::file_window::answered(ui, &discard, ready) {
+                    super::file_window::Answered::Chosen => {
+                        if !app.open_choice_checked(next.clone()) {
+                            app.files.open_prompt = Some(next.clone());
+                            app.files.prompt_note = Some(app.status_line.clone());
+                        }
+                    }
+                    super::file_window::Answered::Declined => cancel = true,
+                    super::file_window::Answered::No => {}
                 }
-                if ui.button("Cancel").clicked() {
-                    app.files.open_prompt = None;
+                let no = ui.button("Cancel");
+                if focus {
+                    no.request_focus();
                 }
+                cancel |= no.clicked();
             });
+            if cancel {
+                app.files.open_prompt = None;
+            }
             if let Some(n) = &app.files.prompt_note {
                 ui.colored_label(theme::WARNING, n);
             }
         });
+    } else {
+        // (the next question is armed afresh, and gives Cancel the keyboard again)
+        app.files.open_prompt_shown_at = None;
+        app.files.open_prompt_focused = false;
     }
     // ---- rename the project
     if let Some(mut name) = app.files.rename.clone() {

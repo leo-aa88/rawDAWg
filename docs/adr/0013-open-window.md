@@ -71,9 +71,11 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   moved away, another put there) is refused with "another project is there now", every time,
   and the user chooses again. **Discard and open** then changes nothing. **Save and open** does
   what it says in that order: it saves (as asked; through Save As for a project never saved),
-  then opens through the same checked open, which refuses a replaced project and finds the
-  leftovers of an interrupted Save As there; the save stands and the status line says "Your
-  project is saved." before the reason the open did not happen. (Checking the chosen project
+  and only on that save's own result (`SaveResult::Saved`, never a history that was clean
+  before: a failed save keeps the question with its reason) opens through the same checked
+  open, which refuses a replaced project and finds the leftovers of an interrupted Save As
+  there; the save stands and the status line says "Your project is saved." before the reason
+  the open did not happen. (Checking the chosen project
   before saving would read its manifest on the UI thread and keep the open's own failure
   handling from it; the save is the user's own answer.) A recent project and typed text carry
   no id: they open what is at that path when they are opened.
@@ -83,8 +85,10 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   it was asked for.
 - **Unsaved changes.** `request_open` asks as before (`files.open_prompt`). While the Open
   window is open the question is drawn **in it**, in place of the bottom row, and owns the
-  window's input; otherwise in the main window as before. Cancel has the keyboard when the
-  question appears; Escape answers Cancel, and so does Enter on any of the three buttons (Enter
+  window's input; otherwise in the main window, as before, with the same rule for its answers
+  (the question about a choice made in the window comes back there after a "Save and open"
+  through Save As saw changes come in; one rule for both places). Cancel has the keyboard when
+  the question appears; Escape answers Cancel, and so does Enter on any of the three buttons (Enter
   never chooses an answer). **Save and open** and **Discard and open** take only a deliberate act (a
   pointer click, Space pressed anew on the button, an accessibility tool's click), and only
   0.7 s after the question appeared (`QUESTION_READY_AFTER`, the rule of Save As's Replace): the
@@ -118,8 +122,9 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
 ## Scope
 
 **Changes:** how File › Open… (and `--ui-preset open-dialog`) lets the user choose a project;
-where the unsaved-changes question is drawn while that window is open; `save_as.rs` split into a
-shared part and its own.
+where the unsaved-changes question is drawn while that window is open, and how its answers are
+taken wherever it is drawn (also the question the main window asks for Browser › Projects and
+after a Save As: owner review 6251683628); `save_as.rs` split into a shared part and its own.
 
 **Leaves untouched:** `open_project_checked`, `open_project`, the project lock, recovery and
 autosaves, the leftover notice's contents, the recent list's contents, Browser › Projects,
@@ -134,8 +139,8 @@ the preferences' schema, the project format.
    anything on disk. (A successful open writes what it wrote before: the lock, the preferences.)
 3. **Unsaved work is never dropped or written unasked.** Only a deliberate act on **Discard and
    open** or **Save and open**, after the question has been up for `QUESTION_READY_AFTER`,
-   answers it; Enter, Escape, a held key, and the later clicks of a double or triple click (on
-   **Open** or on a row) do not.
+   answers it, in the Open window and in the main window alike; Enter, Escape, a held key, and
+   the later clicks of a double or triple click (on **Open** or on a row) do not.
 4. **A choice that does not open changes nothing** but the save the user asked for. After a
    cancelled, refused or failed open the current project, its path, lock, history, session
    autosaves and Compare state are what they were, except after **Save and open**: its save is
