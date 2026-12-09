@@ -93,11 +93,6 @@ pub(crate) struct OpenState {
     /// for this folder and text.
     resolve_job: Option<((PathBuf, String), mpsc::Receiver<OpenTarget>)>,
     pub resolve: Resolve,
-    /// When the unsaved-changes question was first drawn (the window's clock): its answers
-    /// other than Cancel take a click only `QUESTION_READY_AFTER` later.
-    question_shown_at: Option<f64>,
-    /// Give Cancel the keyboard once, when the question appears.
-    question_focus: bool,
 }
 
 impl Default for OpenState {
@@ -109,8 +104,6 @@ impl Default for OpenState {
             chosen: None,
             resolve_job: None,
             resolve: std::sync::Arc::new(file_browser::resolve_open),
-            question_shown_at: None,
-            question_focus: true,
         }
     }
 }
@@ -190,8 +183,6 @@ impl App {
         st.text.clear();
         st.chosen = None;
         st.resolve_job = None;
-        st.question_shown_at = None;
-        st.question_focus = true;
         st.browser.start(start, recent, parent);
         st.browser.take_moved();
         self.files.error = None;
@@ -360,10 +351,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
     let asking = app.files.open_prompt.is_some();
-    if !asking {
-        st.question_shown_at = None;
-        st.question_focus = true;
-    }
     // while the question is open or a lookup runs, the folder and the text stay as they are
     let browsing = !asking && st.resolve_job.is_none();
     // (no folder yet while the one to start in is looked up: nothing to go up from)
@@ -529,7 +516,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, just_opened: bool, browsing: bo
 /// Escape answer no, and the two answers that leave the project take only a deliberate act a
 /// moment after the question appeared (it is drawn where Open was).
 fn question_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
-    let next = app.files.open_prompt.clone()?;
+    let next = app.files.open_prompt.as_ref()?.choice.clone();
     let mut action = None;
     let mut cancel = false;
     ui.add_space(6.0);
@@ -538,9 +525,8 @@ fn question_row(app: &mut App, ui: &mut egui::Ui) -> Option<Action> {
     if let Some(n) = &app.files.prompt_note {
         ui.colored_label(theme::WARNING, n);
     }
-    let st = &mut app.files.open;
-    let focus = std::mem::take(&mut st.question_focus);
-    let ready = file_window::question_ready(ui, &mut st.question_shown_at);
+    // (this question's own arming: one that replaced another on screen waits again)
+    let (ready, focus) = app.files.open_prompt.as_mut().map_or((false, false), |p| p.arming(ui));
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let save = ui.add_enabled(ready, egui::Button::new("Save and open"));

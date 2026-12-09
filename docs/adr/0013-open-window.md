@@ -93,7 +93,11 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   pointer click, Space pressed anew on the button, an accessibility tool's click), and only
   0.7 s after the question appeared (`QUESTION_READY_AFTER`, the rule of Save As's Replace): the
   question is drawn where **Open** was, one answer throws work away and the other writes over
-  the saved project. The question ends with its window, also where the window is embedded and
+  the saved project. That moment and Cancel's keyboard belong to each question put, not to the
+  window showing it (`OpenPrompt`: the request with its own arming): a new request that takes
+  the place of the question on screen (another project chosen in Browser › Projects meanwhile),
+  or the same request asked again with a reason (a save or an open that did not happen), waits
+  its own 0.7 s and gives Cancel the keyboard again. The question ends with its window, also where the window is embedded and
   another file dialog (New, Save As) takes its place.
 - **After the choice.** Opened: the window closes, and the read-only notice, the recovery offer
   and the leftover notice appear in the main window as before. Refused (a recording, a save
@@ -140,7 +144,9 @@ the preferences' schema, the project format.
 3. **Unsaved work is never dropped or written unasked.** Only a deliberate act on **Discard and
    open** or **Save and open**, after the question has been up for `QUESTION_READY_AFTER`,
    answers it, in the Open window and in the main window alike; Enter, Escape, a held key, and
-   the later clicks of a double or triple click (on **Open** or on a row) do not.
+   the later clicks of a double or triple click (on **Open** or on a row) do not. The time counts
+   from when that question about that request was first drawn: a question that replaced
+   another one on screen, or was asked again, starts its own.
 4. **A choice that does not open changes nothing** but the save the user asked for. After a
    cancelled, refused or failed open the current project, its path, lock, history, session
    autosaves and Compare state are what they were, except after **Save and open**: its save is
@@ -152,10 +158,12 @@ the preferences' schema, the project format.
    and opens nothing.
 6. **The main window waits.** While the Open window is an OS window, the main window takes no
    edit, shortcut, typed note or dropped file; held notes are released; playback goes on. A
-   frame's keys and dropped files are taken as the main window was when the frame began: a file
-   dropped, or a key of the typing keyboard pressed, in the frame whose Escape closes the window
-   is not imported or played (egui keeps that frame's pointer behind the modal layer of the
-   frame before). **Cancel Open** wins over an open the
+   frame's keys (shortcuts and the typing keyboard) and dropped files are taken as the main
+   window was when the frame began, for Open and Save As alike: a file dropped, or a key of the
+   typing keyboard pressed, in the frame whose Escape closes the window is not imported or
+   played, and a shortcut (Ctrl+Z, Space, F6–F9) in the frame in which a Save As finishes does
+   not reach the project just saved; Escape in such a frame is the waiting window's Cancel and
+   nothing else (egui keeps that frame's pointer behind the modal layer of the frame before). **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
 7. **Save As is unchanged**, except for three defects of the shared browser that it had on
    `main` and that are fixed for both windows: Enter in the name field was also taken by the
@@ -223,8 +231,10 @@ suite passes with field-path renames only. An independent review of the first co
 this document (2026-12-01) and the owner's review 6246066074 (2026-12-08: typed `..` after a
 link, a recent project opened by its text, a listed project replaced before it opened, a
 lookup winning over **Cancel Open**, files dropped on the waiting main window, the documents
-folder read on the UI thread) found the defects recorded in `PROGRESS.md` ("File › Open
-window"); their fixes are part of this decision's text above, each with a test that fails
+folder read on the UI thread) and its later reviews (6248809107 to 6254018862: one request
+value through Save As and its retries, Enter on the main window's question, a save result, a
+question replacing another on screen armed afresh, shortcuts in the frame a Save As finishes)
+found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.
 

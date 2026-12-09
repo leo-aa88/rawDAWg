@@ -1520,18 +1520,31 @@ impl App {
         }
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+    /// `waiting`: a file window held the main window as this frame began. This frame's keys are
+    /// then not the editor's, also when that window closed earlier in the frame (a Save As that
+    /// finished, its answer taken before this): only Escape counts, as that window's Cancel.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, waiting: bool) {
         // Escape (a fresh press: holding it does not close one dialog after the other) cancels,
         // in this order: an editor gesture (the editor takes it), an open menu or list (egui
         // closes it), the frontmost dialog (also while its text field has the focus); with none
         // of those it is the panic key below
         let fresh_escape = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })));
         let gesture = self.piano_roll.gesture_active() || self.playlist.gesture_active() || self.automation.gesture_active();
-        if fresh_escape && !gesture && !egui::Popup::is_any_open(ctx) && self.close_top_dialog(ctx) {
+        let escape_cancels = fresh_escape && !gesture && !egui::Popup::is_any_open(ctx);
+        if waiting {
+            // Cancel of the file window that held the main window, if it is still open (once
+            // it closed in this frame, the press meant for it closes nothing else)
+            if escape_cancels && self.file_window_blocks_main_window(ctx) {
+                self.cancel_file_dialog();
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            }
+            return;
+        }
+        if escape_cancels && self.close_top_dialog(ctx) {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             return;
         }
-        // Save As or Open in its own window: no shortcuts here meanwhile (Escape above closed it)
+        // Save As or Open opened in its own window during this frame: no shortcuts here either
         if self.file_window_blocks_main_window(ctx) {
             return;
         }
@@ -2889,7 +2902,7 @@ impl App {
         self.poll_project_files(ctx);
         self.poll_plugins();
         self.poll_plugin_editors(ctx);
-        self.handle_shortcuts(ctx);
+        self.handle_shortcuts(ctx, waiting);
         self.handle_typing(ctx, waiting);
         self.poll_midi();
         self.poll_record();

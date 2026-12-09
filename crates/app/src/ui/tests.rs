@@ -7395,6 +7395,89 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn a_question_that_takes_the_place_of_another_on_screen_is_armed_afresh() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-prompt-replaced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    let b = saved_song(&root, "B", 2, 3);
+    let c = saved_song(&root, "C", 1, 3);
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    h.app.prefs.recent_projects = vec![b.clone(), c.clone()];
+    add_note(&mut h, 960);
+    let asked = |h: &Harness| h.app.files.open_prompt.as_ref().map(|p| p.path.clone());
+    let kept = |h: &mut Harness, why: &str| {
+        assert_eq!((h.app.project_path.as_deref(), h.app.history.is_dirty(), note_count(h)), (Some(a.as_path()), true, 2), "{why}");
+        assert!(locked(&a) && !locked(&b) && !locked(&c), "{why}");
+        assert_eq!(rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len(), 1, "{why}: A not saved");
+    };
+    // Browser › Projects › B: asked; its answers armed once it has been there long enough
+    click(&mut h, "B.rawdawg");
+    assert_eq!(asked(&h), Some(b.clone()));
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    // then C from the Browser, B's question still on screen: C's takes its place
+    click(&mut h, "C.rawdawg");
+    assert_eq!(asked(&h), Some(c.clone()));
+    assert!(h.drawn_texts().iter().any(|t| t == "Save the current project before opening C.rawdawg?"));
+    // C's question takes the care B's took, from its own start: Cancel has the keyboard, and
+    // Discard and open or Save and open right after it appeared answer nothing
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel"), "Cancel has the keyboard again");
+    click(&mut h, "Discard and open");
+    kept(&mut h, "Discard and open before C's answers were armed");
+    click(&mut h, "Save and open");
+    kept(&mut h, "Save and open before C's answers were armed");
+    assert_eq!(asked(&h), Some(c.clone()), "still asked about C");
+    // armed, they answer: C opens, A's edit discarded
+    answer(&mut h, "Discard and open");
+    assert_eq!(h.app.project_path.as_deref(), Some(c.as_path()));
+    assert!(locked(&c) && !locked(&a) && !locked(&b));
+    assert_eq!(rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len(), 1, "A as saved");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_question_in_the_open_window_that_another_request_replaces_is_armed_afresh() {
+    let music = save_as_fixture("open-question-replaced");
+    let a = saved_song(&music, "A", 1, 3);
+    let b = saved_song(&music, "B", 2, 3);
+    // (in another folder: the Open window does not list it)
+    let c = saved_song(&music.parent().unwrap().join("elsewhere"), "C", 1, 3);
+    let mut h = Harness::new(None);
+    h.ctx.set_embed_viewports(true);
+    h.app.request_open(a.clone());
+    h.app.prefs.recent_projects = vec![c.clone()];
+    add_note(&mut h, 960);
+    let asked = |h: &Harness| h.app.files.open_prompt.as_ref().map(|p| p.path.clone());
+    let kept = |h: &mut Harness, why: &str| {
+        assert_eq!((h.app.project_path.as_deref(), h.app.history.is_dirty(), note_count(h)), (Some(a.as_path()), true, 2), "{why}");
+        assert!(locked(&a) && !locked(&b) && !locked(&c), "{why}");
+    };
+    // B chosen in the Open window (drawn inside the main window, which stays usable): asked
+    // there, and armed once it has been there long enough
+    open_window_from_the_menu(&mut h);
+    click(&mut h, "B.rawdawg");
+    click(&mut h, "Open");
+    h.settle_open();
+    assert_eq!(asked(&h), Some(b.clone()));
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    // C asked for from the main window (Browser › Projects does this): the Open window's
+    // question is now about C, and waits again before its answers count
+    h.app.request_open(c.clone());
+    assert_eq!(asked(&h), Some(c.clone()));
+    click(&mut h, "Discard and open");
+    kept(&mut h, "Discard and open before C's answers were armed");
+    assert!(h.drawn_texts().iter().any(|t| t == "Save “A” before opening C.rawdawg?"), "still asked about C, in the Open window");
+    answer(&mut h, "Discard and open");
+    assert_eq!(h.app.project_path.as_deref(), Some(c.as_path()));
+    assert!(locked(&c) && !locked(&a) && !locked(&b));
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
 fn autosave_count(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir.join("recovery/autosave")).map_or(0, |r| r.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count())
 }
@@ -9564,6 +9647,39 @@ fn while_a_save_as_writes_nothing_dismisses_it_or_switches_projects() {
 }
 
 #[test]
+fn keys_of_the_frame_a_save_as_finishes_in_do_not_reach_the_saved_project() {
+    let music = save_as_fixture("keys-as-save-ends");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    add_note(&mut h, 240);
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Held");
+    release.send(()).unwrap();
+    // the worker has answered; no frame has taken its answer yet
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !h.app.files.save_job.as_ref().is_some_and(|j| j.worker_ended()) {
+        assert!(std::time::Instant::now() < until, "the save did not end");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let (notes, revision, depth) = (h.lane_notes(), h.app.history.revision(), h.app.history.undo_len());
+    // one main-window frame: the save's answer is taken in it, and it carries Ctrl+Z
+    h.key_event(egui::Key::Z, true, false, egui::Modifiers::CTRL);
+    let held = music.join("Held.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(held.as_path()), "the save finished in that frame: {}", h.app.status_line);
+    assert!(h.app.files.dialog.is_none() && h.app.files.save_job.is_none());
+    assert_eq!(h.lane_notes(), notes, "a Ctrl+Z of a frame that began with the main window held undid nothing");
+    assert_eq!((h.app.history.revision(), h.app.history.undo_len(), h.app.history.is_dirty()), (revision, depth, false), "the saved project's history as saved");
+    // from the next frame on the main window takes its shortcuts again
+    h.key_event(egui::Key::Z, false, false, egui::Modifiers::CTRL);
+    h.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes().len(), notes.len() - 1, "the next Ctrl+Z undoes");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
 fn a_save_as_that_finishes_in_another_project_session_leaves_that_project_alone() {
     let music = save_as_fixture("stale-session");
     let mut h = Harness::new(None);
@@ -9694,7 +9810,7 @@ fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() 
     assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()), "the project is not left with the change unsaved");
     assert_eq!(h.app.history.undo_len(), depth + 1, "the controller's change is in it");
     assert!(h.app.midi_dirty.is_empty() && h.app.history.is_dirty());
-    assert_eq!(h.app.files.open_prompt.as_deref(), Some(old.as_path()), "asked again");
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(old.as_path()), "asked again");
     assert!(h.drawn_texts().iter().any(|t| t.starts_with("Changes came in while saving")));
     // the question asked again takes the care the first one took: a click on Discard and open
     // right after it appeared answers nothing, Cancel has the keyboard, and Enter on Discard
@@ -9748,7 +9864,7 @@ fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() 
     h.app.synth_mirrors.get_mut(&synth).unwrap().set_param(attack, 0.6);
     h.app.midi_dirty.insert(synth, std::time::Instant::now());
     h.app.request_open(first.clone());
-    assert_eq!(h.app.files.open_prompt.as_deref(), Some(first.as_path()), "asked first");
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(first.as_path()), "asked first");
     assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
     // "Save and close": a plugin window edits while Save As writes the project
     let mut h = Harness::new(None);
@@ -11459,7 +11575,7 @@ fn a_choice_replaced_while_its_save_as_runs_stays_refused_on_every_retry() {
     h.settle_open();
     h.window_double_click(open, "B.rawdawg");
     h.settle_open();
-    assert_eq!(h.app.files.open_prompt.as_deref(), Some(b.as_path()), "asked first");
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(b.as_path()), "asked first");
     h.window_click(open, "Save and open");
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
     h.settle_save_as();
@@ -11472,7 +11588,7 @@ fn a_choice_replaced_while_its_save_as_runs_stays_refused_on_every_retry() {
     h.settle_workers();
     let first = music.join("First.rawdawg");
     assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()));
-    assert_eq!(h.app.files.open_prompt.as_deref(), Some(b.as_path()), "asked again");
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(b.as_path()), "asked again");
     // B replaced meanwhile: every Discard and open is refused, and the late edit stays
     replace_with_another_project(&b);
     for attempt in 0..2 {
@@ -11528,7 +11644,7 @@ fn a_second_open_request_leaves_the_first_ones_save_as_and_its_check_alone() {
     click(&mut h, "B.rawdawg");
     click(&mut h, "Open");
     h.settle_open();
-    let asked = h.app.files.open_prompt.clone().expect("asked first");
+    let asked = h.app.files.open_prompt.as_ref().expect("asked first").choice.clone();
     assert!(asked.expected.is_some(), "the choice carries B's id");
     h.app.save_and_open(asked);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
@@ -11536,7 +11652,7 @@ fn a_second_open_request_leaves_the_first_ones_save_as_and_its_check_alone() {
     // meanwhile another project is asked for in the main window (Browser › Projects does this),
     // and that question is cancelled
     h.app.request_open(c.clone());
-    assert_eq!(h.app.files.open_prompt.as_deref(), Some(c.as_path()));
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(c.as_path()));
     h.app.files.open_prompt = None;
     // B is replaced, then the Save As finishes: its open is still checked against B's id
     replace_with_another_project(&b);
@@ -11857,7 +11973,9 @@ fn open_window_asks_about_unsaved_changes_and_only_a_deliberate_answer_leaves_th
         assert!(h.app.history.is_dirty() && locked(&a), "{why}");
         assert_eq!((on_disk(&a), on_disk(&b)), (1, 2), "{why}: nothing saved");
     };
-    let asking = |h: &mut Harness| h.app.files.open_prompt.as_deref() == Some(b.as_path()) && h.window_texts(open).iter().any(|t| t == "Save “A” before opening B.rawdawg?");
+    let asking = |h: &mut Harness| {
+        h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()) == Some(b.as_path()) && h.window_texts(open).iter().any(|t| t == "Save “A” before opening B.rawdawg?")
+    };
     // a question asked in the main window about another choice does not come along
     h.app.request_open(b.clone());
     assert!(h.app.files.open_prompt.is_some());
@@ -12252,7 +12370,7 @@ fn closing_rawdawg_gives_the_open_window_up_and_asks_about_unsaved_changes() {
     open_window_from_the_menu(&mut h);
     h.window_double_click(open, "B.rawdawg");
     h.settle_open();
-    assert_eq!(h.app.files.open_prompt.as_deref(), Some(b.as_path()));
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(b.as_path()));
     h.close_main_window();
     assert!(h.app.files.dialog.is_none() && h.window(open).is_none(), "the Open window is given up");
     assert!(h.app.files.open_prompt.is_none(), "and its question with it");

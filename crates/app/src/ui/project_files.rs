@@ -50,6 +50,43 @@ impl std::ops::Deref for OpenChoice {
     }
 }
 
+/// The unsaved-changes question about opening another project, as it is put to the user: the
+/// request it is about, and that question's own arming. Each time the question is put (a new
+/// request, also one replacing the question on screen, or the same request asked again with a
+/// reason) it is a new value: its two answers that leave the project count only
+/// `QUESTION_READY_AFTER` after it is first drawn, and its Cancel is given the keyboard then,
+/// whatever the question it replaced had reached. (It derefs to its request.)
+#[derive(Clone, Debug)]
+pub(crate) struct OpenPrompt {
+    pub choice: OpenChoice,
+    /// When this question was first drawn (the clock of the window it is drawn in).
+    shown_at: Option<f64>,
+    /// Its Cancel has been given the keyboard (once, when it appears).
+    focused: bool,
+}
+
+impl OpenPrompt {
+    /// The question about `choice`, not drawn yet: not armed, Cancel not given the keyboard yet.
+    pub(crate) fn new(choice: OpenChoice) -> Self {
+        Self { choice, shown_at: None, focused: false }
+    }
+
+    /// For drawing it in `ui`'s window this frame: whether its answers that leave the project
+    /// count yet, and whether to give its Cancel the keyboard now (the first time it is drawn).
+    pub(crate) fn arming(&mut self, ui: &egui::Ui) -> (bool, bool) {
+        let ready = super::file_window::question_ready(ui, &mut self.shown_at);
+        let focus = !std::mem::replace(&mut self.focused, true);
+        (ready, focus)
+    }
+}
+
+impl std::ops::Deref for OpenPrompt {
+    type Target = OpenChoice;
+    fn deref(&self) -> &OpenChoice {
+        &self.choice
+    }
+}
+
 /// What a Save (`save_project_checked`) did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SaveResult {
@@ -75,13 +112,9 @@ pub(crate) struct ProjectFilesState {
     pub close_prompt: bool,
     /// "Save and close" opened Save As: close once that save succeeds.
     pub close_after_save: bool,
-    /// A project to open once the user answered what happens to unsaved changes.
-    pub open_prompt: Option<OpenChoice>,
-    /// When the main window's question about `open_prompt` was first drawn (its clock): its two
-    /// answers that leave the project take a deliberate act only `QUESTION_READY_AFTER` later.
-    pub open_prompt_shown_at: Option<f64>,
-    /// Cancel of that question has been given the keyboard (once, when it appears).
-    pub open_prompt_focused: bool,
+    /// A project to open once the user answered what happens to unsaved changes: the question
+    /// asked about it (in the Open window while that is open, else in the main window).
+    pub open_prompt: Option<OpenPrompt>,
     /// "Save and open" opened Save As: open this once that save succeeds.
     pub open_after_save: Option<OpenChoice>,
     /// The recovery offer is for never-saved projects of an earlier session (found at start).
@@ -252,7 +285,8 @@ impl App {
     }
 
     /// Open `choice`, asking about unsaved changes first. A question already up is replaced by
-    /// this one; a "Save and open" waiting for its Save As keeps its own request (with its id).
+    /// this one, asked afresh (`OpenPrompt::new`: not armed, its Cancel given the keyboard); a
+    /// "Save and open" waiting for its Save As keeps its own request (with its id).
     pub(crate) fn request_open_choice(&mut self, choice: OpenChoice) -> OpenRequest {
         if self.saving_blocks() || self.recording_blocks() {
             return OpenRequest::Refused;
@@ -260,7 +294,7 @@ impl App {
         // a controller's or a plugin window's last change counts as unsaved work too
         self.commit_deferred_edits();
         if self.history.is_dirty() {
-            self.files.open_prompt = Some(choice);
+            self.files.open_prompt = Some(OpenPrompt::new(choice));
             OpenRequest::Waiting
         } else if self.open_choice_checked(choice) {
             OpenRequest::Opened
@@ -278,7 +312,7 @@ impl App {
         // a recording session that started while the question was up: nothing is saved or opened
         // until its take is in (checked before anything is changed); the question stays, saying why
         if self.recording_blocks() {
-            self.files.open_prompt = Some(next);
+            self.files.open_prompt = Some(OpenPrompt::new(next));
             self.files.prompt_note = Some(self.status_line.clone());
             return OpenRequest::Waiting;
         }
@@ -301,7 +335,7 @@ impl App {
             }
             // not saved (read-only, or the save failed): stay, and say why
             SaveResult::NotSaved => {
-                self.files.open_prompt = Some(next);
+                self.files.open_prompt = Some(OpenPrompt::new(next));
                 self.files.prompt_note = Some(self.status_line.clone());
                 OpenRequest::Waiting
             }
@@ -923,7 +957,7 @@ impl App {
                     self.files.close_prompt = true;
                     self.files.prompt_note = Some(note.into());
                 } else if let Some(next) = self.files.open_after_save.take() {
-                    self.files.open_prompt = Some(next);
+                    self.files.open_prompt = Some(OpenPrompt::new(next));
                     self.files.prompt_note = Some(note.into());
                 }
             }
@@ -1713,16 +1747,16 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     }
     // ---- unsaved changes before opening another project (asked in the Open window while the
     // choice is made there)
-    if let Some(next) = app.files.open_prompt.clone().filter(|_| app.files.dialog != Some(FileDialog::Open)) {
+    if let Some(next) = app.files.open_prompt.as_ref().map(|p| p.choice.clone()).filter(|_| app.files.dialog != Some(FileDialog::Open)) {
         let name = next.file_name().map_or_else(|| next.display().to_string(), |n| n.to_string_lossy().into_owned());
         egui::Window::new("Unsaved changes").id(egui::Id::unique("open-unsaved-prompt")).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(format!("Save the current project before opening {name}?"));
             // the rule of the Open window's question (and of Save As's Replace): Cancel has the
             // keyboard; the two answers that leave the project take only a deliberate act (a
             // click, Space on the button, an accessibility tool's click), and only a moment
-            // after the question appeared; Enter on them answers no
-            let ready = super::file_window::question_ready(ui, &mut app.files.open_prompt_shown_at);
-            let focus = !std::mem::replace(&mut app.files.open_prompt_focused, true);
+            // after this question appeared (its own moment: a question that replaced another
+            // one on screen waits again); Enter on them answers no
+            let (ready, focus) = app.files.open_prompt.as_mut().map_or((false, false), |p| p.arming(ui));
             let mut cancel = false;
             ui.horizontal(|ui| {
                 let save = ui.add_enabled(ready, egui::Button::new("Save and open"));
@@ -1742,7 +1776,8 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 match super::file_window::answered(ui, &discard, ready) {
                     super::file_window::Answered::Chosen => {
                         if !app.open_choice_checked(next.clone()) {
-                            app.files.open_prompt = Some(next.clone());
+                            // asked again, with the reason: a question to read again
+                            app.files.open_prompt = Some(OpenPrompt::new(next.clone()));
                             app.files.prompt_note = Some(app.status_line.clone());
                         }
                     }
@@ -1762,10 +1797,6 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 ui.colored_label(theme::WARNING, n);
             }
         });
-    } else {
-        // (the next question is armed afresh, and gives Cancel the keyboard again)
-        app.files.open_prompt_shown_at = None;
-        app.files.open_prompt_focused = false;
     }
     // ---- rename the project
     if let Some(mut name) = app.files.rename.clone() {
