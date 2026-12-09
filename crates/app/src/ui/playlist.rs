@@ -1152,7 +1152,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // keys
     let text_focused = ui.memory(|m| m.focused().is_some());
-    if (ui.rect_contains_pointer(full) || app.key_target == super::KeyTarget::Playlist) && !text_focused {
+    // (none while a file window holds the main window: `editors_take_keys`)
+    if (ui.rect_contains_pointer(full) || app.key_target == super::KeyTarget::Playlist) && !text_focused && app.editors_take_keys(ui.ctx()) {
         // with typing keys on, S is a note (C#): it must not split clips as well
         let typing = app.typing_enabled && app.selected_channel.is_some();
         let (del, split, dup, all, esc) = ui.input_mut(|i| {

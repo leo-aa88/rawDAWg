@@ -1015,7 +1015,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // keys (when the roll is hovered or focused)
     let text_focused = ui.memory(|m| m.focused().is_some());
-    if (hovered || app.key_target == super::KeyTarget::PianoRoll) && !text_focused {
+    // (none while a file window holds the main window: `editors_take_keys`)
+    if (hovered || app.key_target == super::KeyTarget::PianoRoll) && !text_focused && app.editors_take_keys(ui.ctx()) {
         let (del, dup, copy, cut, paste, all, left, right, up, down, esc) = ui.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace),

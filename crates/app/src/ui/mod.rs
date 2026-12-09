@@ -222,6 +222,9 @@ pub(crate) struct App {
     pub record: recording::RecordState,
     pub automation: automation::AutomationState,
     pub key_target: KeyTarget,
+    /// A file window (Save As, Open) held the main window as this frame began (`step` sets it
+    /// first thing each frame): the main window's keys of this frame are not its editors'.
+    pub held_this_frame: bool,
     pub mixer: mixer::MixerState,
     pub effect_panel: effect_panel::EffectPanelState,
     pub effect_editor: Option<rawdawg_types::InstanceId>,
@@ -520,6 +523,7 @@ impl App {
             record: Default::default(),
             automation: Default::default(),
             key_target: KeyTarget::None,
+            held_this_frame: false,
             mixer: mixer::MixerState::new(),
             effect_panel: Default::default(),
             effect_editor: None,
@@ -1518,6 +1522,16 @@ impl App {
         for ev in to_send {
             self.live(ev);
         }
+    }
+
+    /// Whether an editor of the main window (the playlist, the piano roll) may take this frame's
+    /// keys for its own shortcuts (Delete, Ctrl+X, the arrows, …), which it reads from the input
+    /// itself while it is drawn: not while a file window holds the main window, also when it held
+    /// it only as the frame began (`held_this_frame`, a window that closed during the frame) or
+    /// opened during it. (egui keeps the keyboard focus of widgets behind the wait box; these
+    /// editors read keys without it.)
+    pub(crate) fn editors_take_keys(&self, ctx: &egui::Context) -> bool {
+        !self.held_this_frame && !self.file_window_blocks_main_window(ctx)
     }
 
     /// `waiting`: a file window held the main window as this frame began. This frame's keys are
@@ -2888,6 +2902,7 @@ impl App {
         // frame's input is taken as it was when the frame began (Escape closing the window in
         // this frame does not let a file dropped in the same frame through)
         let waiting = self.file_window_blocks_main_window(ctx);
+        self.held_this_frame = waiting;
         let waiting_for = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
         if !waiting && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();

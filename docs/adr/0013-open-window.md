@@ -163,7 +163,12 @@ the preferences' schema, the project format.
    typing keyboard pressed, in the frame whose Escape closes the window is not imported or
    played, and a shortcut (Ctrl+Z, Space, F6–F9) in the frame in which a Save As finishes does
    not reach the project just saved; Escape in such a frame is the waiting window's Cancel and
-   nothing else (egui keeps that frame's pointer behind the modal layer of the frame before). **Cancel Open** wins over an open the
+   nothing else (egui keeps that frame's pointer behind the modal layer of the frame before).
+   This holds for every reader of the main window's keys, the editors that read them while
+   they are drawn included (the playlist's and the piano roll's Delete, Ctrl+X, Ctrl+D, S, the
+   arrows: `App::editors_take_keys`, from `step`'s frame-start snapshot `held_this_frame`); and
+   no key of a frame in which a file window opened reaches an editor either. (egui gives no
+   widget behind the wait box the keyboard focus; the wait box's own buttons keep it.) **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
 7. **Save As is unchanged**, except for three defects of the shared browser that it had on
    `main` and that are fixed for both windows: Enter in the name field was also taken by the
@@ -233,7 +238,8 @@ link, a recent project opened by its text, a listed project replaced before it o
 lookup winning over **Cancel Open**, files dropped on the waiting main window, the documents
 folder read on the UI thread) and its later reviews (6248809107 to 6254018862: one request
 value through Save As and its retries, Enter on the main window's question, a save result, a
-question replacing another on screen armed afresh, shortcuts in the frame a Save As finishes)
+question replacing another on screen armed afresh, shortcuts in the frame a Save As finishes,
+the playlist's and piano roll's own keys behind a file window)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

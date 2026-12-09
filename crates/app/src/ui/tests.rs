@@ -11902,6 +11902,16 @@ fn while_the_open_window_is_open_the_main_window_waits_for_it() {
     // a copy to work on (the fixture stays as it is)
     h.app.save_project_as(music.join("Song"));
     add_note(&mut h, 0);
+    // a clip painted in the playlist and clicked: selected, the playlist the editor that takes
+    // the keys (its own Delete, Ctrl+D, S)
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    let before = h.app.project.clips.len();
+    h.click_at(super::playlist::lane_point(&h.app.playlist, surface, 3840 * 4 + 200, 0), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.clips.len(), before + 1, "a clip painted at bar 5");
+    let clip = h.app.project.clips.last().unwrap().id;
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    h.click_at(super::playlist::lane_point(&h.app.playlist, surface, 3840 * 4 + 1000, 0), egui::PointerButton::Primary);
+    assert!(h.app.playlist.selection.contains(&clip) && h.app.key_target == super::KeyTarget::Playlist, "the clip is selected");
     let clips = h.app.project.clips.len();
     let view = h.app.editor_view;
     let open = super::open_window::viewport_id();
@@ -11915,6 +11925,12 @@ fn while_the_open_window_is_open_the_main_window_waits_for_it() {
     assert_eq!(h.app.editor_view, view, "F7 did not switch the editor");
     h.key(egui::Key::S, egui::Modifiers::CTRL);
     assert!(h.app.history.is_dirty(), "Ctrl+S in the main window did not save");
+    // nor do the playlist's own keys: Delete leaves the selected clip, and its selection
+    let revision = h.app.history.revision();
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    h.key(egui::Key::D, egui::Modifiers::CTRL);
+    assert!(h.app.project.clips.iter().any(|c| c.id == clip) && h.app.playlist.selection.contains(&clip), "Delete removed nothing");
+    assert_eq!((h.app.project.clips.len(), h.app.history.revision()), (clips, revision), "nothing changed");
     // a click on the playlist does not paint a clip: it brings the Open window to the front
     h.take_commands(open);
     let surface = h.rect(egui::Id::unique("playlist-surface"));
@@ -11953,6 +11969,97 @@ fn while_the_open_window_is_open_the_main_window_waits_for_it() {
     assert!(!h.app.held.is_empty(), "typing plays again");
     h.key_event(egui::Key::Z, false, false, egui::Modifiers::NONE);
     assert!(h.app.history.is_dirty(), "the edit is still there, unsaved");
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!h.app.project.clips.iter().any(|c| c.id == clip), "and the playlist's Delete deletes the selected clip again");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn the_editors_take_no_keys_while_a_file_window_holds_the_main_window() {
+    let music = save_as_fixture("editor-keys-held");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Song"));
+    // (a track for the playlist part)
+    h.app.apply(Command::AddTrack {
+        track: rawdawg_project::Track { id: rawdawg_types::TrackId::new(), name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None },
+        index: None,
+    });
+    let held_keys = |h: &mut Harness| {
+        let keys = [
+            (egui::Key::Delete, egui::Modifiers::NONE),
+            (egui::Key::Backspace, egui::Modifiers::NONE),
+            (egui::Key::X, egui::Modifiers::CTRL),
+            (egui::Key::D, egui::Modifiers::CTRL),
+            (egui::Key::ArrowRight, egui::Modifiers::NONE),
+            (egui::Key::ArrowUp, egui::Modifiers::NONE),
+            (egui::Key::S, egui::Modifiers::NONE),
+        ];
+        for (key, modifiers) in keys {
+            h.key_event(key, true, false, modifiers);
+            h.key_event(key, false, false, modifiers);
+            h.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        }
+    };
+    // a note drawn in the piano roll and clicked: selected, the piano roll the editor that
+    // takes the keys
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    h.click_at(super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 100, 64.5), egui::PointerButton::Primary);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    h.click_at(super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 60, 64.5), egui::PointerButton::Primary);
+    let notes = h.lane_notes();
+    assert_eq!(notes.len(), 1);
+    assert!(h.app.piano_roll.selection.contains(&notes[0].id) && h.app.key_target == super::KeyTarget::PianoRoll, "the note is selected");
+    // behind the Open window none of its keys (delete, cut, duplicate, move) reaches it
+    open_window_from_the_menu(&mut h);
+    let revision = h.app.history.revision();
+    held_keys(&mut h);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open stayed up");
+    assert_eq!((h.lane_notes(), h.app.history.revision()), (notes.clone(), revision), "no key reached the piano roll");
+    assert!(h.app.piano_roll.selection.contains(&notes[0].id), "its selection kept");
+    // Escape and Delete in one frame: the window closes, and the Delete, pressed while the main
+    // window still waited, deletes nothing
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame(vec![key(egui::Key::Escape, true), key(egui::Key::Escape, false), key(egui::Key::Delete, true)]);
+    assert!(h.app.files.dialog.is_none(), "Escape closed Open");
+    assert_eq!(h.lane_notes(), notes, "that frame's Delete deleted nothing");
+    h.frame(vec![key(egui::Key::Delete, false)]);
+    // closed, the piano roll takes them again
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(h.lane_notes().is_empty(), "Delete deletes the selected note once Open is closed");
+    // a clip painted in the playlist and clicked: selected, the playlist the editor that takes
+    // the keys; behind a Save As in its own window none of its keys reaches it either
+    let before = h.app.project.clips.len();
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    h.click_at(super::playlist::lane_point(&h.app.playlist, surface, 3840 + 200, 0), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.clips.len(), before + 1, "a clip painted");
+    let clip = h.app.project.clips.last().unwrap().id;
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    h.click_at(super::playlist::lane_point(&h.app.playlist, surface, 3840 + 1000, 0), egui::PointerButton::Primary);
+    assert!(h.app.playlist.selection.contains(&clip) && h.app.key_target == super::KeyTarget::Playlist, "the clip is selected");
+    // File › Save As… chosen in the frame that also carries a Delete: the window opens in that
+    // frame, and the Delete deletes nothing
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let item = h.node("Save As…").expect("Save As… in the File menu").center();
+    let button = |pressed| egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame(vec![egui::Event::PointerMoved(item), button(true)]);
+    h.frame(vec![button(false), key(egui::Key::Delete, true)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As opened in that frame");
+    assert!(h.app.project.clips.iter().any(|c| c.id == clip), "that frame's Delete deleted nothing");
+    h.frame(vec![key(egui::Key::Delete, false)]);
+    h.settle_save_as();
+    let (clips, revision) = (h.app.project.clips.iter().map(|c| (c.id, c.start_tick)).collect::<Vec<_>>(), h.app.history.revision());
+    held_keys(&mut h);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As stayed up");
+    assert_eq!((h.app.project.clips.iter().map(|c| (c.id, c.start_tick)).collect::<Vec<_>>(), h.app.history.revision()), (clips, revision), "no key reached the playlist");
+    assert!(h.app.playlist.selection.contains(&clip), "its selection kept");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!h.app.project.clips.iter().any(|c| c.id == clip), "Delete deletes the selected clip once Save As is closed");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
