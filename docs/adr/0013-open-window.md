@@ -202,7 +202,16 @@ the preferences' schema, the project format.
    the wait box's buttons has the keyboard: a widget behind the box that still has the
    keyboard (from before the window opened, or given it by an AccessKit Focus, which egui
    applies as the frame begins) reads nothing. (Tab still reaches the wait box: egui moves the
-   keyboard as the frame begins.) A pointer click is egui's: judged against the modal layer of the frame before, so a
+   keyboard as the frame begins.) The same drop of keys and typed text happens at the transition, when a
+   file window opens during a frame (`App::fence_input_after_a_file_window_opened`, before the
+   main window's first part, between its parts and after the file dialogs): an Enter in a
+   rename field in the frame Ctrl+S opens Save As commits nothing. And a draft in the main
+   window is never committed by the keyboard being taken from it while the main window waits
+   (Escape, which egui applies as the frame begins, Tab to the wait box, a click on it): the
+   fields that commit when they lose the keyboard (a Math node's expression, a graph
+   parameter's typed value, a pattern's and a track's new name) commit only while
+   `main_window_takes_keys`, and keep the draft otherwise, to be committed when editing goes
+   on. A pointer click is egui's: judged against the modal layer of the frame before, so a
    click of the frame in which a window opens is the main window's, as it was when the frame
    began. **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
@@ -278,7 +287,8 @@ question replacing another on screen armed afresh, shortcuts in the frame a Save
 the playlist's and piano roll's own keys behind a file window, a typed name that cannot be
 looked up, the keys of the frame in which a file window opens, accessibility actions behind the
 wait box and in the frame Ctrl+S opens Save As, a project file that cannot be looked up, by
-either spelling, the mixer rename's save behind the wait box)
+either spelling, the mixer rename's save behind the wait box, drafts committed by an
+opening frame's Enter or by Escape while held)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

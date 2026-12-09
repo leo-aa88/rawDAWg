@@ -39,6 +39,14 @@ pub(crate) struct GraphEditorState {
     pub focus_frames: u8,
 }
 
+impl GraphEditorState {
+    /// The Math expression being typed and not yet committed, if one is.
+    #[cfg(test)]
+    pub(crate) fn expr_draft(&self) -> Option<&str> {
+        self.expr_edit.as_ref().map(|(_, s)| s.as_str())
+    }
+}
+
 impl Default for GraphEditorState {
     fn default() -> Self {
         Self {
@@ -385,6 +393,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, pa
         // parameters
         let body_top = r.min.y + (HEADER_H + PORT_H * n.kind.inputs().len().max(n.kind.outputs().len()) as f32) * zoom;
         let body = Rect::from_min_max(pos2(r.min.x + 6.0 * zoom, body_top), pos2(r.max.x - 6.0 * zoom, r.max.y - 4.0 * zoom));
+        // a draft commits only while the main window takes its keys (`main_window_takes_keys`)
+        let commits = app.main_window_takes_keys(ui.ctx());
         if zoom >= 0.7 && !n.kind.params().is_empty() || n.kind == NodeKind::Math {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(body.intersect(rect));
@@ -402,7 +412,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, pa
                     app.synth_panel.graph.expr_edit = Some((n.id, text.clone()));
                 }
                 let enter = te.lost_focus() && child.input(|i| i.key_pressed(egui::Key::Enter));
-                if (te.lost_focus() || enter)
+                // (not while a file window holds the main window: the field losing the keyboard
+                // then, to Escape, Tab or a click on the wait box, keeps the draft for later)
+                if commits
+                    && (te.lost_focus() || enter)
                     && let Some((id, s)) = app.synth_panel.graph.expr_edit.take()
                     && id == n.id
                     && s != n.expr
@@ -447,7 +460,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, pa
                         if dv.changed() {
                             app.synth_panel.graph.param_drag = Some((n.id, pi, v));
                         }
-                        if dv.drag_stopped() || (dv.lost_focus() && dv.changed()) || (dv.changed() && !dv.dragged()) {
+                        if commits && (dv.drag_stopped() || (dv.lost_focus() && dv.changed()) || (dv.changed() && !dv.dragged())) {
                             if let Some((id, i, val)) = app.synth_panel.graph.param_drag.take()
                                 && id == n.id
                                 && i == pi

@@ -603,6 +603,14 @@ impl Harness {
         self.main_node_ids_where(|l| l == label)
     }
 
+    /// The main window's accessibility node whose value (a text field's text) is `value`.
+    fn main_node_with_value(&mut self, value: &str) -> Option<egui::accesskit::NodeId> {
+        self.ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
+        update.nodes.into_iter().find(|(_, n)| n.value() == Some(value)).map(|(id, _)| id)
+    }
+
     /// The main window's accessibility nodes whose label `wanted` accepts.
     fn main_node_ids_where(&mut self, wanted: impl Fn(&str) -> bool) -> Vec<egui::accesskit::NodeId> {
         self.ctx.enable_accesskit();
@@ -6209,6 +6217,67 @@ fn mixer_rename_dialog_enter_and_ctrl_s_order_controls_what_is_saved() {
     assert_eq!(h.app.project.mixer.channels[1].name, "Bass", "nothing renamed by an Enter behind the wait box");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A draft in the main window is not committed by what happens as a file window takes it: an
+/// Enter in the frame Ctrl+S opens Save As (a rename), or the keyboard lost to Escape while Save
+/// As holds the main window (a Math expression). Each draft is kept and commits afterwards.
+#[test]
+fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    // a channel's name typed in the rename dialog, then Ctrl+S and Enter in one frame
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Keys".into())]);
+    let revision = h.app.history.revision();
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL), key(egui::Key::Enter, true, egui::Modifiers::NONE)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
+    assert_eq!((h.app.project.mixer.channels[1].name.as_str(), h.app.history.revision()), ("Insert 1", revision), "that frame's Enter renamed nothing");
+    h.frame(vec![key(egui::Key::Enter, false, egui::Modifiers::NONE)]);
+    h.settle_save_as();
+    h.window_click(super::save_as::viewport_id(), "Cancel");
+    assert!(h.app.files.dialog.is_none());
+    let rename = h.node("Rename").expect("the rename dialog, still open");
+    h.click_at(rename.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Keys", "the draft was kept, and commits now");
+
+    // a Math node's expression typed and not committed, then Save As over the main window and
+    // Escape there: Save As goes, the expression waits
+    let mut h = Harness::new(Some("../../fixtures/demo-graph.rawdawg"));
+    h.app.synth_panel.advanced = true;
+    h.app.editor_view = EditorView::Synth;
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let original = "tanh(x * (1 + ctrl1 * 6)) * 0.7";
+    let field = h.main_node_with_value(original).expect("the Math node's expression field");
+    let focus = |node| {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_node: node,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    h.frame(vec![focus(field)]);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("x * 0.5".into())]);
+    assert_eq!(h.app.synth_panel.graph.expr_draft(), Some("x * 0.5"), "typed, not committed");
+    let (revision, state) = (h.app.history.revision(), serde_json::to_string(&h.app.project).unwrap());
+    h.app.open_save_as();
+    h.settle_save_as();
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Escape in the main window gave Save As up");
+    assert_eq!((h.app.history.revision(), serde_json::to_string(&h.app.project).unwrap()), (revision, state), "the patch and the history as they were");
+    assert_eq!(h.app.synth_panel.graph.expr_draft(), Some("x * 0.5"), "the draft kept");
+    // editing resumes: back in the field, Enter commits it
+    let field = h.main_node_with_value("x * 0.5").expect("the field shows the draft");
+    h.frame(vec![focus(field)]);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(serde_json::to_string(&h.app.project).unwrap().contains("x * 0.5"), "committed once the main window takes its keys again");
+    assert_ne!(h.app.history.revision(), revision);
 }
 
 #[test]

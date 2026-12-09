@@ -1537,14 +1537,16 @@ impl App {
         !self.held_this_frame && !self.file_window_blocks_main_window(ctx)
     }
 
-    /// The accessibility actions of a frame in which a file window opened (in the frame's logic:
-    /// Ctrl+S on a project never saved; while drawing: the File menu, the toolbar's Save): those
-    /// still unread when it opened reach nothing drawn after it, as no key does
-    /// (`main_window_takes_keys`). Called before the main window's first part and between its
-    /// parts. (A frame that began with one open dropped them all in `step`, but the wait box's.)
-    fn fence_accesskit_after_a_file_window_opened(&self, ctx: &egui::Context) {
+    /// The input of a frame in which a file window opened (in the frame's logic: Ctrl+S on a
+    /// project never saved; while drawing: the File menu, the toolbar's Save, Save and open):
+    /// its accessibility actions, keys and typed text still unread when the window opened reach
+    /// nothing drawn after it (a rename field's Enter would commit), as in a frame that begins
+    /// held (`step`). Called before the main window's first part, between its parts and after
+    /// the file dialogs are drawn.
+    fn fence_input_after_a_file_window_opened(&self, ctx: &egui::Context) {
         if !self.held_this_frame && self.file_window_blocks_main_window(ctx) {
             file_window::drop_background_accesskit_actions(ctx);
+            file_window::keep_keys_for_the_wait_box(ctx);
         }
     }
 
@@ -3025,22 +3027,22 @@ impl App {
     pub(crate) fn draw_parts(&mut self, ui: &mut egui::Ui, parts: u8) {
         // a file window the frame's logic opened (Ctrl+S on a project never saved): nothing of
         // the main window, the first menu included, takes this frame's accessibility actions
-        self.fence_accesskit_after_a_file_window_opened(ui.ctx());
+        self.fence_input_after_a_file_window_opened(ui.ctx());
         if parts & 1 != 0 {
             egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
-            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 2 != 0 {
             egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 4 != 0 {
             egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 8 != 0 {
             egui::Panel::left("browser").resizable(true).default_size(220.0).show(ui, |ui| self.browser(ui));
-            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 16 != 0 {
             egui::Panel::bottom("editor")
@@ -3052,13 +3054,13 @@ impl App {
                         self.editor_contents(ui)
                     });
                 });
-            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 32 != 0 {
             egui::CentralPanel::default().show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("playlist-scroll").auto_shrink([false, false]).show(ui, |ui| playlist::show(self, ui));
             });
-            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if self.show_settings {
             settings::show(self, ui.ctx());
@@ -3068,6 +3070,7 @@ impl App {
             export::show(self, ui.ctx());
         }
         project_files::show(self, ui.ctx());
+        self.fence_input_after_a_file_window_opened(ui.ctx());
         mixer::rename_window(self, ui.ctx());
         if std::mem::take(&mut self.deferred_save)
             && self.main_window_takes_keys(ui.ctx())
