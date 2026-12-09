@@ -222,7 +222,19 @@ the preferences' schema, the project format.
    field (`App::suspended_fields`, `SuspendedFields::left_by_the_user`, read in place of
    `lost_focus()`): a field that has or loses the keyboard in a held frame is suspended, and
    commits nothing on a loss until it has the keyboard again in a frame the main window takes
-   keys (a click into it, or the keyboard it kept through the hold). A pointer click is egui's: judged against the modal layer of the frame before, so a
+   keys (a click into it, or the keyboard it kept through the hold). While the wait box is up
+   it owns the main window's keyboard: at the start of every held frame, before anything is
+   drawn, any other widget there that has it gives it up (`wait_box_takes_the_keyboard`), so
+   Tab reaches the box's buttons (egui passes the keyboard on with Tab only from a widget that
+   can take input, and none behind the modal layer can); no widget behind the box asks for the
+   keyboard by itself meanwhile (the playlist's track rename asks once, as the rename starts;
+   the graph's node search only while the main window takes keys). A file window opens only
+   from a main window at rest (`App::main_window_mid_gesture`, checked where Save As and the
+   Open window open): not while a pointer button is held on it (a drag, or a press egui may
+   still make one: egui keeps a drag going behind a modal layer) nor while an edit is begun
+   and not finished (a control's undo gesture, a note, clip or automation drag, a synth control
+   or waveform stroke). Ctrl+S then opens nothing and the status line says to let go first; the
+   drag stays the user's, and its release commits it as always. A pointer click is egui's: judged against the modal layer of the frame before, so a
    click of the frame in which a window opens is the main window's, as it was when the frame
    began. **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
@@ -300,7 +312,8 @@ looked up, the keys of the frame in which a file window opens, accessibility act
 wait box and in the frame Ctrl+S opens Save As, a project file that cannot be looked up, by
 either spelling, the mixer rename's save behind the wait box, drafts committed by an
 opening frame's Enter or by Escape while held, and by that loss still reported in the free
-frames after it, in the project's rename and the song tempo too)
+frames after it, in the project's rename and the song tempo too, a drag going on behind a
+file window opened in its middle, a track rename keeping the keyboard from the wait box)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.
@@ -317,6 +330,12 @@ its test table: `docs/plans/open-project-window.md`.
   worker check per key press and its late answers to drop, for information the list already
   shows.
 - *Native OS file dialogs*: rejected in ADR 0009 (not dark, a platform dependency).
+- *A file window opened in the middle of a drag ends the drag* (cancelling it, or committing
+  it, at the handoff): a drag's state is spread over egui's pointer capture, the history's
+  undo gesture, each editor's own gesture and the app's drag states (a wire, a channel being
+  moved); ending all of them at the handoff is one more place to miss one. The window waits
+  for a main window at rest instead, as Save As already waits for an edit to finish before it
+  writes ("Finish the edit first").
 
 ## Compatibility
 

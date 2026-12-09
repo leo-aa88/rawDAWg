@@ -176,6 +176,10 @@ impl App {
         if self.saving_blocks() {
             return;
         }
+        // (never in the middle of a drag or an edit: the main window waits at rest)
+        if self.file_window_waits_for_a_gesture("the Open window") {
+            return;
+        }
         let start = self.open_start_folder();
         let recent = self.prefs.recent_projects.clone();
         let parent = self.project_path.as_ref().filter(|_| !self.is_never_saved()).and_then(|p| p.parent()).map(Path::to_path_buf);

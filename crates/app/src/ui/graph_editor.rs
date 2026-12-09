@@ -163,7 +163,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, pa
                 if ui.button("Close").clicked() {
                     app.synth_panel.graph.palette_open = false;
                 }
-                r.request_focus();
+                // (not while a file window holds the main window: its wait box has the keyboard)
+                if app.main_window_takes_keys(ui.ctx()) {
+                    r.request_focus();
+                }
             });
             let needle = app.synth_panel.graph.search.to_lowercase();
             ui.horizontal_wrapped(|ui| {

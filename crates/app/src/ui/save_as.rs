@@ -231,6 +231,10 @@ impl App {
     /// Open File › Save As: in the open project's folder (never the hidden one of a project that
     /// was never saved), named after the project.
     pub(crate) fn open_save_as(&mut self) {
+        // (never in the middle of a drag or an edit: the main window waits at rest)
+        if self.file_window_waits_for_a_gesture("Save As") {
+            return;
+        }
         self.leave_open_window();
         let start = self.save_as_start_folder();
         let name = super::export::safe_file_name(&self.project.name);

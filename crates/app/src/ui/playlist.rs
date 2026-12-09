@@ -48,7 +48,11 @@ pub(crate) struct PlaylistState {
     /// The clip that was right-clicked and the tick of the click ("Split here"): its menu stays
     /// with that clip while the pointer moves over the menu.
     pub clip_menu: Option<(ClipId, i64)>,
-    rename: Option<(TrackId, String)>,
+    /// The track being renamed and the name typed so far.
+    pub(crate) rename: Option<(TrackId, String)>,
+    /// The rename field takes the keyboard once, as the rename starts (never again by itself:
+    /// a file window holding the main window keeps it, `file_window::wait_box_takes_the_keyboard`).
+    rename_focus: bool,
     pub hover: String,
     /// Audio asset armed in the browser: the next click in a lane places it as a clip.
     pub place_asset: Option<AssetId>,
@@ -80,6 +84,7 @@ impl Default for PlaylistState {
             marker_menu_tick: None,
             clip_menu: None,
             rename: None,
+            rename_focus: false,
             hover: String::new(),
             place_asset: None,
             drop_target: None,
@@ -543,7 +548,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             let takes_keys = app.main_window_takes_keys(ui.ctx());
             if let Some((_, name)) = app.playlist.rename.as_mut() {
                 let te = child.add(egui::TextEdit::singleline(name).desired_width(name_rect.width()));
-                te.request_focus();
+                if std::mem::take(&mut app.playlist.rename_focus) {
+                    te.request_focus();
+                }
                 if app.suspended_fields.left_by_the_user(takes_keys, &te) {
                     let n = name.trim().to_owned();
                     if !n.is_empty() && n != t.name {
@@ -557,6 +564,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             let nr = ui.interact(name_rect, ui.scope_id().with(("track-name", t.id)), Sense::click());
             if nr.double_clicked() {
                 app.playlist.rename = Some((t.id, t.name.clone()));
+                app.playlist.rename_focus = true;
             }
             nr.on_hover_text("Double-click to rename");
         }

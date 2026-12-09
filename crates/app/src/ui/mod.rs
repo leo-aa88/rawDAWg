@@ -259,6 +259,9 @@ pub(crate) struct App {
     /// A file window (Save As, Open) held the main window as this frame began (`step` sets it
     /// first thing each frame): the main window's keys of this frame are not its editors'.
     pub held_this_frame: bool,
+    /// A pointer button was down on the main window as this frame began (`step`): a drag, or a
+    /// press that may become one, is under way (`main_window_mid_gesture`).
+    pub pointer_held: bool,
     /// Main-window fields whose draft waits for a fresh interaction (`field_left_by_the_user`).
     pub suspended_fields: SuspendedFields,
     pub mixer: mixer::MixerState,
@@ -560,6 +563,7 @@ impl App {
             automation: Default::default(),
             key_target: KeyTarget::None,
             held_this_frame: false,
+            pointer_held: false,
             suspended_fields: SuspendedFields::default(),
             mixer: mixer::MixerState::new(),
             effect_panel: Default::default(),
@@ -1572,6 +1576,32 @@ impl App {
     /// readers read keys without it.)
     pub(crate) fn main_window_takes_keys(&self, ctx: &egui::Context) -> bool {
         !self.held_this_frame && !self.file_window_blocks_main_window(ctx)
+    }
+
+    /// Whether the main window is in the middle of a gesture: a pointer button held on it (a drag,
+    /// or a press egui may still turn into one), or an edit begun and not finished (a control's
+    /// undo gesture, a note, clip or automation drag, a synth control or waveform stroke). A
+    /// file window opens only from a main window at rest (ADR 0013 invariant 6): egui keeps a
+    /// drag going behind a modal layer, and the editors' gestures would go on changing the
+    /// project behind the wait box and commit on release.
+    pub(crate) fn main_window_mid_gesture(&self) -> bool {
+        self.pointer_held
+            || self.history.gesture_active()
+            || self.piano_roll.gesture_active()
+            || self.playlist.gesture_active()
+            || self.automation.gesture_active()
+            || synth_panel::edit_in_progress(self)
+            || waveform::edit_in_progress(self)
+    }
+
+    /// Refuses to open the file window `what` (Save As, the Open window) in the middle of a
+    /// gesture (`main_window_mid_gesture`), and says so.
+    pub(crate) fn file_window_waits_for_a_gesture(&mut self, what: &str) -> bool {
+        let mid = self.main_window_mid_gesture();
+        if mid {
+            self.status_line = format!("Let go first: {what} does not open in the middle of a drag or an edit");
+        }
+        mid
     }
 
     /// Whether a main-window field that commits its draft when it loses the keyboard (alone, or
@@ -2973,11 +3003,13 @@ impl App {
         // any reader of this frame's input
         let waiting = self.file_window_blocks_main_window(ctx);
         self.held_this_frame = waiting;
+        self.pointer_held = ctx.input(|i| i.pointer.any_down());
         // and no accessibility tool acts on the widgets behind the wait box (egui would let it),
         // nor does any key reach them (one may still have the keyboard: from before the window
         // opened, or from an AccessKit Focus egui applied as this frame began)
         if waiting {
             file_window::drop_background_accesskit_actions(ctx);
+            file_window::wait_box_takes_the_keyboard(ctx);
             file_window::keep_keys_for_the_wait_box(ctx);
         }
         // a save around a mixer rename's Enter is a save like Ctrl+S: under the same rule

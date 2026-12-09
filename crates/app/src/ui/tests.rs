@@ -6370,6 +6370,114 @@ fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
     assert_eq!((bpm(&h), h.app.history.revision()), (120.0, revision), "nor once Save As was given up");
 }
 
+/// A file window opens only from a main window at rest: Ctrl+S on a project never saved while
+/// the toolbar tempo is pressed (not moved yet) or dragged opens nothing and says why; the drag
+/// goes on in the main window, its release is one undo step, and Ctrl+S then opens Save As,
+/// behind which further pointer moves change nothing.
+#[test]
+fn a_file_window_does_not_open_in_the_middle_of_a_drag() {
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let bpm = |h: &Harness| h.app.project.tempo[0].us_per_quarter.bpm().0;
+    let field = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" BPM")).map(|(_, r)| r).expect("the toolbar tempo");
+    let depth = h.app.history.undo_len();
+    let at = field.center();
+    // pressed on the tempo, not moved yet (egui may still make it a click or a drag)
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL)]);
+    assert!(h.app.files.dialog.is_none(), "no Save As while the mouse is held on the main window");
+    assert!(h.app.status_line.starts_with("Let go first"), "and the status line says why: {}", h.app.status_line);
+    // dragged: the same
+    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(30.0, 0.0))]);
+    let dragged = bpm(&h);
+    assert!(dragged > 120.0, "the drag changes the tempo: {dragged}");
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL)]);
+    assert!(h.app.files.dialog.is_none(), "no Save As in the middle of a drag");
+    h.app.show_open_window();
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none(), "nor the Open window");
+    // the drag is the user's to finish: it goes on, and its release is one undo step
+    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(60.0, 0.0))]);
+    assert!(bpm(&h) > dragged, "the drag goes on in the main window");
+    h.frame(vec![button(false, at + egui::vec2(60.0, 0.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active());
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step for the drag");
+    // at rest, Ctrl+S opens Save As; the pointer behind it changes nothing
+    let (tempo, revision) = (bpm(&h), h.app.history.revision());
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S at rest opens Save As");
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(60.0, 0.0))]);
+    h.frame(vec![button(false, at + egui::vec2(60.0, 0.0))]);
+    h.frame(vec![]);
+    assert_eq!((bpm(&h), h.app.history.revision()), (tempo, revision), "nothing behind the wait box was dragged");
+}
+
+/// While a file window holds the main window, its wait box has the main window's keyboard: a
+/// playlist track being renamed gives it up (it asks for it once, as the rename starts), Tab
+/// reaches the box's buttons and Space on **Cancel Open** gives Open up; the typed name waits,
+/// and commits once the field is taken up again.
+#[test]
+fn a_track_rename_behind_the_wait_box_leaves_the_keyboard_to_the_box_and_keeps_its_draft() {
+    let mut h = Harness::new(Some("../../fixtures/demo-song.rawdawg"));
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let track = h.app.project.tracks[0].clone();
+    let name_at = h
+        .shapes()
+        .into_iter()
+        .find_map(|c| match c.shape {
+            egui::Shape::Text(t) if t.galley.text() == track.name => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+        .expect("the track's name is painted");
+    // double-click the name: the rename field has the keyboard
+    h.move_to(name_at);
+    for pressed in [true, false, true, false] {
+        h.frame(vec![egui::Event::PointerButton { pos: name_at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+    h.frame(vec![]);
+    assert!(h.app.playlist.rename.is_some(), "the rename started");
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Bass line".into())]);
+    assert_eq!(h.app.playlist.rename.as_ref().map(|(_, n)| n.as_str()), Some("Bass line"));
+    let revision = h.app.history.revision();
+    // File › Open… (the wait box drawn): from then on the box has the keyboard, so the first Tab
+    // reaches its first button; Tab again Cancel Open, Space there gives Open up
+    h.app.show_open_window();
+    h.frame(vec![]);
+    h.key(egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    assert_eq!(h.main_focus().as_deref(), Some("Show it"), "the first Tab reached the wait box");
+    h.key(egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel Open"), "and the next its other button");
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Space on Cancel Open gave Open up");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!((h.app.project.tracks[0].name.as_str(), h.app.history.revision()), (track.name.as_str(), revision), "nothing renamed");
+    assert_eq!(h.app.playlist.rename.as_ref().map(|(_, n)| n.as_str()), Some("Bass line"), "the draft waits");
+    // taken up again (a screen reader's Focus on the field), Enter commits it
+    let field = h.main_node_with_value("Bass line").expect("the rename field, still showing the draft");
+    h.frame(vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Focus,
+        target_node: field,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        data: None,
+    })]);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.app.project.tracks[0].name, "Bass line", "committed once the field was taken up again");
+    assert!(h.app.playlist.rename.is_none());
+}
+
 #[test]
 fn mixer_rename_dialog_tracks_same_frame_ime_transitions_and_enter_during_preedit() {
     let mut h = Harness::new(None);

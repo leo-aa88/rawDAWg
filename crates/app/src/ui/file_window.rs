@@ -330,8 +330,9 @@ pub(crate) fn drop_background_accesskit_actions(ctx: &egui::Context) {
 
 /// While a file window holds the main window, its keys reach nothing behind the wait box: egui
 /// gives no widget there the focus anew, but one that had it when the window opened (a rename
-/// field, when Ctrl+S in it opened Save As), or that an AccessKit Focus reached as the frame
-/// began (egui applies those before the frame's logic), would still read them. So every key,
+/// field, when Ctrl+S in it opened Save As; it keeps it until the wait box is first drawn,
+/// `wait_box_takes_the_keyboard`, as the next frame begins), or that an AccessKit Focus reached as the frame began (egui
+/// applies those before the frame's logic), would still read them. So every key,
 /// typed text and clipboard event is dropped from the main window's input but Escape (the
 /// window's Cancel); while one of the wait box's own buttons has the keyboard, its keys are
 /// left alone. (Tab still moves the keyboard into the wait box: egui takes it as the frame
@@ -348,6 +349,28 @@ pub(crate) fn keep_keys_for_the_wait_box(ctx: &egui::Context) {
             egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_) => false,
             _ => true,
         })
+    });
+}
+
+/// While a file window holds the main window, its wait box owns the main window's keyboard: at
+/// the start of every held frame, before anything is drawn, any other widget there that has it
+/// gives it up (one that had it when the window opened, one an AccessKit Focus reached as the
+/// frame began). egui moves the keyboard with Tab only from a widget that can take input, and
+/// none behind the modal layer can: with nothing holding it, Tab gives it to the box's first
+/// button. (Taken later in the frame it would come too late: Tab has then already passed the
+/// keyboard on.) No widget behind the box asks for the keyboard by itself while it is up (the
+/// playlist's track rename and the graph's node search ask once, or only while the main window
+/// takes keys). A draft in a field that gives it up waits (`App::suspended_fields`). Call with
+/// the main window's context.
+pub(crate) fn wait_box_takes_the_keyboard(ctx: &egui::Context) {
+    // (read before the memory lock: egui's memory and data share the context lock)
+    let keep = wait_box_ids(ctx);
+    ctx.memory_mut(|m| {
+        if let Some(focused) = m.focused()
+            && !keep.contains(&focused)
+        {
+            m.surrender_focus(focused);
+        }
     });
 }
 
