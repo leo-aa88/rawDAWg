@@ -6221,8 +6221,10 @@ fn mixer_rename_dialog_enter_and_ctrl_s_order_controls_what_is_saved() {
 
 /// A draft in the main window is not committed by what happens as a file window takes it: an
 /// Enter in the frame Ctrl+S opens Save As (a rename), or the keyboard lost to Escape while Save
-/// As holds the main window, which egui still reports in the free frames after it (a rename with
-/// an Enter then, a Math expression). Each draft is kept and commits on a fresh interaction.
+/// As holds the main window, which egui still reports in the free frames after it (the mixer's
+/// and the project's rename with an Enter then, a Math expression). Each draft is kept and
+/// commits on a fresh interaction. The song tempo's typed number is egui's: a loss of the
+/// keyboard the file window caused (Escape, a click on the waiting main window) never applies it.
 #[test]
 fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
     let mut h = Harness::new(None);
@@ -6303,6 +6305,69 @@ fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
     assert!(serde_json::to_string(&h.app.project).unwrap().contains("x * 0.5"), "committed once the main window takes its keys again");
     assert_ne!(h.app.history.revision(), revision);
     assert!(h.app.suspended_fields.is_empty(), "taken up again, the field no longer waits");
+
+    // File › Rename project: a name typed, Ctrl+S on the project never saved opens Save As,
+    // Escape in the first frame Save As holds the main window and Enter in the next one: the
+    // project's name and the history stay, the draft too, until the user confirms it
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+    h.app.files.rename = Some(h.app.project.name.clone());
+    h.app.files.focus_rename = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Night drive".into())]);
+    let (name, revision) = (h.app.project.name.clone(), h.app.history.revision());
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL), key(egui::Key::Escape, true, egui::Modifiers::NONE)]);
+    assert!(h.app.files.dialog.is_none(), "Escape in the first held frame gave Save As up");
+    h.frame(vec![key(egui::Key::Escape, false, egui::Modifiers::NONE), key(egui::Key::Enter, true, egui::Modifiers::NONE)]);
+    h.frame(vec![key(egui::Key::Enter, false, egui::Modifiers::NONE)]);
+    h.frame(vec![]);
+    assert_eq!((h.app.project.name.clone(), h.app.history.revision()), (name, revision), "an Enter outside the field renamed nothing");
+    assert_eq!(h.app.files.rename.as_deref(), Some("Night drive"), "the draft kept");
+    let rename = h.node("Rename").expect("the Rename project window, still open");
+    h.click_at(rename.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.name, "Night drive", "confirmed, it commits");
+
+    // the song tempo typed and not confirmed: egui applies a typed number when its field loses
+    // the keyboard, which Escape in the first held frame (applied in the free frames after it)
+    // and a click on the waiting main window (it brings Save As forward) both cause
+    let mut h = Harness::new(None);
+    let bpm = |h: &Harness| h.app.project.tempo[0].us_per_quarter.bpm().0;
+    let tempo_field = |h: &mut Harness| h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" BPM")).map(|(_, r)| r).expect("the toolbar tempo");
+    let field = tempo_field(&mut h);
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("140".into())]);
+    let revision = h.app.history.revision();
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL), key(egui::Key::Escape, true, egui::Modifiers::NONE)]);
+    assert!(h.app.files.dialog.is_none(), "Escape in the first held frame gave Save As up");
+    for _ in 0..3 {
+        h.frame(vec![key(egui::Key::Escape, false, egui::Modifiers::NONE)]);
+        assert_eq!((bpm(&h), h.app.history.revision()), (120.0, revision), "the tempo and the history as they were");
+    }
+    let field = tempo_field(&mut h);
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("150".into())]);
+    h.app.open_save_as();
+    h.frame(vec![]);
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As still open");
+    assert_eq!((bpm(&h), h.app.history.revision()), (120.0, revision), "a click on the waiting main window applied no tempo");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!((bpm(&h), h.app.history.revision()), (120.0, revision), "nor once Save As was given up");
 }
 
 #[test]

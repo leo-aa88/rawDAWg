@@ -210,8 +210,12 @@ the preferences' schema, the project format.
    (Escape, which egui applies as the frame begins, Tab to the wait box, a click on it): the
    fields that commit when they lose the keyboard (a Math node's expression, a graph
    parameter's typed value, a pattern's, a track's and a channel's new name, the mixer's rename
-   dialog and the effect search) commit only on a loss the user caused, and keep the draft
-   otherwise, until the field is taken up again. egui reports a loss for two frames after it
+   dialog, the project's (File › Rename project) and the effect search) commit only on a loss
+   the user caused, and keep the draft otherwise, until the field is taken up again. The song
+   tempo's typed number is egui's own (a `DragValue` that applies its text when it loses the
+   keyboard, and gives it up on Escape): a loss the file window caused (Escape, a click on the
+   waiting main window, which egui answers by taking the keyboard from the field) never
+   applies it, and it is given up, as egui's Escape gives it up; nothing else of it is kept. egui reports a loss for two frames after it
    happened (`Response::lost_focus` looks back two frames), so a loss caused while held still
    reads as one in the free frames after the window closes; a per-frame gate would let that
    commit (or pair it with a fresh Enter pressed elsewhere). One record decides for every such
@@ -296,7 +300,7 @@ looked up, the keys of the frame in which a file window opens, accessibility act
 wait box and in the frame Ctrl+S opens Save As, a project file that cannot be looked up, by
 either spelling, the mixer rename's save behind the wait box, drafts committed by an
 opening frame's Enter or by Escape while held, and by that loss still reported in the free
-frames after it)
+frames after it, in the project's rename and the song tempo too)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

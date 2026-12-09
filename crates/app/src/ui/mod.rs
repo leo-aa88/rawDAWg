@@ -2597,7 +2597,13 @@ impl App {
         if r.drag_started() {
             let _ = self.history.begin_gesture();
         }
+        // A typed tempo is applied by egui itself as its field loses the keyboard (the text is
+        // egui's: `update_while_editing(false)`). Only a loss the user caused applies it
+        // (`field_left_by_the_user`); one a file window caused (Escape, a click on the waiting
+        // main window) gives it up, as egui's own Escape does: there is no draft to keep.
+        let left = self.field_left_by_the_user(ui.ctx(), &r);
         if r.changed()
+            && (left || !r.lost_focus())
             && let Some(cmd) = set(&self.project, bpm)
         {
             if self.history.gesture_active() {

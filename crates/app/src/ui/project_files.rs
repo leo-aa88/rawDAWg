@@ -1807,13 +1807,18 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         }
         let mut open = true;
         let mut done = false;
+        let takes_keys = app.main_window_takes_keys(ctx);
         egui::Window::new("Rename project").id(project_rename_layer_id().id).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label("The name proposes export file names and titles exported MIDI files.");
             let field = ui.add(egui::TextEdit::singleline(&mut name).id(field_id).desired_width(320.0));
             if std::mem::take(&mut app.files.focus_rename) {
                 field.request_focus();
             }
-            let enter = !rename_just_opened && ui.input(|i| i.key_pressed(egui::Key::Enter)) && (field.lost_focus() || field.has_focus());
+            // Enter in the field (still holding the keyboard, or just giving it up to that
+            // Enter), only while the main window takes keys and only from a field the user left:
+            // a loss of the keyboard a file window caused is no Enter's (`field_left_by_the_user`)
+            let left = app.suspended_fields.left_by_the_user(takes_keys, &field);
+            let enter = !rename_just_opened && takes_keys && ui.input(|i| i.key_pressed(egui::Key::Enter)) && (left || field.has_focus());
             ui.horizontal(|ui| {
                 if ui.button("Rename").clicked() || enter {
                     app.rename_project(&name);
