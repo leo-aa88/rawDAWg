@@ -1480,12 +1480,12 @@ impl App {
         })
     }
 
-    /// `waiting`: a file window held the main window as this frame began (its keys are not
-    /// played, also when this frame's Escape closed that window).
-    fn handle_typing(&mut self, ctx: &egui::Context, waiting: bool) {
+    /// The typing keyboard: plays nothing (and lets go of its notes) while the main window takes
+    /// no keys (`main_window_takes_keys`: also when this frame's Escape closed the file window).
+    fn handle_typing(&mut self, ctx: &egui::Context) {
         let text_focused = ctx.memory(|m| m.focused().is_some());
         let modifiers = ctx.input(|i| i.modifiers);
-        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || waiting;
+        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || !self.main_window_takes_keys(ctx);
         let mut to_send: Vec<TimedEvent> = Vec::new();
         if release_all {
             for (_, (id, pitch)) in self.held.drain() {
@@ -1524,20 +1524,24 @@ impl App {
         }
     }
 
-    /// Whether an editor of the main window (the playlist, the piano roll) may take this frame's
-    /// keys for its own shortcuts (Delete, Ctrl+X, the arrows, …), which it reads from the input
-    /// itself while it is drawn: not while a file window holds the main window, also when it held
-    /// it only as the frame began (`held_this_frame`, a window that closed during the frame) or
-    /// opened during it. (egui keeps the keyboard focus of widgets behind the wait box; these
-    /// editors read keys without it.)
-    pub(crate) fn editors_take_keys(&self, ctx: &egui::Context) -> bool {
+    /// The one rule for every reader of the main window's keys (Ctrl+S and the other shortcuts,
+    /// the typing keyboard, and the playlist's and piano roll's own keys, which they read while
+    /// they are drawn): a key counts only when no file window (Save As, Open) held the main
+    /// window as this frame began (`held_this_frame`: also when that window closed during the
+    /// frame) and none is open when the key is read. Of the keys of a frame in which a file
+    /// window opens, the readers that ran before it opened take theirs (`step` runs before the
+    /// menu is drawn: a Ctrl+S in the frame File › Open… is clicked saves, then Open opens) and
+    /// those after it none. (egui gives no widget behind the wait box the keyboard focus; these
+    /// readers read keys without it.)
+    pub(crate) fn main_window_takes_keys(&self, ctx: &egui::Context) -> bool {
         !self.held_this_frame && !self.file_window_blocks_main_window(ctx)
     }
 
-    /// `waiting`: a file window held the main window as this frame began. This frame's keys are
-    /// then not the editor's, also when that window closed earlier in the frame (a Save As that
-    /// finished, its answer taken before this): only Escape counts, as that window's Cancel.
-    fn handle_shortcuts(&mut self, ctx: &egui::Context, waiting: bool) {
+    /// The main window's shortcuts, under `main_window_takes_keys`. A frame that began with a file
+    /// window holding the main window takes none, also when that window closed earlier in the
+    /// frame (a Save As that finished, its answer taken before this): only Escape counts, as
+    /// that window's Cancel.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // Escape (a fresh press: holding it does not close one dialog after the other) cancels,
         // in this order: an editor gesture (the editor takes it), an open menu or list (egui
         // closes it), the frontmost dialog (also while its text field has the focus); with none
@@ -1545,7 +1549,7 @@ impl App {
         let fresh_escape = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })));
         let gesture = self.piano_roll.gesture_active() || self.playlist.gesture_active() || self.automation.gesture_active();
         let escape_cancels = fresh_escape && !gesture && !egui::Popup::is_any_open(ctx);
-        if waiting {
+        if self.held_this_frame {
             // Cancel of the file window that held the main window, if it is still open (once
             // it closed in this frame, the press meant for it closes nothing else)
             if escape_cancels && self.file_window_blocks_main_window(ctx) {
@@ -1559,7 +1563,7 @@ impl App {
             return;
         }
         // Save As or Open opened in its own window during this frame: no shortcuts here either
-        if self.file_window_blocks_main_window(ctx) {
+        if !self.main_window_takes_keys(ctx) {
             return;
         }
         let text_focused = ctx.memory(|m| m.focused().is_some());
@@ -2904,7 +2908,7 @@ impl App {
         let waiting = self.file_window_blocks_main_window(ctx);
         self.held_this_frame = waiting;
         let waiting_for = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
-        if !waiting && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
+        if self.main_window_takes_keys(ctx) && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
         }
         if waiting && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
@@ -2917,8 +2921,8 @@ impl App {
         self.poll_project_files(ctx);
         self.poll_plugins();
         self.poll_plugin_editors(ctx);
-        self.handle_shortcuts(ctx, waiting);
-        self.handle_typing(ctx, waiting);
+        self.handle_shortcuts(ctx);
+        self.handle_typing(ctx);
         self.poll_midi();
         self.poll_record();
         self.poll_audio_take();
@@ -3037,7 +3041,7 @@ impl App {
         project_files::show(self, ui.ctx());
         mixer::rename_window(self, ui.ctx());
         if std::mem::take(&mut self.deferred_save)
-            && !self.file_window_blocks_main_window(ui.ctx())
+            && self.main_window_takes_keys(ui.ctx())
             && ui.ctx().input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S)))
         {
             self.save_project_checked();

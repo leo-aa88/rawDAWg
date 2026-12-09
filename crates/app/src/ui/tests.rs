@@ -11448,6 +11448,32 @@ fn a_typed_path_through_a_link_opens_the_project_the_system_finds_there() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// (Ubuntu: `Mix` a link that loops, a project `Mix.rawdawg` beside it.) Typing `Mix` says that
+/// `Mix` cannot be looked up, and opens nothing: not the project beside it either.
+#[cfg(unix)]
+#[test]
+fn a_typed_name_that_cannot_be_looked_up_opens_no_other_project() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-lookup-error-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let here = saved_song(&root, "Here", 1, 3);
+    let mix = saved_song(&root, "Mix", 2, 3);
+    std::os::unix::fs::symlink(root.join("Mix"), root.join("Mix")).unwrap();
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(here.clone());
+    h.app.show_open_window();
+    h.settle_open();
+    type_and_enter(&mut h, open, "Mix");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(here.as_path()), "nothing opened");
+    assert!(!locked(&mix), "not the project beside it");
+    let error = h.app.files.error.clone().unwrap_or_default();
+    assert!(error.contains("cannot be looked up") && error.contains("Mix"), "{error:?}");
+    assert!(h.window_texts(open).contains(&error), "the window says why");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "and stays");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Put another project (a new id) at `dir`, the one there moved aside, as a Save As from
 /// elsewhere or another program would.
 fn replace_with_another_project(dir: &std::path::Path) {
@@ -11978,6 +12004,17 @@ fn while_the_open_window_is_open_the_main_window_waits_for_it() {
 fn the_editors_take_no_keys_while_a_file_window_holds_the_main_window() {
     let music = save_as_fixture("editor-keys-held");
     let mut h = Harness::new(None);
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let ctrl_s = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+    // a project never saved: Ctrl+S opens Save As, and a key of the typing keyboard read after
+    // that in the same frame plays nothing
+    assert!(h.app.selected_channel.is_some() && h.app.typing_enabled);
+    h.frame(vec![ctrl_s.clone(), key(egui::Key::Z, true)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
+    assert!(h.app.held.is_empty(), "the key read after it played nothing");
+    h.frame(vec![key(egui::Key::Z, false)]);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
     h.app.save_project_as(music.join("Song"));
     // (a track for the playlist part)
     h.app.apply(Command::AddTrack {
@@ -12011,8 +12048,25 @@ fn the_editors_take_no_keys_while_a_file_window_holds_the_main_window() {
     let notes = h.lane_notes();
     assert_eq!(notes.len(), 1);
     assert!(h.app.piano_roll.selection.contains(&notes[0].id) && h.app.key_target == super::KeyTarget::PianoRoll, "the note is selected");
+    // File › Open… chosen in the frame that also carries Ctrl+S and Delete: the keys read before
+    // the menu opened the window (Ctrl+S, in the frame's logic) are taken, the ones read after
+    // it (the piano roll's, as it is drawn) are not: saved, Open opened, the note still there
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let item = h.node("Open…").expect("Open… in the File menu").center();
+    let button = |pressed| egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame(vec![egui::Event::PointerMoved(item), button(true)]);
+    assert!(h.app.history.is_dirty(), "the note is not saved yet");
+    h.frame(vec![button(false), ctrl_s.clone(), key(egui::Key::Delete, true)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open opened in that frame");
+    assert!(!h.app.history.is_dirty(), "the Ctrl+S read before it saved");
+    let on_disk = rawdawg_project::load_project_dir(&music.join("Song.rawdawg")).unwrap();
+    assert!(on_disk.patterns.iter().flat_map(|p| &p.lanes).flat_map(|l| &l.notes).any(|n| n.id == notes[0].id), "with the note");
+    assert_eq!(h.lane_notes(), notes, "the Delete read after it deleted nothing");
+    h.frame(vec![key(egui::Key::Delete, false)]);
+    h.settle_open();
     // behind the Open window none of its keys (delete, cut, duplicate, move) reaches it
-    open_window_from_the_menu(&mut h);
     let revision = h.app.history.revision();
     held_keys(&mut h);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open stayed up");
@@ -12020,7 +12074,6 @@ fn the_editors_take_no_keys_while_a_file_window_holds_the_main_window() {
     assert!(h.app.piano_roll.selection.contains(&notes[0].id), "its selection kept");
     // Escape and Delete in one frame: the window closes, and the Delete, pressed while the main
     // window still waited, deletes nothing
-    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
     h.frame(vec![key(egui::Key::Escape, true), key(egui::Key::Escape, false), key(egui::Key::Delete, true)]);
     assert!(h.app.files.dialog.is_none(), "Escape closed Open");
     assert_eq!(h.lane_notes(), notes, "that frame's Delete deleted nothing");

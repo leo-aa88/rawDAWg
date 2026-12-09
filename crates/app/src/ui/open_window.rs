@@ -325,6 +325,12 @@ fn contents(app: &mut App, ui: &mut egui::Ui, class: egui::ViewportClass, just_o
         }
         // (typed: no listed project to compare it with)
         Some(Ok(OpenTarget::Candidate(path))) => action = Some(Action::Open(path, None)),
+        // what is there could not be told: nothing opens, the window says why (the field
+        // ready for another name)
+        Some(Ok(OpenTarget::Unknown(why))) => {
+            app.files.error = Some(why);
+            app.files.focus_field = true;
+        }
         Some(Err(e)) => app.files.error = Some(e),
     }
     let own_window = class != egui::ViewportClass::EmbeddedWindow;

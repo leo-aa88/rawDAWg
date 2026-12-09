@@ -396,12 +396,17 @@ pub(crate) enum OpenTarget {
     /// Anything else, also something that does not exist: opening it says whether it can be
     /// opened (`App::open_project_checked` is the one judge of that).
     Candidate(PathBuf),
+    /// What is at the typed path could not be told (an error other than "not there": a link
+    /// that loops, a folder that cannot be read): nothing is opened, not even a project of that
+    /// name with `.rawdawg` beside it, and this says why.
+    Unknown(String),
 }
 
 /// What `typed` in `dir` means to the Open window: a name in `dir` (`Song`, `Song.rawdawg`), a
 /// relative or absolute path, or one from the home folder (`~/Song`). A name that is not there
-/// as typed is the project of that name when that one is. Reads the disk (a few metadata
-/// calls): call it off the UI thread.
+/// as typed (the file system says so) is the project of that name when that one is; when what
+/// is there cannot be told, that is the answer, never another project. Reads the disk (a few
+/// metadata calls): call it off the UI thread.
 pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
     // ("Song/" is Song: `as_typed` rebuilds the path from its parts, and a root keeps its
     // separator)
@@ -416,13 +421,21 @@ pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
     // `..` stays for the file system to follow: after a link it is the link target's parent
     let path = as_typed(&path);
     // (follows links: a linked folder is a folder)
+    let unknown = |p: &Path, e: std::io::Error| OpenTarget::Unknown(format!("{} cannot be looked up: {e}", p.display()));
     match std::fs::metadata(&path) {
         Ok(m) if m.is_dir() && !path.join(rawdawg_project::persist::PROJECT_FILE).is_file() => OpenTarget::Folder(folder_as_meant(path)),
         Ok(_) => OpenTarget::Candidate(path),
-        Err(_) => {
+        // not there: the project of that name, if that one is (and not a failure to look)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let named = with_project_suffix(path.clone());
-            OpenTarget::Candidate(if named.is_dir() { named } else { path })
+            match std::fs::metadata(&named) {
+                Ok(m) if m.is_dir() => OpenTarget::Candidate(named),
+                Ok(_) => OpenTarget::Candidate(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => OpenTarget::Candidate(path),
+                Err(e) => unknown(&named, e),
+            }
         }
+        Err(e) => unknown(&path, e),
     }
 }
 
@@ -714,6 +727,28 @@ mod tests {
         for (typed, means) in [("/a/./b/../c", "/a/b/../c"), ("a/../../b", "a/../../b"), ("../../b", "../../b"), ("./a/", "a"), ("a/", "a")] {
             assert_eq!(as_typed(Path::new(typed)), PathBuf::from(means), "{typed:?}");
         }
+    }
+
+    /// (Ubuntu.) What is at a typed name cannot be told (a link that loops): that is the answer,
+    /// never the project of that name with `.rawdawg` beside it; nor when the name is not there
+    /// and the one with `.rawdawg` cannot be told.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_cannot_be_looked_up_is_never_another_project() {
+        let root = tmp("lookup-error");
+        song(&root, "Mix.rawdawg");
+        std::os::unix::fs::symlink(root.join("Mix"), root.join("Mix")).unwrap();
+        let r = resolve_open(&root, "Mix");
+        assert!(matches!(&r, OpenTarget::Unknown(why) if why.contains("Mix")), "{r:?}");
+        song(&root, "Loop");
+        std::os::unix::fs::symlink(root.join("Loop.rawdawg"), root.join("Loop.rawdawg")).unwrap();
+        std::fs::remove_dir_all(root.join("Loop")).unwrap();
+        let r = resolve_open(&root, "Loop");
+        assert!(matches!(&r, OpenTarget::Unknown(why) if why.contains("Loop.rawdawg")), "{r:?}");
+        // (not there: the project of that name, as before)
+        std::fs::remove_file(root.join("Mix")).unwrap();
+        assert_eq!(resolve_open(&root, "Mix"), OpenTarget::Candidate(root.join("Mix.rawdawg")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// (Ubuntu: a link to a folder elsewhere, and a project of the same name beside the link and

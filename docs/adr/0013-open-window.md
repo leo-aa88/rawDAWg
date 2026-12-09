@@ -41,7 +41,11 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
 - **One judge.** The window never decides whether something is an openable project.
   `file_browser::resolve_open` only tells an existing folder without a `project.json` (a place
   to go) from a candidate (everything else, also a path that does not exist; a bare name gains
-  `.rawdawg` when the name as typed is not there). Every candidate goes to `request_open`, and
+  `.rawdawg` when the name as typed is not there). "Not there" is what the file system says
+  (`NotFound`); when it cannot say what is at the typed path (a link that loops, a folder that
+  cannot be read: any other error), or at the name with `.rawdawg` added, that error is the
+  answer (`OpenTarget::Unknown`): the window shows it and opens nothing, never the project
+  beside the name. Every candidate goes to `request_open`, and
   `open_project_checked` accepts or refuses it with the messages it had. A listed project or a
   recent one that the window put in the field (a click on its row) is no typed text: the
   window keeps that row's own path beside the field's text (`Chosen`) until the field is
@@ -164,11 +168,18 @@ the preferences' schema, the project format.
    played, and a shortcut (Ctrl+Z, Space, F6–F9) in the frame in which a Save As finishes does
    not reach the project just saved; Escape in such a frame is the waiting window's Cancel and
    nothing else (egui keeps that frame's pointer behind the modal layer of the frame before).
-   This holds for every reader of the main window's keys, the editors that read them while
-   they are drawn included (the playlist's and the piano roll's Delete, Ctrl+X, Ctrl+D, S, the
-   arrows: `App::editors_take_keys`, from `step`'s frame-start snapshot `held_this_frame`); and
-   no key of a frame in which a file window opened reaches an editor either. (egui gives no
-   widget behind the wait box the keyboard focus; the wait box's own buttons keep it.) **Cancel Open** wins over an open the
+   One rule covers every reader of the main window's keys (`App::main_window_takes_keys`):
+   Ctrl+S and the other shortcuts, the typing keyboard, and the editors that read keys while
+   they are drawn (the playlist's and the piano roll's Delete, Ctrl+X, Ctrl+D, S, the arrows).
+   A key counts only when no file window held the main window as the frame began (`step`'s
+   snapshot `held_this_frame`) and none is open when it is read. So in the frame in which a
+   file window opens, the readers that ran before it opened take their keys, and those after
+   it none: the window opens from the File menu while the frame is drawn, after `step`, so a
+   Ctrl+S in the frame File › Open… is clicked saves (the main window took it before Open
+   existed) and then Open opens, while a Delete in that frame, read by an editor drawn after
+   the menu, deletes nothing. A Save As that Ctrl+S opens (a project never saved) takes the
+   typing keyboard's key of that frame. (egui gives no widget behind the wait box the keyboard
+   focus; the wait box's own buttons keep it.) **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
 7. **Save As is unchanged**, except for three defects of the shared browser that it had on
    `main` and that are fixed for both windows: Enter in the name field was also taken by the
@@ -239,7 +250,8 @@ lookup winning over **Cancel Open**, files dropped on the waiting main window, t
 folder read on the UI thread) and its later reviews (6248809107 to 6254018862: one request
 value through Save As and its retries, Enter on the main window's question, a save result, a
 question replacing another on screen armed afresh, shortcuts in the frame a Save As finishes,
-the playlist's and piano roll's own keys behind a file window)
+the playlist's and piano roll's own keys behind a file window, a typed name that cannot be
+looked up, the keys of the frame in which a file window opens)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.
