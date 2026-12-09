@@ -411,11 +411,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, pa
                 if te.changed() {
                     app.synth_panel.graph.expr_edit = Some((n.id, text.clone()));
                 }
-                let enter = te.lost_focus() && child.input(|i| i.key_pressed(egui::Key::Enter));
-                // (not while a file window holds the main window: the field losing the keyboard
-                // then, to Escape, Tab or a click on the wait box, keeps the draft for later)
-                if commits
-                    && (te.lost_focus() || enter)
+                // the field left (Enter included) by the user, not by a file window holding the
+                // main window: a loss then (Escape, Tab, a click on the wait box) keeps the draft
+                // until the field is edited again (`field_left_by_the_user`)
+                if app.field_left_by_the_user(child.ctx(), &te)
                     && let Some((id, s)) = app.synth_panel.graph.expr_edit.take()
                     && id == n.id
                     && s != n.expr
@@ -460,7 +459,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, pa
                         if dv.changed() {
                             app.synth_panel.graph.param_drag = Some((n.id, pi, v));
                         }
-                        if commits && (dv.drag_stopped() || (dv.lost_focus() && dv.changed()) || (dv.changed() && !dv.dragged())) {
+                        let left = app.field_left_by_the_user(ui.ctx(), &dv);
+                        if commits && (dv.drag_stopped() || (left && dv.changed()) || (dv.changed() && !dv.dragged())) {
                             if let Some((id, i, val)) = app.synth_panel.graph.param_drag.take()
                                 && id == n.id
                                 && i == pi

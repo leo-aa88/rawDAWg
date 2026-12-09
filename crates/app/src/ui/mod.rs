@@ -205,6 +205,40 @@ pub(crate) enum EditorView {
     Effect,
 }
 
+/// The main-window fields that held or lost the keyboard while a file window held the main
+/// window (ADR 0013 invariant 6). egui reports a focus loss for two frames after it happened
+/// (`Response::lost_focus` looks back two frames), so a loss the file window caused (Escape while
+/// Save As holds the main window clears the focus) would still read as one once the main window
+/// takes keys again, and commit the draft without the user touching the field. A suspended field
+/// commits nothing on a focus loss until it has the keyboard again in a frame the main window
+/// takes keys: a fresh interaction with it (a click into it, or the keyboard it kept through the
+/// hold). One record for every such field, so no field reads the stale loss on its own.
+#[derive(Debug, Default)]
+pub(crate) struct SuspendedFields(std::collections::HashSet<egui::Id>);
+
+impl SuspendedFields {
+    /// Whether `field` lost the keyboard to the user, in a frame the main window takes keys
+    /// (`takes_keys`, `App::main_window_takes_keys`), since it last had it in such a frame. In a
+    /// held frame never, and a field that has or loses the keyboard then is suspended.
+    pub(crate) fn left_by_the_user(&mut self, takes_keys: bool, field: &egui::Response) -> bool {
+        if !takes_keys {
+            if field.has_focus() || field.lost_focus() {
+                self.0.insert(field.id);
+            }
+            return false;
+        }
+        if field.has_focus() {
+            self.0.remove(&field.id);
+        }
+        field.lost_focus() && !self.0.contains(&field.id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 pub(crate) struct App {
     pub project: Project,
     pub history: History,
@@ -225,6 +259,8 @@ pub(crate) struct App {
     /// A file window (Save As, Open) held the main window as this frame began (`step` sets it
     /// first thing each frame): the main window's keys of this frame are not its editors'.
     pub held_this_frame: bool,
+    /// Main-window fields whose draft waits for a fresh interaction (`field_left_by_the_user`).
+    pub suspended_fields: SuspendedFields,
     pub mixer: mixer::MixerState,
     pub effect_panel: effect_panel::EffectPanelState,
     pub effect_editor: Option<rawdawg_types::InstanceId>,
@@ -524,6 +560,7 @@ impl App {
             automation: Default::default(),
             key_target: KeyTarget::None,
             held_this_frame: false,
+            suspended_fields: SuspendedFields::default(),
             mixer: mixer::MixerState::new(),
             effect_panel: Default::default(),
             effect_editor: None,
@@ -1537,6 +1574,14 @@ impl App {
         !self.held_this_frame && !self.file_window_blocks_main_window(ctx)
     }
 
+    /// Whether a main-window field that commits its draft when it loses the keyboard (alone, or
+    /// with Enter) has been left by the user (`SuspendedFields::left_by_the_user`). Read every
+    /// frame the field is drawn, in place of its `lost_focus()`.
+    pub(crate) fn field_left_by_the_user(&mut self, ctx: &egui::Context, field: &egui::Response) -> bool {
+        let takes_keys = self.main_window_takes_keys(ctx);
+        self.suspended_fields.left_by_the_user(takes_keys, field)
+    }
+
     /// The input of a frame in which a file window opened (in the frame's logic: Ctrl+S on a
     /// project never saved; while drawing: the File menu, the toolbar's Save, Save and open):
     /// its accessibility actions, keys and typed text still unread when the window opened reach
@@ -2344,6 +2389,7 @@ impl App {
     }
 
     fn rack(&mut self, ui: &mut egui::Ui) {
+        let takes_keys = self.main_window_takes_keys(ui.ctx());
         ui.horizontal(|ui| {
             ui.heading("Channel rack");
             if ui.button("+ Synth").on_hover_text("Add a new rawDAWg Synth channel (the default sound) below the selected one").clicked() {
@@ -2399,7 +2445,8 @@ impl App {
                     }
                     let Some((_, name)) = self.rack_rename.as_mut() else { return };
                     let field = ui.add(egui::TextEdit::singleline(name).id(rack_rename_id(ch.id)));
-                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    // (left by the user, not by a file window holding the main window)
+                    if self.suspended_fields.left_by_the_user(takes_keys, &field) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let name = name.trim().to_owned();
                         if !name.is_empty() && name != ch.name {
                             cmds.push(Command::RenameChannel { id: ch.id, name });

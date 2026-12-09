@@ -367,7 +367,9 @@ pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
             }
         }
         let valid = !rename.name.trim().is_empty();
-        let enter = !just_opened && out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        // (left by the user, not by a file window holding the main window: `field_left_by_the_user`)
+        let left = app.field_left_by_the_user(ui.ctx(), &out.response);
+        let enter = !just_opened && left && ui.input(|i| i.key_pressed(egui::Key::Enter));
         enter_refused = enter && !valid;
         ui.horizontal(|ui| {
             if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() || (enter && valid) {
@@ -616,7 +618,8 @@ fn inserts_and_sends(app: &mut App, ui: &mut egui::Ui, id: MixerChannelId, all: 
                     }
                     // Enter in the field adds the first match of what was typed (Escape closes, as
                     // every dialog); Enter on an empty search adds nothing
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !app.mixer.add_search.trim().is_empty();
+                    // (left by the user, not by a file window holding the main window)
+                    let enter = app.field_left_by_the_user(ui.ctx(), &r) && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !app.mixer.add_search.trim().is_empty();
                     let needle = app.mixer.add_search.to_lowercase();
                     let native: Vec<&rawdawg_effects::EffectInfo> = rawdawg_effects::CATALOG
                         .iter()

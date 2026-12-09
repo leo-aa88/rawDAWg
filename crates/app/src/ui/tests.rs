@@ -6221,7 +6221,8 @@ fn mixer_rename_dialog_enter_and_ctrl_s_order_controls_what_is_saved() {
 
 /// A draft in the main window is not committed by what happens as a file window takes it: an
 /// Enter in the frame Ctrl+S opens Save As (a rename), or the keyboard lost to Escape while Save
-/// As holds the main window (a Math expression). Each draft is kept and commits afterwards.
+/// As holds the main window, which egui still reports in the free frames after it (a rename with
+/// an Enter then, a Math expression). Each draft is kept and commits on a fresh interaction.
 #[test]
 fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
     let mut h = Harness::new(None);
@@ -6242,6 +6243,24 @@ fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
     let rename = h.node("Rename").expect("the rename dialog, still open");
     h.click_at(rename.center(), egui::PointerButton::Primary);
     assert_eq!(h.app.project.mixer.channels[1].name, "Keys", "the draft was kept, and commits now");
+
+    // a name typed in the rename dialog, Save As over the main window, and Escape there in the
+    // first frame Save As holds it: the field lost the keyboard to the file window, and egui still
+    // reports that loss two frames on, so an Enter in the free frame after it renames nothing
+    open_mixer_rename_dialog(&mut h, "Keys", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Pads".into())]);
+    let revision = h.app.history.revision();
+    h.app.open_save_as();
+    h.frame(vec![key(egui::Key::Escape, true, egui::Modifiers::NONE)]);
+    assert!(h.app.files.dialog.is_none(), "Escape in the first held frame gave Save As up");
+    h.frame(vec![key(egui::Key::Escape, false, egui::Modifiers::NONE), key(egui::Key::Enter, true, egui::Modifiers::NONE)]);
+    h.frame(vec![key(egui::Key::Enter, false, egui::Modifiers::NONE)]);
+    assert!(h.node("Rename channel").is_some(), "the rename dialog stays");
+    assert_eq!((h.app.project.mixer.channels[1].name.as_str(), h.app.history.revision()), ("Keys", revision), "an Enter outside the field renamed nothing");
+    let rename = h.node("Rename").expect("the rename dialog, still open");
+    h.click_at(rename.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Pads", "the draft was kept, and commits now");
 
     // a Math node's expression typed and not committed, then Save As over the main window and
     // Escape there: Save As goes, the expression waits
@@ -6266,18 +6285,24 @@ fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
     h.frame(vec![egui::Event::Text("x * 0.5".into())]);
     assert_eq!(h.app.synth_panel.graph.expr_draft(), Some("x * 0.5"), "typed, not committed");
     let (revision, state) = (h.app.history.revision(), serde_json::to_string(&h.app.project).unwrap());
+    // (Escape in the first frame Save As holds the main window: egui still reports the field's
+    // lost keyboard in the two free frames after it, which must not commit the draft either)
     h.app.open_save_as();
-    h.settle_save_as();
     h.key(egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.app.files.dialog.is_none(), "Escape in the main window gave Save As up");
-    assert_eq!((h.app.history.revision(), serde_json::to_string(&h.app.project).unwrap()), (revision, state), "the patch and the history as they were");
+    for _ in 0..3 {
+        h.frame(vec![]);
+        assert_eq!((h.app.history.revision(), serde_json::to_string(&h.app.project).unwrap()), (revision, state.clone()), "the patch and the history as they were");
+    }
     assert_eq!(h.app.synth_panel.graph.expr_draft(), Some("x * 0.5"), "the draft kept");
+    assert!(!h.app.suspended_fields.is_empty(), "the field waits for the user");
     // editing resumes: back in the field, Enter commits it
     let field = h.main_node_with_value("x * 0.5").expect("the field shows the draft");
     h.frame(vec![focus(field)]);
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert!(serde_json::to_string(&h.app.project).unwrap().contains("x * 0.5"), "committed once the main window takes its keys again");
     assert_ne!(h.app.history.revision(), revision);
+    assert!(h.app.suspended_fields.is_empty(), "taken up again, the field no longer waits");
 }
 
 #[test]

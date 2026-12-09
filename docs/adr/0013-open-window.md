@@ -209,9 +209,16 @@ the preferences' schema, the project format.
    window is never committed by the keyboard being taken from it while the main window waits
    (Escape, which egui applies as the frame begins, Tab to the wait box, a click on it): the
    fields that commit when they lose the keyboard (a Math node's expression, a graph
-   parameter's typed value, a pattern's and a track's new name) commit only while
-   `main_window_takes_keys`, and keep the draft otherwise, to be committed when editing goes
-   on. A pointer click is egui's: judged against the modal layer of the frame before, so a
+   parameter's typed value, a pattern's, a track's and a channel's new name, the mixer's rename
+   dialog and the effect search) commit only on a loss the user caused, and keep the draft
+   otherwise, until the field is taken up again. egui reports a loss for two frames after it
+   happened (`Response::lost_focus` looks back two frames), so a loss caused while held still
+   reads as one in the free frames after the window closes; a per-frame gate would let that
+   commit (or pair it with a fresh Enter pressed elsewhere). One record decides for every such
+   field (`App::suspended_fields`, `SuspendedFields::left_by_the_user`, read in place of
+   `lost_focus()`): a field that has or loses the keyboard in a held frame is suspended, and
+   commits nothing on a loss until it has the keyboard again in a frame the main window takes
+   keys (a click into it, or the keyboard it kept through the hold). A pointer click is egui's: judged against the modal layer of the frame before, so a
    click of the frame in which a window opens is the main window's, as it was when the frame
    began. **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
@@ -288,7 +295,8 @@ the playlist's and piano roll's own keys behind a file window, a typed name that
 looked up, the keys of the frame in which a file window opens, accessibility actions behind the
 wait box and in the frame Ctrl+S opens Save As, a project file that cannot be looked up, by
 either spelling, the mixer rename's save behind the wait box, drafts committed by an
-opening frame's Enter or by Escape while held)
+opening frame's Enter or by Escape while held, and by that loss still reported in the free
+frames after it)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

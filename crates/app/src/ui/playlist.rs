@@ -539,12 +539,12 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         let editing = app.playlist.rename.as_ref().is_some_and(|(id, _)| *id == t.id);
         if editing {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
-            // (not while a file window holds the main window: the name waits)
-            let commits = app.main_window_takes_keys(ui.ctx());
+            // (left by the user, not by a file window holding the main window: the name waits)
+            let takes_keys = app.main_window_takes_keys(ui.ctx());
             if let Some((_, name)) = app.playlist.rename.as_mut() {
                 let te = child.add(egui::TextEdit::singleline(name).desired_width(name_rect.width()));
                 te.request_focus();
-                if te.lost_focus() && commits {
+                if app.suspended_fields.left_by_the_user(takes_keys, &te) {
                     let n = name.trim().to_owned();
                     if !n.is_empty() && n != t.name {
                         rename_commit = Some((t.id, n));
