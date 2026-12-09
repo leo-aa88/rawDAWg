@@ -50,7 +50,9 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   cannot be told (the project file a link that loops), typing it shows the error and keeps the
   text, and the Open window's list shows it as a project that is not opened from the list
   (its row's id is that error), never a folder to go into. (Save As's list shows it as a
-  folder, as before.) Every candidate goes to `request_open`, and
+  folder, as before.) A folder found through the suffix (`Song` typed, `Song.rawdawg` there) is
+  judged exactly as if typed with it: a project, a place to go when it has no project file,
+  and the lookup error, before anything is asked, when that cannot be told. Every candidate goes to `request_open`, and
   `open_project_checked` accepts or refuses it with the messages it had. A listed project or a
   recent one that the window put in the field (a click on its row) is no typed text: the
   window keeps that row's own path beside the field's text (`Chosen`) until the field is
@@ -189,8 +191,13 @@ the preferences' schema, the project format.
    them to any enabled widget, modal or not, so while a file window holds the main window
    `step` drops every one from the main window's input but those for the wait box's own buttons
    (`file_window::drop_background_accesskit_actions`), and in a frame in which a file window
-   opens, those not yet read reach nothing drawn after the part of the main window that opened
-   it (`App::fence_accesskit_after_a_file_window_opened`, between the main window's parts). **Cancel Open** wins over an open the
+   opens, those not yet read reach nothing drawn after it: one opened by the frame's logic
+   (Ctrl+S on a project never saved) is fenced before the main window's first part (the menu
+   bar), one opened while drawing after the part that opened it
+   (`App::fence_accesskit_after_a_file_window_opened`, before and between the main window's
+   parts). A pointer click is egui's: judged against the modal layer of the frame before, so a
+   click of the frame in which a window opens is the main window's, as it was when the frame
+   began. **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
 7. **Save As is unchanged**, except for three defects of the shared browser that it had on
    `main` and that are fixed for both windows: Enter in the name field was also taken by the
@@ -263,7 +270,8 @@ value through Save As and its retries, Enter on the main window's question, a sa
 question replacing another on screen armed afresh, shortcuts in the frame a Save As finishes,
 the playlist's and piano roll's own keys behind a file window, a typed name that cannot be
 looked up, the keys of the frame in which a file window opens, accessibility actions behind the
-wait box, a project file that cannot be looked up)
+wait box and in the frame Ctrl+S opens Save As, a project file that cannot be looked up, by
+either spelling)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

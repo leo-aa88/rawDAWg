@@ -1537,10 +1537,11 @@ impl App {
         !self.held_this_frame && !self.file_window_blocks_main_window(ctx)
     }
 
-    /// The accessibility actions of a frame in which a file window opened (from the File menu,
-    /// the toolbar's Save, Ctrl+S): those still unread when it opened reach nothing drawn after
-    /// it, as no key does (`main_window_takes_keys`). Called between the main window's parts.
-    /// (A frame that began with one open dropped them all in `step`, but the wait box's.)
+    /// The accessibility actions of a frame in which a file window opened (in the frame's logic:
+    /// Ctrl+S on a project never saved; while drawing: the File menu, the toolbar's Save): those
+    /// still unread when it opened reach nothing drawn after it, as no key does
+    /// (`main_window_takes_keys`). Called before the main window's first part and between its
+    /// parts. (A frame that began with one open dropped them all in `step`, but the wait box's.)
     fn fence_accesskit_after_a_file_window_opened(&self, ctx: &egui::Context) {
         if !self.held_this_frame && self.file_window_blocks_main_window(ctx) {
             file_window::drop_background_accesskit_actions(ctx);
@@ -3017,6 +3018,9 @@ impl App {
 
     /// Window layout with selectable parts (bitmask; tests isolate interactions).
     pub(crate) fn draw_parts(&mut self, ui: &mut egui::Ui, parts: u8) {
+        // a file window the frame's logic opened (Ctrl+S on a project never saved): nothing of
+        // the main window, the first menu included, takes this frame's accessibility actions
+        self.fence_accesskit_after_a_file_window_opened(ui.ctx());
         if parts & 1 != 0 {
             egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
             self.fence_accesskit_after_a_file_window_opened(ui.ctx());

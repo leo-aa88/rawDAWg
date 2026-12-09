@@ -452,7 +452,13 @@ pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let named = with_project_suffix(path.clone());
             match std::fs::metadata(&named) {
-                Ok(m) if m.is_dir() => OpenTarget::Candidate(named),
+                // the folder found by its suffix, judged as if typed so (its project file looked
+                // up the same way: an error is the answer before anything is asked)
+                Ok(m) if m.is_dir() => match has_manifest(&named) {
+                    Ok(true) => OpenTarget::Candidate(named),
+                    Ok(false) => OpenTarget::Folder(folder_as_meant(named)),
+                    Err(e) => unknown(&named.join(rawdawg_project::persist::PROJECT_FILE), e),
+                },
                 Ok(_) => OpenTarget::Candidate(path),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => OpenTarget::Candidate(path),
                 Err(e) => unknown(&named, e),
@@ -779,6 +785,14 @@ mod tests {
         std::os::unix::fs::symlink(odd.join("project.json"), odd.join("project.json")).unwrap();
         let r = resolve_open(&root, "Odd.rawdawg");
         assert!(matches!(&r, OpenTarget::Unknown(why) if why.contains("project.json")), "{r:?}");
+        // and by its name without the suffix: judged the same (not a candidate to be asked about)
+        let r = resolve_open(&root, "Odd");
+        assert!(matches!(&r, OpenTarget::Unknown(why) if why.contains("Odd.rawdawg") && why.contains("project.json")), "{r:?}");
+        // (a folder with the suffix and no project file, named without it: a place to go, as
+        // when typed with it)
+        std::fs::create_dir_all(root.join("Plain.rawdawg")).unwrap();
+        assert_eq!(resolve_open(&root, "Plain"), OpenTarget::Folder(root.join("Plain.rawdawg")));
+        assert_eq!(resolve_open(&root, "Plain.rawdawg"), OpenTarget::Folder(root.join("Plain.rawdawg")));
         let listed = |l: Listing| l.entries.into_iter().find(|e| e.name == "Odd.rawdawg").map(|e| (e.kind, e.project_id.map(|id| id.is_err())));
         assert_eq!(listed(list_dir_with_ids(&root)), Some((EntryKind::Project, Some(true))));
         assert_eq!(listed(list_dir(&root)), Some((EntryKind::Folder, None)));

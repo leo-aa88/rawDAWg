@@ -600,10 +600,15 @@ impl Harness {
 
     /// The main window's accessibility nodes labelled `label`, as a screen reader finds them.
     fn main_node_ids(&mut self, label: &str) -> Vec<egui::accesskit::NodeId> {
+        self.main_node_ids_where(|l| l == label)
+    }
+
+    /// The main window's accessibility nodes whose label `wanted` accepts.
+    fn main_node_ids_where(&mut self, wanted: impl Fn(&str) -> bool) -> Vec<egui::accesskit::NodeId> {
         self.ctx.enable_accesskit();
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
         let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
-        update.nodes.into_iter().filter(|(_, n)| n.label() == Some(label)).map(|(id, _)| id).collect()
+        update.nodes.into_iter().filter(|(_, n)| n.label().is_some_and(&wanted)).map(|(id, _)| id).collect()
     }
 
     fn accessibility_nodes(&mut self) -> Vec<egui::accesskit::Node> {
@@ -11479,10 +11484,18 @@ fn a_typed_name_that_cannot_be_looked_up_opens_no_other_project() {
     let open = super::open_window::viewport_id();
     let mut h = Harness::new(None);
     h.app.request_open(here.clone());
+    // with unsaved work: a lookup error is said before anything is asked
+    add_note(&mut h, 960);
+    let not_asked = |h: &mut Harness, why: &str| {
+        assert!(h.app.files.open_prompt.is_none(), "{why}: not asked about the unsaved work");
+        assert!(!h.window_texts(open).iter().any(|t| t.starts_with("Save “")), "{why}: no question drawn");
+        assert!(h.app.history.is_dirty(), "{why}: the work still unsaved");
+    };
     h.app.show_open_window();
     h.settle_open();
     type_and_enter(&mut h, open, "Mix");
     h.settle_open();
+    not_asked(&mut h, "Mix");
     assert_eq!(h.app.project_path.as_deref(), Some(here.as_path()), "nothing opened");
     assert!(!locked(&mix), "not the project beside it");
     let error = h.app.files.error.clone().unwrap_or_default();
@@ -11501,6 +11514,16 @@ fn a_typed_name_that_cannot_be_looked_up_opens_no_other_project() {
     let error = h.app.files.error.clone().unwrap_or_default();
     assert!(error.contains("cannot be looked up") && error.contains("project.json"), "{error:?}");
     assert_eq!((h.app.files.open.text.as_str(), h.app.files.open.browser.dir.as_path()), ("Odd.rawdawg", root.as_path()), "the text kept, not gone into");
+    not_asked(&mut h, "Odd.rawdawg");
+    // the same folder by its name without the suffix: the same error, also before any question
+    h.app.files.open.text.clear();
+    h.app.files.error = None;
+    type_and_enter(&mut h, open, "Odd");
+    h.settle_open();
+    let error = h.app.files.error.clone().unwrap_or_default();
+    assert!(error.contains("cannot be looked up") && error.contains("Odd.rawdawg") && error.contains("project.json"), "{error:?}");
+    assert_eq!((h.app.files.open.text.as_str(), h.app.files.open.browser.dir.as_path()), ("Odd", root.as_path()), "the text kept, not gone into");
+    not_asked(&mut h, "Odd");
     h.app.files.open.text.clear();
     h.app.files.error = None;
     h.window_click(open, "Refresh");
@@ -11510,6 +11533,7 @@ fn a_typed_name_that_cannot_be_looked_up_opens_no_other_project() {
     assert_eq!(h.app.files.open.browser.dir, root, "not gone into from the list");
     let error = h.app.files.error.clone().unwrap_or_default();
     assert!(error.contains("is not opened from this list") && error.contains("could not be looked up"), "{error:?}");
+    not_asked(&mut h, "listed Odd.rawdawg");
     assert_eq!(h.app.project_path.as_deref(), Some(here.as_path()), "nothing opened");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -12059,15 +12083,35 @@ fn the_editors_take_no_keys_while_a_file_window_holds_the_main_window() {
     let mut h = Harness::new(None);
     let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
     let ctrl_s = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
-    // a project never saved: Ctrl+S opens Save As, and a key of the typing keyboard read after
-    // that in the same frame plays nothing
+    // a project never saved, with an edit, its Edit menu open: Ctrl+S opens Save As (in the
+    // frame's logic), and neither a key of the typing keyboard nor an accessibility tool's
+    // click on Undo, both read after that in the same frame, does anything
     assert!(h.app.selected_channel.is_some() && h.app.typing_enabled);
-    h.frame(vec![ctrl_s.clone(), key(egui::Key::Z, true)]);
+    add_note(&mut h, 0);
+    let (edited, revision) = (note_count(&h), h.app.history.revision());
+    h.frame(vec![]);
+    let edit = h.node("Edit").expect("Edit menu");
+    h.click_at(edit.center(), egui::PointerButton::Primary);
+    let undo = h.main_node_ids_where(|l| l.starts_with("Undo "));
+    assert_eq!(undo.len(), 1, "Edit › Undo, there for a screen reader");
+    h.frame(vec![ctrl_s.clone(), key(egui::Key::Z, true), accessibility_click(undo[0])]);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
     assert!(h.app.held.is_empty(), "the key read after it played nothing");
+    assert_eq!((note_count(&h), h.app.history.revision()), (edited, revision), "the click on Undo undid nothing");
     h.frame(vec![key(egui::Key::Z, false)]);
+    // (Escape closes the open menu first, then Save As)
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
     h.key(egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.app.files.dialog.is_none());
+    // (closed: the edit undone, through the menu as a screen reader would)
+    h.frame(vec![]);
+    if h.main_node_ids_where(|l| l.starts_with("Undo ")).is_empty() {
+        let edit = h.node("Edit").expect("Edit menu");
+        h.click_at(edit.center(), egui::PointerButton::Primary);
+    }
+    let undo = h.main_node_ids_where(|l| l.starts_with("Undo "));
+    h.frame(vec![accessibility_click(undo[0])]);
+    assert_eq!(note_count(&h), edited - 1, "Undo through the menu works once Save As is closed");
     h.app.save_project_as(music.join("Song"));
     // (a track for the playlist part)
     h.app.apply(Command::AddTrack {
