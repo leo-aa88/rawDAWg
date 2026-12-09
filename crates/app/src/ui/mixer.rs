@@ -221,7 +221,7 @@ pub(super) fn rename_window_layer_id() -> egui::LayerId {
     egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Rename channel"))
 }
 
-fn rename_field_id(id: MixerChannelId) -> egui::Id {
+pub(super) fn rename_field_id(id: MixerChannelId) -> egui::Id {
     egui::Id::unique(("mixer-rename", id))
 }
 

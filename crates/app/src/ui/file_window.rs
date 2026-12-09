@@ -323,8 +323,44 @@ fn wait_box_buttons_id() -> egui::Id {
 /// holds the main window, the widgets behind the wait box would still act (the playlist's
 /// Delete removing the selected clips). Call with the main window's context, while it waits.
 pub(crate) fn drop_background_accesskit_actions(ctx: &egui::Context) {
-    let keep: Vec<egui::accesskit::NodeId> = ctx.data(|d| d.get_temp::<Vec<egui::Id>>(wait_box_buttons_id())).unwrap_or_default().iter().map(|id| id.accesskit_id()).collect();
-    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::AccessKitActionRequest(r) if !keep.contains(&r.target_node))));
+    // (read before the input lock: egui's memory and input share the context lock)
+    let keep = wait_box_nodes(ctx);
+    ctx.input_mut(|i| keep_only(&keep, &mut i.events));
+}
+
+/// While a file window holds the main window, its keys reach nothing behind the wait box: egui
+/// gives no widget there the focus anew, but one that had it when the window opened (a rename
+/// field, when Ctrl+S in it opened Save As), or that an AccessKit Focus reached as the frame
+/// began (egui applies those before the frame's logic), would still read them. So every key,
+/// typed text and clipboard event is dropped from the main window's input but Escape (the
+/// window's Cancel); while one of the wait box's own buttons has the keyboard, its keys are
+/// left alone. (Tab still moves the keyboard into the wait box: egui takes it as the frame
+/// begins, before this runs.) Call with the main window's context, before anything
+/// reads this frame's keys.
+pub(crate) fn keep_keys_for_the_wait_box(ctx: &egui::Context) {
+    let keep = wait_box_ids(ctx);
+    if ctx.memory(|m| m.focused().is_some_and(|f| keep.contains(&f))) {
+        return;
+    }
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: egui::Key::Escape, .. } => true,
+            egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_) => false,
+            _ => true,
+        })
+    });
+}
+
+fn wait_box_ids(ctx: &egui::Context) -> Vec<egui::Id> {
+    ctx.data(|d| d.get_temp::<Vec<egui::Id>>(wait_box_buttons_id())).unwrap_or_default()
+}
+
+fn wait_box_nodes(ctx: &egui::Context) -> Vec<egui::accesskit::NodeId> {
+    wait_box_ids(ctx).iter().map(|id| id.accesskit_id()).collect()
+}
+
+fn keep_only(keep: &[egui::accesskit::NodeId], events: &mut Vec<egui::Event>) {
+    events.retain(|e| !matches!(e, egui::Event::AccessKitActionRequest(r) if !keep.contains(&r.target_node)));
 }
 
 /// Escape pressed anew this frame (not the repeats of a held key).

@@ -6154,6 +6154,60 @@ fn mixer_rename_dialog_enter_and_ctrl_s_order_controls_what_is_saved() {
     assert!(!h.app.history.is_dirty());
     assert_eq!(rawdawg_project::load_project_dir(&project_dir).unwrap().mixer.channels[1].name, "Bass");
 
+    // 5. The first frame in which the Open window (its own window) holds the main window: an
+    // accessibility tool's focus on the rename field and Ctrl+S, Enter, Ctrl+S save nothing (the
+    // project file and the autosaves as they were) and rename nothing
+    open_mixer_rename_dialog(&mut h, "Bass", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Keys".into())]);
+    add_note(&mut h, 0);
+    h.app.autosave_now(&project_dir);
+    let (manifest, autosaves) = (std::fs::read(project_dir.join("project.json")).unwrap(), autosave_count(&project_dir));
+    assert!(autosaves > 0 && h.app.history.is_dirty());
+    open_window_from_the_menu(&mut h);
+    let field = super::mixer::rename_field_id(h.app.project.mixer.channels[1].id).accesskit_id();
+    let ctrl_s = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+    h.frame(vec![
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_node: field,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        }),
+        ctrl_s.clone(),
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        ctrl_s,
+    ]);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open still holds the main window");
+    assert_eq!(std::fs::read(project_dir.join("project.json")).unwrap(), manifest, "nothing saved");
+    assert_eq!(autosave_count(&project_dir), autosaves, "its autosaves kept");
+    assert!(h.app.history.is_dirty());
+    assert_eq!(h.app.project.mixer.channels[1].name, "Bass", "nothing renamed");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    // (and the rename dialog, still open, is closed: it gives the field the keyboard when it opens)
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_none());
+
+    // 6. The same keys with the field still holding the keyboard when Open opens (opened
+    // without a click elsewhere, as Ctrl+S in the field opens Save As): the field gives it up
+    open_mixer_rename_dialog(&mut h, "Bass", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Keys".into())]);
+    assert!(h.ctx.memory(|m| m.has_focus(super::mixer::rename_field_id(h.app.project.mixer.channels[1].id))), "the field has the keyboard");
+    h.app.show_open_window();
+    h.frame(vec![
+        egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+    ]);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    assert_eq!(std::fs::read(project_dir.join("project.json")).unwrap(), manifest, "nothing saved");
+    assert_eq!(autosave_count(&project_dir), autosaves, "its autosaves kept");
+    assert_eq!(h.app.project.mixer.channels[1].name, "Bass", "nothing renamed by an Enter behind the wait box");
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -12050,6 +12104,19 @@ fn while_the_open_window_is_open_the_main_window_waits_for_it() {
     click(&mut h, "Show it");
     assert!(h.take_commands(open).contains(&egui::ViewportCommand::Focus));
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    // the wait box by the keyboard: Tab into it, then Space on Cancel Open gives Open up (the
+    // main window's keys are the wait box's while one of its buttons has the keyboard)
+    for _ in 0..4 {
+        if h.main_focus().as_deref() == Some("Cancel Open") {
+            break;
+        }
+        h.key(egui::Key::Tab, egui::Modifiers::NONE);
+    }
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel Open"), "Tab reached the wait box");
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Space on Cancel Open gave Open up");
+    h.app.show_open_window();
+    h.settle_open();
     // Escape in the main window closes Open (not a panic, not the dialog under it)
     h.app.show_settings = true;
     h.frame(vec![]);

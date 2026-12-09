@@ -195,7 +195,14 @@ the preferences' schema, the project format.
    (Ctrl+S on a project never saved) is fenced before the main window's first part (the menu
    bar), one opened while drawing after the part that opened it
    (`App::fence_accesskit_after_a_file_window_opened`, before and between the main window's
-   parts). A pointer click is egui's: judged against the modal layer of the frame before, so a
+   parts). And in a frame that begins with the main window held, `step`'s first act (before any
+   reader of the frame's input, the mixer rename's Enter-and-Ctrl+S splitter included, which
+   also asks `main_window_takes_keys`) drops every key, typed text and clipboard event from the
+   main window's input but Escape (`file_window::keep_keys_for_the_wait_box`), unless one of
+   the wait box's buttons has the keyboard: a widget behind the box that still has the
+   keyboard (from before the window opened, or given it by an AccessKit Focus, which egui
+   applies as the frame begins) reads nothing. (Tab still reaches the wait box: egui moves the
+   keyboard as the frame begins.) A pointer click is egui's: judged against the modal layer of the frame before, so a
    click of the frame in which a window opens is the main window's, as it was when the frame
    began. **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
@@ -271,7 +278,7 @@ question replacing another on screen armed afresh, shortcuts in the frame a Save
 the playlist's and piano roll's own keys behind a file window, a typed name that cannot be
 looked up, the keys of the frame in which a file window opens, accessibility actions behind the
 wait box and in the frame Ctrl+S opens Save As, a project file that cannot be looked up, by
-either spelling)
+either spelling, the mixer rename's save behind the wait box)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

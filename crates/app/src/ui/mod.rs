@@ -2912,16 +2912,21 @@ impl App {
     pub(crate) fn step(&mut self, ctx: &egui::Context) {
         self.close_taken_back = false;
         theme::apply(ctx);
-        self.deferred_save = mixer::split_save_around_rename_enter(self, ctx);
         // while Save As or Open is open in its own window, the main window waits for it: this
         // frame's input is taken as it was when the frame began (Escape closing the window in
-        // this frame does not let a file dropped in the same frame through)
+        // this frame does not let a file dropped in the same frame through). Taken first, before
+        // any reader of this frame's input
         let waiting = self.file_window_blocks_main_window(ctx);
         self.held_this_frame = waiting;
-        // and no accessibility tool acts on the widgets behind the wait box (egui would let it)
+        // and no accessibility tool acts on the widgets behind the wait box (egui would let it),
+        // nor does any key reach them (one may still have the keyboard: from before the window
+        // opened, or from an AccessKit Focus egui applied as this frame began)
         if waiting {
             file_window::drop_background_accesskit_actions(ctx);
+            file_window::keep_keys_for_the_wait_box(ctx);
         }
+        // a save around a mixer rename's Enter is a save like Ctrl+S: under the same rule
+        self.deferred_save = self.main_window_takes_keys(ctx) && mixer::split_save_around_rename_enter(self, ctx);
         let waiting_for = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
         if self.main_window_takes_keys(ctx) && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
