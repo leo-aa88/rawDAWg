@@ -45,7 +45,12 @@ window with a folder browser; the owner asked (2026-12-01) for the same for Open
   (`NotFound`); when it cannot say what is at the typed path (a link that loops, a folder that
   cannot be read: any other error), or at the name with `.rawdawg` added, that error is the
   answer (`OpenTarget::Unknown`): the window shows it and opens nothing, never the project
-  beside the name. Every candidate goes to `request_open`, and
+  beside the name. The same for a folder's project file: a folder is a place to go only when
+  the file system says it has no `project.json` (`file_browser::has_manifest`); when that
+  cannot be told (the project file a link that loops), typing it shows the error and keeps the
+  text, and the Open window's list shows it as a project that is not opened from the list
+  (its row's id is that error), never a folder to go into. (Save As's list shows it as a
+  folder, as before.) Every candidate goes to `request_open`, and
   `open_project_checked` accepts or refuses it with the messages it had. A listed project or a
   recent one that the window put in the field (a click on its row) is no typed text: the
   window keeps that row's own path beside the field's text (`Chosen`) until the field is
@@ -179,7 +184,13 @@ the preferences' schema, the project format.
    existed) and then Open opens, while a Delete in that frame, read by an editor drawn after
    the menu, deletes nothing. A Save As that Ctrl+S opens (a project never saved) takes the
    typing keyboard's key of that frame. (egui gives no widget behind the wait box the keyboard
-   focus; the wait box's own buttons keep it.) **Cancel Open** wins over an open the
+   focus; the wait box's own buttons keep it.) Accessibility actions (an AccessKit click, focus
+   or value change, from a screen reader or a switch control) follow the same rule: egui hands
+   them to any enabled widget, modal or not, so while a file window holds the main window
+   `step` drops every one from the main window's input but those for the wait box's own buttons
+   (`file_window::drop_background_accesskit_actions`), and in a frame in which a file window
+   opens, those not yet read reach nothing drawn after the part of the main window that opened
+   it (`App::fence_accesskit_after_a_file_window_opened`, between the main window's parts). **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
 7. **Save As is unchanged**, except for three defects of the shared browser that it had on
    `main` and that are fixed for both windows: Enter in the name field was also taken by the
@@ -251,7 +262,8 @@ folder read on the UI thread) and its later reviews (6248809107 to 6254018862: o
 value through Save As and its retries, Enter on the main window's question, a save result, a
 question replacing another on screen armed afresh, shortcuts in the frame a Save As finishes,
 the playlist's and piano roll's own keys behind a file window, a typed name that cannot be
-looked up, the keys of the frame in which a file window opens)
+looked up, the keys of the frame in which a file window opens, accessibility actions behind the
+wait box, a project file that cannot be looked up)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

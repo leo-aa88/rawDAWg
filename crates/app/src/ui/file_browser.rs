@@ -88,12 +88,18 @@ fn list(dir: &Path, ids: bool) -> Listing {
             let name = e.file_name().to_string_lossy().into_owned();
             // follows links: a linked folder opens like a folder
             let meta = std::fs::metadata(&path).ok();
-            let kind = match &meta {
-                Some(m) if m.is_dir() && path.join(rawdawg_project::persist::PROJECT_FILE).is_file() => EntryKind::Project,
-                Some(m) if m.is_dir() => EntryKind::Folder,
-                _ => EntryKind::File,
+            let (kind, project_id) = match &meta {
+                Some(m) if m.is_dir() => match has_manifest(&path) {
+                    Ok(true) => (EntryKind::Project, ids.then(|| project_id_of(&path))),
+                    Ok(false) => (EntryKind::Folder, None),
+                    // its project file cannot be looked up: in the Open window's list a project
+                    // that is not opened from it (and not gone into as a plain folder), saying
+                    // why; Save As lists it as before, as a folder
+                    Err(e) if ids => (EntryKind::Project, Some(Err(format!("its project file could not be looked up: {e}")))),
+                    Err(_) => (EntryKind::Folder, None),
+                },
+                _ => (EntryKind::File, None),
             };
-            let project_id = (ids && kind == EntryKind::Project).then(|| project_id_of(&path));
             Entry { hidden: is_hidden(&name, meta.as_ref()), modified: meta.and_then(|m| m.modified().ok()), name, path, kind, project_id }
         })
         .collect();
@@ -104,6 +110,17 @@ fn list(dir: &Path, ids: bool) -> Listing {
     };
     entries.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.name.cmp(&b.name)));
     Listing { dir: dir.to_path_buf(), entries, error: None }
+}
+
+/// Whether folder `dir` has a project file: `Ok(false)` only when the file system says there is
+/// none (or something else than a file is there), an error when it cannot tell (a link that
+/// loops, a folder that cannot be searched).
+pub(crate) fn has_manifest(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(dir.join(rawdawg_project::persist::PROJECT_FILE)) {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The id of the project in folder `dir`, read from its manifest, or why it could not be read
@@ -423,7 +440,13 @@ pub(crate) fn resolve_open(dir: &Path, typed: &str) -> OpenTarget {
     // (follows links: a linked folder is a folder)
     let unknown = |p: &Path, e: std::io::Error| OpenTarget::Unknown(format!("{} cannot be looked up: {e}", p.display()));
     match std::fs::metadata(&path) {
-        Ok(m) if m.is_dir() && !path.join(rawdawg_project::persist::PROJECT_FILE).is_file() => OpenTarget::Folder(folder_as_meant(path)),
+        // a folder: a place to go only when the file system says it has no project file (when
+        // that cannot be told, the error is the answer, and the field keeps the text)
+        Ok(m) if m.is_dir() => match has_manifest(&path) {
+            Ok(true) => OpenTarget::Candidate(path),
+            Ok(false) => OpenTarget::Folder(folder_as_meant(path)),
+            Err(e) => unknown(&path.join(rawdawg_project::persist::PROJECT_FILE), e),
+        },
         Ok(_) => OpenTarget::Candidate(path),
         // not there: the project of that name, if that one is (and not a failure to look)
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -748,6 +771,17 @@ mod tests {
         // (not there: the project of that name, as before)
         std::fs::remove_file(root.join("Mix")).unwrap();
         assert_eq!(resolve_open(&root, "Mix"), OpenTarget::Candidate(root.join("Mix.rawdawg")));
+        // a readable folder whose project file cannot be looked up is not a plain folder: typed,
+        // the error; in the Open window's list a project with that error as its id (Save As's
+        // list shows it as a folder, as before)
+        let odd = root.join("Odd.rawdawg");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::os::unix::fs::symlink(odd.join("project.json"), odd.join("project.json")).unwrap();
+        let r = resolve_open(&root, "Odd.rawdawg");
+        assert!(matches!(&r, OpenTarget::Unknown(why) if why.contains("project.json")), "{r:?}");
+        let listed = |l: Listing| l.entries.into_iter().find(|e| e.name == "Odd.rawdawg").map(|e| (e.kind, e.project_id.map(|id| id.is_err())));
+        assert_eq!(listed(list_dir_with_ids(&root)), Some((EntryKind::Project, Some(true))));
+        assert_eq!(listed(list_dir(&root)), Some((EntryKind::Folder, None)));
         let _ = std::fs::remove_dir_all(&root);
     }
 

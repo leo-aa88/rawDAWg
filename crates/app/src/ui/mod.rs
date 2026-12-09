@@ -1537,6 +1537,16 @@ impl App {
         !self.held_this_frame && !self.file_window_blocks_main_window(ctx)
     }
 
+    /// The accessibility actions of a frame in which a file window opened (from the File menu,
+    /// the toolbar's Save, Ctrl+S): those still unread when it opened reach nothing drawn after
+    /// it, as no key does (`main_window_takes_keys`). Called between the main window's parts.
+    /// (A frame that began with one open dropped them all in `step`, but the wait box's.)
+    fn fence_accesskit_after_a_file_window_opened(&self, ctx: &egui::Context) {
+        if !self.held_this_frame && self.file_window_blocks_main_window(ctx) {
+            file_window::drop_background_accesskit_actions(ctx);
+        }
+    }
+
     /// The main window's shortcuts, under `main_window_takes_keys`. A frame that began with a file
     /// window holding the main window takes none, also when that window closed earlier in the
     /// frame (a Save As that finished, its answer taken before this): only Escape counts, as
@@ -2907,6 +2917,10 @@ impl App {
         // this frame does not let a file dropped in the same frame through)
         let waiting = self.file_window_blocks_main_window(ctx);
         self.held_this_frame = waiting;
+        // and no accessibility tool acts on the widgets behind the wait box (egui would let it)
+        if waiting {
+            file_window::drop_background_accesskit_actions(ctx);
+        }
         let waiting_for = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
         if self.main_window_takes_keys(ctx) && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
@@ -3005,15 +3019,19 @@ impl App {
     pub(crate) fn draw_parts(&mut self, ui: &mut egui::Ui, parts: u8) {
         if parts & 1 != 0 {
             egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
         }
         if parts & 2 != 0 {
             egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
         }
         if parts & 4 != 0 {
             egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
         }
         if parts & 8 != 0 {
             egui::Panel::left("browser").resizable(true).default_size(220.0).show(ui, |ui| self.browser(ui));
+            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
         }
         if parts & 16 != 0 {
             egui::Panel::bottom("editor")
@@ -3025,11 +3043,13 @@ impl App {
                         self.editor_contents(ui)
                     });
                 });
+            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
         }
         if parts & 32 != 0 {
             egui::CentralPanel::default().show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("playlist-scroll").auto_shrink([false, false]).show(ui, |ui| playlist::show(self, ui));
             });
+            self.fence_accesskit_after_a_file_window_opened(ui.ctx());
         }
         if self.show_settings {
             settings::show(self, ui.ctx());

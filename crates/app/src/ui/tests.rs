@@ -598,6 +598,14 @@ impl Harness {
         update.nodes.into_iter().find(|(id, _)| *id == update.focus).and_then(|(_, n)| n.label().map(str::to_owned))
     }
 
+    /// The main window's accessibility nodes labelled `label`, as a screen reader finds them.
+    fn main_node_ids(&mut self, label: &str) -> Vec<egui::accesskit::NodeId> {
+        self.ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
+        update.nodes.into_iter().filter(|(_, n)| n.label() == Some(label)).map(|(id, _)| id).collect()
+    }
+
     fn accessibility_nodes(&mut self) -> Vec<egui::accesskit::Node> {
         self.ctx.enable_accesskit();
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
@@ -7319,6 +7327,16 @@ fn add_note(h: &mut Harness, tick: i64) {
     });
 }
 
+/// A screen reader's or a switch control's click on a node.
+fn accessibility_click(node: egui::accesskit::NodeId) -> egui::Event {
+    egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_node: node,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        data: None,
+    })
+}
+
 fn note_count(h: &Harness) -> usize {
     h.app.project.patterns[0].lanes[0].notes.len()
 }
@@ -11471,6 +11489,28 @@ fn a_typed_name_that_cannot_be_looked_up_opens_no_other_project() {
     assert!(error.contains("cannot be looked up") && error.contains("Mix"), "{error:?}");
     assert!(h.window_texts(open).contains(&error), "the window says why");
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "and stays");
+    // a folder whose project file cannot be looked up (a link that loops) is not taken for a
+    // plain folder: typed, the window says why and keeps the text; listed, it is a project
+    // that is not opened from the list (a double click does not go into it either)
+    let odd = root.join("Odd.rawdawg");
+    std::fs::create_dir_all(&odd).unwrap();
+    std::os::unix::fs::symlink(odd.join("project.json"), odd.join("project.json")).unwrap();
+    h.app.files.open.text.clear();
+    type_and_enter(&mut h, open, "Odd.rawdawg");
+    h.settle_open();
+    let error = h.app.files.error.clone().unwrap_or_default();
+    assert!(error.contains("cannot be looked up") && error.contains("project.json"), "{error:?}");
+    assert_eq!((h.app.files.open.text.as_str(), h.app.files.open.browser.dir.as_path()), ("Odd.rawdawg", root.as_path()), "the text kept, not gone into");
+    h.app.files.open.text.clear();
+    h.app.files.error = None;
+    h.window_click(open, "Refresh");
+    h.settle_open();
+    h.window_double_click(open, "Odd.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, root, "not gone into from the list");
+    let error = h.app.files.error.clone().unwrap_or_default();
+    assert!(error.contains("is not opened from this list") && error.contains("could not be looked up"), "{error:?}");
+    assert_eq!(h.app.project_path.as_deref(), Some(here.as_path()), "nothing opened");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -11957,6 +11997,19 @@ fn while_the_open_window_is_open_the_main_window_waits_for_it() {
     h.key(egui::Key::D, egui::Modifiers::CTRL);
     assert!(h.app.project.clips.iter().any(|c| c.id == clip) && h.app.playlist.selection.contains(&clip), "Delete removed nothing");
     assert_eq!((h.app.project.clips.len(), h.app.history.revision()), (clips, revision), "nothing changed");
+    // nor an accessibility tool's click on the playlist's Delete button (egui hands such a click
+    // to any enabled widget, a modal in front or not)
+    let delete = h.main_node_ids("Delete");
+    assert_eq!(delete.len(), 1, "the playlist's Delete button, there for a screen reader");
+    h.frame(vec![accessibility_click(delete[0])]);
+    h.frame(vec![]);
+    assert!(h.app.project.clips.iter().any(|c| c.id == clip) && h.app.playlist.selection.contains(&clip), "an accessibility click on Delete removed nothing");
+    assert_eq!((h.app.project.clips.len(), h.app.history.revision()), (clips, revision), "nothing changed");
+    // while the wait box's own buttons take one: Show it brings Open to the front
+    let show = h.main_node_ids("Show it");
+    h.take_commands(open);
+    h.frame(vec![accessibility_click(show[0])]);
+    assert!(h.take_commands(open).contains(&egui::ViewportCommand::Focus), "Show it, clicked by an accessibility tool");
     // a click on the playlist does not paint a clip: it brings the Open window to the front
     h.take_commands(open);
     let surface = h.rect(egui::Id::unique("playlist-surface"));
@@ -12091,17 +12144,19 @@ fn the_editors_take_no_keys_while_a_file_window_holds_the_main_window() {
     let surface = h.rect(egui::Id::unique("playlist-surface"));
     h.click_at(super::playlist::lane_point(&h.app.playlist, surface, 3840 + 1000, 0), egui::PointerButton::Primary);
     assert!(h.app.playlist.selection.contains(&clip) && h.app.key_target == super::KeyTarget::Playlist, "the clip is selected");
-    // File › Save As… chosen in the frame that also carries a Delete: the window opens in that
-    // frame, and the Delete deletes nothing
+    // File › Save As… chosen in the frame that also carries a Delete and an accessibility tool's
+    // click on the playlist's Delete button: the window opens in that frame, and neither deletes
+    let delete = h.main_node_ids("Delete");
+    assert_eq!(delete.len(), 1, "the playlist's Delete button");
     h.frame(vec![]);
     let file = h.node("File").expect("File menu");
     h.click_at(file.center(), egui::PointerButton::Primary);
     let item = h.node("Save As…").expect("Save As… in the File menu").center();
     let button = |pressed| egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.frame(vec![egui::Event::PointerMoved(item), button(true)]);
-    h.frame(vec![button(false), key(egui::Key::Delete, true)]);
+    h.frame(vec![button(false), key(egui::Key::Delete, true), accessibility_click(delete[0])]);
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As opened in that frame");
-    assert!(h.app.project.clips.iter().any(|c| c.id == clip), "that frame's Delete deleted nothing");
+    assert!(h.app.project.clips.iter().any(|c| c.id == clip), "that frame's Delete key and click deleted nothing");
     h.frame(vec![key(egui::Key::Delete, false)]);
     h.settle_save_as();
     let (clips, revision) = (h.app.project.clips.iter().map(|c| (c.id, c.start_tick)).collect::<Vec<_>>(), h.app.history.revision());

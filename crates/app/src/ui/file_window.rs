@@ -289,15 +289,20 @@ pub(crate) enum WaitAnswer {
 pub(crate) fn main_window_waits(ctx: &egui::Context, id: egui::Id, line: &str, cancel_label: &str, can_cancel: bool) -> WaitAnswer {
     let mut show = false;
     let mut cancel = false;
+    let mut buttons = Vec::new();
     // near the top: the file window opens centred, in front of the middle of the main window
     let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0));
     let modal = egui::Modal::new(id).area(area).show(ctx, |ui| {
         ui.label(line);
         ui.horizontal(|ui| {
-            show = ui.button("Show it").clicked();
-            cancel = ui.add_enabled(can_cancel, egui::Button::new(cancel_label)).clicked();
+            let s = ui.button("Show it");
+            let c = ui.add_enabled(can_cancel, egui::Button::new(cancel_label));
+            (show, cancel) = (s.clicked(), c.clicked());
+            buttons = vec![s.id, c.id];
         });
     });
+    // (the only widgets of the main window an accessibility tool may act on meanwhile)
+    ctx.data_mut(|d| d.insert_temp(wait_box_buttons_id(), buttons));
     if cancel {
         WaitAnswer::Cancel
     } else if show || modal.backdrop_response.clicked() {
@@ -305,6 +310,21 @@ pub(crate) fn main_window_waits(ctx: &egui::Context, id: egui::Id, line: &str, c
     } else {
         WaitAnswer::None
     }
+}
+
+fn wait_box_buttons_id() -> egui::Id {
+    egui::Id::unique("rawdawg-wait-box-buttons")
+}
+
+/// Drop from this frame's main-window input every accessibility action (an AccessKit click,
+/// focus, value change: a screen reader's or a switch control's) but those for the wait box's
+/// own buttons (as last drawn). egui keeps the pointer and the keyboard focus from the widgets
+/// behind a modal layer, but delivers these actions to any enabled widget: while a file window
+/// holds the main window, the widgets behind the wait box would still act (the playlist's
+/// Delete removing the selected clips). Call with the main window's context, while it waits.
+pub(crate) fn drop_background_accesskit_actions(ctx: &egui::Context) {
+    let keep: Vec<egui::accesskit::NodeId> = ctx.data(|d| d.get_temp::<Vec<egui::Id>>(wait_box_buttons_id())).unwrap_or_default().iter().map(|id| id.accesskit_id()).collect();
+    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::AccessKitActionRequest(r) if !keep.contains(&r.target_node))));
 }
 
 /// Escape pressed anew this frame (not the repeats of a held key).
