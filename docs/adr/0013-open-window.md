@@ -261,8 +261,13 @@ the preferences' schema, the project format.
    (`History::preview`, `commit_gesture`, `cancel_gesture`, refused for anyone else). A control
    dragged while another gesture is open (a fader during a quantize preview) cannot start its
    own, so it changes nothing and resolves nothing. A control's gesture is owned by the widget
-   egui drags for it (`gesture_owner::of_control`: a slider's rail or its value field), and is
-   committed at the end of any frame in which egui no longer drags that widget
+   egui drags for it (`gesture_owner::of_control`: a slider's rail or its value field), and a
+   control has that owner only while its own response is in that drag (egui reports it dragged,
+   or its drag stopping this frame): any other control's change during the drag (a typed value,
+   a key, a screen reader's Increment on the tempo or a pan, which egui applies without a drag)
+   has no owner, takes the ordinary edit path, and is refused while the gesture is open, so the
+   dragged control's undo step holds that control alone. A control's gesture is committed at
+   the end of any frame in which egui no longer drags that widget
    (`App::end_control_gestures_left_open`, every frame): let go, or Escape, which ends egui's
    drag with the button still down, also while the control is hidden (no stop signal and
    button-up need land in one frame); no other owner's gesture is touched. An import (a
@@ -374,6 +379,11 @@ its test table: `docs/plans/open-project-window.md`.
   moved); ending all of them at the handoff is one more place to miss one. The window waits
   for a main window at rest instead, as Save As already waits for an edit to finish before it
   writes ("Finish the edit first").
+- *A control's owner read from egui's dragged widget whatever the response* (the previous
+  version): it found the slider's inner widget egui drags, but every other control drawn
+  during the drag read the same owner, so a change it reported without a drag of its own (the
+  tempo's screen-reader Increment) passed the ownership check and joined the dragged fader's
+  undo step. The drag id now counts only for the response egui reports dragged.
 
 ## Compatibility
 

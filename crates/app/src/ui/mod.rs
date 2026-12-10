@@ -222,14 +222,23 @@ pub(crate) mod gesture_owner {
     pub(crate) fn control(id: egui::Id) -> GestureOwner {
         GestureOwner(id.value() | CONTROL)
     }
-    /// A control's gesture (a fader, a knob, the tempo) is owned by the widget egui drags for it
-    /// (a slider's rail or its value field: not always the id of the response the control
-    /// reads), as egui reports it while it drags and in the frame that drag stops; outside a
-    /// drag, by the response's own id (which owns no gesture). So the end-of-frame check can
-    /// tell when egui no longer drags that very widget (`App::end_control_gestures_left_open`).
-    pub(crate) fn of_control(r: &egui::Response) -> GestureOwner {
-        let dragged = if r.drag_stopped() { r.ctx.drag_stopped_id() } else { r.ctx.dragged_id() };
-        control(dragged.unwrap_or(r.id))
+    /// The owner of the drag `r` itself is in: a control's gesture (a fader, a knob, the tempo)
+    /// is owned by the widget egui drags for it (a slider's rail or its value field: not always
+    /// the id of the response the control reads), as egui reports it while that response is
+    /// dragged (from the frame its drag starts) and in the frame its drag stops. `None` when `r`
+    /// is in no drag of its own this frame, even while another control is dragged: a change it
+    /// reports then (a typed value, a key, a screen reader's Increment) is an ordinary edit, which
+    /// an open gesture refuses, never a step of another control's gesture. The end-of-frame check
+    /// tells when egui no longer drags that very widget (`App::end_control_gestures_left_open`).
+    pub(crate) fn of_control(r: &egui::Response) -> Option<GestureOwner> {
+        let dragged = if r.drag_stopped() {
+            r.ctx.drag_stopped_id()
+        } else if r.dragged() {
+            r.ctx.dragged_id()
+        } else {
+            None
+        };
+        dragged.map(control)
     }
     /// Whether `owner` is a control's (`control`).
     pub(crate) fn is_control(owner: GestureOwner) -> bool {
@@ -2578,37 +2587,10 @@ impl App {
                 });
                 let mut gain = ch.gain_db.0;
                 let r = ui.add(rawdawg_ui::params::slider(ui, &mut gain, -60.0..=12.0).suffix(" dB").fixed_decimals(1).show_value(true));
-                // (its own gesture: refused while another is open, and then it previews nothing)
-                let owner = gesture_owner::of_control(&r);
-                if r.drag_started() {
-                    let _ = self.history.begin_gesture(owner);
-                }
-                if r.changed() && self.history.owns_gesture(owner) {
-                    let _ = self.history.preview(owner, &mut self.project, Command::SetChannelGain { id: ch.id, gain_db: rawdawg_types::units::Db(gain) });
-                    self.recompile_gain_only();
-                } else if r.changed() {
-                    cmds.push(Command::SetChannelGain { id: ch.id, gain_db: rawdawg_types::units::Db(gain) });
-                }
-                if r.drag_stopped() && self.history.owns_gesture(owner) {
-                    let _ = self.history.commit_gesture(owner);
-                    self.recompile();
-                }
+                mixer::gesture_slider(self, &r, || Command::SetChannelGain { id: ch.id, gain_db: rawdawg_types::units::Db(gain) }, &mut cmds);
                 let mut pan = ch.pan.0;
                 let r = ui.add(rawdawg_ui::params::slider(ui, &mut pan, -1.0..=1.0).text("Pan").fixed_decimals(2));
-                let owner = gesture_owner::of_control(&r);
-                if r.drag_started() {
-                    let _ = self.history.begin_gesture(owner);
-                }
-                if r.changed() && self.history.owns_gesture(owner) {
-                    let _ = self.history.preview(owner, &mut self.project, Command::SetChannelPan { id: ch.id, pan: rawdawg_types::units::Pan(pan) });
-                    self.recompile_gain_only();
-                } else if r.changed() {
-                    cmds.push(Command::SetChannelPan { id: ch.id, pan: rawdawg_types::units::Pan(pan) });
-                }
-                if r.drag_stopped() && self.history.owns_gesture(owner) {
-                    let _ = self.history.commit_gesture(owner);
-                    self.recompile();
-                }
+                mixer::gesture_slider(self, &r, || Command::SetChannelPan { id: ch.id, pan: rawdawg_types::units::Pan(pan) }, &mut cmds);
                 let kind = match ch.instrument.type_id.as_str() {
                     rawdawg_types::ids::native_types::SYNTH => "synth",
                     rawdawg_types::ids::native_types::SAMPLER => "sample",
@@ -2670,13 +2652,6 @@ impl App {
         );
     }
 
-    /// Gain/pan previews during a drag: recompile is cheap enough at M1 scale and keeps
-    /// one code path; processors are re-created, so held notes restart (fixed in M2 by
-    /// carrying processor state across plans).
-    fn recompile_gain_only(&mut self) {
-        self.recompile();
-    }
-
     /// The song's starting tempo, editable in place: drag (one undo step per drag) or click and
     /// type. Later tempo changes are the markers above the playlist.
     fn tempo_control(&mut self, ui: &mut egui::Ui) {
@@ -2693,10 +2668,14 @@ impl App {
             }
             Some(Command::SetTempoMap { tempo })
         };
+        // (its own gesture, from its own drag only: refused while another is open)
         let owner = gesture_owner::of_control(&r);
-        if r.drag_started() {
+        if r.drag_started()
+            && let Some(owner) = owner
+        {
             let _ = self.history.begin_gesture(owner);
         }
+        let previewing = owner.filter(|o| self.history.owns_gesture(*o));
         // A typed tempo is applied by egui itself as its field loses the keyboard (the text is
         // egui's: `update_while_editing(false)`). Only a loss the user caused applies it
         // (`field_left_by_the_user`); one a file window caused (Escape, a click on the waiting
@@ -2706,14 +2685,17 @@ impl App {
             && (left || !r.lost_focus())
             && let Some(cmd) = set(&self.project, bpm)
         {
-            if self.history.owns_gesture(owner) {
-                let _ = self.history.preview(owner, &mut self.project, cmd);
-                self.recompile();
-            } else {
-                self.apply(cmd);
+            match previewing {
+                Some(owner) => {
+                    let _ = self.history.preview(owner, &mut self.project, cmd);
+                    self.recompile();
+                }
+                None => self.apply(cmd),
             }
         }
-        if r.drag_stopped() && self.history.owns_gesture(owner) {
+        if r.drag_stopped()
+            && let Some(owner) = previewing
+        {
             let _ = self.history.commit_gesture(owner);
             self.recompile();
         }

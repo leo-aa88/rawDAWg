@@ -614,6 +614,14 @@ impl Harness {
         update.nodes.into_iter().find(|(_, n)| n.value() == Some(value)).map(|(id, _)| id)
     }
 
+    /// The main window's first accessibility node (in tree order) that `wanted` accepts.
+    fn main_node_where(&mut self, wanted: impl Fn(&egui::accesskit::Node) -> bool) -> Option<egui::accesskit::NodeId> {
+        self.ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
+        update.nodes.into_iter().find(|(_, n)| wanted(n)).map(|(id, _)| id)
+    }
+
     /// The main window's accessibility nodes whose label `wanted` accepts.
     fn main_node_ids_where(&mut self, wanted: impl Fn(&str) -> bool) -> Vec<egui::accesskit::NodeId> {
         self.ctx.enable_accesskit();
@@ -6910,6 +6918,66 @@ fn a_hidden_controls_drag_ended_by_escape_before_the_release_is_committed() {
     let saved = rawdawg_project::load_project_dir(&dir).unwrap();
     assert_eq!((saved.channels[0].name.as_str(), saved.channels[0].gain_db.0), ("After", h.app.project.channels[0].gain_db.0));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A control's drag owns its gesture for that control alone: during a rack gain fader's drag, a
+/// screen reader's Increment on the toolbar tempo (egui's DragValue takes it without a drag) and
+/// on the rack's pan fader are ordinary edits, refused while the fader's gesture is open, never
+/// steps of it. Released, the fader's one undo step holds the gain alone; with no gesture open,
+/// the same Increment on the tempo applies as an undo step of its own.
+#[test]
+fn a_controls_change_during_another_controls_drag_is_not_part_of_its_gesture() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let increment = |target_node| egui::Event::AccessKitActionRequest(ActionRequest { action: Action::Increment, target_node, target_tree: TreeId::ROOT, data: None });
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    let bpm = |h: &Harness| h.app.project.tempo[0].us_per_quarter.bpm().0;
+    let state = |h: &Harness| (bpm(h), h.app.project.channels[0].gain_db.0, h.app.project.channels[0].pan.0);
+    let (tempo, gain, pan) = state(&h);
+    let depth = h.app.history.undo_len();
+    // a screen reader's nodes: the toolbar tempo (20–400 BPM) and the first channel's pan fader
+    let tempo_node =
+        h.main_node_where(|n| n.min_numeric_value() == Some(20.0) && n.max_numeric_value() == Some(400.0) && n.supports_action(Action::Increment)).expect("the toolbar tempo");
+    let pan_node = h
+        .main_node_where(|n| {
+            n.role() == egui::accesskit::Role::Slider && n.min_numeric_value() == Some(-1.0) && n.max_numeric_value() == Some(1.0) && n.supports_action(Action::Increment)
+        })
+        .expect("the channel's pan fader");
+    // the gain fader dragged, the button held
+    let fader = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" dB")).map(|(_, r)| r).expect("a channel's gain fader");
+    h.move_to(fader.center());
+    h.frame(vec![button(true, fader.center())]);
+    h.frame(vec![egui::Event::PointerMoved(fader.center() - egui::vec2(10.0, 0.0))]);
+    let owner = h.app.history.gesture_owner().filter(|o| super::gesture_owner::is_control(*o)).expect("the fader's own gesture");
+    // Increment on the tempo, then on the pan, the fader still dragged: refused, nothing changes
+    h.frame(vec![increment(tempo_node)]);
+    assert_eq!(bpm(&h), tempo, "the tempo is not a step of the fader's gesture");
+    assert!(h.app.status_line.starts_with("Edit rejected"), "the tempo edit was refused: {}", h.app.status_line);
+    h.frame(vec![increment(pan_node)]);
+    assert_eq!(h.app.project.channels[0].pan.0, pan, "nor the pan");
+    assert_eq!(h.app.history.gesture_owner(), Some(owner), "the fader's gesture goes on");
+    // the drag goes on and ends: one undo step, the gain alone
+    h.frame(vec![egui::Event::PointerMoved(fader.center() - egui::vec2(30.0, 0.0))]);
+    h.frame(vec![button(false, fader.center() - egui::vec2(30.0, 0.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active());
+    let dragged = h.app.project.channels[0].gain_db.0;
+    assert_ne!(dragged, gain, "at the dragged gain");
+    assert_eq!((bpm(&h), h.app.project.channels[0].pan.0), (tempo, pan));
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    h.app.undo();
+    assert_eq!(state(&h), (tempo, gain, pan), "undone, the gain alone went back");
+    h.app.redo();
+    assert_eq!(state(&h), (tempo, dragged, pan));
+    // with no gesture open, the tempo's Increment is an edit of its own
+    h.frame(vec![increment(tempo_node)]);
+    h.frame(vec![]);
+    assert!(bpm(&h) > tempo, "the tempo went up: {}", h.app.status_line);
+    assert_eq!(h.app.history.undo_len(), depth + 2, "an undo step of its own");
+    h.app.undo();
+    assert_eq!(state(&h), (tempo, dragged, pan), "undone, the tempo alone went back");
 }
 
 /// While a file window holds the main window, its wait box has the main window's keyboard: a

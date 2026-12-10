@@ -575,20 +575,30 @@ fn deleted_strip_message(name: &str, r: &rawdawg_project::routing::Rerouted) -> 
     msg + " (Undo brings it back)"
 }
 
-/// Fader/pan gesture: live preview through the history gesture, one undo entry on release.
-fn gesture_slider(app: &mut App, r: &egui::Response, cmd: impl Fn() -> Command, cmds: &mut Vec<Command>) {
-    // (its own gesture: refused while another is open, and then it previews nothing)
+/// Fader/pan gesture (the mixer's strips and the channel rack's rows): live preview through the
+/// history gesture its own drag opened, one undo entry on release. A change from anything but
+/// its own drag (a typed value, a screen reader's Increment, its drag refused because another
+/// edit is open) is an ordinary edit, which an open gesture refuses.
+pub(super) fn gesture_slider(app: &mut App, r: &egui::Response, cmd: impl Fn() -> Command, cmds: &mut Vec<Command>) {
     let owner = super::gesture_owner::of_control(r);
-    if r.drag_started() {
+    if r.drag_started()
+        && let Some(owner) = owner
+    {
         let _ = app.history.begin_gesture(owner);
     }
-    if r.changed() && app.history.owns_gesture(owner) {
-        let _ = app.history.preview(owner, &mut app.project, cmd());
-        app.recompile();
-    } else if r.changed() {
-        cmds.push(cmd());
+    let previewing = owner.filter(|o| app.history.owns_gesture(*o));
+    if r.changed() {
+        match previewing {
+            Some(owner) => {
+                let _ = app.history.preview(owner, &mut app.project, cmd());
+                app.recompile();
+            }
+            None => cmds.push(cmd()),
+        }
     }
-    if r.drag_stopped() && app.history.owns_gesture(owner) {
+    if r.drag_stopped()
+        && let Some(owner) = previewing
+    {
         let _ = app.history.commit_gesture(owner);
         app.recompile();
     }
