@@ -288,7 +288,7 @@ impl App {
     /// this one, asked afresh (`OpenPrompt::new`: not armed, its Cancel given the keyboard); a
     /// "Save and open" waiting for its Save As keeps its own request (with its id).
     pub(crate) fn request_open_choice(&mut self, choice: OpenChoice) -> OpenRequest {
-        if self.saving_blocks() || self.recording_blocks() {
+        if self.project_busy() {
             return OpenRequest::Refused;
         }
         // a controller's or a plugin window's last change counts as unsaved work too
@@ -446,7 +446,7 @@ impl App {
     pub(crate) fn open_choice_checked(&mut self, choice: OpenChoice) -> bool {
         let OpenChoice { path, expected } = choice;
         // (before any lock is touched)
-        if self.saving_blocks() || self.recording_blocks() {
+        if self.project_busy() {
             return false;
         }
         let dir = match rawdawg_project::persist::resolve_project_dir(&path) {
@@ -574,7 +574,7 @@ impl App {
 
     /// Use a recovery candidate as the working project (dirty; the saved manifest stays until Save).
     pub(crate) fn recover_from(&mut self, candidate: &RecoveryCandidate) {
-        if self.saving_blocks() || self.recording_blocks() {
+        if self.project_busy() {
             return;
         }
         let unsaved = self.files.recovery_unsaved;
@@ -618,6 +618,7 @@ impl App {
                 self.session += 1;
                 self.project = p;
                 self.mixer.close_rename();
+                super::piano_roll::close_quantize(self);
                 self.selected_channel = self.project.channels.first().map(|c| c.id);
                 self.rebuild_mirrors();
                 self.recompile();
@@ -674,7 +675,7 @@ impl App {
 
     /// New empty project (unsaved working folder); the current one must be clean or confirmed.
     pub(crate) fn new_project(&mut self) {
-        if self.saving_blocks() || self.recording_blocks() {
+        if self.project_busy() {
             return;
         }
         self.session += 1;
@@ -688,6 +689,7 @@ impl App {
         self.files.relink = None;
         self.project = Project::new_default("Untitled", serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap_or(serde_json::Value::Null));
         self.mixer.close_rename();
+        super::piano_roll::close_quantize(self);
         self.history = History::new();
         self.project_path = None;
         self.selected_channel = self.project.channels.first().map(|c| c.id);
@@ -703,7 +705,7 @@ impl App {
     /// Save to the current folder (revision stamped; autosaves cleared on success).
     pub(crate) fn save_project_checked(&mut self) -> SaveResult {
         // one save at a time: a Save As running (its trash step included) holds every other save
-        if self.saving_blocks() || self.recording_blocks() {
+        if self.project_busy() {
             return SaveResult::NotSaved;
         }
         if let Some(r) = &self.files.read_only {
@@ -1205,6 +1207,26 @@ impl App {
         } else {
             false
         }
+    }
+
+    /// The piano roll's quantize preview is on: its result is shown in the project's notes but is
+    /// no edit yet (Apply keeps it, Cancel takes it back), held in this project's history. Saving
+    /// (in place, Save As), opening another project, a new one and recovering wait until it is
+    /// applied or cancelled: no file would hold a preview, and none would carry it into the next
+    /// project. Says so when it does. (Closing rawDAWg does not wait: the preview goes with it.)
+    pub(crate) fn quantize_preview_blocks(&mut self) -> bool {
+        if super::piano_roll::quantize_previewing(self) {
+            self.status_line = "Apply or cancel the quantize preview first: saving and opening wait for it".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Saving or switching projects waits (`saving_blocks`, `recording_blocks`,
+    /// `quantize_preview_blocks`): each says why.
+    pub(crate) fn project_busy(&mut self) -> bool {
+        self.saving_blocks() || self.recording_blocks() || self.quantize_preview_blocks()
     }
 
     /// A Save As is writing: closing it or switching projects waits until it is done (it copies

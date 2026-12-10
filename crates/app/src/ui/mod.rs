@@ -2396,7 +2396,7 @@ impl App {
     /// `open_project`, refused (nothing switched) when `expected` is given and the project
     /// loaded from `path` is another one: the one the user chose was replaced at that path.
     pub(crate) fn open_project_expecting(&mut self, path: PathBuf, expected: Option<rawdawg_types::ProjectId>) -> bool {
-        if self.saving_blocks() || self.recording_blocks() {
+        if self.project_busy() {
             return false;
         }
         let path = crate::prefs::absolute(&path);
@@ -2413,6 +2413,7 @@ impl App {
                 self.project = p;
                 self.project_path = Some(path.clone());
                 self.mixer.close_rename();
+                piano_roll::close_quantize(self);
                 self.selected_channel = self.project.channels.first().map(|c| c.id);
                 self.prefs.remember_project(path.clone());
                 self.save_prefs();

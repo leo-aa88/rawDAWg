@@ -397,6 +397,14 @@ pub(crate) fn quantize_previewing(app: &App) -> bool {
     app.piano_roll.quantize.as_ref().is_some_and(|q| q.previewing)
 }
 
+/// The quantize dialog belongs to the project it was opened in: a project switch (Open, New,
+/// Recover) closes it with the notes it captured, so nothing of it acts on the next project.
+/// (Its preview, if one were on, went with the history it was held in.)
+pub(crate) fn close_quantize(app: &mut App) {
+    app.piano_roll.quantize = None;
+    app.piano_roll.clipboard_preview.clear();
+}
+
 /// Cancel the active gesture (Escape): restores the pre-gesture notes.
 pub(crate) fn cancel_gesture(app: &mut App) {
     if app.piano_roll.gesture.take().is_some() {

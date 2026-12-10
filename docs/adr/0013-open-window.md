@@ -241,7 +241,12 @@ the preferences' schema, the project format.
    ended a drag in, a control's whose release was not drawn (a fader, a knob, the tempo; a drawn
    one commits as it is drawn), is committed (`App::finish_abandoned_gestures`). The quantize
    preview holds an undo gesture without any drag, until its dialog applies or cancels it: it
-   stays, and keeps no file window from opening. A pointer click is egui's: judged against the modal layer of the frame before, so a
+   stays, and belongs to its project. Saving (in place, Save As: its window too), the Open
+   window, opening another project, a new one and recovering wait until it is applied or
+   cancelled, and say so (`App::project_busy`, with the waits for a Save As being written and a
+   recording): no file holds a preview, and none carries it into the next project. A project
+   switch closes the quantize dialog (`piano_roll::close_quantize`), so nothing it captured
+   acts on the next project. A pointer click is egui's: judged against the modal layer of the frame before, so a
    click of the frame in which a window opens is the main window's, as it was when the frame
    began. **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
@@ -321,7 +326,8 @@ either spelling, the mixer rename's save behind the wait box, drafts committed b
 opening frame's Enter or by Escape while held, and by that loss still reported in the free
 frames after it, in the project's rename and the song tempo too, a drag going on behind a
 file window opened in its middle, a track rename keeping the keyboard from the wait box, a
-drag whose editor was hidden before its release blocking both windows)
+drag whose editor was hidden before its release blocking both windows, a quantize preview
+carried into the next project or refused only by Save As's Save)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

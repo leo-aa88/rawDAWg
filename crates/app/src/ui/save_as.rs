@@ -231,8 +231,9 @@ impl App {
     /// Open File › Save As: in the open project's folder (never the hidden one of a project that
     /// was never saved), named after the project.
     pub(crate) fn open_save_as(&mut self) {
-        // (never in the middle of a drag or an edit: the main window waits at rest)
-        if self.file_window_waits_for_a_gesture("Save As") {
+        // (never in the middle of a drag or an edit: the main window waits at rest; nor while a
+        // quantize preview waits for Apply or Cancel: Save would refuse to write it)
+        if self.file_window_waits_for_a_gesture("Save As") || self.quantize_preview_blocks() {
             return;
         }
         self.leave_open_window();

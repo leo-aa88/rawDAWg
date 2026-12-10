@@ -6423,8 +6423,8 @@ fn a_file_window_does_not_open_in_the_middle_of_a_drag() {
 /// once the button is up, as its release would have: no gesture outlives it, so Save As and the
 /// Open window open from the new view. The piano roll's drawn note is one undo step and its
 /// auditioned note stops; a dragged automation point is kept; a rack fader's undo gesture is
-/// committed. The quantize preview's undo gesture (no drag) stays, and keeps neither file window
-/// from opening.
+/// committed. The quantize preview's undo gesture (no drag) stays, also when a drag of its
+/// Strength ends, for its dialog to apply or cancel.
 #[test]
 fn a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windows_open() {
     fn both_open(h: &mut Harness, after: &str) {
@@ -6527,9 +6527,114 @@ fn a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windo
     let strength = h.drawn_nodes().into_iter().find(|(t, _)| t == "100 %").map(|(_, r)| r).expect("the Strength slider");
     h.drag(strength.center(), strength.center() - egui::vec2(40.0, 0.0), egui::PointerButton::Primary);
     assert!(h.app.history.gesture_active(), "the preview, at the new strength, still holds its undo gesture");
-    both_open(&mut h, "a quantize preview");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
     assert!(h.app.history.gesture_active(), "the preview stays, for its dialog to apply or cancel");
     assert_eq!(h.app.history.undo_len(), depth, "and nothing of it was committed");
+}
+
+/// The quantize preview belongs to its project's notes and history: while it previews, saving
+/// (Ctrl+S in place, and into Save As on a project never saved), File › Save As…, the Open
+/// window, opening another project and a new project wait until it is applied or cancelled, and
+/// say so. A project switch closes the quantize dialog, so nothing of it acts on the next
+/// project; there, a preview keeps Ctrl+S from writing it, and once applied it is saved.
+#[test]
+fn a_quantize_preview_is_applied_or_cancelled_before_saving_or_switching_projects() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-quantize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let ticks = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
+    let set_notes = |h: &mut Harness, notes: Vec<Note>| {
+        let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+        h.app.apply(Command::AddNotes { pattern_id, channel_id, notes });
+        assert!(!h.lane_notes().is_empty(), "notes added: {}", h.app.status_line);
+    };
+    // project B on disk, its notes off the grid
+    let b = root.join("B.rawdawg");
+    {
+        let mut hb = Harness::new(None);
+        set_notes(&mut hb, vec![off_grid(130), off_grid(610)]);
+        rawdawg_project::save_project_dir(&b, &hb.app.project).unwrap();
+    }
+    let preview_quantize = |h: &mut Harness| {
+        h.app.editor_view = EditorView::PianoRoll;
+        h.frame(vec![]);
+        let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+        h.click_at(quantize.center(), egui::PointerButton::Primary);
+        let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+        h.click_at(preview.center(), egui::PointerButton::Primary);
+        h.frame(vec![]);
+        assert!(super::piano_roll::quantize_previewing(&h.app), "previewing");
+    };
+    let waits = |h: &Harness, what: &str| assert!(h.app.status_line.starts_with("Apply or cancel the quantize preview first"), "{what} waits and says why: {}", h.app.status_line);
+
+    // project A, never saved, previews a quantize of its off-grid note
+    let mut h = Harness::new(None);
+    set_notes(&mut h, vec![off_grid(130)]);
+    preview_quantize(&mut h);
+    let previewed = ticks(&h);
+    assert_ne!(previewed, vec![130], "the preview shows the note on the grid");
+    let revision = h.app.history.revision();
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert!(h.app.files.dialog.is_none(), "Ctrl+S opens no Save As");
+    waits(&h, "Ctrl+S");
+    h.app.open_save_as();
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none(), "nor File › Save As…");
+    waits(&h, "Save As");
+    h.app.show_open_window();
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none(), "nor the Open window");
+    waits(&h, "Open");
+    assert!(!h.app.open_project_checked(b.clone()), "nor opening another project");
+    waits(&h, "opening");
+    h.app.new_project();
+    waits(&h, "a new project");
+    assert!(h.app.project_path.as_ref().is_none_or(|p| !p.ends_with("B.rawdawg")));
+    assert_eq!((ticks(&h), h.app.history.revision()), (previewed.clone(), revision), "A as it was, still previewing");
+    assert!(super::piano_roll::quantize_previewing(&h.app));
+    // the preview off (the dialog stays open): the note as it was
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(!super::piano_roll::quantize_previewing(&h.app));
+    assert_eq!(ticks(&h), vec![130]);
+    assert!(h.app.piano_roll.quantize.is_some(), "the dialog still open");
+    // a switch to B closes the dialog: nothing of it acts on B's notes
+    assert!(h.app.open_project_checked(b.clone()));
+    assert!(h.app.piano_roll.quantize.is_none(), "the quantize dialog closed with its project");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!(ticks(&h), vec![130, 610], "B's notes as saved");
+    assert!(!h.app.history.is_dirty() && !h.app.history.gesture_active());
+
+    // in B (saved), a preview keeps Ctrl+S from writing it; applied, it is saved
+    let manifest = std::fs::read(b.join("project.json")).unwrap();
+    preview_quantize(&mut h);
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    waits(&h, "Save");
+    assert_eq!(std::fs::read(b.join("project.json")).unwrap(), manifest, "nothing written");
+    let apply = h.node("Apply").expect("the quantize dialog's Apply");
+    h.click_at(apply.center(), egui::PointerButton::Primary);
+    assert!(h.app.piano_roll.quantize.is_none() && !h.app.history.gesture_active());
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert!(h.app.status_line.starts_with("Saved"), "{}", h.app.status_line);
+    let saved = rawdawg_project::load_project_dir(&b).unwrap();
+    let pid = saved.selected_pattern.unwrap();
+    let on_disk: Vec<i64> = saved.pattern(pid).unwrap().lanes.iter().flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect();
+    assert_eq!(on_disk, ticks(&h), "the applied quantize saved");
+    assert_ne!(on_disk, vec![130, 610]);
+    // a new project closes a quantize dialog left open too
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    assert!(h.app.piano_roll.quantize.is_some());
+    h.app.new_project();
+    assert!(h.app.piano_roll.quantize.is_none(), "closed with its project");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// While a file window holds the main window, its wait box has the main window's keyboard: a

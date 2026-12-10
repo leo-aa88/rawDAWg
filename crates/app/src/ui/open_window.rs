@@ -172,8 +172,9 @@ impl App {
     /// Open File › Open…: in the open project's folder (never the hidden one of a project that
     /// was never saved), nothing chosen yet.
     pub(crate) fn show_open_window(&mut self) {
-        // (a save being written holds the project: nothing else is opened meanwhile)
-        if self.saving_blocks() {
+        // (a save being written holds the project: nothing else is opened meanwhile; nor while a
+        // quantize preview waits for Apply or Cancel)
+        if self.saving_blocks() || self.quantize_preview_blocks() {
             return;
         }
         // (never in the middle of a drag or an edit: the main window waits at rest)
