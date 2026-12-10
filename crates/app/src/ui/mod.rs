@@ -1127,7 +1127,7 @@ impl App {
         }
         // the committed project, as an autosave (`History::committed`): an open gesture's preview
         // is no edit, and this manifest is offered for recovery like one
-        let Ok(committed) = self.history.committed(&self.project) else { return None };
+        let committed = self.history.committed(&self.project);
         if rawdawg_project::save_project_dir(&dir, &committed).is_err() {
             return None;
         }

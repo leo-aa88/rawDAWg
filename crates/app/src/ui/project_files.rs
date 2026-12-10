@@ -722,8 +722,11 @@ impl App {
         };
         let revision = self.history.revision();
         self.project.revision = revision;
+        // the committed project (`History::committed`): a drag's preview is no edit yet (Escape
+        // may still take it back), so the revision marked saved describes what is written
+        let committed = self.history.committed(&self.project);
         // into the folder that is there: one that is gone is not made again as an empty shell
-        match rawdawg_project::save_project_in_place(&path, &self.project) {
+        match rawdawg_project::save_project_in_place(&path, &committed) {
             Ok(()) => {
                 self.history.mark_saved_at(revision);
                 self.forget_session_autosaves();
@@ -1296,7 +1299,7 @@ impl App {
         // the committed project: an open gesture's preview (a drag, the quantize preview) is no
         // edit, and is never recovered as work (`History::committed`)
         let committed = self.history.committed(&self.project);
-        self.files.last_autosave_note = Some(match committed.map_err(|e| e.to_string()).and_then(|p| rawdawg_project::autosave(dir, &p).map_err(|e| e.to_string())) {
+        self.files.last_autosave_note = Some(match rawdawg_project::autosave(dir, &committed).map_err(|e| e.to_string()) {
             Ok(p) => {
                 // the ring prunes old files: keep the list to the ones still there
                 self.files.session_autosaves.retain(|f| f.is_file());

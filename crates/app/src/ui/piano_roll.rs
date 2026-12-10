@@ -238,6 +238,9 @@ pub(crate) struct QuantizeDialog {
     pub preview: bool,
     /// Notes before preview (restored on cancel/apply through the gesture).
     previewing: bool,
+    /// The strength and grid last previewed: a frame that changes neither previews nothing
+    /// again (no preview step, no recompile), however long the preview stays open.
+    previewed: Option<(f32, i64)>,
 }
 
 /// Screen position of (tick, pitch) inside the grid for the current view (tests).
@@ -540,7 +543,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.separator();
         if ui.button("Quantize…").on_hover_text("Move the selected notes (or all) toward the snap grid with a strength").clicked() && app.piano_roll.quantize.is_none() {
-            app.piano_roll.quantize = Some(QuantizeDialog { strength: 1.0, preview: false, previewing: false });
+            app.piano_roll.quantize = Some(QuantizeDialog { strength: 1.0, preview: false, previewing: false, previewed: None });
         }
         let sel = app.piano_roll.selection.len();
         ui.label(egui::RichText::new(if sel == 0 { format!("{} notes", notes.len()) } else { format!("{sel} of {} selected", notes.len()) }).color(theme::TEXT_SECONDARY));
@@ -1207,11 +1210,15 @@ fn quantize_dialog(app: &mut App, ui: &mut egui::Ui, pid: PatternId, cid: Channe
             let _ = app.history.begin_gesture();
             let base = target_notes(app);
             app.piano_roll.clipboard_preview = base;
+            q.previewed = None;
         }
-        let base = app.piano_roll.clipboard_preview.clone();
-        let quantized = quantize_notes(&base, grid, q.strength);
-        let _ = app.history.preview(&mut app.project, Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: quantized });
-        app.recompile();
+        if q.previewed != Some((q.strength, grid)) {
+            let base = app.piano_roll.clipboard_preview.clone();
+            let quantized = quantize_notes(&base, grid, q.strength);
+            let _ = app.history.preview(&mut app.project, Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: quantized });
+            app.recompile();
+            q.previewed = Some((q.strength, grid));
+        }
     } else if app.history.gesture_active() && !app.piano_roll.gesture_active() {
         let _ = app.history.cancel_gesture(&mut app.project);
         app.recompile();

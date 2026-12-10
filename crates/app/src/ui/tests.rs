@@ -6682,6 +6682,13 @@ fn automatic_writes_record_the_committed_project_not_a_quantize_preview() {
     preview_quantize(&mut h);
     assert!(rawdawg_project::recovery_candidates(&dir).is_empty(), "nothing autosaved yet");
     assert_ne!(ticks_of(&h.app.project, cid), vec![130], "the preview shows the note on the grid");
+    // left open, the preview takes no further step: its recovery snapshot costs no more later
+    let steps = h.app.history.gesture_steps();
+    assert_eq!(steps, 1, "one preview step");
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.history.gesture_steps(), steps, "an idle preview adds no step");
     // the autosave falls due while it previews
     h.app.files.last_autosave = Some(std::time::Instant::now() - super::project_files::AUTOSAVE_EVERY - std::time::Duration::from_secs(1));
     h.frame(vec![]);
@@ -6724,6 +6731,71 @@ fn automatic_writes_record_the_committed_project_not_a_quantize_preview() {
     let manifest = rawdawg_project::load_project_dir(&work).unwrap();
     assert_eq!(ticks_of(&manifest, cid), vec![130], "its manifest holds the note where it was");
     assert_ne!(ticks_of(&h.app.project, cid), vec![130], "while the preview goes on");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Save in place writes the committed project: Ctrl+S in the middle of a note drag (the button
+/// down, the pointer over the roll) writes the note where it was and marks that saved; Escape
+/// then cancels the drag, and the project is clean and as its manifest says. Committed, the drag
+/// would be a change to save.
+#[test]
+fn a_save_in_the_middle_of_a_drag_writes_the_committed_project() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-save-drag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut h = Harness::new(None);
+    let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 64, velocity: 0.8, channel: 0 };
+    h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
+    let dir = root.join("A.rawdawg");
+    h.app.save_project_as(dir.clone());
+    assert!(!h.app.history.is_dirty());
+    let on_disk = |dir: &std::path::Path| {
+        let p = rawdawg_project::load_project_dir(dir).unwrap();
+        p.pattern(pattern_id).unwrap().lanes.iter().flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect::<Vec<_>>()
+    };
+    let ticks = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 100, 64.5);
+    let to = at + egui::vec2(80.0, 0.0);
+    // the note dragged later, the button still down: Ctrl+S
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    assert!(h.app.piano_roll.gesture_active());
+    assert_ne!(ticks(&h), vec![960], "the drag shows the note later");
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL)]);
+    assert!(h.app.status_line.starts_with("Saved"), "{}", h.app.status_line);
+    assert_eq!(on_disk(&dir), vec![960], "the note saved where it was: the drag is no edit yet");
+    // Escape cancels the drag, then the release: clean, and as saved
+    h.frame(vec![key(egui::Key::Escape, true, egui::Modifiers::NONE)]);
+    h.frame(vec![key(egui::Key::Escape, false, egui::Modifiers::NONE)]);
+    h.frame(vec![button(false, to)]);
+    h.frame(vec![]);
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active());
+    assert_eq!(ticks(&h), vec![960], "the drag cancelled");
+    assert!(!h.app.history.is_dirty(), "clean");
+    assert_eq!(on_disk(&dir), ticks(&h), "and the manifest says the same");
+    // the same drag released: a change, not yet saved
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL)]);
+    h.frame(vec![button(false, to)]);
+    h.frame(vec![]);
+    assert_ne!(ticks(&h), vec![960]);
+    assert!(h.app.history.is_dirty(), "the committed drag is a change to save");
+    assert_eq!(on_disk(&dir), vec![960]);
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert_eq!(on_disk(&dir), ticks(&h), "saved once committed");
+    assert!(!h.app.history.is_dirty());
     let _ = std::fs::remove_dir_all(&root);
 }
 

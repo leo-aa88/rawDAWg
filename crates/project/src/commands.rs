@@ -1123,6 +1123,12 @@ pub struct History {
     redo: Vec<(Command, &'static str)>,
     /// Inverse that restores the pre-gesture state while a gesture is active.
     gesture: Option<(Command, &'static str)>,
+    /// The project as it was when the open gesture first changed it (taken at its first
+    /// preview): the committed project while the gesture is open (`committed`), however many
+    /// preview steps it has taken since.
+    baseline: Option<Project>,
+    /// Preview steps the open gesture has taken (`gesture_steps`).
+    steps: usize,
     revision: u64,
     saved_revision: u64,
     max_depth: usize,
@@ -1273,6 +1279,8 @@ impl History {
             return Err(CommandError::GestureActive);
         }
         self.gesture = Some((Command::Batch { commands: vec![] }, "Edit"));
+        self.baseline = None;
+        self.steps = 0;
         Ok(())
     }
 
@@ -1283,7 +1291,11 @@ impl History {
         }
         let Some((acc, label)) = self.gesture.as_mut() else { return Err(CommandError::NoGesture) };
         *label = cmd.label();
+        if self.baseline.is_none() {
+            self.baseline = Some(p.clone());
+        }
         let inv = cmd.apply(p)?;
+        self.steps += 1;
         if let Command::Batch { commands } = acc {
             // inverses must run in reverse order of application
             commands.insert(0, inv);
@@ -1294,6 +1306,7 @@ impl History {
     /// Commit the gesture as one undo entry (no entry if nothing changed).
     pub fn commit_gesture(&mut self) -> Result<(), CommandError> {
         let Some((inverse, label)) = self.gesture.take() else { return Err(CommandError::NoGesture) };
+        self.baseline = None;
         if inverse.is_noop() {
             return Ok(());
         }
@@ -1303,22 +1316,30 @@ impl History {
         Ok(())
     }
 
-    /// The project as committed: `p` without the open gesture's preview (its inverse applied to a
-    /// copy; `p` itself unchanged), `p` as it is when no gesture is open. A preview (a drag, the
-    /// quantize preview) is no edit until it is committed: what an automatic write records (an
-    /// autosave, a never-saved project's first working manifest) is this, at the committed
-    /// revision.
-    pub fn committed(&self, p: &Project) -> Result<Project, CommandError> {
-        let mut committed = p.clone();
-        if let Some((inverse, _)) = &self.gesture {
-            inverse.clone().apply(&mut committed)?;
+    /// The project as committed: `p` without the open gesture's preview (the copy taken at its
+    /// first preview step), `p` as it is when no gesture is open or it changed nothing yet; at
+    /// `p`'s revision (a gesture does not advance it). A preview (a drag, the quantize preview) is
+    /// no edit until it is committed: what a write records (Save, an autosave, a never-saved
+    /// project's first working manifest) is this. Its cost is one copy of the project, however
+    /// long the gesture has been previewing. (Nothing changes the project outside the history
+    /// while a gesture is open but its revision, which is `p`'s here.)
+    pub fn committed(&self, p: &Project) -> Project {
+        match (&self.gesture, &self.baseline) {
+            (Some(_), Some(baseline)) => Project { revision: p.revision, ..baseline.clone() },
+            _ => p.clone(),
         }
-        Ok(committed)
+    }
+
+    /// Preview steps the open gesture has taken (0 with none open): a preview that stays as it
+    /// is (an idle drag, a quantize preview left open) takes none.
+    pub fn gesture_steps(&self) -> usize {
+        if self.gesture.is_some() { self.steps } else { 0 }
     }
 
     /// Cancel the gesture, restoring the pre-gesture state exactly.
     pub fn cancel_gesture(&mut self, p: &mut Project) -> Result<(), CommandError> {
         let Some((inverse, _)) = self.gesture.take() else { return Err(CommandError::NoGesture) };
+        self.baseline = None;
         inverse.apply(p)?;
         Ok(())
     }
@@ -1370,6 +1391,7 @@ impl History {
         self.undo.clear();
         self.redo.clear();
         self.gesture = None;
+        self.baseline = None;
     }
 }
 
@@ -1581,17 +1603,28 @@ mod tests {
         let mut p = proj();
         let mut h = History::new();
         let cid = p.channels[0].id;
-        assert_eq!(h.committed(&p).unwrap(), p, "no gesture: the project as it is");
+        assert_eq!(h.committed(&p), p, "no gesture: the project as it is");
         h.apply(&mut p, Command::RenameChannel { id: cid, name: "Kept".into() }).unwrap();
         let committed = p.clone();
         h.begin_gesture().unwrap();
         h.preview(&mut p, Command::SetChannelGain { id: cid, gain_db: Db(-20.0) }).unwrap();
         h.preview(&mut p, Command::RenameChannel { id: cid, name: "Previewed".into() }).unwrap();
-        assert_eq!(h.committed(&p).unwrap(), committed, "the committed edit kept, the preview left out");
+        assert_eq!(h.committed(&p), committed, "the committed edit kept, the preview left out");
         assert_eq!((p.channels[0].name.as_str(), p.channels[0].gain_db), ("Previewed", Db(-20.0)), "the live project untouched");
         assert!(h.gesture_active(), "and the gesture still open");
+        assert_eq!(h.gesture_steps(), 2);
+        // however many steps it takes, the committed project is the one from before them
+        for i in 0..500 {
+            h.preview(&mut p, Command::SetChannelGain { id: cid, gain_db: Db(-f64::from(i % 7)) }).unwrap();
+        }
+        assert_eq!(h.gesture_steps(), 502);
+        assert_eq!(h.committed(&p), committed);
         h.commit_gesture().unwrap();
-        assert_eq!(h.committed(&p).unwrap(), p, "committed: the preview is the project");
+        assert_eq!((h.committed(&p), h.gesture_steps()), (p.clone(), 0), "committed: the preview is the project");
+        // a gesture that changed nothing yet: the project as it is
+        h.begin_gesture().unwrap();
+        assert_eq!(h.committed(&p), p);
+        h.cancel_gesture(&mut p).unwrap();
     }
 
     #[test]
