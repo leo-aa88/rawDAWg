@@ -127,6 +127,28 @@ pub struct Instance {
     pub mix: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_hint: Option<String>,
+    /// The user preset this instance's state was last loaded from or saved as (`None`: none, a
+    /// factory preset or an imported file). Sound edits leave it as it is; only
+    /// `Command::SetInstancePreset` changes it, so undo and redo follow it (ADR 0016).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<PresetRef>,
+}
+
+/// Which user preset an instance's state came from (ADR 0016): the file in the local user preset
+/// library with exactly the name `file` that carries `preset_id`. `file` is only compared with the
+/// names of listed files, never used as a path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetRef {
+    pub preset_id: PresetId,
+    /// The preset's name when it was linked; shown when the preset cannot be found.
+    pub name: String,
+    /// The preset's file name in the library.
+    pub file: String,
+    /// The revision of that file the instance's sound came from (loaded, or last saved into it).
+    /// Undo restores it with the sound, so a save into the file expects the revision this sound
+    /// is based on. Empty: unknown (a save then always asks).
+    #[serde(default)]
+    pub revision: String,
 }
 
 fn one() -> f32 {
@@ -149,6 +171,7 @@ impl Instance {
             bypass: false,
             mix: 1.0,
             path_hint,
+            preset: None,
         }
     }
 
@@ -166,6 +189,7 @@ impl Instance {
             bypass: false,
             mix: 1.0,
             path_hint: None,
+            preset: None,
         }
     }
 }

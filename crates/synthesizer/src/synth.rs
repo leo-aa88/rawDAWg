@@ -75,6 +75,10 @@ pub struct Synth {
     voice_ws: Workspace,
     global_ws: Workspace,
     global_state: Option<GraphState>,
+    /// Test only: runs before each table update is considered, standing in for the collector
+    /// freeing retire-queue room at that exact moment.
+    #[cfg(test)]
+    before_admission: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl Default for Synth {
@@ -83,6 +87,11 @@ impl Default for Synth {
     }
 }
 
+/// The most tables a synth holds for retirement at once, parked (`pending_retire`) or still owed
+/// by fades (`LayerEngine::owed_tables`): room for every frame of every layer fading from an old
+/// table with a table waiting to fade to. `poll_tables` keeps the two within it.
+const RETIRE_ROOM: usize = crate::patch::MAX_LAYERS * crate::patch::MAX_FRAMES * 2;
+
 impl Synth {
     pub fn new(patch: Patch) -> Self {
         let layers = std::array::from_fn(|_| LayerEngine::disabled());
@@ -90,7 +99,8 @@ impl Synth {
             patch,
             layers,
             inbox: None,
-            pending_retire: Vec::with_capacity(crate::tables::TABLE_QUEUE_DEPTH * 4),
+            // every frame of every layer fading with a table waiting: what the synth may owe
+            pending_retire: Vec::with_capacity(RETIRE_ROOM),
             tables: None,
             voices: Vec::new(),
             sustain: SustainTable::new(),
@@ -114,6 +124,8 @@ impl Synth {
             voice_ws: Workspace::default(),
             global_ws: Workspace::default(),
             global_state: None,
+            #[cfg(test)]
+            before_admission: None,
         }
     }
 
@@ -201,7 +213,13 @@ impl Synth {
         }
     }
 
-    /// RT: apply queued table updates and park finished crossfades for retirement.
+    /// RT: apply queued table updates and hand parked tables on for retirement. Retiring never
+    /// grows `pending_retire` (QUAL-01, reviews 6232603691 and 6234068339): the tables the synth
+    /// holds for retirement, parked or owed by fades, stay within `RETIRE_ROOM`, its capacity.
+    /// Fades only move tables from owed to parked, and an update adds at most one: the table it
+    /// replaces outright (parked when the retire queue is full), or one more owed by a fade. So
+    /// an update is taken only while that one fits, whatever room the retire queue has: the
+    /// collector may free queue room at any moment, but only parked tables count against it.
     fn poll_tables(&mut self) {
         let Some(inbox) = self.inbox.as_mut() else { return };
         while let Some(t) = self.pending_retire.pop() {
@@ -210,24 +228,27 @@ impl Synth {
                 break;
             }
         }
+        let owed: usize = self.layers.iter().map(LayerEngine::owed_tables).sum();
+        let room = RETIRE_ROOM.saturating_sub(self.pending_retire.len() + owed);
         let sr = self.sample_rate as f32;
         let layers = &mut self.layers;
         let pending = &mut self.pending_retire;
-        for _ in 0..crate::tables::TABLE_QUEUE_DEPTH {
-            if !inbox.can_retire() {
-                return;
+        for _ in 0..crate::tables::TABLE_QUEUE_DEPTH.min(room) {
+            #[cfg(test)]
+            if let Some(hook) = self.before_admission.as_mut() {
+                hook();
             }
-            let Some(update) = inbox.pop() else { return };
-            if update.layer >= layers.len() {
-                let _ = inbox.retire(update.table);
-                continue;
-            }
+            let Some(popped) = inbox.pop() else { return };
             let mut retire = |t: Box<MipTable>| {
                 if let Err(t) = inbox.retire(t) {
                     pending.push(t);
                 }
             };
-            layers[update.layer].install_table(update.frame, update.table, sr, &mut retire);
+            match popped {
+                Ok(update) if update.layer < layers.len() => layers[update.layer].install_table(update.frame, update.table, sr, &mut retire),
+                Ok(update) => retire(update.table),
+                Err(table) => retire(table),
+            }
         }
     }
 
@@ -1186,3 +1207,100 @@ impl Processor for Synth {
 /// Keep the unused-import check honest for `Layer` (used by callers via patch).
 #[allow(dead_code)]
 fn _layer_marker(_: &Layer) {}
+
+#[cfg(test)]
+mod retire_tests {
+    use super::*;
+    use crate::patch::{Generator, MAX_FRAMES};
+    use crate::tables::table_channel;
+    use rawdawg_dsp::processor::TransportView;
+    use rawdawg_dsp::wavetable::{CYCLE_LEN, TableBuilder};
+    use rawdawg_dsp::{AudioBlock, BusLayout};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const SR: f64 = 48_000.0;
+
+    fn run(synth: &mut Synth, n: usize) {
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        let transport = TransportView::stopped(SR);
+        let mut ctx = ProcessContext { audio: AudioBlock::output_only(n, &mut outs), events: &[], transport: &transport };
+        synth.process(&mut ctx);
+    }
+
+    /// The tables held for retirement, parked or owed by fades, stay within the room reserved,
+    /// and the parked ones never outgrow their vector (which would allocate in the callback).
+    fn assert_within_room(synth: &Synth, capacity: usize, when: &str) {
+        let owed: usize = synth.layers.iter().map(LayerEngine::owed_tables).sum();
+        let parked = synth.pending_retire.len();
+        assert!(parked + owed <= RETIRE_ROOM, "{when}: {parked} parked and {owed} owed, room for {RETIRE_ROOM}");
+        assert_eq!(synth.pending_retire.capacity(), capacity, "{when}: the parked tables outgrew their room");
+    }
+
+    /// Review 6234068339's schedule: four 16-frame layers, every frame fading with a table
+    /// waiting, the waiting tables replaced until the retire queue is full, then one long call
+    /// that parks every fade's tables. From then on, in every call, the collector frees one queue
+    /// slot right before the first update is considered (after the callback's hand-on has found
+    /// the queue full), and updates keep coming.
+    #[test]
+    fn a_collector_freeing_room_mid_callback_never_grows_the_parked_tables() {
+        let mut layer = Layer::basic(rawdawg_dsp::oscillator::BasicWave::Sine);
+        let frames = vec![vec![0.0f32; CYCLE_LEN]; MAX_FRAMES];
+        layer.generator = Generator::Wavetable { cycle: frames[0].clone(), remove_dc: true, frames, position: 0.5 };
+        let patch = Patch { layers: vec![layer; MAX_LAYERS], ..Patch::default() };
+        patch.validate().expect("a valid patch");
+        let (sender, inbox) = table_channel();
+        let sender = Arc::new(Mutex::new(sender));
+        let mut synth = Synth::new(patch);
+        synth.set_table_inbox(inbox);
+        synth.prepare(&PrepareSpec::new(SR, 2048, BusLayout::Stereo)).unwrap();
+        let capacity = synth.pending_retire.capacity();
+        let silent = TableBuilder::new().build(&vec![0.0; CYCLE_LEN], true);
+        let send = |slot: usize| {
+            // (a full queue refuses the update: it waits, as the app's do)
+            let _ = sender.lock().unwrap().send(slot % MAX_LAYERS, (slot / MAX_LAYERS) % MAX_FRAMES, Box::new(silent.clone()));
+        };
+        let mut slot = 0;
+        for batch in 0..18 {
+            for _ in 0..8 {
+                send(slot);
+                slot += 1;
+            }
+            run(&mut synth, 8);
+            assert_within_room(&synth, capacity, &format!("batch {batch}"));
+        }
+        run(&mut synth, 1024);
+        assert_within_room(&synth, capacity, "every fade ended");
+        let collector = Arc::clone(&sender);
+        let armed = Arc::new(AtomicBool::new(false));
+        let fire = Arc::clone(&armed);
+        synth.before_admission = Some(Box::new(move || {
+            if fire.swap(false, Ordering::Relaxed) {
+                collector.lock().unwrap().collect_one();
+            }
+        }));
+        send(slot);
+        slot += 1;
+        armed.store(true, Ordering::Relaxed);
+        run(&mut synth, 512);
+        assert_within_room(&synth, capacity, "one more update");
+        for call in 0..60 {
+            for _ in 0..8 {
+                send(slot);
+                slot += 1;
+            }
+            armed.store(true, Ordering::Relaxed);
+            run(&mut synth, [512, 8, 1024, 64][call % 4]);
+            assert_within_room(&synth, capacity, &format!("call {call}"));
+        }
+        // once the collector catches up, every update waiting is taken
+        synth.before_admission = None;
+        for _ in 0..200 {
+            sender.lock().unwrap().collect_retired();
+            run(&mut synth, 512);
+        }
+        assert_eq!(sender.lock().unwrap().pending(), 0, "every waiting update was taken");
+        assert_within_room(&synth, capacity, "caught up");
+    }
+}

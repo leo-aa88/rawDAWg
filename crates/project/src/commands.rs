@@ -26,6 +26,8 @@ pub enum CommandError {
     GestureActive,
     #[error("no gesture is active")]
     NoGesture,
+    #[error("another edit is under way")]
+    NotGestureOwner,
     #[error("the project is being saved; changes wait until that is done")]
     Held,
 }
@@ -89,6 +91,12 @@ pub enum Command {
         instance_id: InstanceId,
         state_version: u32,
         state: Value,
+    },
+    /// Record which user preset an instance's state comes from (a preset load, a Save as preset);
+    /// sound edits never change it (ADR 0016).
+    SetInstancePreset {
+        instance_id: InstanceId,
+        preset: Option<PresetRef>,
     },
     SetInstanceBypass {
         instance_id: InstanceId,
@@ -456,6 +464,11 @@ impl Command {
                 let old_v = std::mem::replace(&mut i.state_version, state_version);
                 let old = std::mem::replace(&mut i.state, state);
                 Ok(Command::SetInstanceState { instance_id, state_version: old_v, state: old })
+            }
+            Command::SetInstancePreset { instance_id, preset } => {
+                let i = p.instance_mut(instance_id).ok_or_else(|| unknown("instance", instance_id))?;
+                let old = std::mem::replace(&mut i.preset, preset);
+                Ok(Command::SetInstancePreset { instance_id, preset: old })
             }
             Command::SetInstanceBypass { instance_id, bypass } => {
                 let i = p.instance_mut(instance_id).ok_or_else(|| unknown("instance", instance_id))?;
@@ -1001,6 +1014,7 @@ impl Command {
             Command::MoveChannel { .. } => "Move channel",
             Command::SetChannelMixer { .. } => "Route channel",
             Command::SetInstanceState { .. } => "Edit sound",
+            Command::SetInstancePreset { .. } => "Current preset",
             Command::SetInstanceBypass { .. } => "Bypass",
             Command::RenameMixerChannel { .. } => "Rename mixer channel",
             Command::SetInstanceMix { .. } => "Mix",
@@ -1053,6 +1067,8 @@ impl Command {
                     "Delete mixer channel"
                 } else if has(|c| matches!(c, Command::AddMixerChannel { .. })) {
                     "Add mixer channel"
+                } else if has(|c| matches!(c, Command::SetInstancePreset { .. })) && has(|c| matches!(c, Command::SetInstanceState { .. })) {
+                    "Load preset"
                 } else {
                     "Edit"
                 }
@@ -1102,6 +1118,13 @@ fn check_curve(c: &AutomationCurve) -> Result<(), CommandError> {
 /// The highest revision a history starts from; billions of edits above it still fit in a u64.
 pub const MAX_REVISION: u64 = u64::MAX / 2;
 
+/// Who opened the history's gesture (`History::begin_gesture`). Only that owner previews into
+/// it, commits it or cancels it: an edit whose own gesture was refused (another one is open: the
+/// quantize preview, a drag) can never resolve someone else's preview. A control uses its
+/// widget's id, an editor a number of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GestureOwner(pub u64);
+
 /// Undo/redo history with gesture coalescing and revision tracking.
 #[derive(Debug, Default)]
 pub struct History {
@@ -1109,11 +1132,22 @@ pub struct History {
     redo: Vec<(Command, &'static str)>,
     /// Inverse that restores the pre-gesture state while a gesture is active.
     gesture: Option<(Command, &'static str)>,
+    /// Who opened the gesture: the only one that previews into it, commits or cancels it.
+    owner: Option<GestureOwner>,
+    /// The project as it was when the open gesture first changed it (taken at its first
+    /// preview): the committed project while the gesture is open (`committed`), however many
+    /// preview steps it has taken since.
+    baseline: Option<Project>,
+    /// Preview steps the open gesture has taken (`gesture_steps`).
+    steps: usize,
     revision: u64,
     saved_revision: u64,
     max_depth: usize,
     /// While set (a Save As writing a snapshot of the project), nothing changes the project.
     held: bool,
+    /// How many times each instance's preset link was set, by an edit, an undo or a redo
+    /// (`preset_link_sets`).
+    preset_sets: std::collections::HashMap<InstanceId, u64>,
 }
 
 impl History {
@@ -1197,10 +1231,47 @@ impl History {
         if inverse.is_noop() {
             return Ok(());
         }
+        self.count_preset_sets(&inverse);
         self.push_undo(inverse, label);
         self.redo.clear();
         self.revision += 1;
         Ok(())
+    }
+
+    /// Apply a command that changes the project without being a step of its own (a preset save
+    /// advancing the revision its link expects, ADR 0016): refused like `apply` while the project
+    /// is held or a gesture is open, numbered as a new revision (so a save of an earlier revision
+    /// leaves the project unsaved), with no undo entry and the redo stack kept.
+    pub fn apply_without_undo(&mut self, p: &mut Project, cmd: Command) -> Result<(), CommandError> {
+        if self.held {
+            return Err(CommandError::Held);
+        }
+        if self.gesture.is_some() {
+            return Err(CommandError::GestureActive);
+        }
+        let inverse = cmd.apply(p)?;
+        if inverse.is_noop() {
+            return Ok(());
+        }
+        self.count_preset_sets(&inverse);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// How many times `instance`'s preset link has been set (`SetInstancePreset`, alone or in a
+    /// batch: a preset load, an import or a factory load, even one that leaves the link as it
+    /// was), by an edit, an undo or a redo. A sound edit leaves it. A save that waited compares it
+    /// with the count at its start: another source loaded meanwhile is not linked (ADR 0016).
+    pub fn preset_link_sets(&self, instance: InstanceId) -> u64 {
+        self.preset_sets.get(&instance).copied().unwrap_or(0)
+    }
+
+    fn count_preset_sets(&mut self, cmd: &Command) {
+        match cmd {
+            Command::SetInstancePreset { instance_id, .. } => *self.preset_sets.entry(*instance_id).or_default() += 1,
+            Command::Batch { commands } => commands.iter().for_each(|c| self.count_preset_sets(c)),
+            _ => {}
+        }
     }
 
     fn push_undo(&mut self, inverse: Command, label: &'static str) {
@@ -1210,8 +1281,9 @@ impl History {
         }
     }
 
-    /// Start a gesture: subsequent `preview` calls mutate without creating entries.
-    pub fn begin_gesture(&mut self) -> Result<(), CommandError> {
+    /// Start a gesture owned by `owner`: its `preview` calls mutate without creating entries, and
+    /// only `owner` previews, commits or cancels it. Refused while another gesture is open.
+    pub fn begin_gesture(&mut self, owner: GestureOwner) -> Result<(), CommandError> {
         if self.held {
             return Err(CommandError::Held);
         }
@@ -1219,17 +1291,44 @@ impl History {
             return Err(CommandError::GestureActive);
         }
         self.gesture = Some((Command::Batch { commands: vec![] }, "Edit"));
+        self.owner = Some(owner);
+        self.baseline = None;
+        self.steps = 0;
         Ok(())
     }
 
-    /// Apply a preview step inside a gesture (inverse accumulated).
-    pub fn preview(&mut self, p: &mut Project, cmd: Command) -> Result<(), CommandError> {
+    /// Who opened the gesture that is open, if one is.
+    pub fn gesture_owner(&self) -> Option<GestureOwner> {
+        self.gesture.as_ref().and(self.owner)
+    }
+
+    /// Whether `owner` opened the gesture that is open.
+    pub fn owns_gesture(&self, owner: GestureOwner) -> bool {
+        self.gesture.is_some() && self.owner == Some(owner)
+    }
+
+    /// Refused unless `owner` opened the gesture that is open.
+    fn check_owner(&self, owner: GestureOwner) -> Result<(), CommandError> {
+        match (&self.gesture, self.owner) {
+            (None, _) => Err(CommandError::NoGesture),
+            (Some(_), o) if o == Some(owner) => Ok(()),
+            _ => Err(CommandError::NotGestureOwner),
+        }
+    }
+
+    /// Apply a preview step inside `owner`'s gesture (inverse accumulated).
+    pub fn preview(&mut self, owner: GestureOwner, p: &mut Project, cmd: Command) -> Result<(), CommandError> {
         if self.held {
             return Err(CommandError::Held);
         }
+        self.check_owner(owner)?;
         let Some((acc, label)) = self.gesture.as_mut() else { return Err(CommandError::NoGesture) };
         *label = cmd.label();
+        if self.baseline.is_none() {
+            self.baseline = Some(p.clone());
+        }
         let inv = cmd.apply(p)?;
+        self.steps += 1;
         if let Command::Batch { commands } = acc {
             // inverses must run in reverse order of application
             commands.insert(0, inv);
@@ -1237,9 +1336,12 @@ impl History {
         Ok(())
     }
 
-    /// Commit the gesture as one undo entry (no entry if nothing changed).
-    pub fn commit_gesture(&mut self) -> Result<(), CommandError> {
+    /// Commit `owner`'s gesture as one undo entry (no entry if nothing changed).
+    pub fn commit_gesture(&mut self, owner: GestureOwner) -> Result<(), CommandError> {
+        self.check_owner(owner)?;
         let Some((inverse, label)) = self.gesture.take() else { return Err(CommandError::NoGesture) };
+        self.owner = None;
+        self.baseline = None;
         if inverse.is_noop() {
             return Ok(());
         }
@@ -1249,9 +1351,32 @@ impl History {
         Ok(())
     }
 
-    /// Cancel the gesture, restoring the pre-gesture state exactly.
-    pub fn cancel_gesture(&mut self, p: &mut Project) -> Result<(), CommandError> {
+    /// The project as committed: `p` without the open gesture's preview (the copy taken at its
+    /// first preview step), `p` as it is when no gesture is open or it changed nothing yet; at
+    /// `p`'s revision (a gesture does not advance it). A preview (a drag, the quantize preview) is
+    /// no edit until it is committed: what a write records (Save, an autosave, a never-saved
+    /// project's first working manifest) is this. Its cost is one copy of the project, however
+    /// long the gesture has been previewing. (Nothing changes the project outside the history
+    /// while a gesture is open but its revision, which is `p`'s here.)
+    pub fn committed(&self, p: &Project) -> Project {
+        match (&self.gesture, &self.baseline) {
+            (Some(_), Some(baseline)) => Project { revision: p.revision, ..baseline.clone() },
+            _ => p.clone(),
+        }
+    }
+
+    /// Preview steps the open gesture has taken (0 with none open): a preview that stays as it
+    /// is (an idle drag, a quantize preview left open) takes none.
+    pub fn gesture_steps(&self) -> usize {
+        if self.gesture.is_some() { self.steps } else { 0 }
+    }
+
+    /// Cancel `owner`'s gesture, restoring the pre-gesture state exactly.
+    pub fn cancel_gesture(&mut self, owner: GestureOwner, p: &mut Project) -> Result<(), CommandError> {
+        self.check_owner(owner)?;
         let Some((inverse, _)) = self.gesture.take() else { return Err(CommandError::NoGesture) };
+        self.owner = None;
+        self.baseline = None;
         inverse.apply(p)?;
         Ok(())
     }
@@ -1272,6 +1397,7 @@ impl History {
                 return Err(e);
             }
         };
+        self.count_preset_sets(&redo);
         self.redo.push((redo, label));
         self.revision += 1;
         Ok(label)
@@ -1292,6 +1418,7 @@ impl History {
                 return Err(e);
             }
         };
+        self.count_preset_sets(&inverse);
         self.undo.push((inverse, label));
         self.revision += 1;
         Ok(label)
@@ -1301,12 +1428,17 @@ impl History {
         self.undo.clear();
         self.redo.clear();
         self.gesture = None;
+        self.owner = None;
+        self.baseline = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner of the gestures these tests open.
+    const O: GestureOwner = GestureOwner(1);
 
     fn proj() -> Project {
         Project::new_default("t", serde_json::json!({"x": 1}))
@@ -1327,7 +1459,7 @@ mod tests {
         h.hold().unwrap();
         assert!(h.is_held());
         assert!(matches!(h.apply(&mut p, Command::RenameProject { name: "two".into() }), Err(CommandError::Held)));
-        assert!(matches!(h.begin_gesture(), Err(CommandError::Held)));
+        assert!(matches!(h.begin_gesture(O), Err(CommandError::Held)));
         assert!(matches!(h.undo(&mut p), Err(CommandError::Held)));
         assert!(matches!(h.redo(&mut p), Err(CommandError::Held)));
         assert_eq!((&p, h.revision()), (&before, revision), "nothing changed");
@@ -1335,9 +1467,112 @@ mod tests {
         h.apply(&mut p, Command::RenameProject { name: "two".into() }).unwrap();
         assert_eq!(p.name, "two");
         // a gesture in progress cannot be held (it would be half applied)
-        h.begin_gesture().unwrap();
+        h.begin_gesture(O).unwrap();
         assert!(matches!(h.hold(), Err(CommandError::GestureActive)));
-        h.commit_gesture().unwrap();
+        h.commit_gesture(O).unwrap();
+    }
+
+    #[test]
+    fn loading_a_preset_is_one_undo_step_that_restores_the_previous_link() {
+        let mut p = proj();
+        let original = p.clone();
+        let mut h = History::new();
+        let iid = p.channels[0].instrument.id;
+        let link = |name: &str| Some(PresetRef { preset_id: PresetId::new(), name: name.into(), file: format!("{name}.rawdawgpreset"), revision: format!("{name} r1") });
+        let load = |state: Value, preset: Option<PresetRef>| Command::Batch {
+            commands: vec![Command::SetInstanceState { instance_id: iid, state_version: 1, state }, Command::SetInstancePreset { instance_id: iid, preset }],
+        };
+        let (bass, pad) = (link("Bass"), link("Pad"));
+        h.apply(&mut p, load(serde_json::json!({"x": "bass"}), bass.clone())).unwrap();
+        assert_eq!((h.undo_len(), h.undo_label()), (1, Some("Load preset")), "one undo step");
+        // a sound edit keeps the link
+        h.apply(&mut p, Command::SetInstanceState { instance_id: iid, state_version: 1, state: serde_json::json!({"x": "bass, brighter"}) }).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, bass);
+        h.apply(&mut p, load(serde_json::json!({"x": "pad"}), pad.clone())).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, pad);
+        // undoing a load brings back the link and the sound it replaced
+        h.undo(&mut p).unwrap();
+        assert_eq!((&p.channels[0].instrument.preset, &p.channels[0].instrument.state), (&bass, &serde_json::json!({"x": "bass, brighter"})));
+        h.undo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, bass);
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, original, "no link, the first sound");
+        // redo replays them
+        h.redo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, bass);
+        h.redo(&mut p).unwrap();
+        h.redo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, pad);
+        // the link alone (a Save as preset) is a step of its own
+        h.apply(&mut p, Command::SetInstancePreset { instance_id: iid, preset: bass.clone() }).unwrap();
+        assert_eq!(h.undo_label(), Some("Current preset"));
+        h.undo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, pad);
+    }
+
+    #[test]
+    fn a_change_without_undo_is_a_new_revision_and_waits_for_a_hold() {
+        let mut p = proj();
+        let mut h = History::new();
+        let iid = p.channels[0].instrument.id;
+        let id = PresetId::new();
+        let link = |revision: &str| Some(PresetRef { preset_id: id, name: "Bass".into(), file: "Bass.rawdawgpreset".into(), revision: revision.into() });
+        h.apply(&mut p, Command::SetInstancePreset { instance_id: iid, preset: link("r1") }).unwrap();
+        h.apply(&mut p, Command::SetInstanceState { instance_id: iid, state_version: 1, state: serde_json::json!({"x": 1}) }).unwrap();
+        h.undo(&mut p).unwrap();
+        let (undo, revision) = (h.undo_len(), h.revision());
+        // a Save As snapshot taken now (revision R) holds the project
+        h.hold().unwrap();
+        let advance = Command::SetInstancePreset { instance_id: iid, preset: link("r2") };
+        assert!(matches!(h.apply_without_undo(&mut p, advance.clone()), Err(CommandError::Held)));
+        assert_eq!(p.channels[0].instrument.preset, link("r1"), "nothing changes while held");
+        h.release();
+        h.apply_without_undo(&mut p, advance).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, link("r2"));
+        assert_eq!((h.undo_len(), h.revision()), (undo, revision + 1), "a revision, but no undo step");
+        // the Save As of revision R finishes: the change after it is still unsaved
+        h.mark_saved_at(revision);
+        assert!(h.is_dirty());
+        assert!(h.can_redo(), "the redo stack is kept");
+        // undo goes to the step before; the change itself is not a step
+        h.undo(&mut p).unwrap();
+        assert_eq!(p.channels[0].instrument.preset, None);
+    }
+
+    #[test]
+    fn every_set_of_a_preset_link_is_counted_and_sound_edits_are_not() {
+        let mut p = proj();
+        let mut h = History::new();
+        let iid = p.channels[0].instrument.id;
+        let load = |x: i32| Command::Batch {
+            commands: vec![
+                Command::SetInstanceState { instance_id: iid, state_version: 1, state: serde_json::json!({"x": x}) },
+                Command::SetInstancePreset { instance_id: iid, preset: None },
+            ],
+        };
+        assert_eq!(h.preset_link_sets(iid), 0);
+        // a factory load leaves the link None, and still counts
+        h.apply(&mut p, load(1)).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 1);
+        // a sound edit does not
+        h.apply(&mut p, Command::SetInstanceState { instance_id: iid, state_version: 1, state: serde_json::json!({"x": 2}) }).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 1);
+        h.undo(&mut p).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 1, "undoing the edit");
+        // undoing and redoing the load do
+        h.undo(&mut p).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 2);
+        h.redo(&mut p).unwrap();
+        assert_eq!(h.preset_link_sets(iid), 3);
+        h.apply_without_undo(
+            &mut p,
+            Command::SetInstancePreset {
+                instance_id: iid,
+                preset: Some(PresetRef { preset_id: PresetId::new(), name: "B".into(), file: "B.rawdawgpreset".into(), revision: "r".into() }),
+            },
+        )
+        .unwrap();
+        assert_eq!(h.preset_link_sets(iid), 4);
     }
 
     #[test]
@@ -1385,23 +1620,76 @@ mod tests {
         let original = p.clone();
         let mut h = History::new();
         let cid = p.channels[0].id;
-        h.begin_gesture().unwrap();
+        h.begin_gesture(O).unwrap();
         for i in 0..50 {
-            h.preview(&mut p, Command::SetChannelGain { id: cid, gain_db: Db(-f64::from(i)) }).unwrap();
+            h.preview(O, &mut p, Command::SetChannelGain { id: cid, gain_db: Db(-f64::from(i)) }).unwrap();
         }
         assert!(h.gesture_active());
         assert!(!h.can_undo());
-        h.commit_gesture().unwrap();
+        h.commit_gesture(O).unwrap();
         assert_eq!(p.channels[0].gain_db, Db(-49.0));
         assert_eq!(h.revision(), 1);
         h.undo(&mut p).unwrap();
         assert_eq!(p, original);
         assert!(!h.can_undo());
-        h.begin_gesture().unwrap();
-        h.preview(&mut p, Command::SetChannelGain { id: cid, gain_db: Db(-20.0) }).unwrap();
-        h.preview(&mut p, Command::RenameChannel { id: cid, name: "X".into() }).unwrap();
-        h.cancel_gesture(&mut p).unwrap();
+        h.begin_gesture(O).unwrap();
+        h.preview(O, &mut p, Command::SetChannelGain { id: cid, gain_db: Db(-20.0) }).unwrap();
+        h.preview(O, &mut p, Command::RenameChannel { id: cid, name: "X".into() }).unwrap();
+        h.cancel_gesture(O, &mut p).unwrap();
         assert_eq!(p, original);
+    }
+
+    #[test]
+    fn the_committed_project_leaves_out_an_open_gestures_preview() {
+        let mut p = proj();
+        let mut h = History::new();
+        let cid = p.channels[0].id;
+        assert_eq!(h.committed(&p), p, "no gesture: the project as it is");
+        h.apply(&mut p, Command::RenameChannel { id: cid, name: "Kept".into() }).unwrap();
+        let committed = p.clone();
+        h.begin_gesture(O).unwrap();
+        h.preview(O, &mut p, Command::SetChannelGain { id: cid, gain_db: Db(-20.0) }).unwrap();
+        h.preview(O, &mut p, Command::RenameChannel { id: cid, name: "Previewed".into() }).unwrap();
+        assert_eq!(h.committed(&p), committed, "the committed edit kept, the preview left out");
+        assert_eq!((p.channels[0].name.as_str(), p.channels[0].gain_db), ("Previewed", Db(-20.0)), "the live project untouched");
+        assert!(h.gesture_active(), "and the gesture still open");
+        assert_eq!(h.gesture_steps(), 2);
+        // however many steps it takes, the committed project is the one from before them
+        for i in 0..500 {
+            h.preview(O, &mut p, Command::SetChannelGain { id: cid, gain_db: Db(-f64::from(i % 7)) }).unwrap();
+        }
+        assert_eq!(h.gesture_steps(), 502);
+        assert_eq!(h.committed(&p), committed);
+        h.commit_gesture(O).unwrap();
+        assert_eq!((h.committed(&p), h.gesture_steps()), (p.clone(), 0), "committed: the preview is the project");
+        // a gesture that changed nothing yet: the project as it is
+        h.begin_gesture(O).unwrap();
+        assert_eq!(h.committed(&p), p);
+        h.cancel_gesture(O, &mut p).unwrap();
+    }
+
+    #[test]
+    fn only_the_owner_of_the_open_gesture_previews_commits_or_cancels_it() {
+        let mut p = proj();
+        let original = p.clone();
+        let mut h = History::new();
+        let cid = p.channels[0].id;
+        let other = GestureOwner(2);
+        h.begin_gesture(O).unwrap();
+        h.preview(O, &mut p, Command::RenameChannel { id: cid, name: "Previewed".into() }).unwrap();
+        // another edit's gesture is refused, and so is anything it would do to this one
+        assert_eq!(h.begin_gesture(other), Err(CommandError::GestureActive));
+        assert!(h.owns_gesture(O) && !h.owns_gesture(other));
+        assert_eq!(h.gesture_owner(), Some(O));
+        assert_eq!(h.preview(other, &mut p, Command::SetChannelGain { id: cid, gain_db: Db(-20.0) }), Err(CommandError::NotGestureOwner));
+        assert_eq!(h.commit_gesture(other), Err(CommandError::NotGestureOwner));
+        assert_eq!(h.cancel_gesture(other, &mut p), Err(CommandError::NotGestureOwner));
+        assert_eq!((p.channels[0].name.as_str(), h.gesture_steps(), h.revision()), ("Previewed", 1, 0), "the owner's preview untouched");
+        // the owner cancels it: as it was, and no one owns a gesture any more
+        h.cancel_gesture(O, &mut p).unwrap();
+        assert_eq!(p, original);
+        assert!(!h.owns_gesture(O));
+        assert_eq!(h.commit_gesture(O), Err(CommandError::NoGesture));
     }
 
     #[test]

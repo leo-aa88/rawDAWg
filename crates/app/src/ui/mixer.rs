@@ -221,7 +221,7 @@ pub(super) fn rename_window_layer_id() -> egui::LayerId {
     egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Rename channel"))
 }
 
-fn rename_field_id(id: MixerChannelId) -> egui::Id {
+pub(super) fn rename_field_id(id: MixerChannelId) -> egui::Id {
     egui::Id::unique(("mixer-rename", id))
 }
 
@@ -367,7 +367,9 @@ pub(super) fn rename_window(app: &mut App, ctx: &egui::Context) {
             }
         }
         let valid = !rename.name.trim().is_empty();
-        let enter = !just_opened && out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        // (left by the user, not by a file window holding the main window: `field_left_by_the_user`)
+        let left = app.field_left_by_the_user(ui.ctx(), &out.response);
+        let enter = !just_opened && left && ui.input(|i| i.key_pressed(egui::Key::Enter));
         enter_refused = enter && !valid;
         ui.horizontal(|ui| {
             if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() || (enter && valid) {
@@ -573,19 +575,31 @@ fn deleted_strip_message(name: &str, r: &rawdawg_project::routing::Rerouted) -> 
     msg + " (Undo brings it back)"
 }
 
-/// Fader/pan gesture: live preview through the history gesture, one undo entry on release.
-fn gesture_slider(app: &mut App, r: &egui::Response, cmd: impl Fn() -> Command, cmds: &mut Vec<Command>) {
-    if r.drag_started() {
-        let _ = app.history.begin_gesture();
+/// Fader/pan gesture (the mixer's strips and the channel rack's rows): live preview through the
+/// history gesture its own drag opened, one undo entry on release. A change from anything but
+/// its own drag (a typed value, a screen reader's Increment, its drag refused because another
+/// edit is open) is an ordinary edit, which an open gesture refuses.
+pub(super) fn gesture_slider(app: &mut App, r: &egui::Response, cmd: impl Fn() -> Command, cmds: &mut Vec<Command>) {
+    let owner = super::gesture_owner::of_control(r);
+    if r.drag_started()
+        && let Some(owner) = owner
+    {
+        let _ = app.history.begin_gesture(owner);
     }
-    if r.changed() && app.history.gesture_active() {
-        let _ = app.history.preview(&mut app.project, cmd());
-        app.recompile();
-    } else if r.changed() {
-        cmds.push(cmd());
+    let previewing = owner.filter(|o| app.history.owns_gesture(*o));
+    if r.changed() {
+        match previewing {
+            Some(owner) => {
+                let _ = app.history.preview(owner, &mut app.project, cmd());
+                app.recompile();
+            }
+            None => cmds.push(cmd()),
+        }
     }
-    if r.drag_stopped() && app.history.gesture_active() {
-        let _ = app.history.commit_gesture();
+    if r.drag_stopped()
+        && let Some(owner) = previewing
+    {
+        let _ = app.history.commit_gesture(owner);
         app.recompile();
     }
 }
@@ -616,7 +630,8 @@ fn inserts_and_sends(app: &mut App, ui: &mut egui::Ui, id: MixerChannelId, all: 
                     }
                     // Enter in the field adds the first match of what was typed (Escape closes, as
                     // every dialog); Enter on an empty search adds nothing
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !app.mixer.add_search.trim().is_empty();
+                    // (left by the user, not by a file window holding the main window)
+                    let enter = app.field_left_by_the_user(ui.ctx(), &r) && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !app.mixer.add_search.trim().is_empty();
                     let needle = app.mixer.add_search.to_lowercase();
                     let native: Vec<&rawdawg_effects::EffectInfo> = rawdawg_effects::CATALOG
                         .iter()

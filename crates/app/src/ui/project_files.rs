@@ -1,4 +1,5 @@
-//! Project files (DATA-01): New / Open / Save / Save As through dark in-app dialogs,
+//! Project files (DATA-01): New / Open / Save / Save As through dark dialogs of our own (Open
+//! and Save As in windows of their own: `open_window`, `save_as`),
 //! autosave every two minutes while dirty, crash recovery offer on open, advisory lock
 //! (read-only when held elsewhere, with take-over), unsaved-changes prompt on close, and
 //! asset relink. Everything here goes through `rawdawg_project::persist`.
@@ -23,10 +24,83 @@ pub enum FileDialog {
     New,
 }
 
+/// A project to open, as one request: its path and, when it was chosen from the Open window's
+/// list, the id it had there (`None`: whatever project is at the path when it is opened). The
+/// request is this one value through the unsaved-changes question, a "Save and open" that goes
+/// through Save As, the question asked again after it, and every retry: each open of it checks
+/// the id, and another request never takes the id from it. (It derefs to its path: what is shown
+/// and compared of it is the path.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenChoice {
+    pub path: PathBuf,
+    pub expected: Option<rawdawg_types::ProjectId>,
+}
+
+impl OpenChoice {
+    /// Whatever project is at `path` when it is opened.
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self { path, expected: None }
+    }
+}
+
+impl std::ops::Deref for OpenChoice {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// The unsaved-changes question about opening another project, as it is put to the user: the
+/// request it is about, and that question's own arming. Each time the question is put (a new
+/// request, also one replacing the question on screen, or the same request asked again with a
+/// reason) it is a new value: its two answers that leave the project count only
+/// `QUESTION_READY_AFTER` after it is first drawn, and its Cancel is given the keyboard then,
+/// whatever the question it replaced had reached. (It derefs to its request.)
+#[derive(Clone, Debug)]
+pub(crate) struct OpenPrompt {
+    pub choice: OpenChoice,
+    /// When this question was first drawn (the clock of the window it is drawn in).
+    shown_at: Option<f64>,
+    /// Its Cancel has been given the keyboard (once, when it appears).
+    focused: bool,
+}
+
+impl OpenPrompt {
+    /// The question about `choice`, not drawn yet: not armed, Cancel not given the keyboard yet.
+    pub(crate) fn new(choice: OpenChoice) -> Self {
+        Self { choice, shown_at: None, focused: false }
+    }
+
+    /// For drawing it in `ui`'s window this frame: whether its answers that leave the project
+    /// count yet, and whether to give its Cancel the keyboard now (the first time it is drawn).
+    pub(crate) fn arming(&mut self, ui: &egui::Ui) -> (bool, bool) {
+        let ready = super::file_window::question_ready(ui, &mut self.shown_at);
+        let focus = !std::mem::replace(&mut self.focused, true);
+        (ready, focus)
+    }
+}
+
+impl std::ops::Deref for OpenPrompt {
+    type Target = OpenChoice;
+    fn deref(&self) -> &OpenChoice {
+        &self.choice
+    }
+}
+
+/// What a Save (`save_project_checked`) did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveResult {
+    /// Written to the project's folder: what was unsaved is saved.
+    Saved,
+    /// A project never saved: Save As was opened to choose where (it saves later, or not).
+    SaveAsOpened,
+    /// Refused or failed (the status line says why): nothing was written.
+    NotSaved,
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectFilesState {
     pub dialog: Option<FileDialog>,
-    pub path_input: String,
     pub error: Option<String>,
     /// Recovery candidates found when the project was opened (newest first).
     pub recovery: Vec<RecoveryCandidate>,
@@ -38,10 +112,11 @@ pub(crate) struct ProjectFilesState {
     pub close_prompt: bool,
     /// "Save and close" opened Save As: close once that save succeeds.
     pub close_after_save: bool,
-    /// A project to open once the user answered what happens to unsaved changes.
-    pub open_prompt: Option<PathBuf>,
+    /// A project to open once the user answered what happens to unsaved changes: the question
+    /// asked about it (in the Open window while that is open, else in the main window).
+    pub open_prompt: Option<OpenPrompt>,
     /// "Save and open" opened Save As: open this once that save succeeds.
-    pub open_after_save: Option<PathBuf>,
+    pub open_after_save: Option<OpenChoice>,
     /// The recovery offer is for never-saved projects of an earlier session (found at start).
     pub recovery_unsaved: bool,
     /// Which offered candidate is chosen (the list's selection; Compare shows this one).
@@ -79,6 +154,8 @@ pub(crate) struct ProjectFilesState {
     pub compare: Option<RecoveryCompare>,
     /// The Save As window's folder browser and name.
     pub save_as: super::save_as::SaveAsState,
+    /// The Open window's folder browser and what is typed in it.
+    pub open: super::open_window::OpenState,
     /// Where a replaced project goes (the system trash; tests use a folder of their own).
     pub trash: TrashHandle,
     /// Folders an interrupted Save As left beside the open or saved project, shown until answered.
@@ -151,6 +228,11 @@ pub(crate) struct SaveOutcome {
     pub leftovers: Vec<rawdawg_project::replace::Leftover>,
 }
 
+/// Why a project chosen from a listing is not opened: another project is at its path now.
+pub(crate) fn replaced_message(path: &Path) -> String {
+    format!("Could not open {}: another project is there now, not the one you chose (it was moved or replaced since the folder was read). Choose it again.", path.display())
+}
+
 /// A whole Save As, one operation on a worker thread (no app state): staging, checking, the
 /// replace and the replaced project's trash step, then a look for leftovers in that folder. The
 /// app holds the project (and every other save and project switch) until it returns; the new
@@ -159,6 +241,19 @@ pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, re
     let result = rawdawg_project::replace::save(src.as_deref(), &dst, &snapshot, replacing, &*trash.0);
     let leftovers = dst.parent().map(rawdawg_project::replace::leftovers).unwrap_or_default();
     SaveOutcome { result, leftovers }
+}
+
+/// What became of a request to open a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenRequest {
+    Opened,
+    /// Something else decides first: the unsaved-changes question, or the Save As that "Save
+    /// and open" started.
+    Waiting,
+    /// Not tried: a recording or a save is under way (the status line says which).
+    Refused,
+    /// Tried, and it could not be opened (the status line says why); nothing changed.
+    Failed,
 }
 
 /// Whether the autosave has third-party plugins the document has too: while it is compared they
@@ -178,16 +273,72 @@ pub(crate) struct RecoveryCompare {
 impl App {
     /// Open the project the user picked (Projects list, File › Open, Recent): with unsaved
     /// changes, ask first (Save / Discard / Cancel) instead of dropping them.
-    pub(crate) fn request_open(&mut self, path: PathBuf) {
-        if self.saving_blocks() || self.recording_blocks() {
-            return;
+    pub(crate) fn request_open(&mut self, path: PathBuf) -> OpenRequest {
+        self.request_open_choice(OpenChoice::at(path))
+    }
+
+    /// `request_open` for a project chosen from a listing: `expected` is the id it had there,
+    /// and the open (now, or once the question is answered, and on every retry) is refused if
+    /// another project has taken that path since.
+    pub(crate) fn request_open_expecting(&mut self, path: PathBuf, expected: Option<rawdawg_types::ProjectId>) -> OpenRequest {
+        self.request_open_choice(OpenChoice { path, expected })
+    }
+
+    /// Open `choice`, asking about unsaved changes first. A question already up is replaced by
+    /// this one, asked afresh (`OpenPrompt::new`: not armed, its Cancel given the keyboard); a
+    /// "Save and open" waiting for its Save As keeps its own request (with its id).
+    pub(crate) fn request_open_choice(&mut self, choice: OpenChoice) -> OpenRequest {
+        if self.project_busy() {
+            return OpenRequest::Refused;
         }
         // a controller's or a plugin window's last change counts as unsaved work too
         self.commit_deferred_edits();
         if self.history.is_dirty() {
-            self.files.open_prompt = Some(path);
+            self.files.open_prompt = Some(OpenPrompt::new(choice));
+            OpenRequest::Waiting
+        } else if self.open_choice_checked(choice) {
+            OpenRequest::Opened
         } else {
-            self.open_project_checked(path);
+            OpenRequest::Failed
+        }
+    }
+
+    /// "Save and open", the answer to the unsaved-changes question about opening `next`: save
+    /// the project, then open the other one, in that order. A project never saved goes through
+    /// Save As first; a save that is refused asks again, with the reason. The save is what the
+    /// user asked for and stands whether the open follows or not (another project at the chosen
+    /// path is found by the open, under its lock): the status line then says both.
+    pub(crate) fn save_and_open(&mut self, next: OpenChoice) -> OpenRequest {
+        // a recording session that started while the question was up: nothing is saved or opened
+        // until its take is in (checked before anything is changed); the question stays, saying why
+        if self.recording_blocks() {
+            self.files.open_prompt = Some(OpenPrompt::new(next));
+            self.files.prompt_note = Some(self.status_line.clone());
+            return OpenRequest::Waiting;
+        }
+        self.files.open_prompt = None;
+        // on what this save did, not on a clean history (that may be from an earlier save)
+        match self.save_project_checked() {
+            SaveResult::Saved => {
+                if self.open_choice_checked(next) {
+                    OpenRequest::Opened
+                } else {
+                    // (the save is done, as asked; the open is what did not happen)
+                    self.status_line = format!("Your project is saved. {}", self.status_line);
+                    OpenRequest::Failed
+                }
+            }
+            // a never-saved project: open once Save As succeeds (the same request, its id kept)
+            SaveResult::SaveAsOpened => {
+                self.files.open_after_save = Some(next);
+                OpenRequest::Waiting
+            }
+            // not saved (read-only, or the save failed): stay, and say why
+            SaveResult::NotSaved => {
+                self.files.open_prompt = Some(OpenPrompt::new(next));
+                self.files.prompt_note = Some(self.status_line.clone());
+                OpenRequest::Waiting
+            }
         }
     }
 
@@ -282,10 +433,20 @@ impl App {
         }
     }
 
-    /// Open a project folder: lock it, load, then look for newer autosaves. Whether it opened.
+    /// `open_choice_checked` for whatever project is at `path`. (The app opens through requests,
+    /// `OpenChoice`; tests open a folder directly.)
+    #[cfg(test)]
     pub(crate) fn open_project_checked(&mut self, path: PathBuf) -> bool {
+        self.open_choice_checked(OpenChoice::at(path))
+    }
+
+    /// Open a project folder: lock it, load, then look for newer autosaves. Whether it opened.
+    /// With `choice.expected`, another project at its path is refused after the new lock is
+    /// taken and before anything switches.
+    pub(crate) fn open_choice_checked(&mut self, choice: OpenChoice) -> bool {
+        let OpenChoice { path, expected } = choice;
         // (before any lock is touched)
-        if self.saving_blocks() || self.recording_blocks() {
+        if self.project_busy() {
             return false;
         }
         let dir = match rawdawg_project::persist::resolve_project_dir(&path) {
@@ -308,7 +469,8 @@ impl App {
         let left_unsaved = self.unsaved_folder().filter(|d| *d != dir);
         // the engine must play the opened project, not an autosave being compared
         let compare = self.files.compare.take();
-        if !self.open_project(dir.clone()) {
+        // (the other project's lock is held from here: what is checked is what is opened)
+        if !self.open_project_expecting(dir.clone(), expected) {
             self.notice_leftovers(&dir);
             self.files.session_autosaves = left_autosaves;
             self.files.compare = compare;
@@ -412,7 +574,7 @@ impl App {
 
     /// Use a recovery candidate as the working project (dirty; the saved manifest stays until Save).
     pub(crate) fn recover_from(&mut self, candidate: &RecoveryCandidate) {
-        if self.saving_blocks() || self.recording_blocks() {
+        if self.project_busy() {
             return;
         }
         let unsaved = self.files.recovery_unsaved;
@@ -456,6 +618,7 @@ impl App {
                 self.session += 1;
                 self.project = p;
                 self.mixer.close_rename();
+                super::piano_roll::close_quantize(self);
                 self.selected_channel = self.project.channels.first().map(|c| c.id);
                 self.rebuild_mirrors();
                 self.recompile();
@@ -512,7 +675,7 @@ impl App {
 
     /// New empty project (unsaved working folder); the current one must be clean or confirmed.
     pub(crate) fn new_project(&mut self) {
-        if self.saving_blocks() || self.recording_blocks() {
+        if self.project_busy() {
             return;
         }
         self.session += 1;
@@ -526,6 +689,7 @@ impl App {
         self.files.relink = None;
         self.project = Project::new_default("Untitled", serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap_or(serde_json::Value::Null));
         self.mixer.close_rename();
+        super::piano_roll::close_quantize(self);
         self.history = History::new();
         self.project_path = None;
         self.selected_channel = self.project.channels.first().map(|c| c.id);
@@ -539,14 +703,14 @@ impl App {
     }
 
     /// Save to the current folder (revision stamped; autosaves cleared on success).
-    pub(crate) fn save_project_checked(&mut self) {
+    pub(crate) fn save_project_checked(&mut self) -> SaveResult {
         // one save at a time: a Save As running (its trash step included) holds every other save
-        if self.saving_blocks() || self.recording_blocks() {
-            return;
+        if self.project_busy() {
+            return SaveResult::NotSaved;
         }
         if let Some(r) = &self.files.read_only {
             self.status_line = format!("Read-only: {r} — take over the lock to save");
-            return;
+            return SaveResult::NotSaved;
         }
         // what a controller or a plugin window changed last is saved too
         self.commit_deferred_edits();
@@ -554,20 +718,30 @@ impl App {
         let Some(path) = self.project_path.clone().filter(|_| !self.is_never_saved()) else {
             // never the per-user folder, nor a path typed for something else
             self.open_save_as();
-            return;
+            return if self.files.dialog == Some(FileDialog::SaveAs) { SaveResult::SaveAsOpened } else { SaveResult::NotSaved };
         };
         let revision = self.history.revision();
         self.project.revision = revision;
+        // the committed project (`History::committed`): a drag's preview is no edit yet (Escape
+        // may still take it back), so the revision marked saved describes what is written
+        let committed = self.history.committed(&self.project);
         // into the folder that is there: one that is gone is not made again as an empty shell
-        match rawdawg_project::save_project_in_place(&path, &self.project) {
+        match rawdawg_project::save_project_in_place(&path, &committed) {
             Ok(()) => {
                 self.history.mark_saved_at(revision);
                 self.forget_session_autosaves();
                 self.files.last_autosave_note = None;
                 self.status_line = format!("Saved {}", path.display());
+                SaveResult::Saved
             }
-            Err(_) if !path.is_dir() => self.status_line = format!("Save failed: the project folder {} is gone; use File › Save As… to keep your work", path.display()),
-            Err(e) => self.status_line = format!("Save failed: {e}"),
+            Err(_) if !path.is_dir() => {
+                self.status_line = format!("Save failed: the project folder {} is gone; use File › Save As… to keep your work", path.display());
+                SaveResult::NotSaved
+            }
+            Err(e) => {
+                self.status_line = format!("Save failed: {e}");
+                SaveResult::NotSaved
+            }
         }
     }
 
@@ -746,6 +920,10 @@ impl App {
         let Some(job) = self.files.save_job.take() else { return false };
         // the project can change again
         self.history.release();
+        // a preset save that finished while the project was held changes its link now: it is a
+        // revision after the one just written, so the project stays unsaved and a close waiting
+        // for this save asks about it
+        super::presets::settle_saved_presets(self);
         let finished = self.finish_save(job.plan, outcome);
         // a copy kept for the user to decide about (the replaced project the trash refused, or
         // both projects after a replace that could not be undone): said before anything leaves
@@ -765,15 +943,18 @@ impl App {
                 if leaving {
                     self.commit_deferred_edits();
                 }
-                let note = "Changes came in while saving (a controller or a plugin window); save them too?";
+                let note = "Changes came in while saving (a controller, a plugin window or a preset save); save them too?";
                 if !self.history.is_dirty() {
+                    // the whole operation is done (its trash step too): a close waiting for it is
+                    // decided where every close that waited for saves is (it waits on for a preset
+                    // save still to answer)
                     if self.files.close_after_save {
-                        // the whole operation is done (its trash step too): rawDAWg closes
-                        self.files.close_after_save = false;
-                        self.files.closing = true;
-                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-                    } else if let Some(next) = self.files.open_after_save.take() {
-                        self.open_project_checked(next);
+                        self.decide_close(ctx);
+                    } else if let Some(next) = self.files.open_after_save.take()
+                        && !self.open_choice_checked(next)
+                    {
+                        // (the save is done, as asked; the open is what did not happen)
+                        self.status_line = format!("Your project is saved. {}", self.status_line);
                     }
                 } else if self.files.close_after_save {
                     // the question again, for the changes saved nowhere yet
@@ -781,7 +962,7 @@ impl App {
                     self.files.close_prompt = true;
                     self.files.prompt_note = Some(note.into());
                 } else if let Some(next) = self.files.open_after_save.take() {
-                    self.files.open_prompt = Some(next);
+                    self.files.open_prompt = Some(OpenPrompt::new(next));
                     self.files.prompt_note = Some(note.into());
                 }
             }
@@ -892,8 +1073,9 @@ impl App {
             return;
         }
         // closing the main window gives up a Save As in progress first (also one "Save and
-        // close" opened: asking again is the answer to a second close, not taking it back)
-        if self.files.dialog == Some(FileDialog::SaveAs) {
+        // close" opened: asking again is the answer to a second close, not taking it back), and
+        // an Open window
+        if matches!(self.files.dialog, Some(FileDialog::SaveAs | FileDialog::Open)) {
             self.close_file_dialog();
         }
         if !self.files.closing {
@@ -918,6 +1100,35 @@ impl App {
             self.synth_panel.presets.close_after_save = true;
             ctx.request_repaint();
         }
+    }
+
+    /// The one place a close that waited for saves goes on (ADR 0016), at the end of each frame
+    /// after the saves' answers and the frame's input: once no save it waited for (a project Save
+    /// As, a preset save) is running, no question or Save As window it opened is open, and it is
+    /// still asked for (an answer that needs the user took it back). The saves only report. The
+    /// close then passes `guard_close` like any other, so unsaved changes are asked about.
+    pub(crate) fn decide_close(&mut self, ctx: &egui::Context) {
+        let after_save_as = self.files.close_after_save;
+        if !after_save_as && !self.synth_panel.presets.close_after_save {
+            return;
+        }
+        if self.files.save_job.is_some() || self.files.close_prompt || (after_save_as && self.files.dialog.is_some()) {
+            return;
+        }
+        if self.synth_panel.presets.save.is_some() {
+            // the Save As is done (its window with it): the close waits for the preset save alone,
+            // whose answer is read at the end of the frame
+            if after_save_as {
+                self.files.close_after_save = false;
+                self.synth_panel.presets.close_after_save = true;
+            }
+            return;
+        }
+        self.files.close_after_save = false;
+        self.synth_panel.presets.close_after_save = false;
+        // a Save As that ends a close has taken in the edits made while it wrote
+        self.files.closing = after_save_as;
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
     }
 
     /// The user took the close back (Cancel or Escape on the unsaved-changes question, a Save As
@@ -958,9 +1169,24 @@ impl App {
             return;
         }
         // (a replace question ends with it: `show` lets go of the project it held)
+        // the unsaved-changes question asked in the Open window ends with that window
+        if self.files.dialog == Some(FileDialog::Open) {
+            self.files.open_prompt = None;
+            self.files.prompt_note = None;
+        }
         self.files.dialog = None;
         self.files.close_after_save = false;
         self.files.open_after_save = None;
+    }
+
+    /// Another file dialog takes the Open window's place (possible only where that window is
+    /// drawn inside the main window, which then is not held): the unsaved-changes question asked
+    /// in the Open window ends with it, as when it is closed.
+    pub(crate) fn leave_open_window(&mut self) {
+        if self.files.dialog == Some(FileDialog::Open) {
+            self.files.open_prompt = None;
+            self.files.prompt_note = None;
+        }
     }
 
     /// Commit what was held back while the project was held (controller changes, plugin windows'
@@ -986,6 +1212,26 @@ impl App {
         }
     }
 
+    /// The piano roll's quantize preview is on: its result is shown in the project's notes but is
+    /// no edit yet (Apply keeps it, Cancel takes it back), held in this project's history. Saving
+    /// (in place, Save As), opening another project, a new one and recovering wait until it is
+    /// applied or cancelled: no file would hold a preview, and none would carry it into the next
+    /// project. Says so when it does. (Closing rawDAWg does not wait: the preview goes with it.)
+    pub(crate) fn quantize_preview_blocks(&mut self) -> bool {
+        if super::piano_roll::quantize_previewing(self) {
+            self.status_line = "Apply or cancel the quantize preview first: saving and opening wait for it".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Saving or switching projects waits (`saving_blocks`, `recording_blocks`,
+    /// `quantize_preview_blocks`): each says why.
+    pub(crate) fn project_busy(&mut self) -> bool {
+        self.saving_blocks() || self.recording_blocks() || self.quantize_preview_blocks()
+    }
+
     /// A Save As is writing: closing it or switching projects waits until it is done (it copies
     /// from the open project's folder, and its result belongs to this project).
     pub(crate) fn saving_blocks(&mut self) -> bool {
@@ -999,6 +1245,22 @@ impl App {
 
     /// The project is held (a Save As writes it): media imports, recordings and other changes
     /// wait until the save is done. Says so when they do.
+    /// An edit is open (a gesture: the quantize preview, a drag): an import's own edit would be
+    /// refused until it ends (`History::apply`), so the import does not start, copies nothing
+    /// into the project's folder, and says so.
+    pub(crate) fn import_waits_for_an_edit(&mut self) -> bool {
+        if self.history.gesture_active() {
+            self.status_line = if super::piano_roll::quantize_previewing(self) {
+                "Apply or cancel the quantize preview first: nothing was imported".into()
+            } else {
+                "Finish the edit first: nothing was imported".into()
+            };
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn held_for_saving(&mut self) -> bool {
         if self.history.is_held() {
             self.status_line = "Saving… the project changes again once the save is done".into();
@@ -1008,10 +1270,19 @@ impl App {
         }
     }
 
-    /// The Save As window is open in a window of its own: the main window waits for it (its
-    /// editors take no input, typing plays nothing) as it does for a system dialog.
-    pub(crate) fn save_as_blocks_main_window(&self, ctx: &egui::Context) -> bool {
-        self.files.dialog == Some(FileDialog::SaveAs) && !ctx.embed_viewports()
+    /// The Save As or the Open window is open in a window of its own: the main window waits
+    /// for it (its editors take no input, typing plays nothing) as it does for a system dialog.
+    pub(crate) fn file_window_blocks_main_window(&self, ctx: &egui::Context) -> bool {
+        matches!(self.files.dialog, Some(FileDialog::SaveAs | FileDialog::Open)) && !ctx.embed_viewports()
+    }
+
+    /// The file window that is open in a window of its own, if one is.
+    pub(crate) fn file_window_id(&self, ctx: &egui::Context) -> Option<egui::ViewportId> {
+        match self.files.dialog.filter(|_| !ctx.embed_viewports())? {
+            FileDialog::SaveAs => Some(super::save_as::viewport_id()),
+            FileDialog::Open => Some(super::open_window::viewport_id()),
+            FileDialog::New => None,
+        }
     }
 
     pub(crate) fn autosave_now(&mut self, dir: &Path) {
@@ -1025,14 +1296,17 @@ impl App {
         self.project.revision = self.history.revision();
         self.files.last_autosave = Some(Instant::now());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        self.files.last_autosave_note = Some(match rawdawg_project::autosave(dir, &self.project) {
+        // the committed project: an open gesture's preview (a drag, the quantize preview) is no
+        // edit, and is never recovered as work (`History::committed`)
+        let committed = self.history.committed(&self.project);
+        self.files.last_autosave_note = Some(match rawdawg_project::autosave(dir, &committed).map_err(|e| e.to_string()) {
             Ok(p) => {
                 // the ring prunes old files: keep the list to the ones still there
                 self.files.session_autosaves.retain(|f| f.is_file());
                 self.files.session_autosaves.push(p.clone());
                 Ok((now, p))
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e),
         });
     }
 
@@ -1085,8 +1359,8 @@ impl App {
     /// focus (any widget: text field or button), then the topmost open dialog window in egui's
     /// window order (file dialogs, renames, Settings, Export), then the add-effect search.
     pub(crate) fn close_top_dialog(&mut self, ctx: &egui::Context) -> bool {
-        // the Save As window is in front of everything in the main window
-        if self.save_as_blocks_main_window(ctx) {
+        // the Save As or Open window is in front of everything in the main window
+        if self.file_window_blocks_main_window(ctx) {
             self.cancel_file_dialog();
             return true;
         }
@@ -1143,6 +1417,9 @@ impl App {
     /// Relink a missing asset: same content restores the file; different content replaces
     /// the asset and rewrites every reference (undoable).
     pub(crate) fn relink_asset(&mut self, id: &rawdawg_types::AssetId, source: &Path) {
+        if self.import_waits_for_an_edit() {
+            return;
+        }
         if let Some(r) = &self.files.read_only {
             self.status_line = format!("Read-only: {r} — the file was not copied in");
             return;
@@ -1184,14 +1461,16 @@ fn file_dialog_layer_id(kind: FileDialog) -> egui::LayerId {
     match kind {
         // drawn in the main window only where the backend cannot open the window of its own
         FileDialog::SaveAs => super::save_as::embedded_layer_id(),
-        _ => egui::LayerId::new(egui::Order::Middle, egui::Id::unique(file_dialog_title(kind))),
+        FileDialog::Open => super::open_window::embedded_layer_id(),
+        FileDialog::New => egui::LayerId::new(egui::Order::Middle, egui::Id::unique(file_dialog_title(kind))),
     }
 }
 
 fn file_dialog_field_id(kind: FileDialog) -> egui::Id {
     match kind {
         FileDialog::SaveAs => super::save_as::name_field_id(),
-        _ => egui::Id::unique(("file-dialog-path", file_dialog_title(kind))),
+        FileDialog::Open => super::open_window::field_id(),
+        FileDialog::New => egui::Id::unique(("file-dialog-path", file_dialog_title(kind))),
     }
 }
 
@@ -1217,7 +1496,10 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         // do the checks it had running
         app.files.save_as.forget_checks();
     }
-    // ---- file dialog (dark, in-app: a path field plus the recent list)
+    if !matches!(app.files.dialog, Some(FileDialog::Open)) {
+        app.files.open.forget_checks();
+    }
+    // ---- file dialogs (dark: Save As and Open in windows of their own, New in the main window)
     let just_opened = (app.files.dialog != app.files.shown_dialog).then_some(());
     app.files.shown_dialog = app.files.dialog;
     let rename_just_opened = app.files.rename.is_some() && !app.files.shown_rename;
@@ -1231,8 +1513,23 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             state.store(ctx, field_id);
         }
         super::save_as::show(app, ctx, just_opened.is_some());
-        if app.save_as_blocks_main_window(ctx) {
+        if app.file_window_blocks_main_window(ctx) {
             super::save_as::main_window_waits(app, ctx);
+        }
+    } else if app.files.dialog == Some(FileDialog::Open) {
+        let field_id = file_dialog_field_id(FileDialog::Open);
+        if just_opened.is_some()
+            && let Some(mut state) = egui::TextEdit::load_state(ctx, field_id)
+        {
+            state.clear_undoer();
+            state.store(ctx, field_id);
+        }
+        let asked = super::open_window::show(app, ctx, just_opened.is_some());
+        // the main window's answer of this frame first: **Cancel Open** wins over an open the
+        // window asked for in the same frame (a lookup that answered just then)
+        let cancelled = app.file_window_blocks_main_window(ctx) && super::open_window::main_window_waits(app, ctx);
+        if let Some(action) = asked.filter(|_| !cancelled) {
+            super::open_window::apply(app, action);
         }
     } else if let Some(kind) = app.files.dialog {
         let title = file_dialog_title(kind);
@@ -1261,33 +1558,8 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 // drawn in a window of its own (save_as.rs)
                 FileDialog::SaveAs => {}
-                FileDialog::Open => {
-                    ui.label("Project folder (…/Song.rawdawg) or its project.json:");
-                    let field = ui.add(egui::TextEdit::singleline(&mut app.files.path_input).id(field_id).hint_text("/path/to/Song.rawdawg").desired_width(f32::INFINITY));
-                    if std::mem::take(&mut app.files.focus_field) {
-                        field.request_focus();
-                    }
-                    // Enter in the field confirms (not on the frame the dialog opened); Escape cancels
-                    let enter = just_opened.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && (field.lost_focus() || field.has_focus());
-                    ui.horizontal(|ui| {
-                        if (ui.button("Open").clicked() || enter) && !app.files.path_input.trim().is_empty() {
-                            app.request_open(PathBuf::from(app.files.path_input.trim()));
-                        }
-                        if ui.button("Cancel").clicked() {
-                            app.files.dialog = None;
-                        }
-                    });
-                    if !app.prefs.recent_projects.is_empty() {
-                        ui.separator();
-                        ui.label(egui::RichText::new("Recent").strong());
-                        let recent = app.prefs.recent_projects.clone();
-                        for p in recent {
-                            if ui.button(p.display().to_string()).clicked() {
-                                app.request_open(p);
-                            }
-                        }
-                    }
-                }
+                // drawn in a window of its own (open_window.rs)
+                FileDialog::Open => {}
             }
             if let Some(e) = &app.files.error {
                 ui.colored_label(theme::ERROR, e);
@@ -1520,35 +1792,54 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             }
         });
     }
-    // ---- unsaved changes before opening another project
-    if let Some(next) = app.files.open_prompt.clone() {
+    // ---- unsaved changes before opening another project (asked in the Open window while the
+    // choice is made there)
+    if let Some(next) = app.files.open_prompt.as_ref().map(|p| p.choice.clone()).filter(|_| app.files.dialog != Some(FileDialog::Open)) {
         let name = next.file_name().map_or_else(|| next.display().to_string(), |n| n.to_string_lossy().into_owned());
         egui::Window::new("Unsaved changes").id(egui::Id::unique("open-unsaved-prompt")).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(format!("Save the current project before opening {name}?"));
+            // the rule of the Open window's question (and of Save As's Replace): Cancel has the
+            // keyboard; the two answers that leave the project take only a deliberate act (a
+            // click, Space on the button, an accessibility tool's click), and only a moment
+            // after this question appeared (its own moment: a question that replaced another
+            // one on screen waits again); Enter on them answers no
+            let (ready, focus) = app.files.open_prompt.as_mut().map_or((false, false), |p| p.arming(ui));
+            let mut cancel = false;
             ui.horizontal(|ui| {
-                if ui.button("Save and open").clicked() && !prompt_waits_for_recording(app) {
-                    app.files.open_prompt = None;
-                    app.save_project_checked();
-                    if !app.history.is_dirty() {
-                        app.open_project_checked(next.clone());
-                    } else if app.files.dialog == Some(FileDialog::SaveAs) {
-                        // a never-saved project: open once Save As succeeds
-                        app.files.open_after_save = Some(next.clone());
-                    } else {
-                        // not saved (read-only, or the save failed): stay, and say why
-                        app.files.open_prompt = Some(next.clone());
-                        app.files.prompt_note = Some(app.status_line.clone());
+                let save = ui.add_enabled(ready, egui::Button::new("Save and open"));
+                match super::file_window::answered(ui, &save, ready) {
+                    // a recording that started while the prompt was open: nothing is saved or
+                    // opened until it is in (checked before anything is changed)
+                    super::file_window::Answered::Chosen => {
+                        if !prompt_waits_for_recording(app) {
+                            app.save_and_open(next.clone());
+                        }
                     }
+                    super::file_window::Answered::Declined => cancel = true,
+                    super::file_window::Answered::No => {}
                 }
-                // the current work goes only once the other project opened (see open_project_checked)
-                if ui.button("Discard and open").clicked() && !app.open_project_checked(next.clone()) {
-                    app.files.open_prompt = Some(next.clone());
-                    app.files.prompt_note = Some(app.status_line.clone());
+                // the current work goes only once the other project opened (see open_choice_checked)
+                let discard = ui.add_enabled(ready, egui::Button::new("Discard and open"));
+                match super::file_window::answered(ui, &discard, ready) {
+                    super::file_window::Answered::Chosen => {
+                        if !app.open_choice_checked(next.clone()) {
+                            // asked again, with the reason: a question to read again
+                            app.files.open_prompt = Some(OpenPrompt::new(next.clone()));
+                            app.files.prompt_note = Some(app.status_line.clone());
+                        }
+                    }
+                    super::file_window::Answered::Declined => cancel = true,
+                    super::file_window::Answered::No => {}
                 }
-                if ui.button("Cancel").clicked() {
-                    app.files.open_prompt = None;
+                let no = ui.button("Cancel");
+                if focus {
+                    no.request_focus();
                 }
+                cancel |= no.clicked();
             });
+            if cancel {
+                app.files.open_prompt = None;
+            }
             if let Some(n) = &app.files.prompt_note {
                 ui.colored_label(theme::WARNING, n);
             }
@@ -1563,13 +1854,18 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         }
         let mut open = true;
         let mut done = false;
+        let takes_keys = app.main_window_takes_keys(ctx);
         egui::Window::new("Rename project").id(project_rename_layer_id().id).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label("The name proposes export file names and titles exported MIDI files.");
             let field = ui.add(egui::TextEdit::singleline(&mut name).id(field_id).desired_width(320.0));
             if std::mem::take(&mut app.files.focus_rename) {
                 field.request_focus();
             }
-            let enter = !rename_just_opened && ui.input(|i| i.key_pressed(egui::Key::Enter)) && (field.lost_focus() || field.has_focus());
+            // Enter in the field (still holding the keyboard, or just giving it up to that
+            // Enter), only while the main window takes keys and only from a field the user left:
+            // a loss of the keyboard a file window caused is no Enter's (`field_left_by_the_user`)
+            let left = app.suspended_fields.left_by_the_user(takes_keys, &field);
+            let enter = !rename_just_opened && takes_keys && ui.input(|i| i.key_pressed(egui::Key::Enter)) && (left || field.has_focus());
             ui.horizontal(|ui| {
                 if ui.button("Rename").clicked() || enter {
                     app.rename_project(&name);
