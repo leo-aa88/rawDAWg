@@ -31,11 +31,13 @@ mod effect_panel;
 mod evolve;
 mod export;
 mod file_browser;
+mod file_window;
 mod graph_editor;
 mod held;
 mod instrument_panel;
 mod keyboard;
 mod mixer;
+mod open_window;
 mod piano_roll;
 mod playlist;
 mod presets;
@@ -203,6 +205,81 @@ pub(crate) enum EditorView {
     Effect,
 }
 
+/// Who opens the history's gesture (`rawdawg_project::GestureOwner`): only that owner previews
+/// into it, commits or cancels it, so an edit whose own gesture was refused (the quantize preview
+/// or a drag is open) never resolves another one's preview.
+pub(crate) mod gesture_owner {
+    use rawdawg_project::GestureOwner;
+    /// The piano roll's note drags (draw, move, resize).
+    pub(crate) const PIANO_ROLL: GestureOwner = GestureOwner(1);
+    /// The quantize dialog's preview.
+    pub(crate) const QUANTIZE: GestureOwner = GestureOwner(2);
+    /// The playlist's clip drags.
+    pub(crate) const PLAYLIST: GestureOwner = GestureOwner(3);
+    /// Controls' owners carry this bit (the editors' never do).
+    const CONTROL: u64 = 1 << 63;
+    /// The owner for the widget egui drags with `id`.
+    pub(crate) fn control(id: egui::Id) -> GestureOwner {
+        GestureOwner(id.value() | CONTROL)
+    }
+    /// The owner of the drag `r` itself is in: a control's gesture (a fader, a knob, the tempo)
+    /// is owned by the widget egui drags for it (a slider's rail or its value field: not always
+    /// the id of the response the control reads), as egui reports it while that response is
+    /// dragged (from the frame its drag starts) and in the frame its drag stops. `None` when `r`
+    /// is in no drag of its own this frame, even while another control is dragged: a change it
+    /// reports then (a typed value, a key, a screen reader's Increment) is an ordinary edit, which
+    /// an open gesture refuses, never a step of another control's gesture. The end-of-frame check
+    /// tells when egui no longer drags that very widget (`App::end_control_gestures_left_open`).
+    pub(crate) fn of_control(r: &egui::Response) -> Option<GestureOwner> {
+        let dragged = if r.drag_stopped() {
+            r.ctx.drag_stopped_id()
+        } else if r.dragged() {
+            r.ctx.dragged_id()
+        } else {
+            None
+        };
+        dragged.map(control)
+    }
+    /// Whether `owner` is a control's (`control`).
+    pub(crate) fn is_control(owner: GestureOwner) -> bool {
+        owner.0 & CONTROL != 0
+    }
+}
+
+/// The main-window fields that held or lost the keyboard while a file window held the main
+/// window (ADR 0013 invariant 6). egui reports a focus loss for two frames after it happened
+/// (`Response::lost_focus` looks back two frames), so a loss the file window caused (Escape while
+/// Save As holds the main window clears the focus) would still read as one once the main window
+/// takes keys again, and commit the draft without the user touching the field. A suspended field
+/// commits nothing on a focus loss until it has the keyboard again in a frame the main window
+/// takes keys: a fresh interaction with it (a click into it, or the keyboard it kept through the
+/// hold). One record for every such field, so no field reads the stale loss on its own.
+#[derive(Debug, Default)]
+pub(crate) struct SuspendedFields(std::collections::HashSet<egui::Id>);
+
+impl SuspendedFields {
+    /// Whether `field` lost the keyboard to the user, in a frame the main window takes keys
+    /// (`takes_keys`, `App::main_window_takes_keys`), since it last had it in such a frame. In a
+    /// held frame never, and a field that has or loses the keyboard then is suspended.
+    pub(crate) fn left_by_the_user(&mut self, takes_keys: bool, field: &egui::Response) -> bool {
+        if !takes_keys {
+            if field.has_focus() || field.lost_focus() {
+                self.0.insert(field.id);
+            }
+            return false;
+        }
+        if field.has_focus() {
+            self.0.remove(&field.id);
+        }
+        field.lost_focus() && !self.0.contains(&field.id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 pub(crate) struct App {
     pub project: Project,
     pub history: History,
@@ -220,6 +297,14 @@ pub(crate) struct App {
     pub record: recording::RecordState,
     pub automation: automation::AutomationState,
     pub key_target: KeyTarget,
+    /// A file window (Save As, Open) held the main window as this frame began (`step` sets it
+    /// first thing each frame): the main window's keys of this frame are not its editors'.
+    pub held_this_frame: bool,
+    /// A pointer button was down on the main window as this frame began (`step`): a drag, or a
+    /// press that may become one, is under way (`main_window_mid_gesture`).
+    pub pointer_held: bool,
+    /// Main-window fields whose draft waits for a fresh interaction (`field_left_by_the_user`).
+    pub suspended_fields: SuspendedFields,
     pub mixer: mixer::MixerState,
     pub effect_panel: effect_panel::EffectPanelState,
     pub effect_editor: Option<rawdawg_types::InstanceId>,
@@ -518,6 +603,9 @@ impl App {
             record: Default::default(),
             automation: Default::default(),
             key_target: KeyTarget::None,
+            held_this_frame: false,
+            pointer_held: false,
+            suspended_fields: SuspendedFields::default(),
             mixer: mixer::MixerState::new(),
             effect_panel: Default::default(),
             effect_editor: None,
@@ -567,10 +655,7 @@ impl App {
                 }
             }
             Some("save-as") => app.open_save_as(),
-            Some("open-dialog") => {
-                app.files.path_input = app.project_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-                app.files.dialog = Some(project_files::FileDialog::Open);
-            }
+            Some("open-dialog") => app.show_open_window(),
             Some("settings") => {
                 app.show_settings = true;
                 app.prefs.input_enabled = true;
@@ -1081,7 +1166,10 @@ impl App {
                 }
             }
         }
-        if rawdawg_project::save_project_dir(&dir, &self.project).is_err() {
+        // the committed project, as an autosave (`History::committed`): an open gesture's preview
+        // is no edit, and this manifest is offered for recovery like one
+        let committed = self.history.committed(&self.project);
+        if rawdawg_project::save_project_dir(&dir, &committed).is_err() {
             return None;
         }
         self.project_path = Some(dir.clone());
@@ -1103,7 +1191,7 @@ impl App {
     /// the pattern as a clip, and — when the project has no notes yet — its tempo and
     /// meter maps. One undo step. Warnings go to the status line.
     pub(crate) fn import_midi_file(&mut self, path: &std::path::Path) {
-        if self.held_for_saving() {
+        if self.held_for_saving() || self.import_waits_for_an_edit() {
             return;
         }
         let bytes = match std::fs::read(path) {
@@ -1204,7 +1292,7 @@ impl App {
 
     /// Import a file into the project's managed assets (no channel). Returns the asset id.
     pub(crate) fn import_asset_only(&mut self, path: &std::path::Path) -> Result<String, String> {
-        if self.held_for_saving() {
+        if self.held_for_saving() || self.import_waits_for_an_edit() {
             return Err(self.status_line.clone());
         }
         let dir = self.working_dir().ok_or("No writable folder for assets")?;
@@ -1217,7 +1305,7 @@ impl App {
     }
 
     pub(crate) fn import_file_as_channel(&mut self, path: &std::path::Path) {
-        if self.held_for_saving() {
+        if self.held_for_saving() || self.import_waits_for_an_edit() {
             return;
         }
         let Some(dir) = self.working_dir() else {
@@ -1477,10 +1565,12 @@ impl App {
         })
     }
 
+    /// The typing keyboard: plays nothing (and lets go of its notes) while the main window takes
+    /// no keys (`main_window_takes_keys`: also when this frame's Escape closed the file window).
     fn handle_typing(&mut self, ctx: &egui::Context) {
         let text_focused = ctx.memory(|m| m.focused().is_some());
         let modifiers = ctx.input(|i| i.modifiers);
-        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || self.save_as_blocks_main_window(ctx);
+        let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || !self.main_window_takes_keys(ctx);
         let mut to_send: Vec<TimedEvent> = Vec::new();
         if release_all {
             for (_, (id, pitch)) in self.held.drain() {
@@ -1519,6 +1609,100 @@ impl App {
         }
     }
 
+    /// The one rule for every reader of the main window's keys (Ctrl+S and the other shortcuts,
+    /// the typing keyboard, and the playlist's and piano roll's own keys, which they read while
+    /// they are drawn): a key counts only when no file window (Save As, Open) held the main
+    /// window as this frame began (`held_this_frame`: also when that window closed during the
+    /// frame) and none is open when the key is read. Of the keys of a frame in which a file
+    /// window opens, the readers that ran before it opened take theirs (`step` runs before the
+    /// menu is drawn: a Ctrl+S in the frame File › Open… is clicked saves, then Open opens) and
+    /// those after it none. (egui gives no widget behind the wait box the keyboard focus; these
+    /// readers read keys without it.)
+    pub(crate) fn main_window_takes_keys(&self, ctx: &egui::Context) -> bool {
+        !self.held_this_frame && !self.file_window_blocks_main_window(ctx)
+    }
+
+    /// Whether the main window is in the middle of a gesture: a pointer button held on it (a drag,
+    /// or a press egui may still turn into one), or an editor's drag not yet ended (a note, clip
+    /// or automation drag, a synth control or waveform stroke). A file window opens only from a
+    /// main window at rest (ADR 0013 invariant 6): egui keeps a drag going behind a modal layer,
+    /// and the editors' gestures would go on changing the project behind the wait box and commit
+    /// on release. Once no button is down no drag outlives its frame, also one whose editor was
+    /// hidden before the release (`finish_abandoned_gestures`). (The quantize preview holds an
+    /// undo gesture without any drag, until its dialog applies or cancels it: no gesture here.)
+    pub(crate) fn main_window_mid_gesture(&self) -> bool {
+        self.pointer_held
+            || self.piano_roll.gesture_active()
+            || self.playlist.gesture_active()
+            || self.automation.gesture_active()
+            || synth_panel::edit_in_progress(self)
+            || waveform::edit_in_progress(self)
+    }
+
+    /// Ends every editor drag whose release the editor did not see (it was hidden with the
+    /// button still down: F6 to F9, a view tab), as its release would have; called at the end of
+    /// a frame in which no pointer button is down. Each editor ends its own (its undo gesture,
+    /// auditioned notes and working copy with it). Controls' gestures are ended by
+    /// `end_control_gestures_left_open`, every frame.
+    fn finish_abandoned_gestures(&mut self) {
+        synth_panel::finish_abandoned(self);
+        waveform::finish_abandoned(self);
+        piano_roll::finish_abandoned(self);
+        automation::finish_abandoned(self);
+    }
+
+    /// A control's gesture (a fader, a knob, the tempo: `gesture_owner::of_control`) whose
+    /// widget egui no longer drags is over (let go, Escape, which ends egui's drag with the
+    /// button still down, or a drag that ended unseen because the control was hidden), and is
+    /// committed as the control's release commits it. Called at the end of every frame: a
+    /// control drawn when its drag ends commits as it is drawn, before this; one hidden does not
+    /// see it, and the frame its drag ended in need not be one with the button up. Only the
+    /// widget that owns the gesture counts (one drag at a time), and no other owner's gesture is
+    /// touched (the quantize preview's stays, for its dialog).
+    fn end_control_gestures_left_open(&mut self, ctx: &egui::Context) {
+        if let Some(owner) = self.history.gesture_owner().filter(|o| gesture_owner::is_control(*o))
+            && ctx.dragged_id().map(gesture_owner::control) != Some(owner)
+        {
+            let _ = self.history.commit_gesture(owner);
+            self.recompile();
+        }
+    }
+
+    /// Refuses to open the file window `what` (Save As, the Open window) in the middle of a
+    /// gesture (`main_window_mid_gesture`), and says so.
+    pub(crate) fn file_window_waits_for_a_gesture(&mut self, what: &str) -> bool {
+        let mid = self.main_window_mid_gesture();
+        if mid {
+            self.status_line = format!("Let go first: {what} does not open in the middle of a drag or an edit");
+        }
+        mid
+    }
+
+    /// Whether a main-window field that commits its draft when it loses the keyboard (alone, or
+    /// with Enter) has been left by the user (`SuspendedFields::left_by_the_user`). Read every
+    /// frame the field is drawn, in place of its `lost_focus()`.
+    pub(crate) fn field_left_by_the_user(&mut self, ctx: &egui::Context, field: &egui::Response) -> bool {
+        let takes_keys = self.main_window_takes_keys(ctx);
+        self.suspended_fields.left_by_the_user(takes_keys, field)
+    }
+
+    /// The input of a frame in which a file window opened (in the frame's logic: Ctrl+S on a
+    /// project never saved; while drawing: the File menu, the toolbar's Save, Save and open):
+    /// its accessibility actions, keys and typed text still unread when the window opened reach
+    /// nothing drawn after it (a rename field's Enter would commit), as in a frame that begins
+    /// held (`step`). Called before the main window's first part, between its parts and after
+    /// the file dialogs are drawn.
+    fn fence_input_after_a_file_window_opened(&self, ctx: &egui::Context) {
+        if !self.held_this_frame && self.file_window_blocks_main_window(ctx) {
+            file_window::drop_background_accesskit_actions(ctx);
+            file_window::keep_keys_for_the_wait_box(ctx);
+        }
+    }
+
+    /// The main window's shortcuts, under `main_window_takes_keys`. A frame that began with a file
+    /// window holding the main window takes none, also when that window closed earlier in the
+    /// frame (a Save As that finished, its answer taken before this): only Escape counts, as
+    /// that window's Cancel.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // Escape (a fresh press: holding it does not close one dialog after the other) cancels,
         // in this order: an editor gesture (the editor takes it), an open menu or list (egui
@@ -1526,12 +1710,22 @@ impl App {
         // of those it is the panic key below
         let fresh_escape = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })));
         let gesture = self.piano_roll.gesture_active() || self.playlist.gesture_active() || self.automation.gesture_active();
-        if fresh_escape && !gesture && !egui::Popup::is_any_open(ctx) && self.close_top_dialog(ctx) {
+        let escape_cancels = fresh_escape && !gesture && !egui::Popup::is_any_open(ctx);
+        if self.held_this_frame {
+            // Cancel of the file window that held the main window, if it is still open (once
+            // it closed in this frame, the press meant for it closes nothing else)
+            if escape_cancels && self.file_window_blocks_main_window(ctx) {
+                self.cancel_file_dialog();
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            }
+            return;
+        }
+        if escape_cancels && self.close_top_dialog(ctx) {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             return;
         }
-        // Save As in its own window: no shortcuts here meanwhile (Escape above closed it)
-        if self.save_as_blocks_main_window(ctx) {
+        // Save As or Open opened in its own window during this frame: no shortcuts here either
+        if !self.main_window_takes_keys(ctx) {
             return;
         }
         let text_focused = ctx.memory(|m| m.focused().is_some());
@@ -2247,13 +2441,25 @@ impl App {
     }
 
     /// Load the project folder at `path` (no lock, no recovery check: see `open_project_checked`).
-    /// Returns whether it opened.
+    /// Returns whether it opened. (The app opens through `open_project_checked`; tests load
+    /// directly.)
+    #[cfg(test)]
     pub(crate) fn open_project(&mut self, path: PathBuf) -> bool {
-        if self.saving_blocks() || self.recording_blocks() {
+        self.open_project_expecting(path, None)
+    }
+
+    /// `open_project`, refused (nothing switched) when `expected` is given and the project
+    /// loaded from `path` is another one: the one the user chose was replaced at that path.
+    pub(crate) fn open_project_expecting(&mut self, path: PathBuf, expected: Option<rawdawg_types::ProjectId>) -> bool {
+        if self.project_busy() {
             return false;
         }
         let path = crate::prefs::absolute(&path);
         match rawdawg_project::load_project_dir(&path) {
+            Ok(p) if expected.is_some_and(|id| id != p.project_id) => {
+                self.status_line = project_files::replaced_message(&path);
+                false
+            }
             Ok(p) => {
                 self.session += 1;
                 self.send(EngineCommand::Panic { source: None });
@@ -2262,6 +2468,7 @@ impl App {
                 self.project = p;
                 self.project_path = Some(path.clone());
                 self.mixer.close_rename();
+                piano_roll::close_quantize(self);
                 self.selected_channel = self.project.channels.first().map(|c| c.id);
                 self.prefs.remember_project(path.clone());
                 self.save_prefs();
@@ -2287,6 +2494,7 @@ impl App {
     }
 
     fn rack(&mut self, ui: &mut egui::Ui) {
+        let takes_keys = self.main_window_takes_keys(ui.ctx());
         ui.horizontal(|ui| {
             ui.heading("Channel rack");
             if ui.button("+ Synth").on_hover_text("Add a new rawDAWg Synth channel (the default sound) below the selected one").clicked() {
@@ -2342,7 +2550,8 @@ impl App {
                     }
                     let Some((_, name)) = self.rack_rename.as_mut() else { return };
                     let field = ui.add(egui::TextEdit::singleline(name).id(rack_rename_id(ch.id)));
-                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    // (left by the user, not by a file window holding the main window)
+                    if self.suspended_fields.left_by_the_user(takes_keys, &field) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let name = name.trim().to_owned();
                         if !name.is_empty() && name != ch.name {
                             cmds.push(Command::RenameChannel { id: ch.id, name });
@@ -2378,34 +2587,10 @@ impl App {
                 });
                 let mut gain = ch.gain_db.0;
                 let r = ui.add(rawdawg_ui::params::slider(ui, &mut gain, -60.0..=12.0).suffix(" dB").fixed_decimals(1).show_value(true));
-                if r.drag_started() {
-                    let _ = self.history.begin_gesture();
-                }
-                if r.changed() && self.history.gesture_active() {
-                    let _ = self.history.preview(&mut self.project, Command::SetChannelGain { id: ch.id, gain_db: rawdawg_types::units::Db(gain) });
-                    self.recompile_gain_only();
-                } else if r.changed() {
-                    cmds.push(Command::SetChannelGain { id: ch.id, gain_db: rawdawg_types::units::Db(gain) });
-                }
-                if r.drag_stopped() && self.history.gesture_active() {
-                    let _ = self.history.commit_gesture();
-                    self.recompile();
-                }
+                mixer::gesture_slider(self, &r, || Command::SetChannelGain { id: ch.id, gain_db: rawdawg_types::units::Db(gain) }, &mut cmds);
                 let mut pan = ch.pan.0;
                 let r = ui.add(rawdawg_ui::params::slider(ui, &mut pan, -1.0..=1.0).text("Pan").fixed_decimals(2));
-                if r.drag_started() {
-                    let _ = self.history.begin_gesture();
-                }
-                if r.changed() && self.history.gesture_active() {
-                    let _ = self.history.preview(&mut self.project, Command::SetChannelPan { id: ch.id, pan: rawdawg_types::units::Pan(pan) });
-                    self.recompile_gain_only();
-                } else if r.changed() {
-                    cmds.push(Command::SetChannelPan { id: ch.id, pan: rawdawg_types::units::Pan(pan) });
-                }
-                if r.drag_stopped() && self.history.gesture_active() {
-                    let _ = self.history.commit_gesture();
-                    self.recompile();
-                }
+                mixer::gesture_slider(self, &r, || Command::SetChannelPan { id: ch.id, pan: rawdawg_types::units::Pan(pan) }, &mut cmds);
                 let kind = match ch.instrument.type_id.as_str() {
                     rawdawg_types::ids::native_types::SYNTH => "synth",
                     rawdawg_types::ids::native_types::SAMPLER => "sample",
@@ -2467,13 +2652,6 @@ impl App {
         );
     }
 
-    /// Gain/pan previews during a drag: recompile is cheap enough at M1 scale and keeps
-    /// one code path; processors are re-created, so held notes restart (fixed in M2 by
-    /// carrying processor state across plans).
-    fn recompile_gain_only(&mut self) {
-        self.recompile();
-    }
-
     /// The song's starting tempo, editable in place: drag (one undo step per drag) or click and
     /// type. Later tempo changes are the markers above the playlist.
     fn tempo_control(&mut self, ui: &mut egui::Ui) {
@@ -2490,21 +2668,35 @@ impl App {
             }
             Some(Command::SetTempoMap { tempo })
         };
-        if r.drag_started() {
-            let _ = self.history.begin_gesture();
+        // (its own gesture, from its own drag only: refused while another is open)
+        let owner = gesture_owner::of_control(&r);
+        if r.drag_started()
+            && let Some(owner) = owner
+        {
+            let _ = self.history.begin_gesture(owner);
         }
+        let previewing = owner.filter(|o| self.history.owns_gesture(*o));
+        // A typed tempo is applied by egui itself as its field loses the keyboard (the text is
+        // egui's: `update_while_editing(false)`). Only a loss the user caused applies it
+        // (`field_left_by_the_user`); one a file window caused (Escape, a click on the waiting
+        // main window) gives it up, as egui's own Escape does: there is no draft to keep.
+        let left = self.field_left_by_the_user(ui.ctx(), &r);
         if r.changed()
+            && (left || !r.lost_focus())
             && let Some(cmd) = set(&self.project, bpm)
         {
-            if self.history.gesture_active() {
-                let _ = self.history.preview(&mut self.project, cmd);
-                self.recompile();
-            } else {
-                self.apply(cmd);
+            match previewing {
+                Some(owner) => {
+                    let _ = self.history.preview(owner, &mut self.project, cmd);
+                    self.recompile();
+                }
+                None => self.apply(cmd),
             }
         }
-        if r.drag_stopped() && self.history.gesture_active() {
-            let _ = self.history.commit_gesture();
+        if r.drag_stopped()
+            && let Some(owner) = previewing
+        {
+            let _ = self.history.commit_gesture(owner);
             self.recompile();
         }
     }
@@ -2597,14 +2789,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("New…").clicked() {
+                    self.leave_open_window();
                     self.files.dialog = Some(project_files::FileDialog::New);
                     ui.close();
                 }
                 if ui.button("Open…").clicked() {
-                    // never the hidden per-user folder of a never-saved project
-                    self.files.path_input = self.project_path.as_ref().filter(|_| !self.is_never_saved()).map(|p| p.display().to_string()).unwrap_or_default();
-                    self.files.dialog = Some(project_files::FileDialog::Open);
-                    self.files.focus_field = true;
+                    self.show_open_window();
                     ui.close();
                 }
                 if ui.add_enabled(self.files.read_only.is_none(), egui::Button::new("Save (Ctrl+S)")).clicked() {
@@ -2859,15 +3049,32 @@ impl App {
     pub(crate) fn step(&mut self, ctx: &egui::Context) {
         self.close_taken_back = false;
         theme::apply(ctx);
-        self.deferred_save = mixer::split_save_around_rename_enter(self, ctx);
-        // while Save As is open in its own window, the main window waits for it
-        let waiting = self.save_as_blocks_main_window(ctx);
-        if !waiting && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
+        // while Save As or Open is open in its own window, the main window waits for it: this
+        // frame's input is taken as it was when the frame began (Escape closing the window in
+        // this frame does not let a file dropped in the same frame through). Taken first, before
+        // any reader of this frame's input
+        let waiting = self.file_window_blocks_main_window(ctx);
+        self.held_this_frame = waiting;
+        self.pointer_held = ctx.input(|i| i.pointer.any_down());
+        // and no accessibility tool acts on the widgets behind the wait box (egui would let it),
+        // nor does any key reach them (one may still have the keyboard: from before the window
+        // opened, or from an AccessKit Focus egui applied as this frame began)
+        if waiting {
+            file_window::drop_background_accesskit_actions(ctx);
+            file_window::wait_box_takes_the_keyboard(ctx);
+            file_window::keep_keys_for_the_wait_box(ctx);
+        }
+        // a save around a mixer rename's Enter is a save like Ctrl+S: under the same rule
+        self.deferred_save = self.main_window_takes_keys(ctx) && mixer::split_save_around_rename_enter(self, ctx);
+        let waiting_for = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
+        if self.main_window_takes_keys(ctx) && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
             self.save_project_checked();
         }
         if waiting && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
-            // the main window came to the front: Save As goes in front of it again
-            ctx.send_viewport_cmd_to(save_as::viewport_id(), egui::ViewportCommand::Focus);
+            // the main window came to the front: the file window goes in front of it again
+            if let Some(id) = self.file_window_id(ctx) {
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+            }
         }
         presets::poll_library(self, ctx);
         self.poll_project_files(ctx);
@@ -2885,8 +3092,15 @@ impl App {
         self.retry_recompile();
         self.settle_params();
         // (each import waits while a Save As writes the project)
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let mut dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let drop_target = self.playlist.drop_target.take();
+        // a file window holds the main window: what is dropped on it is not imported (the
+        // main window takes no edit meanwhile; drop it again once that window is closed). While
+        // a Save As writes, each import below refuses and says why itself.
+        if !dropped.is_empty() && waiting && self.files.save_job.is_none() {
+            self.status_line = format!("Nothing was imported while {waiting_for} is open: close it, then drop the file again");
+            dropped.clear();
+        }
         for p in dropped {
             let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
             let is_audio = matches!(ext.as_str(), "wav" | "flac" | "mp3");
@@ -2948,17 +3162,24 @@ impl App {
 
     /// Window layout with selectable parts (bitmask; tests isolate interactions).
     pub(crate) fn draw_parts(&mut self, ui: &mut egui::Ui, parts: u8) {
+        // a file window the frame's logic opened (Ctrl+S on a project never saved): nothing of
+        // the main window, the first menu included, takes this frame's accessibility actions
+        self.fence_input_after_a_file_window_opened(ui.ctx());
         if parts & 1 != 0 {
             egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 2 != 0 {
             egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 4 != 0 {
             egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 8 != 0 {
             egui::Panel::left("browser").resizable(true).default_size(220.0).show(ui, |ui| self.browser(ui));
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 16 != 0 {
             egui::Panel::bottom("editor")
@@ -2970,11 +3191,13 @@ impl App {
                         self.editor_contents(ui)
                     });
                 });
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if parts & 32 != 0 {
             egui::CentralPanel::default().show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("playlist-scroll").auto_shrink([false, false]).show(ui, |ui| playlist::show(self, ui));
             });
+            self.fence_input_after_a_file_window_opened(ui.ctx());
         }
         if self.show_settings {
             settings::show(self, ui.ctx());
@@ -2984,9 +3207,10 @@ impl App {
             export::show(self, ui.ctx());
         }
         project_files::show(self, ui.ctx());
+        self.fence_input_after_a_file_window_opened(ui.ctx());
         mixer::rename_window(self, ui.ctx());
         if std::mem::take(&mut self.deferred_save)
-            && !self.save_as_blocks_main_window(ui.ctx())
+            && self.main_window_takes_keys(ui.ctx())
             && ui.ctx().input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S)))
         {
             self.save_project_checked();
@@ -3016,9 +3240,9 @@ impl App {
         }
         // a drag whose release no control saw (its panel was hidden mid-drag) is committed now
         if !ui.ctx().input(|i| i.pointer.any_down()) {
-            synth_panel::finish_abandoned(self);
-            waveform::finish_abandoned(self);
+            self.finish_abandoned_gestures();
         }
+        self.end_control_gestures_left_open(ui.ctx());
         // Record which window layer owns keyboard focus at the end of the pass (before Escape
         // clears focus in the next frame's begin_pass).
         let focused_id = ui.ctx().memory(|m| m.focused());

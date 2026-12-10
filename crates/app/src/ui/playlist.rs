@@ -48,7 +48,11 @@ pub(crate) struct PlaylistState {
     /// The clip that was right-clicked and the tick of the click ("Split here"): its menu stays
     /// with that clip while the pointer moves over the menu.
     pub clip_menu: Option<(ClipId, i64)>,
-    rename: Option<(TrackId, String)>,
+    /// The track being renamed and the name typed so far.
+    pub(crate) rename: Option<(TrackId, String)>,
+    /// The rename field takes the keyboard once, as the rename starts (never again by itself:
+    /// a file window holding the main window keeps it, `file_window::wait_box_takes_the_keyboard`).
+    rename_focus: bool,
     pub hover: String,
     /// Audio asset armed in the browser: the next click in a lane places it as a clip.
     pub place_asset: Option<AssetId>,
@@ -80,6 +84,7 @@ impl Default for PlaylistState {
             marker_menu_tick: None,
             clip_menu: None,
             rename: None,
+            rename_focus: false,
             hover: String::new(),
             place_asset: None,
             drop_target: None,
@@ -107,6 +112,9 @@ fn snap_round(tick: i64, grid: Option<i64>) -> i64 {
     }
 }
 
+/// The playlist's clip drags own the history's gesture under this name.
+const OWNER: rawdawg_project::GestureOwner = super::gesture_owner::PLAYLIST;
+
 fn track_color(t: &Track, i: usize) -> Color32 {
     match t.color {
         Some([r, g, b]) => Color32::from_rgb(r, g, b),
@@ -119,8 +127,8 @@ fn track_color(t: &Track, i: usize) -> Color32 {
 }
 
 pub(crate) fn cancel_gesture(app: &mut App) {
-    if app.playlist.gesture.take().is_some() && app.history.gesture_active() {
-        let _ = app.history.cancel_gesture(&mut app.project);
+    if app.playlist.gesture.take().is_some() && app.history.owns_gesture(OWNER) {
+        let _ = app.history.cancel_gesture(OWNER, &mut app.project);
         app.recompile();
     }
 }
@@ -295,19 +303,19 @@ fn thumbnail(app: &mut App, asset_id: &AssetId) -> Option<Arc<Vec<(f32, f32)>>> 
 }
 
 fn preview_clips(app: &mut App, clips: Vec<Clip>) {
-    if !app.history.gesture_active() {
-        let _ = app.history.begin_gesture();
+    if !app.history.owns_gesture(OWNER) {
+        let _ = app.history.begin_gesture(OWNER);
     }
     for c in clips {
-        if let Err(e) = app.history.preview(&mut app.project, Command::UpdateClip { clip: c }) {
+        if let Err(e) = app.history.preview(OWNER, &mut app.project, Command::UpdateClip { clip: c }) {
             app.status_line = format!("Edit rejected: {e}");
         }
     }
 }
 
 fn commit(app: &mut App) {
-    if app.history.gesture_active() {
-        let _ = app.history.commit_gesture();
+    if app.history.owns_gesture(OWNER) {
+        let _ = app.history.commit_gesture(OWNER);
         app.recompile();
     }
 }
@@ -539,10 +547,14 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         let editing = app.playlist.rename.as_ref().is_some_and(|(id, _)| *id == t.id);
         if editing {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
+            // (left by the user, not by a file window holding the main window: the name waits)
+            let takes_keys = app.main_window_takes_keys(ui.ctx());
             if let Some((_, name)) = app.playlist.rename.as_mut() {
                 let te = child.add(egui::TextEdit::singleline(name).desired_width(name_rect.width()));
-                te.request_focus();
-                if te.lost_focus() {
+                if std::mem::take(&mut app.playlist.rename_focus) {
+                    te.request_focus();
+                }
+                if app.suspended_fields.left_by_the_user(takes_keys, &te) {
                     let n = name.trim().to_owned();
                     if !n.is_empty() && n != t.name {
                         rename_commit = Some((t.id, n));
@@ -555,6 +567,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             let nr = ui.interact(name_rect, ui.scope_id().with(("track-name", t.id)), Sense::click());
             if nr.double_clicked() {
                 app.playlist.rename = Some((t.id, t.name.clone()));
+                app.playlist.rename_focus = true;
             }
             nr.on_hover_text("Double-click to rename");
         }
@@ -1017,15 +1030,15 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             Some(Gesture::Move { moved: false, .. }) => {
-                if app.history.gesture_active() {
-                    let _ = app.history.cancel_gesture(&mut app.project);
+                if app.history.owns_gesture(OWNER) {
+                    let _ = app.history.cancel_gesture(OWNER, &mut app.project);
                 }
             }
             Some(Gesture::Move { orig, copy: true, .. }) => {
                 // Ctrl-drag copy: restore the originals and add the moved copies
                 let moved: Vec<Clip> = app.project.clips.iter().filter(|c| orig.iter().any(|o| o.id == c.id)).cloned().collect();
-                if app.history.gesture_active() {
-                    let _ = app.history.cancel_gesture(&mut app.project);
+                if app.history.owns_gesture(OWNER) {
+                    let _ = app.history.cancel_gesture(OWNER, &mut app.project);
                 }
                 let copies: Vec<Clip> = moved.into_iter().map(|c| Clip { id: ClipId::new(), ..c }).collect();
                 app.playlist.selection = copies.iter().map(|c| c.id).collect();
@@ -1152,7 +1165,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // keys
     let text_focused = ui.memory(|m| m.focused().is_some());
-    if (ui.rect_contains_pointer(full) || app.key_target == super::KeyTarget::Playlist) && !text_focused {
+    // (none while a file window holds the main window: `main_window_takes_keys`)
+    if (ui.rect_contains_pointer(full) || app.key_target == super::KeyTarget::Playlist) && !text_focused && app.main_window_takes_keys(ui.ctx()) {
         // with typing keys on, S is a note (C#): it must not split clips as well
         let typing = app.typing_enabled && app.selected_channel.is_some();
         let (del, split, dup, all, esc) = ui.input_mut(|i| {

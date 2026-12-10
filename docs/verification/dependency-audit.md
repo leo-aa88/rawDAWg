@@ -5,6 +5,16 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
+## Run of 2026-12-08 (PR #53, branch `feat/open-window`)
+
+CI's "Dependency audit" failed on `b1212cd` (run 48194171525): `serde`, `serde_core` and
+`serde_derive` 1.0.229 in `Cargo.lock` had been yanked from crates.io (`error[yanked]`; `main`
+locks the same versions). `cargo update -p serde` moved all three to 1.0.230 (MIT OR Apache-2.0,
+unchanged), the only change to `Cargo.lock`. `cargo deny --all-features check licenses advisories
+bans sources` (0.20.2, current advisory database) exited 0 afterwards: advisories ok, bans ok,
+licenses ok, sources ok; the three `license-not-encountered` warnings as before. CI again warned
+that the exceptions for RUSTSEC-2026-0370, -0371 and -0372 matched no crate (warnings only).
+
 ## Run of 2026-12-06 (branch `feat/app-icon`, ADR 0014)
 
 `cargo deny --locked check` (0.20.2) exited 0: advisories ok, bans ok, licenses ok, sources ok;

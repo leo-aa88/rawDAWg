@@ -4,6 +4,9 @@
 use super::*;
 use rawdawg_types::units::Tick;
 
+/// The owner of a gesture a test opens itself, for another edit's drag holding the history.
+const ANOTHER_EDIT: rawdawg_project::GestureOwner = rawdawg_project::GestureOwner(99);
+
 struct Harness {
     ctx: egui::Context,
     app: App,
@@ -514,13 +517,27 @@ impl Harness {
         // (by time, not by frames: under a full parallel test run a save can take seconds)
         let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while std::time::Instant::now() < until {
-            if !self.app.files.save_as.busy() && self.app.files.save_job.is_none() {
+            if !self.app.files.save_as.busy() && !self.app.files.open.busy() && self.app.files.save_job.is_none() {
                 return;
             }
             self.frame(vec![]);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the Save As window's checks never answered ({}; save running {})", self.app.files.save_as.busy_with(), self.app.files.save_job.is_some());
+    }
+
+    /// Frames until the Open window read its folder and the sidebar, and looked up what was asked.
+    fn settle_open(&mut self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < until {
+            self.frame(vec![]);
+            if !self.app.files.open.busy() {
+                self.frame(vec![]);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the Open window never settled in {}: {}", self.app.files.open.browser.dir.display(), self.app.files.open.busy_with());
     }
 
     /// Frames until the Save As window read its folder and the sidebar.
@@ -533,7 +550,7 @@ impl Harness {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        panic!("the Save As window never finished reading {}", self.app.files.save_as.dir.display());
+        panic!("the Save As window never finished reading {}", self.app.files.save_as.browser.dir.display());
     }
 
     /// The topmost drawn widget with exactly this text.
@@ -574,6 +591,43 @@ impl Harness {
 
     fn node_rect(node: &egui::accesskit::Node) -> egui::Rect {
         node.bounds().map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))).unwrap_or(egui::Rect::NOTHING)
+    }
+
+    /// The label of the main window's widget that has the keyboard, as a screen reader reads it.
+    fn main_focus(&mut self) -> Option<String> {
+        self.ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
+        update.nodes.into_iter().find(|(id, _)| *id == update.focus).and_then(|(_, n)| n.label().map(str::to_owned))
+    }
+
+    /// The main window's accessibility nodes labelled `label`, as a screen reader finds them.
+    fn main_node_ids(&mut self, label: &str) -> Vec<egui::accesskit::NodeId> {
+        self.main_node_ids_where(|l| l == label)
+    }
+
+    /// The main window's accessibility node whose value (a text field's text) is `value`.
+    fn main_node_with_value(&mut self, value: &str) -> Option<egui::accesskit::NodeId> {
+        self.ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
+        update.nodes.into_iter().find(|(_, n)| n.value() == Some(value)).map(|(id, _)| id)
+    }
+
+    /// The main window's first accessibility node (in tree order) that `wanted` accepts.
+    fn main_node_where(&mut self, wanted: impl Fn(&egui::accesskit::Node) -> bool) -> Option<egui::accesskit::NodeId> {
+        self.ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
+        update.nodes.into_iter().find(|(_, n)| wanted(n)).map(|(id, _)| id)
+    }
+
+    /// The main window's accessibility nodes whose label `wanted` accepts.
+    fn main_node_ids_where(&mut self, wanted: impl Fn(&str) -> bool) -> Vec<egui::accesskit::NodeId> {
+        self.ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
+        let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
+        update.nodes.into_iter().filter(|(_, n)| n.label().is_some_and(&wanted)).map(|(id, _)| id).collect()
     }
 
     fn accessibility_nodes(&mut self) -> Vec<egui::accesskit::Node> {
@@ -3366,14 +3420,14 @@ fn an_audition_does_not_start_over_an_edit_waiting_to_be_kept() {
     let at = h.scroll_into_view("👤 Preset B", |h| h.node("👤 Preset B")).center();
     // another edit's drag holds the history (a clip dragged in the playlist): the controller's
     // change cannot be kept yet when Preset B is clicked
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     assert!(h.app.handle_midi_control(&cc(0.4)), "moved");
     h.click_at(at, egui::PointerButton::Primary);
     assert!(h.app.synth_panel.audition.is_none(), "not previewed");
     assert!(h.app.status_line.starts_with("Not previewed: finish the edit first"), "{}", h.app.status_line);
     assert!(!super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &b), "the controls keep the instrument's sound");
     // the drag ends: the controller's change is kept, on A
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     h.app.commit_deferred_edits();
     assert!(!super::presets::same_sound(&state(&h), &b), "the project never takes B");
     assert_eq!(rawdawg_synthesizer::Synth::new(state(&h)).param(cutoff), Some(0.4));
@@ -4238,12 +4292,12 @@ fn a_save_as_answer_during_a_slider_drag_links_after_the_drag() {
     let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
     press_preset_save(&mut h, "Dragged Pad");
     // a slider is being dragged as the answer arrives: the project takes no edit meanwhile
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     drop(other_window);
     settle_presets(&mut h);
     assert!(user_preset_dir(&h).join("Dragged Pad.rawdawgpreset").exists());
     assert_eq!(current_link(&h), None, "not while the drag goes on");
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert_eq!(current_link(&h).map(|l| l.name), Some("Dragged Pad".to_owned()), "linked right after it");
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
@@ -6016,14 +6070,14 @@ fn mixer_rename_dialog_drops_provisional_ime_preedit_and_keeps_draft_on_rejected
     open_mixer_rename_dialog(&mut h, "Vocals", false);
     h.key(egui::Key::A, egui::Modifiers::COMMAND);
     h.frame(vec![egui::Event::Text("Lead".into())]);
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
     assert!(h.app.status_line.contains("Edit rejected"), "{}", h.app.status_line);
     assert!(h.node("Rename channel").is_some(), "rejected rename keeps the dialog open");
     assert!(h.drawn_texts().iter().any(|t| t == "Lead"), "draft preserved after rejection");
     // Once the gesture ends, clicking Rename commits the preserved draft.
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     let btn = h.node("Rename").expect("Rename confirm button");
     h.click_at(btn.center(), egui::PointerButton::Primary);
     assert_eq!(h.app.project.mixer.channels[1].name, "Lead");
@@ -6119,7 +6173,870 @@ fn mixer_rename_dialog_enter_and_ctrl_s_order_controls_what_is_saved() {
     assert!(!h.app.history.is_dirty());
     assert_eq!(rawdawg_project::load_project_dir(&project_dir).unwrap().mixer.channels[1].name, "Bass");
 
+    // 5. The first frame in which the Open window (its own window) holds the main window: an
+    // accessibility tool's focus on the rename field and Ctrl+S, Enter, Ctrl+S save nothing (the
+    // project file and the autosaves as they were) and rename nothing
+    open_mixer_rename_dialog(&mut h, "Bass", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Keys".into())]);
+    add_note(&mut h, 0);
+    h.app.autosave_now(&project_dir);
+    let (manifest, autosaves) = (std::fs::read(project_dir.join("project.json")).unwrap(), autosave_count(&project_dir));
+    assert!(autosaves > 0 && h.app.history.is_dirty());
+    open_window_from_the_menu(&mut h);
+    let field = super::mixer::rename_field_id(h.app.project.mixer.channels[1].id).accesskit_id();
+    let ctrl_s = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+    h.frame(vec![
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_node: field,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        }),
+        ctrl_s.clone(),
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        ctrl_s,
+    ]);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open still holds the main window");
+    assert_eq!(std::fs::read(project_dir.join("project.json")).unwrap(), manifest, "nothing saved");
+    assert_eq!(autosave_count(&project_dir), autosaves, "its autosaves kept");
+    assert!(h.app.history.is_dirty());
+    assert_eq!(h.app.project.mixer.channels[1].name, "Bass", "nothing renamed");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    // (and the rename dialog, still open, is closed: it gives the field the keyboard when it opens)
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.node("Rename channel").is_none());
+
+    // 6. The same keys with the field still holding the keyboard when Open opens (opened
+    // without a click elsewhere, as Ctrl+S in the field opens Save As): the field gives it up
+    open_mixer_rename_dialog(&mut h, "Bass", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Keys".into())]);
+    assert!(h.ctx.memory(|m| m.has_focus(super::mixer::rename_field_id(h.app.project.mixer.channels[1].id))), "the field has the keyboard");
+    h.app.show_open_window();
+    h.frame(vec![
+        egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+    ]);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    assert_eq!(std::fs::read(project_dir.join("project.json")).unwrap(), manifest, "nothing saved");
+    assert_eq!(autosave_count(&project_dir), autosaves, "its autosaves kept");
+    assert_eq!(h.app.project.mixer.channels[1].name, "Bass", "nothing renamed by an Enter behind the wait box");
+
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A draft in the main window is not committed by what happens as a file window takes it: an
+/// Enter in the frame Ctrl+S opens Save As (a rename), or the keyboard lost to Escape while Save
+/// As holds the main window, which egui still reports in the free frames after it (the mixer's
+/// and the project's rename with an Enter then, a Math expression). Each draft is kept and
+/// commits on a fresh interaction. The song tempo's typed number is egui's: a loss of the
+/// keyboard the file window caused (Escape, a click on the waiting main window) never applies it.
+#[test]
+fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    // a channel's name typed in the rename dialog, then Ctrl+S and Enter in one frame
+    open_mixer_rename_dialog(&mut h, "Insert 1", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Keys".into())]);
+    let revision = h.app.history.revision();
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL), key(egui::Key::Enter, true, egui::Modifiers::NONE)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
+    assert_eq!((h.app.project.mixer.channels[1].name.as_str(), h.app.history.revision()), ("Insert 1", revision), "that frame's Enter renamed nothing");
+    h.frame(vec![key(egui::Key::Enter, false, egui::Modifiers::NONE)]);
+    h.settle_save_as();
+    h.window_click(super::save_as::viewport_id(), "Cancel");
+    assert!(h.app.files.dialog.is_none());
+    let rename = h.node("Rename").expect("the rename dialog, still open");
+    h.click_at(rename.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Keys", "the draft was kept, and commits now");
+
+    // a name typed in the rename dialog, Save As over the main window, and Escape there in the
+    // first frame Save As holds it: the field lost the keyboard to the file window, and egui still
+    // reports that loss two frames on, so an Enter in the free frame after it renames nothing
+    open_mixer_rename_dialog(&mut h, "Keys", false);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Pads".into())]);
+    let revision = h.app.history.revision();
+    h.app.open_save_as();
+    h.frame(vec![key(egui::Key::Escape, true, egui::Modifiers::NONE)]);
+    assert!(h.app.files.dialog.is_none(), "Escape in the first held frame gave Save As up");
+    h.frame(vec![key(egui::Key::Escape, false, egui::Modifiers::NONE), key(egui::Key::Enter, true, egui::Modifiers::NONE)]);
+    h.frame(vec![key(egui::Key::Enter, false, egui::Modifiers::NONE)]);
+    assert!(h.node("Rename channel").is_some(), "the rename dialog stays");
+    assert_eq!((h.app.project.mixer.channels[1].name.as_str(), h.app.history.revision()), ("Keys", revision), "an Enter outside the field renamed nothing");
+    let rename = h.node("Rename").expect("the rename dialog, still open");
+    h.click_at(rename.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.mixer.channels[1].name, "Pads", "the draft was kept, and commits now");
+
+    // a Math node's expression typed and not committed, then Save As over the main window and
+    // Escape there: Save As goes, the expression waits
+    let mut h = Harness::new(Some("../../fixtures/demo-graph.rawdawg"));
+    h.app.synth_panel.advanced = true;
+    h.app.editor_view = EditorView::Synth;
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let original = "tanh(x * (1 + ctrl1 * 6)) * 0.7";
+    let field = h.main_node_with_value(original).expect("the Math node's expression field");
+    let focus = |node| {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_node: node,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    h.frame(vec![focus(field)]);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("x * 0.5".into())]);
+    assert_eq!(h.app.synth_panel.graph.expr_draft(), Some("x * 0.5"), "typed, not committed");
+    let (revision, state) = (h.app.history.revision(), serde_json::to_string(&h.app.project).unwrap());
+    // (Escape in the first frame Save As holds the main window: egui still reports the field's
+    // lost keyboard in the two free frames after it, which must not commit the draft either)
+    h.app.open_save_as();
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Escape in the main window gave Save As up");
+    for _ in 0..3 {
+        h.frame(vec![]);
+        assert_eq!((h.app.history.revision(), serde_json::to_string(&h.app.project).unwrap()), (revision, state.clone()), "the patch and the history as they were");
+    }
+    assert_eq!(h.app.synth_panel.graph.expr_draft(), Some("x * 0.5"), "the draft kept");
+    assert!(!h.app.suspended_fields.is_empty(), "the field waits for the user");
+    // editing resumes: back in the field, Enter commits it
+    let field = h.main_node_with_value("x * 0.5").expect("the field shows the draft");
+    h.frame(vec![focus(field)]);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(serde_json::to_string(&h.app.project).unwrap().contains("x * 0.5"), "committed once the main window takes its keys again");
+    assert_ne!(h.app.history.revision(), revision);
+    assert!(h.app.suspended_fields.is_empty(), "taken up again, the field no longer waits");
+
+    // File › Rename project: a name typed, Ctrl+S on the project never saved opens Save As,
+    // Escape in the first frame Save As holds the main window and Enter in the next one: the
+    // project's name and the history stay, the draft too, until the user confirms it
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+    h.app.files.rename = Some(h.app.project.name.clone());
+    h.app.files.focus_rename = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Night drive".into())]);
+    let (name, revision) = (h.app.project.name.clone(), h.app.history.revision());
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL), key(egui::Key::Escape, true, egui::Modifiers::NONE)]);
+    assert!(h.app.files.dialog.is_none(), "Escape in the first held frame gave Save As up");
+    h.frame(vec![key(egui::Key::Escape, false, egui::Modifiers::NONE), key(egui::Key::Enter, true, egui::Modifiers::NONE)]);
+    h.frame(vec![key(egui::Key::Enter, false, egui::Modifiers::NONE)]);
+    h.frame(vec![]);
+    assert_eq!((h.app.project.name.clone(), h.app.history.revision()), (name, revision), "an Enter outside the field renamed nothing");
+    assert_eq!(h.app.files.rename.as_deref(), Some("Night drive"), "the draft kept");
+    let rename = h.node("Rename").expect("the Rename project window, still open");
+    h.click_at(rename.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.name, "Night drive", "confirmed, it commits");
+
+    // the song tempo typed and not confirmed: egui applies a typed number when its field loses
+    // the keyboard, which Escape in the first held frame (applied in the free frames after it)
+    // and a click on the waiting main window (it brings Save As forward) both cause
+    let mut h = Harness::new(None);
+    let bpm = |h: &Harness| h.app.project.tempo[0].us_per_quarter.bpm().0;
+    let tempo_field = |h: &mut Harness| h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" BPM")).map(|(_, r)| r).expect("the toolbar tempo");
+    let field = tempo_field(&mut h);
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("140".into())]);
+    let revision = h.app.history.revision();
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL), key(egui::Key::Escape, true, egui::Modifiers::NONE)]);
+    assert!(h.app.files.dialog.is_none(), "Escape in the first held frame gave Save As up");
+    for _ in 0..3 {
+        h.frame(vec![key(egui::Key::Escape, false, egui::Modifiers::NONE)]);
+        assert_eq!((bpm(&h), h.app.history.revision()), (120.0, revision), "the tempo and the history as they were");
+    }
+    let field = tempo_field(&mut h);
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("150".into())]);
+    h.app.open_save_as();
+    h.frame(vec![]);
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As still open");
+    assert_eq!((bpm(&h), h.app.history.revision()), (120.0, revision), "a click on the waiting main window applied no tempo");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!((bpm(&h), h.app.history.revision()), (120.0, revision), "nor once Save As was given up");
+}
+
+/// A file window opens only from a main window at rest: Ctrl+S on a project never saved while
+/// the toolbar tempo is pressed (not moved yet) or dragged opens nothing and says why; the drag
+/// goes on in the main window, its release is one undo step, and Ctrl+S then opens Save As,
+/// behind which further pointer moves change nothing.
+#[test]
+fn a_file_window_does_not_open_in_the_middle_of_a_drag() {
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let bpm = |h: &Harness| h.app.project.tempo[0].us_per_quarter.bpm().0;
+    let field = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" BPM")).map(|(_, r)| r).expect("the toolbar tempo");
+    let depth = h.app.history.undo_len();
+    let at = field.center();
+    // pressed on the tempo, not moved yet (egui may still make it a click or a drag)
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL)]);
+    assert!(h.app.files.dialog.is_none(), "no Save As while the mouse is held on the main window");
+    assert!(h.app.status_line.starts_with("Let go first"), "and the status line says why: {}", h.app.status_line);
+    // dragged: the same
+    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(30.0, 0.0))]);
+    let dragged = bpm(&h);
+    assert!(dragged > 120.0, "the drag changes the tempo: {dragged}");
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL)]);
+    assert!(h.app.files.dialog.is_none(), "no Save As in the middle of a drag");
+    h.app.show_open_window();
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none(), "nor the Open window");
+    // the drag is the user's to finish: it goes on, and its release is one undo step
+    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(60.0, 0.0))]);
+    assert!(bpm(&h) > dragged, "the drag goes on in the main window");
+    h.frame(vec![button(false, at + egui::vec2(60.0, 0.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active());
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step for the drag");
+    // at rest, Ctrl+S opens Save As; the pointer behind it changes nothing
+    let (tempo, revision) = (bpm(&h), h.app.history.revision());
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S at rest opens Save As");
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(60.0, 0.0))]);
+    h.frame(vec![button(false, at + egui::vec2(60.0, 0.0))]);
+    h.frame(vec![]);
+    assert_eq!((bpm(&h), h.app.history.revision()), (tempo, revision), "nothing behind the wait box was dragged");
+}
+
+/// A drag whose editor is hidden before its release (F6 to F9 with the button still down) ends
+/// once the button is up, as its release would have: no gesture outlives it, so Save As and the
+/// Open window open from the new view. The piano roll's drawn note is one undo step and its
+/// auditioned note stops; a dragged automation point is kept; a rack fader's undo gesture is
+/// committed. The quantize preview's undo gesture (no drag) stays, also when a drag of its
+/// Strength ends, for its dialog to apply or cancel.
+#[test]
+fn a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windows_open() {
+    fn both_open(h: &mut Harness, after: &str) {
+        h.key(egui::Key::S, egui::Modifiers::CTRL);
+        assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As opens after {after}: {}", h.app.status_line);
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.app.files.dialog.is_none());
+        h.app.show_open_window();
+        h.frame(vec![]);
+        assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "the Open window opens after {after}: {}", h.app.status_line);
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.app.files.dialog.is_none());
+    }
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+
+    // the piano roll: a note drawn (pressed on the grid, dragged longer), F6 before the release
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let (notes, depth) = (h.lane_notes().len(), h.app.history.undo_len());
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 100, 64.5);
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(40.0, 0.0))]);
+    assert!(h.app.piano_roll.gesture_active() && h.app.piano_roll.auditioning(), "drawing a note, heard");
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    assert!(h.app.piano_roll.gesture_active(), "the hidden roll saw no release yet");
+    h.frame(vec![button(false, at + egui::vec2(40.0, 0.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active(), "the release ended the roll's gesture");
+    assert!(!h.app.piano_roll.auditioning(), "and its note stopped sounding");
+    assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (notes + 1, depth + 1), "the drawn note kept, one undo step");
+    both_open(&mut h, "a piano-roll drag");
+
+    // the automation editor: a point dragged, F6 before the release
+    let instance = h.app.project.channels[0].instrument.id;
+    super::automation::create_pattern_curve_for(&mut h.app, instance, rawdawg_synthesizer::params::MASTER_GAIN);
+    assert_eq!(h.app.editor_view, EditorView::Automation);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let curve_id = h.app.project.automation.last().unwrap().id;
+    let points = |h: &Harness| h.app.project.automation.iter().find(|c| c.id == curve_id).unwrap().points.clone();
+    let before = points(&h);
+    let point = h
+        .shapes()
+        .into_iter()
+        .find_map(|c| match c.shape {
+            egui::Shape::Circle(s) if s.fill == crate::ui::theme::WARNING => Some(s.center),
+            _ => None,
+        })
+        .expect("a point of the curve is painted");
+    let depth = h.app.history.undo_len();
+    h.move_to(point);
+    h.frame(vec![button(true, point)]);
+    h.frame(vec![egui::Event::PointerMoved(point + egui::vec2(0.0, 25.0))]);
+    assert!(h.app.automation.gesture_active(), "dragging the point");
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    h.frame(vec![button(false, point + egui::vec2(0.0, 25.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.automation.gesture_active(), "the release ended the point drag");
+    assert_ne!(points(&h), before, "the dragged point kept");
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    both_open(&mut h, "an automation drag");
+
+    // the rack: a channel's gain fader dragged, F7 before the release
+    h.frame(vec![]);
+    let fader = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" dB")).map(|(_, r)| r).expect("a channel's gain fader");
+    let (gain, depth) = (h.app.project.channels[0].gain_db.0, h.app.history.undo_len());
+    h.move_to(fader.center());
+    h.frame(vec![button(true, fader.center())]);
+    h.frame(vec![egui::Event::PointerMoved(fader.center() - egui::vec2(30.0, 0.0))]);
+    assert!(h.app.history.gesture_active(), "dragging the fader");
+    h.frame(vec![key(egui::Key::F7, true)]);
+    h.frame(vec![key(egui::Key::F7, false)]);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    h.frame(vec![button(false, fader.center() - egui::vec2(30.0, 0.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active(), "the release committed the fader's gesture");
+    assert_ne!(h.app.project.channels[0].gain_db.0, gain, "at the dragged gain");
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    both_open(&mut h, "a fader drag");
+
+    // the quantize preview: an undo gesture without a drag, which stays
+    h.frame(vec![]);
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.app.history.gesture_active(), "the preview holds its undo gesture");
+    let depth = h.app.history.undo_len();
+    // (a drag of its Strength ends while it previews: that ends no undo gesture)
+    let strength = h.drawn_nodes().into_iter().find(|(t, _)| t == "100 %").map(|(_, r)| r).expect("the Strength slider");
+    h.drag(strength.center(), strength.center() - egui::vec2(40.0, 0.0), egui::PointerButton::Primary);
+    assert!(h.app.history.gesture_active(), "the preview, at the new strength, still holds its undo gesture");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.history.gesture_active(), "the preview stays, for its dialog to apply or cancel");
+    assert_eq!(h.app.history.undo_len(), depth, "and nothing of it was committed");
+}
+
+/// The quantize preview belongs to its project's notes and history: while it previews, saving
+/// (Ctrl+S in place, and into Save As on a project never saved), File › Save As…, the Open
+/// window, opening another project and a new project wait until it is applied or cancelled, and
+/// say so. A project switch closes the quantize dialog, so nothing of it acts on the next
+/// project; there, a preview keeps Ctrl+S from writing it, and once applied it is saved.
+#[test]
+fn a_quantize_preview_is_applied_or_cancelled_before_saving_or_switching_projects() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-quantize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let ticks = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
+    let set_notes = |h: &mut Harness, notes: Vec<Note>| {
+        let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+        h.app.apply(Command::AddNotes { pattern_id, channel_id, notes });
+        assert!(!h.lane_notes().is_empty(), "notes added: {}", h.app.status_line);
+    };
+    // project B on disk, its notes off the grid
+    let b = root.join("B.rawdawg");
+    {
+        let mut hb = Harness::new(None);
+        set_notes(&mut hb, vec![off_grid(130), off_grid(610)]);
+        rawdawg_project::save_project_dir(&b, &hb.app.project).unwrap();
+    }
+    let preview_quantize = |h: &mut Harness| {
+        h.app.editor_view = EditorView::PianoRoll;
+        h.frame(vec![]);
+        let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+        h.click_at(quantize.center(), egui::PointerButton::Primary);
+        let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+        h.click_at(preview.center(), egui::PointerButton::Primary);
+        h.frame(vec![]);
+        assert!(super::piano_roll::quantize_previewing(&h.app), "previewing");
+    };
+    let waits = |h: &Harness, what: &str| assert!(h.app.status_line.starts_with("Apply or cancel the quantize preview first"), "{what} waits and says why: {}", h.app.status_line);
+
+    // project A, never saved, previews a quantize of its off-grid note
+    let mut h = Harness::new(None);
+    set_notes(&mut h, vec![off_grid(130)]);
+    preview_quantize(&mut h);
+    let previewed = ticks(&h);
+    assert_ne!(previewed, vec![130], "the preview shows the note on the grid");
+    let revision = h.app.history.revision();
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert!(h.app.files.dialog.is_none(), "Ctrl+S opens no Save As");
+    waits(&h, "Ctrl+S");
+    h.app.open_save_as();
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none(), "nor File › Save As…");
+    waits(&h, "Save As");
+    h.app.show_open_window();
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none(), "nor the Open window");
+    waits(&h, "Open");
+    assert!(!h.app.open_project_checked(b.clone()), "nor opening another project");
+    waits(&h, "opening");
+    h.app.new_project();
+    waits(&h, "a new project");
+    assert!(h.app.project_path.as_ref().is_none_or(|p| !p.ends_with("B.rawdawg")));
+    assert_eq!((ticks(&h), h.app.history.revision()), (previewed.clone(), revision), "A as it was, still previewing");
+    assert!(super::piano_roll::quantize_previewing(&h.app));
+    // the preview off (the dialog stays open): the note as it was
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(!super::piano_roll::quantize_previewing(&h.app));
+    assert_eq!(ticks(&h), vec![130]);
+    assert!(h.app.piano_roll.quantize.is_some(), "the dialog still open");
+    // a switch to B closes the dialog: nothing of it acts on B's notes
+    assert!(h.app.open_project_checked(b.clone()));
+    assert!(h.app.piano_roll.quantize.is_none(), "the quantize dialog closed with its project");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!(ticks(&h), vec![130, 610], "B's notes as saved");
+    assert!(!h.app.history.is_dirty() && !h.app.history.gesture_active());
+
+    // in B (saved), a preview keeps Ctrl+S from writing it; applied, it is saved
+    let manifest = std::fs::read(b.join("project.json")).unwrap();
+    preview_quantize(&mut h);
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    waits(&h, "Save");
+    assert_eq!(std::fs::read(b.join("project.json")).unwrap(), manifest, "nothing written");
+    let apply = h.node("Apply").expect("the quantize dialog's Apply");
+    h.click_at(apply.center(), egui::PointerButton::Primary);
+    assert!(h.app.piano_roll.quantize.is_none() && !h.app.history.gesture_active());
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert!(h.app.status_line.starts_with("Saved"), "{}", h.app.status_line);
+    let saved = rawdawg_project::load_project_dir(&b).unwrap();
+    let pid = saved.selected_pattern.unwrap();
+    let on_disk: Vec<i64> = saved.pattern(pid).unwrap().lanes.iter().flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect();
+    assert_eq!(on_disk, ticks(&h), "the applied quantize saved");
+    assert_ne!(on_disk, vec![130, 610]);
+    // a new project closes a quantize dialog left open too
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    assert!(h.app.piano_roll.quantize.is_some());
+    h.app.new_project();
+    assert!(h.app.piano_roll.quantize.is_none(), "closed with its project");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Automatic writes record the committed project, never an open gesture's preview: an autosave
+/// that falls due while the quantize previews (an unrelated edit unsaved) holds that edit and the
+/// note where it was, so after Cancel the recovery offer is the committed work; a never-saved
+/// project's first working manifest is written the same way; and an import while the quantize
+/// previews copies nothing in (its edit could not be applied) and says so.
+#[test]
+fn automatic_writes_record_the_committed_project_not_a_quantize_preview() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-committed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let ticks_of = |p: &rawdawg_project::Project, cid| {
+        p.pattern(p.selected_pattern.unwrap()).unwrap().lanes.iter().filter(|l| l.channel_id == cid).flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect::<Vec<_>>()
+    };
+    let add_note = |h: &mut Harness| {
+        let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+        h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![off_grid(130)] });
+        channel_id
+    };
+    let preview_quantize = |h: &mut Harness| {
+        h.app.editor_view = EditorView::PianoRoll;
+        h.frame(vec![]);
+        let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+        h.click_at(quantize.center(), egui::PointerButton::Primary);
+        let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+        h.click_at(preview.center(), egui::PointerButton::Primary);
+        h.frame(vec![]);
+        assert!(super::piano_roll::quantize_previewing(&h.app), "previewing");
+    };
+
+    // a saved project with an off-grid note, an unrelated edit unsaved, the quantize previewing
+    let dir = root.join("A.rawdawg");
+    let mut h = Harness::new(None);
+    let cid = add_note(&mut h);
+    h.app.save_project_as(dir.clone());
+    assert!(!h.app.history.is_dirty());
+    let channel = h.app.project.channels[0].id;
+    // (no autosave before the preview: the one that falls due below is the only one)
+    h.app.autosave_enabled = true;
+    h.app.files.last_autosave = Some(std::time::Instant::now());
+    h.app.apply(Command::RenameChannel { id: channel, name: "Edited".into() });
+    preview_quantize(&mut h);
+    assert!(rawdawg_project::recovery_candidates(&dir).is_empty(), "nothing autosaved yet");
+    assert_ne!(ticks_of(&h.app.project, cid), vec![130], "the preview shows the note on the grid");
+    // left open, the preview takes no further step: its recovery snapshot costs no more later
+    let steps = h.app.history.gesture_steps();
+    assert_eq!(steps, 1, "one preview step");
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.history.gesture_steps(), steps, "an idle preview adds no step");
+    // the autosave falls due while it previews
+    h.app.files.last_autosave = Some(std::time::Instant::now() - super::project_files::AUTOSAVE_EVERY - std::time::Duration::from_secs(1));
+    h.frame(vec![]);
+    assert!(h.app.files.last_autosave_note.as_ref().is_some_and(|n| n.is_ok()), "autosaved: {:?}", h.app.files.last_autosave_note);
+    // cancelled: the recovery offer is the committed work, not the preview
+    let cancel = h.node("Cancel").expect("the quantize dialog's Cancel");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    assert!(!h.app.history.gesture_active());
+    assert_eq!(ticks_of(&h.app.project, cid), vec![130]);
+    let offers = rawdawg_project::recovery_candidates(&dir);
+    assert_eq!(offers.len(), 1, "the one autosave is offered: {offers:?}");
+    let offer = &offers[0];
+    assert_eq!(offer.revision, h.app.history.revision(), "at the committed revision");
+    let recovered = rawdawg_project::persist::load_candidate(offer).unwrap();
+    assert_eq!(recovered.channels[0].name, "Edited", "the unrelated edit is in it");
+    assert_eq!(ticks_of(&recovered, cid), vec![130], "the note where it was, not the preview");
+
+    // a never-saved project's first working manifest, written while the quantize previews
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+    let cid = add_note(&mut h);
+    preview_quantize(&mut h);
+    // an import now copies nothing in, and says why
+    let wav = root.join("tone.wav");
+    let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+    for i in 0..4800 {
+        w.write_sample(((i % 100) as i16) * 100).unwrap();
+    }
+    w.finalize().unwrap();
+    let assets = h.app.project.assets.len();
+    assert!(h.app.import_asset_only(&wav).is_err());
+    assert!(h.app.status_line.starts_with("Apply or cancel the quantize preview first"), "{}", h.app.status_line);
+    assert!(h.app.project_path.is_none() && h.app.project.assets.len() == assets, "no working folder made, nothing imported");
+    let channels = h.app.project.channels.len();
+    h.app.import_file_as_channel(&wav);
+    assert!(h.app.status_line.starts_with("Apply or cancel the quantize preview first"), "{}", h.app.status_line);
+    assert!(h.app.project_path.is_none() && h.app.project.channels.len() == channels, "nor as a sampler channel");
+    let work = h.app.working_dir().expect("the working folder");
+    let manifest = rawdawg_project::load_project_dir(&work).unwrap();
+    assert_eq!(ticks_of(&manifest, cid), vec![130], "its manifest holds the note where it was");
+    assert_ne!(ticks_of(&h.app.project, cid), vec![130], "while the preview goes on");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Save in place writes the committed project: Ctrl+S in the middle of a note drag (the button
+/// down, the pointer over the roll) writes the note where it was and marks that saved; Escape
+/// then cancels the drag, and the project is clean and as its manifest says. Committed, the drag
+/// would be a change to save.
+#[test]
+fn a_save_in_the_middle_of_a_drag_writes_the_committed_project() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-save-drag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut h = Harness::new(None);
+    let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 64, velocity: 0.8, channel: 0 };
+    h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
+    let dir = root.join("A.rawdawg");
+    h.app.save_project_as(dir.clone());
+    assert!(!h.app.history.is_dirty());
+    let on_disk = |dir: &std::path::Path| {
+        let p = rawdawg_project::load_project_dir(dir).unwrap();
+        p.pattern(pattern_id).unwrap().lanes.iter().flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect::<Vec<_>>()
+    };
+    let ticks = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 100, 64.5);
+    let to = at + egui::vec2(80.0, 0.0);
+    // the note dragged later, the button still down: Ctrl+S
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    assert!(h.app.piano_roll.gesture_active());
+    assert_ne!(ticks(&h), vec![960], "the drag shows the note later");
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL)]);
+    assert!(h.app.status_line.starts_with("Saved"), "{}", h.app.status_line);
+    assert_eq!(on_disk(&dir), vec![960], "the note saved where it was: the drag is no edit yet");
+    // Escape cancels the drag, then the release: clean, and as saved
+    h.frame(vec![key(egui::Key::Escape, true, egui::Modifiers::NONE)]);
+    h.frame(vec![key(egui::Key::Escape, false, egui::Modifiers::NONE)]);
+    h.frame(vec![button(false, to)]);
+    h.frame(vec![]);
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active());
+    assert_eq!(ticks(&h), vec![960], "the drag cancelled");
+    assert!(!h.app.history.is_dirty(), "clean");
+    assert_eq!(on_disk(&dir), ticks(&h), "and the manifest says the same");
+    // the same drag released: a change, not yet saved
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    h.frame(vec![key(egui::Key::S, true, egui::Modifiers::CTRL)]);
+    h.frame(vec![key(egui::Key::S, false, egui::Modifiers::CTRL)]);
+    h.frame(vec![button(false, to)]);
+    h.frame(vec![]);
+    assert_ne!(ticks(&h), vec![960]);
+    assert!(h.app.history.is_dirty(), "the committed drag is a change to save");
+    assert_eq!(on_disk(&dir), vec![960]);
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert_eq!(on_disk(&dir), ticks(&h), "saved once committed");
+    assert!(!h.app.history.is_dirty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The history's gesture has an owner: a rack fader dragged while the quantize previews cannot
+/// start its own, so it neither changes the gain nor commits the preview on release; Cancel then
+/// takes the preview back, and the saved manifest holds the off-grid note where it was.
+#[test]
+fn a_control_dragged_during_a_quantize_preview_never_resolves_it() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut h = Harness::new(None);
+    let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(130), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
+    let dir = root.join("A.rawdawg");
+    h.app.save_project_as(dir.clone());
+    let ticks = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
+    // the quantize previews the note onto the grid
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(super::piano_roll::quantize_previewing(&h.app));
+    assert_ne!(ticks(&h), vec![130]);
+    let (gain, revision, depth) = (h.app.project.channels[0].gain_db.0, h.app.history.revision(), h.app.history.undo_len());
+    // the Rack: a gain fader dragged and let go
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    let fader = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" dB")).map(|(_, r)| r).expect("a channel's gain fader");
+    h.move_to(fader.center());
+    h.frame(vec![button(true, fader.center())]);
+    for dx in [10.0, 20.0, 30.0] {
+        h.frame(vec![egui::Event::PointerMoved(fader.center() - egui::vec2(dx, 0.0))]);
+    }
+    h.frame(vec![button(false, fader.center() - egui::vec2(30.0, 0.0))]);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.channels[0].gain_db.0, gain, "the fader changed nothing while another edit was open");
+    assert!(h.app.history.owns_gesture(super::gesture_owner::QUANTIZE), "the preview is still the quantize dialog's");
+    assert_eq!((h.app.history.revision(), h.app.history.undo_len()), (revision, depth), "nothing committed");
+    // Cancel takes the preview back; saved, the manifest holds the note where it was
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let cancel = h.node("Cancel").expect("the quantize dialog's Cancel");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    assert!(!h.app.history.gesture_active());
+    assert_eq!(ticks(&h), vec![130], "the preview taken back");
+    assert!(!h.app.history.is_dirty(), "nothing to save");
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    let saved = rawdawg_project::load_project_dir(&dir).unwrap();
+    let on_disk: Vec<i64> = saved.pattern(pattern_id).unwrap().lanes.iter().flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect();
+    assert_eq!(on_disk, vec![130], "the saved note where it was");
+    assert_eq!(saved.channels[0].gain_db.0, gain);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A control's gesture ends when egui stops dragging that control, also when the drag ends
+/// before the button comes up: a rack fader dragged, F7 hiding the Rack with the button held,
+/// then Escape (egui ends the drag, the button still down) and the release in frames of their
+/// own. The fader's gesture is committed as Escape ends the drag, so later edits apply and Save
+/// As can hold the project and write it.
+#[test]
+fn a_hidden_controls_drag_ended_by_escape_before_the_release_is_committed() {
+    use rawdawg_project::Command;
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-escape-drag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    let fader = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" dB")).map(|(_, r)| r).expect("a channel's gain fader");
+    let (gain, depth) = (h.app.project.channels[0].gain_db.0, h.app.history.undo_len());
+    let to = fader.center() - egui::vec2(30.0, 0.0);
+    h.move_to(fader.center());
+    h.frame(vec![button(true, fader.center())]);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    assert!(h.app.history.gesture_owner().is_some_and(super::gesture_owner::is_control), "the fader's own gesture");
+    h.frame(vec![key(egui::Key::F7, true)]);
+    h.frame(vec![key(egui::Key::F7, false)]);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    assert!(h.app.history.gesture_active(), "still dragging, the Rack hidden");
+    // Escape, the button still down: egui ends the drag
+    h.frame(vec![key(egui::Key::Escape, true)]);
+    h.frame(vec![key(egui::Key::Escape, false)]);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active(), "the fader's gesture ended with its drag");
+    assert_ne!(h.app.project.channels[0].gain_db.0, gain, "at the dragged gain");
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    // the release, a frame of its own: nothing more
+    h.frame(vec![button(false, to)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.history.undo_len(), depth + 1);
+    // later edits apply, and Save As holds the project and writes it
+    let channel = h.app.project.channels[0].id;
+    h.app.apply(Command::RenameChannel { id: channel, name: "After".into() });
+    assert_eq!(h.app.project.channels[0].name, "After", "an edit applies: {}", h.app.status_line);
+    let dir = root.join("Saved.rawdawg");
+    h.app.start_save(dir.clone(), None);
+    assert!(h.app.files.save_job.is_some(), "Save As started: {:?}", h.app.files.error);
+    h.settle_trash();
+    assert!(h.app.files.error.is_none(), "{:?}", h.app.files.error);
+    let saved = rawdawg_project::load_project_dir(&dir).unwrap();
+    assert_eq!((saved.channels[0].name.as_str(), saved.channels[0].gain_db.0), ("After", h.app.project.channels[0].gain_db.0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A control's drag owns its gesture for that control alone: during a rack gain fader's drag, a
+/// screen reader's Increment on the toolbar tempo (egui's DragValue takes it without a drag) and
+/// on the rack's pan fader are ordinary edits, refused while the fader's gesture is open, never
+/// steps of it. Released, the fader's one undo step holds the gain alone; with no gesture open,
+/// the same Increment on the tempo applies as an undo step of its own.
+#[test]
+fn a_controls_change_during_another_controls_drag_is_not_part_of_its_gesture() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let increment = |target_node| egui::Event::AccessKitActionRequest(ActionRequest { action: Action::Increment, target_node, target_tree: TreeId::ROOT, data: None });
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    let bpm = |h: &Harness| h.app.project.tempo[0].us_per_quarter.bpm().0;
+    let state = |h: &Harness| (bpm(h), h.app.project.channels[0].gain_db.0, h.app.project.channels[0].pan.0);
+    let (tempo, gain, pan) = state(&h);
+    let depth = h.app.history.undo_len();
+    // a screen reader's nodes: the toolbar tempo (20–400 BPM) and the first channel's pan fader
+    let tempo_node =
+        h.main_node_where(|n| n.min_numeric_value() == Some(20.0) && n.max_numeric_value() == Some(400.0) && n.supports_action(Action::Increment)).expect("the toolbar tempo");
+    let pan_node = h
+        .main_node_where(|n| {
+            n.role() == egui::accesskit::Role::Slider && n.min_numeric_value() == Some(-1.0) && n.max_numeric_value() == Some(1.0) && n.supports_action(Action::Increment)
+        })
+        .expect("the channel's pan fader");
+    // the gain fader dragged, the button held
+    let fader = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" dB")).map(|(_, r)| r).expect("a channel's gain fader");
+    h.move_to(fader.center());
+    h.frame(vec![button(true, fader.center())]);
+    h.frame(vec![egui::Event::PointerMoved(fader.center() - egui::vec2(10.0, 0.0))]);
+    let owner = h.app.history.gesture_owner().filter(|o| super::gesture_owner::is_control(*o)).expect("the fader's own gesture");
+    // Increment on the tempo, then on the pan, the fader still dragged: refused, nothing changes
+    h.frame(vec![increment(tempo_node)]);
+    assert_eq!(bpm(&h), tempo, "the tempo is not a step of the fader's gesture");
+    assert!(h.app.status_line.starts_with("Edit rejected"), "the tempo edit was refused: {}", h.app.status_line);
+    h.frame(vec![increment(pan_node)]);
+    assert_eq!(h.app.project.channels[0].pan.0, pan, "nor the pan");
+    assert_eq!(h.app.history.gesture_owner(), Some(owner), "the fader's gesture goes on");
+    // the drag goes on and ends: one undo step, the gain alone
+    h.frame(vec![egui::Event::PointerMoved(fader.center() - egui::vec2(30.0, 0.0))]);
+    h.frame(vec![button(false, fader.center() - egui::vec2(30.0, 0.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active());
+    let dragged = h.app.project.channels[0].gain_db.0;
+    assert_ne!(dragged, gain, "at the dragged gain");
+    assert_eq!((bpm(&h), h.app.project.channels[0].pan.0), (tempo, pan));
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    h.app.undo();
+    assert_eq!(state(&h), (tempo, gain, pan), "undone, the gain alone went back");
+    h.app.redo();
+    assert_eq!(state(&h), (tempo, dragged, pan));
+    // with no gesture open, the tempo's Increment is an edit of its own
+    h.frame(vec![increment(tempo_node)]);
+    h.frame(vec![]);
+    assert!(bpm(&h) > tempo, "the tempo went up: {}", h.app.status_line);
+    assert_eq!(h.app.history.undo_len(), depth + 2, "an undo step of its own");
+    h.app.undo();
+    assert_eq!(state(&h), (tempo, dragged, pan), "undone, the tempo alone went back");
+}
+
+/// While a file window holds the main window, its wait box has the main window's keyboard: a
+/// playlist track being renamed gives it up (it asks for it once, as the rename starts), Tab
+/// reaches the box's buttons and Space on **Cancel Open** gives Open up; the typed name waits,
+/// and commits once the field is taken up again.
+#[test]
+fn a_track_rename_behind_the_wait_box_leaves_the_keyboard_to_the_box_and_keeps_its_draft() {
+    let mut h = Harness::new(Some("../../fixtures/demo-song.rawdawg"));
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let track = h.app.project.tracks[0].clone();
+    let name_at = h
+        .shapes()
+        .into_iter()
+        .find_map(|c| match c.shape {
+            egui::Shape::Text(t) if t.galley.text() == track.name => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+        .expect("the track's name is painted");
+    // double-click the name: the rename field has the keyboard
+    h.move_to(name_at);
+    for pressed in [true, false, true, false] {
+        h.frame(vec![egui::Event::PointerButton { pos: name_at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+    h.frame(vec![]);
+    assert!(h.app.playlist.rename.is_some(), "the rename started");
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("Bass line".into())]);
+    assert_eq!(h.app.playlist.rename.as_ref().map(|(_, n)| n.as_str()), Some("Bass line"));
+    let revision = h.app.history.revision();
+    // File › Open… (the wait box drawn): from then on the box has the keyboard, so the first Tab
+    // reaches its first button; Tab again Cancel Open, Space there gives Open up
+    h.app.show_open_window();
+    h.frame(vec![]);
+    h.key(egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    assert_eq!(h.main_focus().as_deref(), Some("Show it"), "the first Tab reached the wait box");
+    h.key(egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel Open"), "and the next its other button");
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Space on Cancel Open gave Open up");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!((h.app.project.tracks[0].name.as_str(), h.app.history.revision()), (track.name.as_str(), revision), "nothing renamed");
+    assert_eq!(h.app.playlist.rename.as_ref().map(|(_, n)| n.as_str()), Some("Bass line"), "the draft waits");
+    // taken up again (a screen reader's Focus on the field), Enter commits it
+    let field = h.main_node_with_value("Bass line").expect("the rename field, still showing the draft");
+    h.frame(vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Focus,
+        target_node: field,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        data: None,
+    })]);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.app.project.tracks[0].name, "Bass line", "committed once the field was taken up again");
+    assert!(h.app.playlist.rename.is_none());
 }
 
 #[test]
@@ -6271,10 +7188,10 @@ fn mixer_rename_dialog_keeps_the_keyboard_after_a_refused_submission() {
     open_mixer_rename_dialog(&mut h, "z", false);
     h.key(egui::Key::A, egui::Modifiers::COMMAND);
     h.frame(vec![egui::Event::Text("Lea".into())]);
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert!(h.app.status_line.contains("Edit rejected"), "{}", h.app.status_line);
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     type_key(&mut h, egui::Key::D, "d");
     assert!(h.app.live_log.is_empty(), "{:?}", h.app.live_log);
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
@@ -6403,12 +7320,14 @@ fn file_dialogs_open_and_save_as_do_not_share_text_undo_history() {
     h.click_at(file.center(), egui::PointerButton::Primary);
     let open = h.node("Open…").expect("Open menu item");
     h.click_at(open.center(), egui::PointerButton::Primary);
-    h.frame(vec![]);
+    h.settle_open();
+    let open = super::open_window::viewport_id();
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
-    assert_eq!(h.app.files.path_input, "");
-    h.key(egui::Key::Z, egui::Modifiers::COMMAND);
-    assert_eq!(h.app.files.path_input, "", "Open dialog must not undo into Save As history");
-    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.open.text, "");
+    h.window_key(open, egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(h.app.files.open.text, "", "Open must not undo into Save As history");
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
 
     // Reopening Save As also starts with a fresh undo history.
     h.key_event(egui::Key::S, true, false, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
@@ -7295,6 +8214,16 @@ fn add_note(h: &mut Harness, tick: i64) {
     });
 }
 
+/// A screen reader's or a switch control's click on a node.
+fn accessibility_click(node: egui::accesskit::NodeId) -> egui::Event {
+    egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_node: node,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        data: None,
+    })
+}
+
 fn note_count(h: &Harness) -> usize {
     h.app.project.patterns[0].lanes[0].notes.len()
 }
@@ -7336,19 +8265,20 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     assert!(h.app.history.is_dirty() && h.app.history.can_undo());
     // again, discarding: B opens, locked; A's lock is released
     click(&mut h, "B.rawdawg");
-    click(&mut h, "Discard and open");
+    answer(&mut h, "Discard and open");
     assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(b.as_path()), 2));
     assert!(locked(&b), "the project opened from the list is locked");
     assert!(!locked(&a), "the one left is not");
     assert_eq!(rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len(), 1, "A as saved");
     // File › Open › Recent with an edit in B: Save and open keeps it
     add_note(&mut h, 1920);
-    h.app.files.dialog = Some(super::project_files::FileDialog::Open);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    let recent = h.drawn_nodes().into_iter().find(|(t, _)| *t == a.display().to_string()).map(|(_, r)| r).expect("the Recent entry");
-    h.click_at(recent.center(), egui::PointerButton::Primary);
-    click(&mut h, "Save and open");
+    let open = super::open_window::viewport_id();
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_double_click(open, "A");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(b.as_path()), "asked first");
+    h.window_click(open, "Save and open");
     assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
     assert_eq!(rawdawg_project::load_project_dir(&b).unwrap().patterns[0].lanes[0].notes.len(), 3, "B was saved with its edit");
     assert!(locked(&a) && !locked(&b));
@@ -7360,7 +8290,7 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     h.app.new_project();
     add_note(&mut h, 0);
     h.app.request_open(a.clone());
-    click(&mut h, "Save and open");
+    answer(&mut h, "Save and open");
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
     h.settle_save_as();
     h.app.files.save_as.name = root.join("Fresh").display().to_string();
@@ -7368,6 +8298,89 @@ fn opening_another_project_asks_about_unsaved_changes_and_moves_the_lock() {
     assert!(root.join("Fresh.rawdawg/project.json").is_file());
     assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "then the project asked for opened");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_question_that_takes_the_place_of_another_on_screen_is_armed_afresh() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-prompt-replaced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    let b = saved_song(&root, "B", 2, 3);
+    let c = saved_song(&root, "C", 1, 3);
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    h.app.prefs.recent_projects = vec![b.clone(), c.clone()];
+    add_note(&mut h, 960);
+    let asked = |h: &Harness| h.app.files.open_prompt.as_ref().map(|p| p.path.clone());
+    let kept = |h: &mut Harness, why: &str| {
+        assert_eq!((h.app.project_path.as_deref(), h.app.history.is_dirty(), note_count(h)), (Some(a.as_path()), true, 2), "{why}");
+        assert!(locked(&a) && !locked(&b) && !locked(&c), "{why}");
+        assert_eq!(rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len(), 1, "{why}: A not saved");
+    };
+    // Browser › Projects › B: asked; its answers armed once it has been there long enough
+    click(&mut h, "B.rawdawg");
+    assert_eq!(asked(&h), Some(b.clone()));
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    // then C from the Browser, B's question still on screen: C's takes its place
+    click(&mut h, "C.rawdawg");
+    assert_eq!(asked(&h), Some(c.clone()));
+    assert!(h.drawn_texts().iter().any(|t| t == "Save the current project before opening C.rawdawg?"));
+    // C's question takes the care B's took, from its own start: Cancel has the keyboard, and
+    // Discard and open or Save and open right after it appeared answer nothing
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel"), "Cancel has the keyboard again");
+    click(&mut h, "Discard and open");
+    kept(&mut h, "Discard and open before C's answers were armed");
+    click(&mut h, "Save and open");
+    kept(&mut h, "Save and open before C's answers were armed");
+    assert_eq!(asked(&h), Some(c.clone()), "still asked about C");
+    // armed, they answer: C opens, A's edit discarded
+    answer(&mut h, "Discard and open");
+    assert_eq!(h.app.project_path.as_deref(), Some(c.as_path()));
+    assert!(locked(&c) && !locked(&a) && !locked(&b));
+    assert_eq!(rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len(), 1, "A as saved");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_question_in_the_open_window_that_another_request_replaces_is_armed_afresh() {
+    let music = save_as_fixture("open-question-replaced");
+    let a = saved_song(&music, "A", 1, 3);
+    let b = saved_song(&music, "B", 2, 3);
+    // (in another folder: the Open window does not list it)
+    let c = saved_song(&music.parent().unwrap().join("elsewhere"), "C", 1, 3);
+    let mut h = Harness::new(None);
+    h.ctx.set_embed_viewports(true);
+    h.app.request_open(a.clone());
+    h.app.prefs.recent_projects = vec![c.clone()];
+    add_note(&mut h, 960);
+    let asked = |h: &Harness| h.app.files.open_prompt.as_ref().map(|p| p.path.clone());
+    let kept = |h: &mut Harness, why: &str| {
+        assert_eq!((h.app.project_path.as_deref(), h.app.history.is_dirty(), note_count(h)), (Some(a.as_path()), true, 2), "{why}");
+        assert!(locked(&a) && !locked(&b) && !locked(&c), "{why}");
+    };
+    // B chosen in the Open window (drawn inside the main window, which stays usable): asked
+    // there, and armed once it has been there long enough
+    open_window_from_the_menu(&mut h);
+    click(&mut h, "B.rawdawg");
+    click(&mut h, "Open");
+    h.settle_open();
+    assert_eq!(asked(&h), Some(b.clone()));
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    // C asked for from the main window (Browser › Projects does this): the Open window's
+    // question is now about C, and waits again before its answers count
+    h.app.request_open(c.clone());
+    assert_eq!(asked(&h), Some(c.clone()));
+    click(&mut h, "Discard and open");
+    kept(&mut h, "Discard and open before C's answers were armed");
+    assert!(h.drawn_texts().iter().any(|t| t == "Save “A” before opening C.rawdawg?"), "still asked about C, in the Open window");
+    answer(&mut h, "Discard and open");
+    assert_eq!(h.app.project_path.as_deref(), Some(c.as_path()));
+    assert!(locked(&c) && !locked(&a) && !locked(&b));
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
 fn autosave_count(dir: &std::path::Path) -> usize {
@@ -7484,7 +8497,7 @@ fn save_as_a_failed_discard_and_open_and_a_failed_reopen_keep_what_they_must() {
     add_note(&mut h, 0);
     h.app.autosave_now(&a);
     h.app.request_open(bad.clone());
-    click(&mut h, "Discard and open");
+    answer(&mut h, "Discard and open");
     assert_eq!(h.app.project_path.as_ref(), Some(&a));
     assert_eq!(note_count(&h), 2, "the edit is still here");
     assert_eq!(autosave_count(&a), 1, "and its autosave");
@@ -7610,7 +8623,7 @@ fn save_and_open_or_close_on_a_read_only_project_keeps_the_prompt_and_says_why()
     h.app.open_project_checked(a.clone());
     add_note(&mut h, 0);
     h.app.request_open(b.clone());
-    click(&mut h, "Save and open");
+    answer(&mut h, "Save and open");
     assert!(h.app.files.open_prompt.is_some(), "the prompt stays");
     assert_eq!(h.app.project_path.as_ref(), Some(&a));
     h.frame(vec![]);
@@ -7693,7 +8706,7 @@ fn a_crash_in_a_never_saved_project_is_offered_at_the_next_start() {
     h.app.save_project_checked();
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "never into the hidden folder");
     assert_eq!(h.app.files.save_as.name, h.app.project.name, "no stale path proposed");
-    assert!(!h.app.files.save_as.dir.starts_with(&recovery), "the window does not show the per-user folder");
+    assert!(!h.app.files.save_as.browser.dir.starts_with(&recovery), "the window does not show the per-user folder");
     h.app.save_project_as(base.join("Kept"));
     assert!(!h.app.history.is_dirty() && base.join("Kept.rawdawg/project.json").is_file());
     assert!(!own.exists(), "the per-user folder is removed once the project is saved elsewhere");
@@ -7765,6 +8778,16 @@ fn click(h: &mut Harness, label: &str) {
     let r = h.drawn_nodes().into_iter().find(|(t, _)| t == label).map(|(_, r)| r).unwrap_or_else(|| panic!("{label:?} not drawn"));
     h.click_at(r.center(), egui::PointerButton::Primary);
     h.settle_workers();
+}
+
+/// Answer the main window's question about opening another project: its two answers that leave
+/// the project are armed `QUESTION_READY_AFTER` after it appeared (frames of 1/60 s until then).
+fn answer(h: &mut Harness, label: &str) {
+    h.settle_workers();
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    click(h, label);
 }
 
 /// This machine's name as the lock records it.
@@ -8200,25 +9223,24 @@ fn enter_confirms_and_escape_cancels_dialogs_and_the_effect_search() {
     assert!(root.join("EnterTest.rawdawg/project.json").is_file(), "{:?} {:?}", h.app.files.save_as.name, h.app.files.error);
     assert!(h.app.files.dialog.is_none() && !h.app.history.is_dirty());
     // File › Open…: Escape closes it, also with the field unfocused (and it is not a panic)
-    h.app.files.dialog = Some(super::project_files::FileDialog::Open);
-    h.app.files.focus_field = true;
-    h.frame(vec![]);
-    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    let open = super::open_window::viewport_id();
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.app.files.dialog.is_none(), "Escape cancelled Open");
-    h.app.files.dialog = Some(super::project_files::FileDialog::Open);
-    h.frame(vec![]);
-    let heading = h.node("Playlist").unwrap();
-    h.click_at(heading.center(), egui::PointerButton::Primary);
-    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_click(open, "Recent projects");
+    assert!(h.window_focus(open).is_none(), "the field has no focus");
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.app.files.dialog.is_none(), "also when the field has no focus");
     // Enter in Open opens
-    h.app.files.dialog = Some(super::project_files::FileDialog::Open);
-    h.app.files.focus_field = true;
-    h.app.files.path_input = String::new();
-    h.frame(vec![]);
-    h.frame(vec![egui::Event::Text("../../fixtures/demo-song.rawdawg".into())]);
-    h.key(egui::Key::Enter, egui::Modifiers::NONE);
-    assert!(h.app.project_path.as_ref().is_some_and(|p| p.ends_with("demo-song.rawdawg")), "{:?}", h.app.project_path);
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_type(open, &std::env::current_dir().unwrap().join("../../fixtures/demo-song.rawdawg").display().to_string());
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle_open();
+    assert!(h.app.project_path.as_ref().is_some_and(|p| p.ends_with("demo-song.rawdawg")), "{:?} {:?}", h.app.project_path, h.app.files.error);
     // Settings closes on Escape
     h.app.show_settings = true;
     h.frame(vec![]);
@@ -8260,23 +9282,53 @@ fn enter_confirms_only_from_the_field_and_never_on_the_frame_a_dialog_opens_nor_
     click(&mut h, "Cancel");
     // the Enter that opened a dialog (a menu entry chosen with the keyboard) does not confirm it
     h.app.history.mark_saved();
-    h.app.files.path_input = "../../fixtures/demo-song.rawdawg".into();
-    h.app.files.dialog = Some(super::project_files::FileDialog::Open);
-    h.app.files.focus_field = true;
-    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let open = super::open_window::viewport_id();
+    let demo = std::env::current_dir().unwrap().join("../../fixtures/demo-song.rawdawg").display().to_string();
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.app.show_open_window();
+    h.app.files.open.text = demo.clone();
+    h.in_window_now(open, vec![enter(true)]);
+    h.in_window_now(open, vec![enter(false)]);
+    h.settle_open();
     assert!(h.app.project_path.is_none(), "not opened by the Enter of the frame it appeared");
-    // with the field unfocused, Enter does nothing either (it may belong to another widget)
-    let heading = h.node("Playlist").unwrap();
-    h.click_at(heading.center(), egui::PointerButton::Primary);
-    h.app.files.dialog = Some(super::project_files::FileDialog::Open);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    h.key(egui::Key::Enter, egui::Modifiers::NONE);
-    assert!(h.app.project_path.is_none(), "Enter outside the field");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    // nor when that Enter finds no field with the keyboard (the list's Enter opens what is named)
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
+    h.app.show_open_window();
+    h.app.files.focus_field = false;
+    h.app.files.open.text = demo.clone();
+    // (the folder's contents are there on that frame: without them the list takes no key anyway)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !h.app.files.open.browser.poll() {
+        assert!(std::time::Instant::now() < until, "the folder was never read");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.in_window_now(open, vec![enter(true)]);
+    h.in_window_now(open, vec![enter(false)]);
+    h.settle_open();
+    assert!(h.app.project_path.is_none() && h.app.files.dialog.is_some(), "not by the list's Enter either");
+    // a button with the keyboard takes Enter for itself: on Cancel it cancels, it does not open
+    h.app.files.open.text = demo.clone();
+    let cancel = h.window_node_id(open, "Cancel").expect("Cancel");
+    h.in_window(
+        open,
+        vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_node: cancel,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })],
+    );
+    assert_eq!(h.window_focus(open).as_deref(), Some("Cancel"));
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle_open();
+    assert!(h.app.project_path.is_none() && h.app.files.dialog.is_none(), "Enter on Cancel");
     // from the field it opens
-    let field = h.node("../../fixtures/demo-song.rawdawg").expect("the path field");
-    h.click_at(field.center(), egui::PointerButton::Primary);
-    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_type(open, &demo);
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle_open();
     assert!(h.app.project_path.as_ref().is_some_and(|p| p.ends_with("demo-song.rawdawg")));
     // Rename keeps its own focus: opening it while Save As is pending does not steal that flag
     h.app.files.rename = Some("Song".into());
@@ -8513,7 +9565,7 @@ fn save_as_opens_a_window_of_its_own_and_saves_where_the_user_browsed() {
     assert_eq!(h.window(id).unwrap().0.window_level, Some(egui::WindowLevel::AlwaysOnTop), "back above when rawDAWg is used again");
     assert!(h.windows.borrow().commands.get(&id).is_some_and(|c| c.contains(&egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark))), "its title bar is asked to be dark");
     // it starts in the open project's folder, named after the project, and lists what is there
-    assert_eq!(h.app.files.save_as.dir, music);
+    assert_eq!(h.app.files.save_as.browser.dir, music);
     assert_eq!(h.app.files.save_as.name, "Current");
     let texts = h.window_texts(id);
     for t in ["Drafts", "Old.rawdawg", "Current.rawdawg", "notes.txt", "folder", "project", "file", "Music"] {
@@ -8527,11 +9579,11 @@ fn save_as_opens_a_window_of_its_own_and_saves_where_the_user_browsed() {
     // into a folder and back up
     h.window_double_click(id, "Drafts");
     h.settle_save_as();
-    assert_eq!(h.app.files.save_as.dir, music.join("Drafts"));
+    assert_eq!(h.app.files.save_as.browser.dir, music.join("Drafts"));
     assert!(h.window_texts(id).iter().any(|t| t == "This folder is empty"));
     h.window_click(id, "Up");
     h.settle_save_as();
-    assert_eq!(h.app.files.save_as.dir, music);
+    assert_eq!(h.app.files.save_as.browser.dir, music);
     // hidden entries on request
     h.window_click(id, "Show hidden");
     assert!(h.window_texts(id).iter().any(|t| t == ".hidden-stuff"));
@@ -8544,7 +9596,7 @@ fn save_as_opens_a_window_of_its_own_and_saves_where_the_user_browsed() {
     assert!(h.window_texts(id).iter().any(|t| *t == format!("Creates {}", target.display())));
     // a file is not something to pick
     h.window_click(id, "notes.txt");
-    assert_eq!(h.app.files.save_as.selected.as_ref(), Some(&music.join("Old.rawdawg")), "the file was not selected");
+    assert_eq!(h.app.files.save_as.browser.selected.as_ref(), Some(&music.join("Old.rawdawg")), "the file was not selected");
     h.window_click(id, "Save");
     assert!(target.join("project.json").is_file());
     assert_eq!(h.app.project_path.as_deref(), Some(target.as_path()));
@@ -9118,7 +10170,7 @@ fn save_as_makes_new_folders_moves_with_the_keys_and_remembers_where_it_saved() 
     open_save_as_from_the_menu(&mut h);
     // while the name has the keyboard, the arrow keys stay in it
     h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
-    assert!(h.app.files.save_as.selected.is_none(), "the list did not take the key");
+    assert!(h.app.files.save_as.browser.selected.is_none(), "the list did not take the key");
     // New folder: a name Windows refuses is explained, an existing one too, then it is made
     h.window_click(id, "New folder");
     assert!(h.app.files.save_as.new_folder.as_deref() == Some("New folder"));
@@ -9133,7 +10185,7 @@ fn save_as_makes_new_folders_moves_with_the_keys_and_remembers_where_it_saved() 
     h.window_click(id, "Create");
     h.settle_save_as();
     assert!(music.join("Mixes").is_dir());
-    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Mixes").as_path()), "the new folder is selected");
+    assert_eq!(h.app.files.save_as.browser.selected.as_deref(), Some(music.join("Mixes").as_path()), "the new folder is selected");
     assert!(h.app.files.save_as.new_folder.is_none());
     // Escape gives up naming a folder before it closes the window
     h.window_click(id, "New folder");
@@ -9143,23 +10195,23 @@ fn save_as_makes_new_folders_moves_with_the_keys_and_remembers_where_it_saved() 
     // the keys: Down and Up walk folders and projects (files are skipped), a project gives its name
     h.window_click(id, "Drafts");
     h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
-    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Mixes").as_path()));
+    assert_eq!(h.app.files.save_as.browser.selected.as_deref(), Some(music.join("Mixes").as_path()));
     h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
     h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
-    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Old.rawdawg").as_path()));
+    assert_eq!(h.app.files.save_as.browser.selected.as_deref(), Some(music.join("Old.rawdawg").as_path()));
     assert_eq!(h.app.files.save_as.name, "Old");
     h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
-    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Old.rawdawg").as_path()), "notes.txt is not picked");
+    assert_eq!(h.app.files.save_as.browser.selected.as_deref(), Some(music.join("Old.rawdawg").as_path()), "notes.txt is not picked");
     h.window_key(id, egui::Key::ArrowUp, egui::Modifiers::NONE);
     h.window_key(id, egui::Key::ArrowUp, egui::Modifiers::NONE);
-    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Mixes").as_path()));
+    assert_eq!(h.app.files.save_as.browser.selected.as_deref(), Some(music.join("Mixes").as_path()));
     // Enter opens the selected folder, Backspace goes back up
     h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
     h.settle_save_as();
-    assert_eq!(h.app.files.save_as.dir, music.join("Mixes"));
+    assert_eq!(h.app.files.save_as.browser.dir, music.join("Mixes"));
     h.window_key(id, egui::Key::Backspace, egui::Modifiers::NONE);
     h.settle_save_as();
-    assert_eq!(h.app.files.save_as.dir, music);
+    assert_eq!(h.app.files.save_as.browser.dir, music);
     // with nothing selected, Enter saves the typed name there
     h.app.files.save_as.name = "Keyed".into();
     h.window_key(id, egui::Key::Enter, egui::Modifiers::NONE);
@@ -9168,13 +10220,13 @@ fn save_as_makes_new_folders_moves_with_the_keys_and_remembers_where_it_saved() 
     // a new project starts where the last Save As went
     h.app.new_project();
     open_save_as_from_the_menu(&mut h);
-    assert_eq!(h.app.files.save_as.dir, music, "the remembered folder");
+    assert_eq!(h.app.files.save_as.browser.dir, music, "the remembered folder");
     h.window_key(id, egui::Key::Escape, egui::Modifiers::NONE);
     // a remembered folder that is gone: the listing finds out, Save As goes to the documents folder
     h.app.prefs.last_save_folder = Some(music.join("gone"));
     open_save_as_from_the_menu(&mut h);
-    assert_ne!(h.app.files.save_as.dir, music.join("gone"));
-    assert!(h.app.files.save_as.listing.as_ref().is_some_and(|l| l.error.is_none()), "{:?}", h.app.files.save_as.listing);
+    assert_ne!(h.app.files.save_as.browser.dir, music.join("gone"));
+    assert!(h.app.files.save_as.browser.listing.as_ref().is_some_and(|l| l.error.is_none()), "{:?}", h.app.files.save_as.browser.listing);
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }
 
@@ -9192,7 +10244,7 @@ fn the_save_as_list_keeps_the_selected_row_in_view() {
     for _ in 0..50 {
         h.window_key(id, egui::Key::ArrowDown, egui::Modifiers::NONE);
     }
-    assert_eq!(h.app.files.save_as.selected.as_deref(), Some(music.join("Folder 49").as_path()));
+    assert_eq!(h.app.files.save_as.browser.selected.as_deref(), Some(music.join("Folder 49").as_path()));
     assert!(h.window_node(id, "Folder 49").is_some(), "the selected row was scrolled into view");
     assert!(h.window_node(id, "Drafts").is_none(), "the top of the list scrolled away");
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
@@ -9215,7 +10267,7 @@ fn behind_the_replace_question_the_browser_takes_no_keys_and_nothing_else_saves(
     h.window_click_at(id, heading.center(), 1);
     for key in [egui::Key::Backspace, egui::Key::ArrowDown, egui::Key::ArrowUp, egui::Key::Enter] {
         h.window_key(id, key, egui::Modifiers::NONE);
-        assert_eq!(h.app.files.save_as.dir, music, "{key:?} did not move the browser behind the question");
+        assert_eq!(h.app.files.save_as.browser.dir, music, "{key:?} did not move the browser behind the question");
         assert!(h.app.files.save_as.confirm.as_ref().is_some_and(|c| c.check.target == old), "{key:?}: the question stands");
     }
     assert!(!music.parent().unwrap().join("Old.rawdawg").exists(), "nothing was saved in the parent folder");
@@ -9328,7 +10380,7 @@ fn use_a_free_name_keeps_the_folder_that_was_typed() {
     let mut h = Harness::new(None);
     h.app.save_project_as(music.join("Current"));
     open_save_as_from_the_menu(&mut h);
-    assert_eq!(h.app.files.save_as.dir, music);
+    assert_eq!(h.app.files.save_as.browser.dir, music);
     // a relative path into a folder below: the free name is the one in that folder, kept there
     h.app.files.save_as.name = "Drafts/Old".into();
     h.window_click(id, "Use “Old 2”");
@@ -9500,6 +10552,39 @@ fn while_a_save_as_writes_nothing_dismisses_it_or_switches_projects() {
 }
 
 #[test]
+fn keys_of_the_frame_a_save_as_finishes_in_do_not_reach_the_saved_project() {
+    let music = save_as_fixture("keys-as-save-ends");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    add_note(&mut h, 0);
+    add_note(&mut h, 240);
+    open_save_as_from_the_menu(&mut h);
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, "Held");
+    release.send(()).unwrap();
+    // the worker has answered; no frame has taken its answer yet
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !h.app.files.save_job.as_ref().is_some_and(|j| j.worker_ended()) {
+        assert!(std::time::Instant::now() < until, "the save did not end");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let (notes, revision, depth) = (h.lane_notes(), h.app.history.revision(), h.app.history.undo_len());
+    // one main-window frame: the save's answer is taken in it, and it carries Ctrl+Z
+    h.key_event(egui::Key::Z, true, false, egui::Modifiers::CTRL);
+    let held = music.join("Held.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(held.as_path()), "the save finished in that frame: {}", h.app.status_line);
+    assert!(h.app.files.dialog.is_none() && h.app.files.save_job.is_none());
+    assert_eq!(h.lane_notes(), notes, "a Ctrl+Z of a frame that began with the main window held undid nothing");
+    assert_eq!((h.app.history.revision(), h.app.history.undo_len(), h.app.history.is_dirty()), (revision, depth, false), "the saved project's history as saved");
+    // from the next frame on the main window takes its shortcuts again
+    h.key_event(egui::Key::Z, false, false, egui::Modifiers::CTRL);
+    h.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes().len(), notes.len() - 1, "the next Ctrl+Z undoes");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
 fn a_save_as_that_finishes_in_another_project_session_leaves_that_project_alone() {
     let music = save_as_fixture("stale-session");
     let mut h = Harness::new(None);
@@ -9570,11 +10655,11 @@ fn while_a_save_as_writes_the_project_is_held_as_it_is() {
     assert_eq!(h.app.project.assets.len(), assets + 1, "the drop is taken now");
     // Save As does not start while an edit gesture is open
     open_save_as_from_the_menu(&mut h);
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.app.files.save_as.name = "Mid-gesture".into();
     h.window_click(super::save_as::viewport_id(), "Save");
     assert!(h.app.files.save_job.is_none() && h.app.files.error.as_deref().is_some_and(|e| e.starts_with("Finish the edit first")));
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     // ... nor while a recording runs (it would change the project halfway)
     let (pid, cid) = (h.app.project.patterns[0].id, h.app.project.channels[0].id);
     let tempo = h.app.project.tempo_map().unwrap();
@@ -9615,7 +10700,7 @@ fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() 
     let synth = *h.app.synth_mirrors.keys().next().expect("the synth channel");
     let before = h.app.project.instance(synth).unwrap().state.clone();
     h.app.request_open(old.clone());
-    click(&mut h, "Save and open");
+    answer(&mut h, "Save and open");
     assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
     h.settle_save_as();
     let release = gated_saves(&mut h);
@@ -9630,9 +10715,51 @@ fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() 
     assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()), "the project is not left with the change unsaved");
     assert_eq!(h.app.history.undo_len(), depth + 1, "the controller's change is in it");
     assert!(h.app.midi_dirty.is_empty() && h.app.history.is_dirty());
-    assert_eq!(h.app.files.open_prompt.as_deref(), Some(old.as_path()), "asked again");
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(old.as_path()), "asked again");
     assert!(h.drawn_texts().iter().any(|t| t.starts_with("Changes came in while saving")));
-    click(&mut h, "Save and open");
+    // the question asked again takes the care the first one took: a click on Discard and open
+    // right after it appeared answers nothing, Cancel has the keyboard, and Enter on Discard
+    // and open (Tab to it) answers no
+    let kept = |h: &mut Harness, why: &str| {
+        assert_eq!((h.app.project_path.as_deref(), h.app.history.is_dirty()), (Some(first.as_path()), true), "{why}");
+        assert!(!locked(&old), "{why}");
+    };
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel"), "Cancel has the keyboard");
+    click(&mut h, "Discard and open");
+    kept(&mut h, "a click before the answers were armed");
+    assert!(h.app.files.open_prompt.is_some(), "still asked");
+    click(&mut h, "Cancel");
+    assert!(h.app.files.open_prompt.is_none());
+    let shift_tab = |h: &mut Harness| {
+        h.key_event(egui::Key::Tab, true, false, egui::Modifiers::SHIFT);
+        h.key_event(egui::Key::Tab, false, false, egui::Modifiers::SHIFT);
+        h.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    };
+    h.app.request_open(old.clone());
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel"), "asked afresh: Cancel has the keyboard again");
+    shift_tab(&mut h);
+    assert_eq!(h.main_focus().as_deref(), Some("Discard and open"));
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    kept(&mut h, "Enter on Discard and open");
+    assert!(h.app.files.open_prompt.is_none(), "Enter answered no");
+    // and Enter on Save and open saves nothing
+    let on_disk = std::fs::read(first.join("project.json")).unwrap();
+    h.app.request_open(old.clone());
+    for _ in 0..(super::file_window::QUESTION_READY_AFTER * 60.0) as usize + 4 {
+        h.frame(vec![]);
+    }
+    shift_tab(&mut h);
+    shift_tab(&mut h);
+    assert_eq!(h.main_focus().as_deref(), Some("Save and open"));
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    kept(&mut h, "Enter on Save and open");
+    assert_eq!(std::fs::read(first.join("project.json")).unwrap(), on_disk, "nothing was saved");
+    assert!(h.app.files.open_prompt.is_none(), "Enter answered no");
+    h.app.request_open(old.clone());
+    answer(&mut h, "Save and open");
     assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
     let saved = rawdawg_project::load_project_dir(&first).unwrap();
     assert_ne!(saved.instance(synth).unwrap().state, before, "saved with the change");
@@ -9642,7 +10769,7 @@ fn edits_that_came_in_while_saving_are_asked_about_before_leaving_the_project() 
     h.app.synth_mirrors.get_mut(&synth).unwrap().set_param(attack, 0.6);
     h.app.midi_dirty.insert(synth, std::time::Instant::now());
     h.app.request_open(first.clone());
-    assert_eq!(h.app.files.open_prompt.as_deref(), Some(first.as_path()), "asked first");
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(first.as_path()), "asked first");
     assert_eq!(h.app.project_path.as_deref(), Some(old.as_path()));
     // "Save and close": a plugin window edits while Save As writes the project
     let mut h = Harness::new(None);
@@ -9704,11 +10831,11 @@ fn edits_still_in_flight_wait_for_a_save_as_instead_of_being_lost() {
     // the pass ends (playback stops) while another edit's drag holds the history: kept, and
     // written once the drag is done (only then reported)
     h.app.automation.test_transport = Some((false, plen / 2));
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert!(super::automation::capture_in_progress(&h.app), "kept while it cannot be written");
     assert!(!h.app.status_line.starts_with("Automation written"));
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert!(!super::automation::capture_in_progress(&h.app));
     assert!(h.app.status_line.starts_with("Automation written"), "{}", h.app.status_line);
@@ -9751,11 +10878,11 @@ fn edits_still_in_flight_wait_for_a_save_as_instead_of_being_lost() {
     h.app.plugin_editor_edits.insert(hosted, std::time::Instant::now() - crate::plugins::EDITOR_COMMIT_AFTER);
     let synth = *h.app.synth_mirrors.keys().next().unwrap();
     h.app.midi_dirty.insert(synth, std::time::Instant::now() - std::time::Duration::from_secs(5));
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert!(h.app.plugin_editor_edits.contains_key(&hosted) && h.app.project.instance(hosted).unwrap().state == stored, "the plugin edit waits for the drag");
     assert!(h.app.midi_dirty.contains_key(&synth), "so does the controller's change");
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert!(h.app.plugin_editor_edits.is_empty() && !h.app.midi_dirty.contains_key(&synth));
     assert_ne!(h.app.project.instance(hosted).unwrap().state, stored);
@@ -10298,14 +11425,27 @@ fn opening_a_project_an_interrupted_replace_left_missing_says_where_its_copies_a
         h.node("Left over from an interrupted Save As").is_some() && [&aside, &copy].iter().all(|d| texts.iter().any(|t| t.contains(&d.display().to_string())))
     };
     // File › Open › Recent: the open fails, and says where the copies are
-    h.app.files.dialog = Some(super::project_files::FileDialog::Open);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    let recent = h.drawn_nodes().into_iter().find(|(t, _)| *t == song.display().to_string()).map(|(_, r)| r).expect("the Recent entry");
-    h.click_at(recent.center(), egui::PointerButton::Primary);
+    let open = super::open_window::viewport_id();
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_double_click(open, "Old");
+    h.settle_open();
     assert!(h.app.status_line.starts_with("Could not open"), "{}", h.app.status_line);
+    // the Open window gives way to the notice (a window of the main window, behind it otherwise)
+    assert!(h.app.files.dialog.is_none() && h.window(open).is_none(), "the Open window closed for the notice");
     assert!(listed(&mut h), "the notice lists both copies");
     assert!(aside.is_dir() && copy.is_dir() && !song.exists(), "nothing moved");
+    // with that notice not answered yet, another choice that fails is said in the Open window,
+    // which stays for correcting it: the notice was there before and is not news
+    h.app.show_open_window();
+    h.settle_open();
+    type_and_enter(&mut h, open, "Nothing here");
+    h.settle_open();
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "the window stays");
+    assert!(h.window_texts(open).iter().any(|t| t.starts_with("Could not open")), "{:?}", h.window_texts(open));
+    assert_eq!(h.app.files.open.text, "Nothing here");
+    h.window_close(open);
+    assert!(listed(&mut h), "the notice is still there");
     drop(h);
     // started on it, also on its manifest or marker file
     for start in [song.clone(), song.join("project.json"), song.join("project.rawdawg")] {
@@ -10345,6 +11485,8 @@ fn a_save_as_holds_every_other_save_and_project_switch_until_its_old_project_is_
     assert!(h.app.status_line.contains("wait until the save is done"), "{}", h.app.status_line);
     h.app.request_open(music.join("Old.rawdawg"));
     h.app.new_project();
+    h.app.show_open_window();
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "File › Open… does not start meanwhile");
     assert_eq!(h.app.project_path.as_deref(), Some(current.as_path()), "no project switch");
     assert!(h.app.history.is_held(), "the project is held");
     // closing waits for it, then closes
@@ -10611,6 +11753,1817 @@ fn save_as_rescues_the_edits_of_a_project_opened_through_a_link_whose_folder_wen
     let saved = rawdawg_project::load_project_dir(&rescued).unwrap();
     assert_eq!(saved.patterns[0].lanes[0].notes.len(), notes, "the edits are in the rescued project");
     assert!(!h.app.history.is_dirty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---- File › Open in a window of its own (ADR 0013)
+
+/// File › Open… from the main window's menu.
+fn open_window_from_the_menu(h: &mut Harness) {
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let item = h.node("Open…").expect("Open… in the File menu");
+    h.click_at(item.center(), egui::PointerButton::Primary);
+    h.settle_open();
+}
+
+/// The Open window, shown and settled, then `how` (a choice in it), settled again.
+fn choose_in_open_window(h: &mut Harness, how: impl FnOnce(&mut Harness, egui::ViewportId)) {
+    let open = super::open_window::viewport_id();
+    h.app.show_open_window();
+    h.settle_open();
+    how(h, open);
+    h.settle_open();
+}
+
+/// Type into the Open window's field (it has the keyboard when the window opens) and press Enter.
+fn type_and_enter(h: &mut Harness, open: egui::ViewportId, text: &str) {
+    h.window_type(open, text);
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+}
+
+/// A press and release at `at` in an OS window, at once: no pause before it, as the later
+/// clicks of a double click come.
+fn fast_click(h: &mut Harness, id: egui::ViewportId, at: egui::Pos2) {
+    for e in [
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ] {
+        h.in_window_now(id, vec![e]);
+    }
+}
+
+/// Give a widget of an OS window the keyboard, as a screen reader (or Tab) does.
+fn focus_in_window(h: &mut Harness, id: egui::ViewportId, label: &str) {
+    let node = h.window_node_id(id, label).unwrap_or_else(|| panic!("{label:?} not drawn"));
+    h.in_window(
+        id,
+        vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_node: node,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })],
+    );
+    assert_eq!(h.window_focus(id).as_deref(), Some(label));
+}
+
+/// What an OS window draws now, without waiting for its worker threads (one held by the test).
+fn window_texts_now(h: &mut Harness, id: egui::ViewportId) -> Vec<String> {
+    h.ctx.enable_accesskit();
+    h.frame(vec![]);
+    let nodes = h.windows.borrow().nodes.get(&id).cloned().unwrap_or_default();
+    nodes.iter().flat_map(|n| n.label().into_iter().chain(n.value()).map(str::to_owned).collect::<Vec<_>>()).collect()
+}
+
+/// Every file and folder under `root` with its size and modification time. Each entry's own
+/// metadata, not the listing's: on Windows (NTFS) the times a folder listing reports are copies
+/// in the parent folder's index, brought up to date lazily, so a read of a folder written to
+/// earlier can change them in a later listing although nothing was written.
+fn tree_snapshot(root: &std::path::Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let meta = std::fs::symlink_metadata(e.path()).unwrap();
+            out.push((e.path(), if meta.is_dir() { 0 } else { meta.len() }, meta.modified().ok()));
+            if meta.is_dir() {
+                todo.push(e.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn open_window_is_a_window_of_its_own_and_starts_where_the_projects_are() {
+    let music = save_as_fixture("open-start");
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    // nothing known yet: the documents folder
+    open_window_from_the_menu(&mut h);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    let (builder, class) = h.window(open).expect("Open drew its own window");
+    assert!(class == egui::ViewportClass::Immediate);
+    assert_eq!(builder.title.as_deref(), Some("Open project"));
+    assert_eq!(builder.inner_size, Some(super::file_window::SIZE));
+    assert_eq!(builder.min_inner_size, Some(egui::vec2(520.0, 340.0)));
+    assert_eq!((builder.taskbar, builder.window_type), (Some(false), Some(egui::X11WindowType::Dialog)));
+    assert_eq!(builder.position, Some(MAIN_WINDOW_AT + egui::vec2(W, H) / 2.0 - super::file_window::SIZE / 2.0));
+    assert_eq!(builder.window_level, Some(egui::WindowLevel::AlwaysOnTop));
+    assert!(h.windows.borrow().commands.get(&open).is_some_and(|c| c.contains(&egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark))), "its title bar is asked to be dark");
+    assert_eq!(h.app.files.open.browser.dir, super::file_browser::documents_folder());
+    assert!(h.app.files.open.text.is_empty() && h.app.files.open.browser.selected.is_none(), "nothing chosen yet");
+    h.window_type(open, "typed");
+    assert_eq!(h.app.files.open.text, "typed", "the field has the keyboard when the window opens");
+    h.other_app_takes_focus();
+    assert_eq!(h.window(open).unwrap().0.window_level, Some(egui::WindowLevel::Normal), "an ordinary window while another app is used");
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
+    // the folder of the last Save As
+    h.app.prefs.last_save_folder = Some(music.join("Drafts"));
+    open_window_from_the_menu(&mut h);
+    assert_eq!(h.app.files.open.browser.dir, music.join("Drafts"));
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
+    // rather the folder of the most recent project
+    h.app.prefs.recent_projects = vec![music.join("Old.rawdawg")];
+    open_window_from_the_menu(&mut h);
+    assert_eq!(h.app.files.open.browser.dir, music);
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
+    // a remembered folder that is gone: the documents folder instead
+    h.app.prefs.recent_projects = vec![music.join("gone").join("Lost.rawdawg")];
+    open_window_from_the_menu(&mut h);
+    assert_eq!(h.app.files.open.browser.dir, super::file_browser::documents_folder());
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
+    // a project that is open: its folder, whatever is remembered
+    std::fs::create_dir_all(music.join("Mixes")).unwrap();
+    let deep = saved_song(&music.join("Mixes"), "Deep", 1, 3);
+    assert_eq!(h.app.request_open(deep.clone()), super::project_files::OpenRequest::Opened);
+    h.app.prefs.recent_projects = vec![music.join("Old.rawdawg")];
+    open_window_from_the_menu(&mut h);
+    assert_eq!(h.app.files.open.browser.dir, music.join("Mixes"));
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    // the screenshot preset opens the same window
+    let mut preset = Harness::with_preset(None, Some("open-dialog"));
+    preset.settle_open();
+    assert!(preset.app.files.dialog == Some(super::project_files::FileDialog::Open) && preset.window(open).is_some());
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn open_window_browses_folders_lists_files_without_taking_them_and_writes_nothing() {
+    let music = save_as_fixture("open-browse");
+    let root = music.parent().unwrap().to_path_buf();
+    let song = saved_song(&music, "Song", 2, 3);
+    saved_song(&music.join("Drafts"), "Sketch", 1, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    assert_eq!(h.app.request_open(song.clone()), super::project_files::OpenRequest::Opened);
+    let before = tree_snapshot(&root);
+    open_window_from_the_menu(&mut h);
+    let texts = h.window_texts(open);
+    for shown in ["Drafts", "Old.rawdawg", "Song.rawdawg", "notes.txt", "Project:", "Open", "Cancel", "Up", "Refresh", "Show hidden"] {
+        assert!(texts.iter().any(|t| t == shown), "{shown:?} not drawn: {texts:?}");
+    }
+    assert!(!texts.iter().any(|t| t == ".hidden-stuff" || t == "New folder"), "{texts:?}");
+    // while the field has the keyboard, the arrow keys stay in it
+    h.window_key(open, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert!(h.app.files.open.browser.selected.is_none(), "the list did not take the key");
+    h.window_click(open, "Show hidden");
+    assert!(h.window_texts(open).iter().any(|t| t == ".hidden-stuff"));
+    // a file is listed and takes no click
+    h.window_double_click(open, "notes.txt");
+    h.settle_open();
+    assert!(h.app.files.open.browser.selected.is_none() && h.app.files.open.text.is_empty() && h.app.files.dialog.is_some());
+    // a folder: a click selects it (and names nothing), a double click goes into it
+    h.window_click(open, "Drafts");
+    assert_eq!(h.app.files.open.browser.selected.as_deref(), Some(music.join("Drafts").as_path()));
+    assert!(h.app.files.open.text.is_empty(), "a folder is not a project to open");
+    h.window_double_click(open, "Drafts");
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, music.join("Drafts"));
+    assert!(h.window_texts(open).iter().any(|t| t == "Sketch.rawdawg"));
+    h.window_click(open, "Up");
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, music);
+    // the path above the list
+    h.window_click(open, &root.file_name().unwrap().to_string_lossy());
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, root);
+    h.window_double_click(open, "Music");
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, music);
+    // the keys, now that the field has let go of the keyboard: Down, Enter into a folder, Backspace up
+    h.window_key(open, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.open.browser.selected.as_deref(), Some(music.join(".hidden-stuff").as_path()));
+    h.window_key(open, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.open.browser.selected.as_deref(), Some(music.join("Drafts").as_path()));
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, music.join("Drafts"), "Enter on a folder goes into it");
+    h.window_key(open, egui::Key::Backspace, egui::Modifiers::NONE);
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, music);
+    // Enter with nothing typed and nothing chosen does nothing
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(!h.app.files.open.busy() && h.app.files.dialog.is_some() && h.app.files.error.is_none());
+    h.window_click(open, "Refresh");
+    h.settle_open();
+    h.window_click(open, "Cancel");
+    assert!(h.app.files.dialog.is_none());
+    assert_eq!(h.app.project_path.as_deref(), Some(song.as_path()));
+    // looking around wrote nothing: no folder, no file, no change
+    assert_eq!(tree_snapshot(&root), before);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn open_window_opens_a_project_by_double_click_button_enter_name_or_path() {
+    let music = save_as_fixture("open-ways");
+    let song = saved_song(&music, "Song", 2, 3);
+    let other = saved_song(&music, "Other", 1, 3);
+    let deep = saved_song(&music.join("Mixes"), "Deep", 3, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects = vec![music.join("Old.rawdawg")];
+    let opened = |h: &mut Harness, dir: &std::path::Path, how: &str| {
+        assert_eq!(h.app.project_path.as_deref(), Some(dir), "{how}: {:?}", h.app.files.error);
+        assert!(h.app.files.dialog.is_none() && h.window(open).is_none(), "{how}: the window closed");
+        assert!(locked(dir), "{how}: opened with its lock");
+        assert_eq!(h.app.prefs.recent_projects.first().map(PathBuf::as_path), Some(dir), "{how}: remembered");
+        assert!(!h.app.history.is_dirty());
+    };
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "Song.rawdawg"));
+    opened(&mut h, &song, "a double click");
+    assert_eq!(note_count(&h), 2);
+    choose_in_open_window(&mut h, |h, open| {
+        h.window_click(open, "Other.rawdawg");
+        assert_eq!(h.app.files.open.text, "Other.rawdawg", "a click on a project names it");
+        assert!(h.window_texts(open).iter().any(|t| *t == format!("Opens {}", other.display())));
+        assert_eq!(h.app.project_path.as_deref(), Some(song.as_path()), "a click alone opens nothing");
+        h.window_click(open, "Open");
+    });
+    opened(&mut h, &other, "Open");
+    assert!(!locked(&song), "the project left is let go");
+    choose_in_open_window(&mut h, |h, open| {
+        h.window_click(open, "Song.rawdawg");
+        h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    });
+    opened(&mut h, &song, "Enter in the list");
+    choose_in_open_window(&mut h, |h, open| type_and_enter(h, open, "Other"));
+    opened(&mut h, &other, "its name");
+    choose_in_open_window(&mut h, |h, open| type_and_enter(h, open, "Song.rawdawg"));
+    opened(&mut h, &song, "its folder's name");
+    choose_in_open_window(&mut h, |h, open| type_and_enter(h, open, "Mixes/Deep"));
+    opened(&mut h, &deep, "a relative path");
+    // (the window starts in Mixes now)
+    choose_in_open_window(&mut h, |h, open| type_and_enter(h, open, "../Song"));
+    opened(&mut h, &song, "a path through the folder above");
+    choose_in_open_window(&mut h, |h, open| type_and_enter(h, open, &other.display().to_string()));
+    opened(&mut h, &other, "an absolute path");
+    choose_in_open_window(&mut h, |h, open| type_and_enter(h, open, "Song.rawdawg/project.json"));
+    opened(&mut h, &song, "its project.json");
+    assert!(other.join("project.rawdawg").is_file(), "the marker a save writes");
+    choose_in_open_window(&mut h, |h, open| type_and_enter(h, open, "Other.rawdawg/project.rawdawg"));
+    opened(&mut h, &other, "its marker file");
+    // a folder typed is a place to go: nothing opens, the field is free for the next name
+    choose_in_open_window(&mut h, |h, open| type_and_enter(h, open, "Mixes"));
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    assert_eq!(h.app.files.open.browser.dir, music.join("Mixes"));
+    assert!(h.app.files.open.text.is_empty() && h.app.files.error.is_none());
+    assert_eq!(h.app.project_path.as_deref(), Some(other.as_path()));
+    type_and_enter(&mut h, open, "Deep");
+    h.settle_open();
+    opened(&mut h, &deep, "a name in the folder gone to");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn open_window_hands_a_held_or_crashed_project_to_the_notices_of_the_main_window() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-notices-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    let held = saved_song(&root, "Held", 1, 3);
+    foreign_lock(&held);
+    let crashed = saved_song(&root, "Crashed", 1, 3);
+    crash_autosave(&crashed, 2);
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects = vec![a.clone()];
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "Held.rawdawg"));
+    assert_eq!(h.app.project_path.as_deref(), Some(held.as_path()));
+    assert!(h.app.files.read_only.is_some() && h.app.files.lock.is_none(), "read-only: another rawDAWg holds it");
+    assert!(h.node("Project is open elsewhere").is_some(), "the notice, in the main window");
+    click(&mut h, "Stay read-only");
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "Crashed.rawdawg"));
+    assert_eq!(h.app.project_path.as_deref(), Some(crashed.as_path()));
+    assert!(!h.app.files.recovery.is_empty());
+    assert!(h.node("Recover unsaved changes?").is_some(), "the recovery offer, in the main window");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn open_window_closes_without_opening_by_escape_its_close_button_cancel_and_from_the_main_window() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    saved_song(&root, "B", 2, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    let session = h.app.session;
+    let closed = |h: &mut Harness, how: &str| {
+        h.frame(vec![]);
+        assert!(h.app.files.dialog.is_none() && h.window(open).is_none(), "{how}");
+        assert_eq!((h.app.project_path.as_deref(), h.app.session), (Some(a.as_path()), session), "{how}: nothing opened");
+        assert!(locked(&a) && !h.drawn_texts().iter().any(|t| t == "Choose a project in the Open window."), "{how}");
+    };
+    // (each time with a project chosen, so that only the way out decides)
+    let choose = |h: &mut Harness| {
+        open_window_from_the_menu(h);
+        h.window_click(open, "B.rawdawg");
+        assert_eq!(h.app.files.open.text, "B.rawdawg");
+    };
+    choose(&mut h);
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
+    closed(&mut h, "Escape");
+    choose(&mut h);
+    h.window_close(open);
+    closed(&mut h, "the window's close button");
+    choose(&mut h);
+    h.window_click(open, "Cancel");
+    closed(&mut h, "Cancel");
+    choose(&mut h);
+    assert!(h.drawn_texts().iter().any(|t| t == "Choose a project in the Open window."));
+    click(&mut h, "Cancel Open");
+    closed(&mut h, "Cancel Open in the main window");
+    choose(&mut h);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    closed(&mut h, "Escape in the main window");
+    // the next time it starts with nothing chosen
+    open_window_from_the_menu(&mut h);
+    assert!(h.app.files.open.text.is_empty() && h.app.files.open.browser.selected.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn enter_in_a_file_windows_field_is_the_fields_alone_also_with_a_folder_selected() {
+    let music = save_as_fixture("field-enter");
+    let song = saved_song(&music, "Song", 2, 3);
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects = vec![music.join("Old.rawdawg")];
+    // Open: a folder selected in the list, then a name typed in the field and Enter: the name
+    // opens (the field gives the keyboard up on Enter, and the list must not take that Enter
+    // for the selected folder)
+    let open = super::open_window::viewport_id();
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_click(open, "Drafts");
+    assert_eq!(h.app.files.open.browser.selected.as_deref(), Some(music.join("Drafts").as_path()));
+    let field = h.window_node(open, "Project:").expect("the field's label").right_center() + egui::vec2(80.0, 0.0);
+    h.window_click_at(open, field, 1);
+    type_and_enter(&mut h, open, "Song");
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, music, "the list went nowhere");
+    assert_eq!(h.app.project_path.as_deref(), Some(song.as_path()), "{:?}", h.app.files.error);
+    // Save As: the same Enter saves in the folder shown, and the list stays in it
+    let save_as = super::save_as::viewport_id();
+    h.app.open_save_as();
+    h.settle_save_as();
+    h.window_click(save_as, "Drafts");
+    assert_eq!(h.app.files.save_as.browser.selected.as_deref(), Some(music.join("Drafts").as_path()));
+    let field = h.window_node(save_as, "Name:").expect("the field's label").right_center() + egui::vec2(80.0, 0.0);
+    h.window_click_at(save_as, field, 1);
+    h.window_key(save_as, egui::Key::A, egui::Modifiers::COMMAND);
+    h.window_type(save_as, "Copy");
+    h.window_key(save_as, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.app.files.save_as.browser.dir, music, "the list went nowhere");
+    assert!(music.join("Copy.rawdawg/project.json").is_file(), "{:?}", h.app.files.error);
+    assert!(h.app.files.dialog.is_none());
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_listed_or_recent_project_is_opened_by_its_own_path_and_says_so_when_it_is_none_any_more() {
+    let music = save_as_fixture("open-rows");
+    // (a name the field's reading of typed text would change: it trims)
+    let spaced = saved_song(&music, " Spaced", 1, 3);
+    let other = saved_song(&music, " Other one", 2, 3);
+    let emptied = saved_song(&music, "Emptied", 1, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects = vec![other.clone()];
+    choose_in_open_window(&mut h, |h, open| {
+        h.window_click(open, " Spaced.rawdawg");
+        h.window_click(open, "Open");
+    });
+    assert_eq!(h.app.project_path.as_deref(), Some(spaced.as_path()), "the row's own folder: {:?}", h.app.files.error);
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, " Other one"));
+    assert_eq!(h.app.project_path.as_deref(), Some(other.as_path()), "the recent project's own folder: {:?}", h.app.files.error);
+    // (a name Windows does not allow) a recent project whose path, read as typed text, would
+    // lose its last blank
+    #[cfg(unix)]
+    {
+        let trailing = music.join("Elsewhere").join("Trailing.rawdawg ");
+        std::fs::create_dir_all(music.join("Elsewhere")).unwrap();
+        std::fs::rename(saved_song(&music, "Trailing", 3, 3), &trailing).unwrap();
+        h.app.prefs.recent_projects = vec![trailing.clone()];
+        choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "Trailing.rawdawg "));
+        assert_eq!(h.app.project_path.as_deref(), Some(trailing.as_path()), "{:?}", h.app.files.error);
+        h.app.request_open(other.clone());
+    }
+    // a project that stopped being one after it was listed: the open says so, in the window;
+    // its folder is not gone into as if a folder had been chosen
+    h.app.show_open_window();
+    h.settle_open();
+    std::fs::remove_file(emptied.join("project.json")).unwrap();
+    h.window_double_click(open, "Emptied.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    assert_eq!(h.app.files.open.browser.dir, music, "not gone into");
+    assert!(h.window_texts(open).iter().any(|t| t.starts_with("Could not open")), "{:?}", h.window_texts(open));
+    assert_eq!(h.app.project_path.as_deref(), Some(other.as_path()), "the open project stays");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_held_enter_in_the_open_window_asks_about_unsaved_changes_once() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-held-enter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    saved_song(&root, "B", 2, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    add_note(&mut h, 960);
+    let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = lookups.clone();
+    h.app.files.open.resolve = std::sync::Arc::new(move |dir: &std::path::Path, typed: &str| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::file_browser::resolve_open(dir, typed)
+    });
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_type(open, "B");
+    // Enter pressed and held: the question appears, Cancel has the keyboard, and the key's
+    // repeats answer no at most; they do not ask again from the field
+    let enter = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
+    h.in_window(open, vec![enter(false)]);
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some(), "asked: {:?}", h.app.files.error);
+    for _ in 0..8 {
+        h.in_window(open, vec![enter(true)]);
+        h.settle_open();
+    }
+    assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1, "the held key asked again");
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
+    assert!(h.app.history.is_dirty() && h.app.files.dialog.is_some(), "nothing opened, saved or thrown away");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_lookup_in_the_open_window_that_stops_without_answering_says_so() {
+    let music = save_as_fixture("open-lookup-stops");
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects = vec![music.join("Old.rawdawg")];
+    h.app.files.open.resolve = std::sync::Arc::new(|_: &std::path::Path, _: &str| panic!("the lookup stops (a test: this panic is expected)"));
+    h.app.show_open_window();
+    h.settle_open();
+    type_and_enter(&mut h, open, "Old");
+    h.settle_open();
+    assert!(!h.app.files.open.busy(), "nothing waits for it");
+    assert!(h.window_texts(open).iter().any(|t| t == "The lookup stopped unexpectedly"), "{:?}", h.window_texts(open));
+    assert!(h.app.project_path.is_none() && h.app.files.dialog.is_some());
+    // and the window goes on: the same name, looked up properly, opens
+    h.app.files.open.resolve = std::sync::Arc::new(super::file_browser::resolve_open);
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Old.rawdawg").as_path()), "{:?}", h.app.files.error);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+/// A project's folder renamed to a name only its bytes tell apart (on Ubuntu a file name need
+/// not be UTF-8: the two names below read the same on screen).
+#[cfg(unix)]
+fn song_named_by_bytes(parent: &std::path::Path, bytes: &[u8], notes: usize) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let made = saved_song(parent, &format!("tmp-{notes}"), notes, 3);
+    let named = parent.join(std::ffi::OsStr::from_bytes(bytes));
+    std::fs::rename(&made, &named).unwrap();
+    named
+}
+
+/// (Ubuntu only: Windows file names are always readable text.)
+#[cfg(unix)]
+#[test]
+fn a_recent_or_listed_project_opens_by_its_own_path_also_when_another_reads_the_same() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-same-text-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let older = song_named_by_bytes(&root, b"Mix\xfe.rawdawg", 1);
+    let newer = song_named_by_bytes(&root, b"Mix\xff.rawdawg", 2);
+    assert_eq!(older.display().to_string(), newer.display().to_string(), "the two read the same");
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    // the newer one first in the recent list, as after opening both
+    h.app.prefs.recent_projects = vec![newer.clone(), older.clone()];
+    let rows = |h: &mut Harness, text: &str| {
+        let mut r: Vec<egui::Rect> = h.window_nodes(open).into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect();
+        r.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        r.dedup_by(|a, b| (a.top() - b.top()).abs() < 1.0);
+        r
+    };
+    let shown = older.file_name().unwrap().to_string_lossy().into_owned();
+    let stem = shown.trim_end_matches(".rawdawg").to_owned();
+    // a double click on the older recent row opens the older project
+    h.app.show_open_window();
+    h.settle_open();
+    let recent = rows(&mut h, &stem);
+    assert_eq!(recent.len(), 2, "two recent rows that read the same");
+    h.window_click_at(open, recent[1].center(), 2);
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(older.as_path()), "the row double-clicked: {:?}", h.app.files.error);
+    // a click on it, then Open, also opens that one
+    h.app.prefs.recent_projects = vec![newer.clone(), older.clone()];
+    h.app.request_open(newer.clone());
+    h.app.prefs.recent_projects = vec![newer.clone(), older.clone()];
+    h.app.show_open_window();
+    h.settle_open();
+    let recent = rows(&mut h, &stem);
+    h.window_click_at(open, recent[1].center(), 1);
+    assert_eq!(h.app.files.open.text, older.display().to_string());
+    h.window_click(open, "Open");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(older.as_path()), "the row clicked, then Open: {:?}", h.app.files.error);
+    // and in the list: the second of two rows that read the same, then Open
+    h.app.request_open(newer.clone());
+    h.app.show_open_window();
+    h.settle_open();
+    let listed = rows(&mut h, &shown);
+    assert_eq!(listed.len(), 2, "two listed rows that read the same");
+    let second = h.app.files.open.browser.visible().into_iter().filter(|e| e.name == shown).nth(1).unwrap().path;
+    h.window_click_at(open, listed[1].center(), 1);
+    h.window_click(open, "Open");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(second.as_path()), "the listed row clicked: {:?}", h.app.files.error);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_project_the_window_named_is_let_go_when_the_field_is_edited_or_another_folder_shown() {
+    let music = save_as_fixture("open-let-go");
+    let a = saved_song(&music, "A", 1, 3);
+    let b = saved_song(&music, "B", 2, 3);
+    let deep = saved_song(&music.join("Drafts"), "B", 3, 3);
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    // B clicked, then the field edited to A: the typed name opens, not the row clicked before
+    choose_in_open_window(&mut h, |h, open| {
+        h.window_click(open, "B.rawdawg");
+        h.window_click(open, "B.rawdawg");
+        let field = h.window_node(open, "Project:").expect("the field's label").right_center() + egui::vec2(80.0, 0.0);
+        h.window_click_at(open, field, 1);
+        h.window_key(open, egui::Key::A, egui::Modifiers::COMMAND);
+        type_and_enter(h, open, "A");
+    });
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "the typed name: {:?}", h.app.files.error);
+    // B clicked, then another folder shown (one with its own B): the name is one in that folder
+    h.app.request_open(b.clone());
+    choose_in_open_window(&mut h, |h, open| {
+        h.window_click(open, "A.rawdawg");
+        h.window_click(open, "B.rawdawg");
+        assert_eq!(h.app.files.open.text, "B.rawdawg");
+        h.window_double_click(open, "Drafts");
+        h.settle_open();
+        assert_eq!(h.app.files.open.text, "B.rawdawg", "the name stays in the field");
+        h.window_click(open, "Open");
+    });
+    assert_eq!(h.app.project_path.as_deref(), Some(deep.as_path()), "the B of the folder shown: {:?}", h.app.files.error);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+/// (Ubuntu: a link to a folder elsewhere; a project of the same name beside the link and beside
+/// the link's target.)
+#[cfg(unix)]
+#[test]
+fn a_typed_path_through_a_link_opens_the_project_the_system_finds_there() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (work, archive) = (root.join("work"), root.join("archive"));
+    std::fs::create_dir_all(archive.join("set")).unwrap();
+    let here = saved_song(&work, "Song", 1, 3);
+    let there = saved_song(&archive, "Song", 3, 3);
+    std::os::unix::fs::symlink(archive.join("set"), work.join("link")).unwrap();
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(here.clone());
+    choose_in_open_window(&mut h, |h, open| type_and_enter(h, open, "link/../Song.rawdawg"));
+    let opened = h.app.project_path.clone().expect("opened");
+    assert_eq!(std::fs::canonicalize(&opened).unwrap(), std::fs::canonicalize(&there).unwrap(), "{}: {:?}", opened.display(), h.app.files.error);
+    assert_eq!(note_count(&h), 3, "the project beside the link's target");
+    // and `link/..` alone goes into the target's parent
+    h.app.show_open_window();
+    h.settle_open();
+    type_and_enter(&mut h, open, &work.join("link").join("..").display().to_string());
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, std::fs::canonicalize(&archive).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (Ubuntu: `Mix` a link that loops, a project `Mix.rawdawg` beside it.) Typing `Mix` says that
+/// `Mix` cannot be looked up, and opens nothing: not the project beside it either.
+#[cfg(unix)]
+#[test]
+fn a_typed_name_that_cannot_be_looked_up_opens_no_other_project() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-lookup-error-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let here = saved_song(&root, "Here", 1, 3);
+    let mix = saved_song(&root, "Mix", 2, 3);
+    std::os::unix::fs::symlink(root.join("Mix"), root.join("Mix")).unwrap();
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(here.clone());
+    // with unsaved work: a lookup error is said before anything is asked
+    add_note(&mut h, 960);
+    let not_asked = |h: &mut Harness, why: &str| {
+        assert!(h.app.files.open_prompt.is_none(), "{why}: not asked about the unsaved work");
+        assert!(!h.window_texts(open).iter().any(|t| t.starts_with("Save “")), "{why}: no question drawn");
+        assert!(h.app.history.is_dirty(), "{why}: the work still unsaved");
+    };
+    h.app.show_open_window();
+    h.settle_open();
+    type_and_enter(&mut h, open, "Mix");
+    h.settle_open();
+    not_asked(&mut h, "Mix");
+    assert_eq!(h.app.project_path.as_deref(), Some(here.as_path()), "nothing opened");
+    assert!(!locked(&mix), "not the project beside it");
+    let error = h.app.files.error.clone().unwrap_or_default();
+    assert!(error.contains("cannot be looked up") && error.contains("Mix"), "{error:?}");
+    assert!(h.window_texts(open).contains(&error), "the window says why");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "and stays");
+    // a folder whose project file cannot be looked up (a link that loops) is not taken for a
+    // plain folder: typed, the window says why and keeps the text; listed, it is a project
+    // that is not opened from the list (a double click does not go into it either)
+    let odd = root.join("Odd.rawdawg");
+    std::fs::create_dir_all(&odd).unwrap();
+    std::os::unix::fs::symlink(odd.join("project.json"), odd.join("project.json")).unwrap();
+    h.app.files.open.text.clear();
+    type_and_enter(&mut h, open, "Odd.rawdawg");
+    h.settle_open();
+    let error = h.app.files.error.clone().unwrap_or_default();
+    assert!(error.contains("cannot be looked up") && error.contains("project.json"), "{error:?}");
+    assert_eq!((h.app.files.open.text.as_str(), h.app.files.open.browser.dir.as_path()), ("Odd.rawdawg", root.as_path()), "the text kept, not gone into");
+    not_asked(&mut h, "Odd.rawdawg");
+    // the same folder by its name without the suffix: the same error, also before any question
+    h.app.files.open.text.clear();
+    h.app.files.error = None;
+    type_and_enter(&mut h, open, "Odd");
+    h.settle_open();
+    let error = h.app.files.error.clone().unwrap_or_default();
+    assert!(error.contains("cannot be looked up") && error.contains("Odd.rawdawg") && error.contains("project.json"), "{error:?}");
+    assert_eq!((h.app.files.open.text.as_str(), h.app.files.open.browser.dir.as_path()), ("Odd", root.as_path()), "the text kept, not gone into");
+    not_asked(&mut h, "Odd");
+    h.app.files.open.text.clear();
+    h.app.files.error = None;
+    h.window_click(open, "Refresh");
+    h.settle_open();
+    h.window_double_click(open, "Odd.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, root, "not gone into from the list");
+    let error = h.app.files.error.clone().unwrap_or_default();
+    assert!(error.contains("is not opened from this list") && error.contains("could not be looked up"), "{error:?}");
+    not_asked(&mut h, "listed Odd.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(here.as_path()), "nothing opened");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Put another project (a new id) at `dir`, the one there moved aside, as a Save As from
+/// elsewhere or another program would.
+fn replace_with_another_project(dir: &std::path::Path) {
+    let aside = dir.with_extension("moved-away");
+    std::fs::rename(dir, &aside).unwrap();
+    let mut other = rawdawg_project::Project::new_default("Impostor", serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap());
+    other.revision = 9;
+    rawdawg_project::save_project_dir(dir, &other).unwrap();
+}
+
+#[test]
+fn a_listed_project_replaced_before_it_is_opened_is_refused_and_nothing_changes() {
+    let music = save_as_fixture("open-replaced");
+    let a = saved_song(&music, "A", 1, 3);
+    let b = saved_song(&music, "B", 2, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    let session = h.app.session;
+    let unchanged = |h: &mut Harness, notes: usize, what: &str| {
+        assert_eq!((h.app.project_path.as_deref(), h.app.session, note_count(h)), (Some(a.as_path()), session, notes), "{what}");
+        assert!(locked(&a) && h.app.files.lock.is_some() && h.app.files.read_only.is_none(), "{what}: A is still held");
+        assert!(!locked(&b), "{what}: the replacement is not held");
+        assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "{what}: the window stays");
+        let texts = h.window_texts(open);
+        assert!(texts.iter().any(|t| t.contains("another project is there now")), "{what}: {texts:?}");
+    };
+    // listed, then replaced, then double-clicked (the list is as it was read)
+    h.app.show_open_window();
+    h.settle_open();
+    replace_with_another_project(&b);
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    unchanged(&mut h, 1, "a clean project");
+    // with unsaved changes: listed, asked about, replaced meanwhile, then Discard and open
+    add_note(&mut h, 960);
+    let autosaves = vec![a.join("recovery").join("autosave-of-this-session.json")];
+    h.app.files.session_autosaves = autosaves.clone();
+    let undo = h.app.history.can_undo();
+    std::fs::remove_dir_all(&b).unwrap();
+    std::fs::remove_dir_all(b.with_extension("moved-away")).unwrap();
+    saved_song(&music, "B", 2, 3);
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some(), "asked first");
+    replace_with_another_project(&b);
+    h.window_click(open, "Discard and open");
+    h.settle_open();
+    unchanged(&mut h, 2, "Discard and open");
+    assert!(h.app.history.is_dirty() && h.app.history.can_undo() == undo, "the unsaved edit is still there");
+    assert_eq!(h.app.files.session_autosaves, autosaves, "and its autosaves");
+    // Save and open for a choice replaced while asked: the save is done (as asked), the open is
+    // refused, and the window says both
+    h.window_click(open, "Refresh");
+    h.settle_open();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some(), "asked first");
+    std::fs::remove_dir_all(b.with_extension("moved-away")).unwrap();
+    replace_with_another_project(&b);
+    h.window_click(open, "Save and open");
+    h.settle_open();
+    unchanged(&mut h, 2, "Save and open");
+    assert_eq!(rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len(), 2, "A was saved with its edit");
+    assert!(!h.app.history.is_dirty(), "and is clean");
+    assert!(h.window_texts(open).iter().any(|t| t.starts_with("Your project is saved.") && t.contains("another project is there now")), "{:?}", h.window_texts(open));
+    // a project listed afresh opens
+    h.window_click(open, "Refresh");
+    h.settle_open();
+    h.app.history.mark_saved();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(b.as_path()), "{:?}", h.app.files.error);
+    assert_eq!(h.app.project.name, "Impostor");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_listed_project_whose_file_could_not_be_read_is_not_opened_from_that_list() {
+    let music = save_as_fixture("open-unread-id");
+    let a = saved_song(&music, "A", 1, 3);
+    let b = music.join("B.rawdawg");
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(b.join("project.json"), "{ half written").unwrap();
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    h.app.show_open_window();
+    h.settle_open();
+    // a valid project put at B after the folder was read: the stale row does not open it
+    std::fs::remove_dir_all(&b).unwrap();
+    let mut other = rawdawg_project::Project::new_default("Arrived later", serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap());
+    other.revision = 2;
+    rawdawg_project::save_project_dir(&b, &other).unwrap();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "A stays open");
+    assert!(!locked(&b), "B was not taken");
+    assert!(h.window_texts(open).iter().any(|t| t.contains("is not opened from this list")), "{:?}", h.window_texts(open));
+    // read again, it is chosen afresh and opens
+    h.window_click(open, "Refresh");
+    h.settle_open();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(b.as_path()), "{:?}", h.app.files.error);
+    assert_eq!(h.app.project.name, "Arrived later");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_choice_replaced_while_its_save_as_runs_stays_refused_on_every_retry() {
+    let music = save_as_fixture("open-replaced-save-as");
+    let b = saved_song(&music, "B", 2, 3);
+    let open = super::open_window::viewport_id();
+    let attack = rawdawg_types::ParamId(rawdawg_synthesizer::params::AMP_ATTACK);
+    // a never-saved project, B chosen from the list, "Save and open": Save As first
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects.clear();
+    h.app.prefs.last_save_folder = Some(music.clone());
+    add_note(&mut h, 0);
+    let synth = *h.app.synth_mirrors.keys().next().expect("the synth channel");
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(b.as_path()), "asked first");
+    h.window_click(open, "Save and open");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    h.settle_save_as();
+    // a controller moves while Save As writes: asked again in the main window afterwards
+    let release = gated_saves(&mut h);
+    start_saving(&mut h, &music.join("First").display().to_string());
+    h.app.synth_mirrors.get_mut(&synth).unwrap().set_param(attack, 0.3);
+    h.app.midi_dirty.insert(synth, std::time::Instant::now());
+    release.send(()).unwrap();
+    h.settle_workers();
+    let first = music.join("First.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()));
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(b.as_path()), "asked again");
+    // B replaced meanwhile: every Discard and open is refused, and the late edit stays
+    replace_with_another_project(&b);
+    for attempt in 0..2 {
+        answer(&mut h, "Discard and open");
+        assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()), "attempt {attempt}: {}", h.app.status_line);
+        assert!(h.app.history.is_dirty(), "attempt {attempt}: the late edit is kept");
+        assert!(h.app.status_line.contains("another project is there now"), "attempt {attempt}: {}", h.app.status_line);
+        assert!(!locked(&b), "attempt {attempt}");
+    }
+    // and Save and open saves (as asked) and still does not open it
+    answer(&mut h, "Save and open");
+    assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()));
+    assert!(!h.app.history.is_dirty(), "the late edit is saved");
+    assert!(h.app.status_line.starts_with("Your project is saved.") && h.app.status_line.contains("another project is there now"), "{}", h.app.status_line);
+    assert!(!locked(&b));
+    // replaced after the save began: the save is done as asked, the open is not, and it says so
+    drop(h);
+    let b2 = saved_song(&music, "B2", 1, 3);
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects.clear();
+    h.app.prefs.last_save_folder = Some(music.clone());
+    add_note(&mut h, 0);
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_double_click(open, "B2.rawdawg");
+    h.settle_open();
+    h.window_click(open, "Save and open");
+    h.settle_save_as();
+    replace_with_another_project(&b2);
+    h.app.files.save_as.name = music.join("Second").display().to_string();
+    h.window_click(super::save_as::viewport_id(), "Save");
+    h.settle_workers();
+    let second = music.join("Second.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(second.as_path()), "saved as asked");
+    assert!(!h.app.history.is_dirty());
+    assert!(h.app.status_line.starts_with("Your project is saved.") && h.app.status_line.contains("another project is there now"), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_second_open_request_leaves_the_first_ones_save_as_and_its_check_alone() {
+    let music = save_as_fixture("open-second-request");
+    let b = saved_song(&music, "B", 2, 3);
+    let c = saved_song(&music, "C", 1, 3);
+    let mut h = Harness::new(None);
+    h.ctx.set_embed_viewports(true);
+    h.app.prefs.recent_projects = vec![c.clone()];
+    h.app.prefs.last_save_folder = Some(music.clone());
+    add_note(&mut h, 0);
+    // a never-saved project: B chosen from the Open window's list (drawn inside the main window,
+    // which then stays usable), "Save and open": Save As waits for a name
+    open_window_from_the_menu(&mut h);
+    click(&mut h, "B.rawdawg");
+    click(&mut h, "Open");
+    h.settle_open();
+    let asked = h.app.files.open_prompt.as_ref().expect("asked first").choice.clone();
+    assert!(asked.expected.is_some(), "the choice carries B's id");
+    h.app.save_and_open(asked);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs));
+    h.settle_save_as();
+    // meanwhile another project is asked for in the main window (Browser › Projects does this),
+    // and that question is cancelled
+    h.app.request_open(c.clone());
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(c.as_path()));
+    h.app.files.open_prompt = None;
+    // B is replaced, then the Save As finishes: its open is still checked against B's id
+    replace_with_another_project(&b);
+    h.app.files.save_as.name = music.join("First").display().to_string();
+    click(&mut h, "Save");
+    h.settle_workers();
+    let first = music.join("First.rawdawg");
+    assert_eq!(h.app.project_path.as_deref(), Some(first.as_path()), "saved as asked: {}", h.app.status_line);
+    assert!(h.app.status_line.starts_with("Your project is saved.") && h.app.status_line.contains("another project is there now"), "{}", h.app.status_line);
+    assert!(!locked(&b), "the replacement was not opened");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn save_and_open_for_a_project_an_interrupted_save_as_left_missing_shows_its_copies() {
+    let music = save_as_fixture("missing-save-and-open");
+    let a = saved_song(&music, "A", 1, 3);
+    let old = music.join("Old.rawdawg");
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    add_note(&mut h, 960);
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_double_click(open, "Old.rawdawg");
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some(), "asked first");
+    // a crash between a replace's renames (another rawDAWg's Save As onto Old): its name is
+    // empty, both copies beside it
+    let aside = music.join(".rawdawg-tx-999999999-1000-0123abcd.replaced");
+    std::fs::rename(&old, &aside).unwrap();
+    let copy = music.join(".rawdawg-tx-999999999-1000-0123abcd.saving");
+    rawdawg_project::save_project_dir(&copy, &rawdawg_project::Project::new_default("Old, newer", serde_json::json!({}))).unwrap();
+    h.window_click(open, "Save and open");
+    h.settle_open();
+    // A is saved as asked, Old does not open, and the notice saying where its copies are is in
+    // front (the Open window gave way to it)
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
+    assert!(!h.app.history.is_dirty() && rawdawg_project::load_project_dir(&a).unwrap().patterns[0].lanes[0].notes.len() == 2);
+    assert!(h.app.files.dialog.is_none() && h.window(open).is_none(), "the Open window closed for the notice");
+    h.frame(vec![]);
+    let texts = h.drawn_texts();
+    assert!(h.node("Left over from an interrupted Save As").is_some() && [&aside, &copy].iter().all(|d| texts.iter().any(|t| t.contains(&d.display().to_string()))), "{texts:?}");
+    assert!(h.app.status_line.starts_with("Your project is saved."), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn save_and_open_goes_on_only_after_a_save_that_happened() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-save-and-open-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    let b = saved_song(&root, "B", 2, 3);
+    let mut h = Harness::new(None);
+    // the Open window drawn inside the main window, which then stays usable
+    h.ctx.set_embed_viewports(true);
+    h.app.request_open(a.clone());
+    add_note(&mut h, 960);
+    open_window_from_the_menu(&mut h);
+    click(&mut h, "B.rawdawg");
+    click(&mut h, "Open");
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some(), "asked first");
+    // A saved from the main window meanwhile: clean, and the question still up
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert!(!h.app.history.is_dirty() && h.app.files.open_prompt.is_some(), "{}", h.app.status_line);
+    // A's folder goes away (a drive disconnected), then Save and open: that save fails, so B is
+    // not opened, and nothing says A is saved
+    std::fs::rename(&a, root.join("A, elsewhere")).unwrap();
+    answer(&mut h, "Save and open");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "B was not opened: {}", h.app.status_line);
+    assert!(!locked(&b));
+    assert!(h.app.status_line.starts_with("Save failed") && !h.app.status_line.contains("Your project is saved"), "{}", h.app.status_line);
+    assert!(h.app.files.open_prompt.is_some(), "the question stays, saying why");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancel_open_in_the_main_window_wins_over_a_lookup_that_answers_in_the_same_frame() {
+    let music = save_as_fixture("open-cancel-race");
+    let a = saved_song(&music, "A", 1, 3);
+    saved_song(&music, "Song", 2, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    // a lookup held on a gate, which says when it has answered
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let told = answered.clone();
+    h.app.files.open.resolve = std::sync::Arc::new(move |dir: &std::path::Path, typed: &str| {
+        let _ = gate.lock().unwrap().recv();
+        let r = super::file_browser::resolve_open(dir, typed);
+        told.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    });
+    h.app.show_open_window();
+    h.settle_open();
+    // (where the button is, before the lookup holds the window's workers)
+    let cancel = h.node("Cancel Open").expect("Cancel Open in the main window");
+    let key = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.in_window_now(open, vec![egui::Event::Text("Song".into()), key(true)]);
+    h.in_window_now(open, vec![key(false)]);
+    assert!(h.app.files.open.busy(), "looking it up: {:?}", h.app.files.error);
+    let button = |pressed| egui::Event::PointerButton { pos: cancel.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(cancel.center());
+    h.frame(vec![button(true)]);
+    // the answer is waiting when the click is let go
+    release.send(()).unwrap();
+    while !answered.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    h.frame(vec![button(false)]);
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none(), "Cancel Open closed the window");
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "and nothing was opened");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_file_dropped_on_the_main_window_while_a_file_window_waits_is_not_imported() {
+    let midi = std::env::current_dir().unwrap().join("../../fixtures/motif.mid");
+    assert!(midi.is_file());
+    let drop_file = |h: &mut Harness| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+            dropped_files: vec![std::sync::Arc::new(TestDrop(midi.clone()))],
+            ..Default::default()
+        };
+        h.run(input);
+    };
+    let mut h = Harness::new(None);
+    for (window, name) in [("open", "the Open window"), ("save-as", "Save As")] {
+        if window == "open" {
+            h.app.show_open_window();
+            h.settle_open();
+        } else {
+            h.app.open_save_as();
+            h.settle_save_as();
+        }
+        let (project, revision) = (h.app.project.clone(), h.app.history.revision());
+        drop_file(&mut h);
+        assert_eq!(h.app.project, project, "{name}: nothing imported");
+        assert_eq!(h.app.history.revision(), revision, "{name}: no edit");
+        assert!(h.app.status_line.contains(name), "{name}: {}", h.app.status_line);
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.app.files.dialog.is_none());
+    }
+    // Escape and a drop in the same frame: the window closes, and the file dropped while the main
+    // window still waited is not taken
+    h.app.show_open_window();
+    h.settle_open();
+    let (project, revision) = (h.app.project.clone(), h.app.history.revision());
+    let escape = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+        events: vec![escape(true), escape(false)],
+        dropped_files: vec![std::sync::Arc::new(TestDrop(midi.clone()))],
+        ..Default::default()
+    });
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none(), "Escape closed the Open window");
+    assert_eq!((h.app.project == project, h.app.history.revision()), (true, revision), "and the drop of that frame was not imported: {}", h.app.status_line);
+    // with no file window, the same drop imports
+    let revision = h.app.history.revision();
+    drop_file(&mut h);
+    assert_ne!(h.app.history.revision(), revision, "imported: {}", h.app.status_line);
+}
+
+#[test]
+fn the_documents_folder_a_file_window_starts_in_is_looked_up_off_the_ui_thread() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-documents-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let docs = root.join("Documents");
+    let elsewhere = root.join("Elsewhere");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects.clear();
+    h.app.prefs.last_save_folder = None;
+    // the documents folder, found on a gate, by a thread that is not the UI's
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let threads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let gated = |gate: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+                 threads: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+                 docs: PathBuf|
+     -> super::file_window::DocumentsFn {
+        std::sync::Arc::new(move || {
+            threads.lock().unwrap().push(std::thread::current().name().map(str::to_owned));
+            let _ = gate.lock().unwrap().recv();
+            docs.clone()
+        })
+    };
+    h.app.files.open.browser.documents = gated(gate.clone(), threads.clone(), docs.clone());
+    h.app.show_open_window();
+    h.frame(vec![]);
+    assert!(h.app.files.open.browser.starting(), "the window is up while the folder is looked up");
+    assert!(window_texts_now(&mut h, open).iter().any(|t| t == "Reading folder…"));
+    // Enter with a name means nothing yet: no lookup in no folder
+    h.in_window_now(open, vec![egui::Event::Text("Song".into())]);
+    h.in_window_now(open, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    assert_eq!(h.app.files.open.text, "Song", "typed into the field");
+    assert!(h.app.files.open.browser.starting() && h.app.files.error.is_none());
+    assert!(h.app.files.open.busy_with().ends_with("lookup false"), "no lookup in no folder: {}", h.app.files.open.busy_with());
+    release.send(()).unwrap();
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, docs);
+    // a folder chosen before the answer comes stays: the answer is dropped
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.app.show_open_window();
+    h.frame(vec![]);
+    h.app.files.open.browser.go(elsewhere.clone());
+    release.send(()).unwrap();
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, elsewhere, "the user's move wins");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    // Save As: no name check and no save while there is no folder yet
+    h.app.files.save_as.browser.documents = gated(gate.clone(), threads.clone(), docs.clone());
+    let before = std::fs::read_dir(std::env::current_dir().unwrap()).unwrap().count();
+    h.app.open_save_as();
+    h.frame(vec![]);
+    assert!(h.app.files.save_as.browser.starting());
+    let save_as = super::save_as::viewport_id();
+    h.in_window_now(save_as, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert!(h.app.files.save_job.is_none() && h.app.files.save_as.busy_with().contains("name check false"), "nothing saved, no name checked: {}", h.app.files.save_as.busy_with());
+    assert_eq!(std::fs::read_dir(std::env::current_dir().unwrap()).unwrap().count(), before, "nothing written where rawDAWg runs");
+    release.send(()).unwrap();
+    h.settle_save_as();
+    assert_eq!(h.app.files.save_as.browser.dir, docs);
+    assert!(h.app.files.save_job.is_none(), "the Save pressed before is not done in the folder found later");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    let threads = threads.lock().unwrap().clone();
+    assert_eq!(threads.len(), 3);
+    assert!(threads.iter().all(|t| t.as_deref() == Some("rawdawg-documents")), "{threads:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn while_the_open_window_is_open_the_main_window_waits_for_it() {
+    let music = save_as_fixture("open-modal");
+    let mut h = Harness::new(Some("../../fixtures/demo-song.rawdawg"));
+    // a copy to work on (the fixture stays as it is)
+    h.app.save_project_as(music.join("Song"));
+    add_note(&mut h, 0);
+    // a clip painted in the playlist and clicked: selected, the playlist the editor that takes
+    // the keys (its own Delete, Ctrl+D, S)
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    let before = h.app.project.clips.len();
+    h.click_at(super::playlist::lane_point(&h.app.playlist, surface, 3840 * 4 + 200, 0), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.clips.len(), before + 1, "a clip painted at bar 5");
+    let clip = h.app.project.clips.last().unwrap().id;
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    h.click_at(super::playlist::lane_point(&h.app.playlist, surface, 3840 * 4 + 1000, 0), egui::PointerButton::Primary);
+    assert!(h.app.playlist.selection.contains(&clip) && h.app.key_target == super::KeyTarget::Playlist, "the clip is selected");
+    let clips = h.app.project.clips.len();
+    let view = h.app.editor_view;
+    let open = super::open_window::viewport_id();
+    open_window_from_the_menu(&mut h);
+    assert!(h.drawn_texts().iter().any(|t| t == "Choose a project in the Open window."));
+    // typing plays nothing, shortcuts do nothing, Ctrl+S saves nothing
+    h.key_event(egui::Key::Z, true, false, egui::Modifiers::NONE);
+    assert!(h.app.held.is_empty(), "no note from the typing keyboard");
+    h.key_event(egui::Key::Z, false, false, egui::Modifiers::NONE);
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_eq!(h.app.editor_view, view, "F7 did not switch the editor");
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    assert!(h.app.history.is_dirty(), "Ctrl+S in the main window did not save");
+    // nor do the playlist's own keys: Delete leaves the selected clip, and its selection
+    let revision = h.app.history.revision();
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    h.key(egui::Key::D, egui::Modifiers::CTRL);
+    assert!(h.app.project.clips.iter().any(|c| c.id == clip) && h.app.playlist.selection.contains(&clip), "Delete removed nothing");
+    assert_eq!((h.app.project.clips.len(), h.app.history.revision()), (clips, revision), "nothing changed");
+    // nor an accessibility tool's click on the playlist's Delete button (egui hands such a click
+    // to any enabled widget, a modal in front or not)
+    let delete = h.main_node_ids("Delete");
+    assert_eq!(delete.len(), 1, "the playlist's Delete button, there for a screen reader");
+    h.frame(vec![accessibility_click(delete[0])]);
+    h.frame(vec![]);
+    assert!(h.app.project.clips.iter().any(|c| c.id == clip) && h.app.playlist.selection.contains(&clip), "an accessibility click on Delete removed nothing");
+    assert_eq!((h.app.project.clips.len(), h.app.history.revision()), (clips, revision), "nothing changed");
+    // while the wait box's own buttons take one: Show it brings Open to the front
+    let show = h.main_node_ids("Show it");
+    h.take_commands(open);
+    h.frame(vec![accessibility_click(show[0])]);
+    assert!(h.take_commands(open).contains(&egui::ViewportCommand::Focus), "Show it, clicked by an accessibility tool");
+    // a click on the playlist does not paint a clip: it brings the Open window to the front
+    h.take_commands(open);
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    let p = super::playlist::lane_point(&h.app.playlist, surface, 3840 * 5 + 200, 0);
+    h.click_at(p, egui::PointerButton::Primary);
+    assert_eq!(h.app.project.clips.len(), clips, "the playlist took no click");
+    assert!(h.take_commands(open).contains(&egui::ViewportCommand::Focus), "Open was brought to the front");
+    // the main window coming to the front (after the user used the Open window) does the same
+    h.window_click(open, "Drafts");
+    h.take_commands(open);
+    h.move_to(egui::pos2(500.0, 300.0));
+    assert!(h.take_commands(open).contains(&egui::ViewportCommand::Focus), "focus went back to Open");
+    assert!(!h.take_commands(super::save_as::viewport_id()).contains(&egui::ViewportCommand::Focus), "not to a Save As that is not there");
+    click(&mut h, "Show it");
+    assert!(h.take_commands(open).contains(&egui::ViewportCommand::Focus));
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    // the wait box by the keyboard: Tab into it, then Space on Cancel Open gives Open up (the
+    // main window's keys are the wait box's while one of its buttons has the keyboard)
+    for _ in 0..4 {
+        if h.main_focus().as_deref() == Some("Cancel Open") {
+            break;
+        }
+        h.key(egui::Key::Tab, egui::Modifiers::NONE);
+    }
+    assert_eq!(h.main_focus().as_deref(), Some("Cancel Open"), "Tab reached the wait box");
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Space on Cancel Open gave Open up");
+    h.app.show_open_window();
+    h.settle_open();
+    // Escape in the main window closes Open (not a panic, not the dialog under it)
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Escape in the main window cancelled Open");
+    assert!(h.app.show_settings, "Settings, under it, stays open");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!h.app.show_settings);
+    // Escape and a key of the typing keyboard in one frame: the window closes, and the key, typed
+    // while the main window still waited, plays nothing
+    h.app.show_open_window();
+    h.settle_open();
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame(vec![key(egui::Key::Escape, true), key(egui::Key::Escape, false), key(egui::Key::Z, true)]);
+    assert!(h.app.files.dialog.is_none(), "Escape closed the Open window");
+    assert!(h.app.held.is_empty(), "no note from that frame's key");
+    h.frame(vec![key(egui::Key::Z, false)]);
+    // and the main window works again
+    h.key_event(egui::Key::Z, true, false, egui::Modifiers::NONE);
+    assert!(!h.app.held.is_empty(), "typing plays again");
+    h.key_event(egui::Key::Z, false, false, egui::Modifiers::NONE);
+    assert!(h.app.history.is_dirty(), "the edit is still there, unsaved");
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!h.app.project.clips.iter().any(|c| c.id == clip), "and the playlist's Delete deletes the selected clip again");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn the_editors_take_no_keys_while_a_file_window_holds_the_main_window() {
+    let music = save_as_fixture("editor-keys-held");
+    let mut h = Harness::new(None);
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let ctrl_s = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+    // a project never saved, with an edit, its Edit menu open: Ctrl+S opens Save As (in the
+    // frame's logic), and neither a key of the typing keyboard nor an accessibility tool's
+    // click on Undo, both read after that in the same frame, does anything
+    assert!(h.app.selected_channel.is_some() && h.app.typing_enabled);
+    add_note(&mut h, 0);
+    let (edited, revision) = (note_count(&h), h.app.history.revision());
+    h.frame(vec![]);
+    let edit = h.node("Edit").expect("Edit menu");
+    h.click_at(edit.center(), egui::PointerButton::Primary);
+    let undo = h.main_node_ids_where(|l| l.starts_with("Undo "));
+    assert_eq!(undo.len(), 1, "Edit › Undo, there for a screen reader");
+    h.frame(vec![ctrl_s.clone(), key(egui::Key::Z, true), accessibility_click(undo[0])]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
+    assert!(h.app.held.is_empty(), "the key read after it played nothing");
+    assert_eq!((note_count(&h), h.app.history.revision()), (edited, revision), "the click on Undo undid nothing");
+    h.frame(vec![key(egui::Key::Z, false)]);
+    // (Escape closes the open menu first, then Save As)
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    // (closed: the edit undone, through the menu as a screen reader would)
+    h.frame(vec![]);
+    if h.main_node_ids_where(|l| l.starts_with("Undo ")).is_empty() {
+        let edit = h.node("Edit").expect("Edit menu");
+        h.click_at(edit.center(), egui::PointerButton::Primary);
+    }
+    let undo = h.main_node_ids_where(|l| l.starts_with("Undo "));
+    h.frame(vec![accessibility_click(undo[0])]);
+    assert_eq!(note_count(&h), edited - 1, "Undo through the menu works once Save As is closed");
+    h.app.save_project_as(music.join("Song"));
+    // (a track for the playlist part)
+    h.app.apply(Command::AddTrack {
+        track: rawdawg_project::Track { id: rawdawg_types::TrackId::new(), name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None },
+        index: None,
+    });
+    let held_keys = |h: &mut Harness| {
+        let keys = [
+            (egui::Key::Delete, egui::Modifiers::NONE),
+            (egui::Key::Backspace, egui::Modifiers::NONE),
+            (egui::Key::X, egui::Modifiers::CTRL),
+            (egui::Key::D, egui::Modifiers::CTRL),
+            (egui::Key::ArrowRight, egui::Modifiers::NONE),
+            (egui::Key::ArrowUp, egui::Modifiers::NONE),
+            (egui::Key::S, egui::Modifiers::NONE),
+        ];
+        for (key, modifiers) in keys {
+            h.key_event(key, true, false, modifiers);
+            h.key_event(key, false, false, modifiers);
+            h.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        }
+    };
+    // a note drawn in the piano roll and clicked: selected, the piano roll the editor that
+    // takes the keys
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    h.click_at(super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 100, 64.5), egui::PointerButton::Primary);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    h.click_at(super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 60, 64.5), egui::PointerButton::Primary);
+    let notes = h.lane_notes();
+    assert_eq!(notes.len(), 1);
+    assert!(h.app.piano_roll.selection.contains(&notes[0].id) && h.app.key_target == super::KeyTarget::PianoRoll, "the note is selected");
+    // File › Open… chosen in the frame that also carries Ctrl+S and Delete: the keys read before
+    // the menu opened the window (Ctrl+S, in the frame's logic) are taken, the ones read after
+    // it (the piano roll's, as it is drawn) are not: saved, Open opened, the note still there
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let item = h.node("Open…").expect("Open… in the File menu").center();
+    let button = |pressed| egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame(vec![egui::Event::PointerMoved(item), button(true)]);
+    assert!(h.app.history.is_dirty(), "the note is not saved yet");
+    h.frame(vec![button(false), ctrl_s.clone(), key(egui::Key::Delete, true)]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open opened in that frame");
+    assert!(!h.app.history.is_dirty(), "the Ctrl+S read before it saved");
+    let on_disk = rawdawg_project::load_project_dir(&music.join("Song.rawdawg")).unwrap();
+    assert!(on_disk.patterns.iter().flat_map(|p| &p.lanes).flat_map(|l| &l.notes).any(|n| n.id == notes[0].id), "with the note");
+    assert_eq!(h.lane_notes(), notes, "the Delete read after it deleted nothing");
+    h.frame(vec![key(egui::Key::Delete, false)]);
+    h.settle_open();
+    // behind the Open window none of its keys (delete, cut, duplicate, move) reaches it
+    let revision = h.app.history.revision();
+    held_keys(&mut h);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open stayed up");
+    assert_eq!((h.lane_notes(), h.app.history.revision()), (notes.clone(), revision), "no key reached the piano roll");
+    assert!(h.app.piano_roll.selection.contains(&notes[0].id), "its selection kept");
+    // Escape and Delete in one frame: the window closes, and the Delete, pressed while the main
+    // window still waited, deletes nothing
+    h.frame(vec![key(egui::Key::Escape, true), key(egui::Key::Escape, false), key(egui::Key::Delete, true)]);
+    assert!(h.app.files.dialog.is_none(), "Escape closed Open");
+    assert_eq!(h.lane_notes(), notes, "that frame's Delete deleted nothing");
+    h.frame(vec![key(egui::Key::Delete, false)]);
+    // closed, the piano roll takes them again
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(h.lane_notes().is_empty(), "Delete deletes the selected note once Open is closed");
+    // a clip painted in the playlist and clicked: selected, the playlist the editor that takes
+    // the keys; behind a Save As in its own window none of its keys reaches it either
+    let before = h.app.project.clips.len();
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    h.click_at(super::playlist::lane_point(&h.app.playlist, surface, 3840 + 200, 0), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.clips.len(), before + 1, "a clip painted");
+    let clip = h.app.project.clips.last().unwrap().id;
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    h.click_at(super::playlist::lane_point(&h.app.playlist, surface, 3840 + 1000, 0), egui::PointerButton::Primary);
+    assert!(h.app.playlist.selection.contains(&clip) && h.app.key_target == super::KeyTarget::Playlist, "the clip is selected");
+    // File › Save As… chosen in the frame that also carries a Delete and an accessibility tool's
+    // click on the playlist's Delete button: the window opens in that frame, and neither deletes
+    let delete = h.main_node_ids("Delete");
+    assert_eq!(delete.len(), 1, "the playlist's Delete button");
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let item = h.node("Save As…").expect("Save As… in the File menu").center();
+    let button = |pressed| egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame(vec![egui::Event::PointerMoved(item), button(true)]);
+    h.frame(vec![button(false), key(egui::Key::Delete, true), accessibility_click(delete[0])]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As opened in that frame");
+    assert!(h.app.project.clips.iter().any(|c| c.id == clip), "that frame's Delete key and click deleted nothing");
+    h.frame(vec![key(egui::Key::Delete, false)]);
+    h.settle_save_as();
+    let (clips, revision) = (h.app.project.clips.iter().map(|c| (c.id, c.start_tick)).collect::<Vec<_>>(), h.app.history.revision());
+    held_keys(&mut h);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As stayed up");
+    assert_eq!((h.app.project.clips.iter().map(|c| (c.id, c.start_tick)).collect::<Vec<_>>(), h.app.history.revision()), (clips, revision), "no key reached the playlist");
+    assert!(h.app.playlist.selection.contains(&clip), "its selection kept");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!h.app.project.clips.iter().any(|c| c.id == clip), "Delete deletes the selected clip once Save As is closed");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn open_window_asks_about_unsaved_changes_and_only_a_deliberate_answer_leaves_them() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-question-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    let b = saved_song(&root, "B", 2, 3);
+    let open = super::open_window::viewport_id();
+    let on_disk = |dir: &std::path::Path| rawdawg_project::load_project_dir(dir).unwrap().patterns[0].lanes[0].notes.len();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    add_note(&mut h, 960);
+    // nothing has left A, and nothing was written, whatever was tried
+    let untouched = |h: &mut Harness, why: &str| {
+        assert_eq!((h.app.project_path.as_deref(), note_count(h)), (Some(a.as_path()), 2), "{why}");
+        assert!(h.app.history.is_dirty() && locked(&a), "{why}");
+        assert_eq!((on_disk(&a), on_disk(&b)), (1, 2), "{why}: nothing saved");
+    };
+    let asking = |h: &mut Harness| {
+        h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()) == Some(b.as_path()) && h.window_texts(open).iter().any(|t| t == "Save “A” before opening B.rawdawg?")
+    };
+    // a question asked in the main window about another choice does not come along
+    h.app.request_open(b.clone());
+    assert!(h.app.files.open_prompt.is_some());
+    open_window_from_the_menu(&mut h);
+    assert!(h.app.files.open_prompt.is_none() && h.window_texts(open).iter().any(|t| t == "Project:"));
+    // B chosen: asked in the Open window, and only there
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert!(asking(&mut h), "{:?}", h.window_texts(open));
+    assert!(!h.window_texts(open).iter().any(|t| t == "Project:" || t == "Open"), "the question takes the field's place");
+    assert!(!h.drawn_texts().iter().any(|t| t.starts_with("Save the current project before opening")), "not asked twice");
+    assert_eq!(h.window_focus(open).as_deref(), Some("Cancel"), "Cancel has the keyboard");
+    untouched(&mut h, "asked first");
+    // Enter answers no (Cancel has the keyboard), and the window is there to choose again
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.app.files.open_prompt.is_none() && h.app.files.dialog == Some(super::project_files::FileDialog::Open));
+    assert!(h.window_texts(open).iter().any(|t| t == "Project:"));
+    untouched(&mut h, "Enter");
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert!(asking(&mut h));
+    // a click that was on its way (the rest of a double click) answers nothing
+    for answer in ["Discard and open", "Save and open"] {
+        let at = h.window_node(open, answer).unwrap_or_else(|| panic!("{answer:?} not drawn")).center();
+        fast_click(&mut h, open, at);
+        assert!(asking(&mut h), "{answer} took a click before the question could be read");
+        untouched(&mut h, answer);
+    }
+    // nor does the browser behind the question take anything
+    let row = h.window_node(open, "A.rawdawg").expect("the list, behind the question").center();
+    fast_click(&mut h, open, row);
+    assert!(h.app.files.open.browser.selected.as_deref() == Some(b.as_path()) && asking(&mut h));
+    untouched(&mut h, "a click on the list behind the question");
+    h.window_click(open, "Cancel");
+    assert!(h.app.files.open_prompt.is_none() && h.app.files.dialog.is_some());
+    // a double click on Open: its second click finds the question, which does not take it
+    h.window_click(open, "B.rawdawg");
+    let button = h.window_node(open, "Open").unwrap().center();
+    h.window_click_at(open, button, 2);
+    h.settle_open();
+    assert!(asking(&mut h));
+    untouched(&mut h, "a double click on Open");
+    // Escape answers no, then closes the window
+    h.window_key(open, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.open_prompt.is_none() && h.app.files.dialog.is_some());
+    // a triple click on the project: the third click finds the question
+    let row = h.window_node(open, "B.rawdawg").unwrap().center();
+    h.window_click_at(open, row, 3);
+    h.settle_open();
+    assert!(asking(&mut h));
+    untouched(&mut h, "a triple click");
+    // Enter with the keyboard on an answer that leaves the project: no as well
+    *h.windows.borrow_mut().time.entry(open).or_default() += 1.0;
+    focus_in_window(&mut h, open, "Discard and open");
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.app.files.open_prompt.is_none() && h.app.files.dialog.is_some());
+    untouched(&mut h, "Enter on Discard and open");
+    // closing the window with the question up ends the question too
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert!(asking(&mut h));
+    h.window_close(open);
+    h.frame(vec![]);
+    assert!(h.app.files.dialog.is_none() && h.app.files.open_prompt.is_none());
+    assert!(!h.drawn_texts().iter().any(|t| t.starts_with("Save the current project before opening")), "not asked again in the main window");
+    untouched(&mut h, "the window closed");
+    // a deliberate click, once the question has been there to read: Discard and open
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "B.rawdawg"));
+    assert!(asking(&mut h));
+    h.window_click(open, "Discard and open");
+    assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(b.as_path()), 2));
+    assert!(h.app.files.dialog.is_none() && !h.app.history.is_dirty() && locked(&b) && !locked(&a));
+    assert_eq!(on_disk(&a), 1, "A as it was saved: the edit was discarded");
+    // Save and open: B's edit is saved, then A opens
+    add_note(&mut h, 1920);
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "A.rawdawg"));
+    assert!(h.window_texts(open).iter().any(|t| t == "Save “B” before opening A.rawdawg?"));
+    h.window_click(open, "Save and open");
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
+    assert_eq!(on_disk(&b), 3, "B was saved with its edit");
+    assert!(h.app.files.dialog.is_none() && locked(&a) && !locked(&b));
+    // Space pressed anew on an answer chooses it, as a click does
+    add_note(&mut h, 1920);
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "B.rawdawg"));
+    *h.windows.borrow_mut().time.entry(open).or_default() += 1.0;
+    focus_in_window(&mut h, open, "Discard and open");
+    h.window_key(open, egui::Key::Space, egui::Modifiers::NONE);
+    assert_eq!(h.app.project_path.as_deref(), Some(b.as_path()));
+    drop(h);
+    // a project never saved: Save and open goes through Save As, then opens
+    let mut h = Harness::new(None);
+    h.app.prefs.recent_projects = vec![a.clone()];
+    add_note(&mut h, 0);
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "B.rawdawg"));
+    assert!(h.window_texts(open).iter().any(|t| t == "Save “Untitled” before opening B.rawdawg?"));
+    h.window_click(open, "Save and open");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As takes the Open window's place");
+    h.settle_save_as();
+    assert!(h.window(open).is_none());
+    h.app.files.save_as.name = root.join("Fresh").display().to_string();
+    h.window_click(super::save_as::viewport_id(), "Save");
+    assert!(root.join("Fresh.rawdawg/project.json").is_file());
+    assert_eq!(h.app.project_path.as_deref(), Some(b.as_path()), "then the project asked for opened");
+    drop(h);
+    // a project that cannot be saved (another rawDAWg holds it): the question stays, with why
+    foreign_lock(&a);
+    let mut h = Harness::new(None);
+    h.app.open_project_checked(a.clone());
+    add_note(&mut h, 0);
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "B.rawdawg"));
+    h.window_click(open, "Save and open");
+    assert!(h.app.files.open_prompt.is_some() && h.app.project_path.as_deref() == Some(a.as_path()));
+    assert!(h.window_texts(open).iter().any(|t| t.starts_with("Read-only")), "{:?}", h.window_texts(open));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_choice_in_the_open_window_that_cannot_be_opened_changes_nothing_and_says_why() {
+    let music = save_as_fixture("open-fails");
+    let a = saved_song(&music, "A", 1, 3);
+    let broken = music.join("Broken.rawdawg");
+    std::fs::create_dir_all(&broken).unwrap();
+    // (its id reads, so the list offers it as that project; the open then finds a project file it
+    // cannot load: a manifest unreadable already when listed is not offered, see
+    // `a_listed_project_whose_file_could_not_be_read_is_not_opened_from_that_list`)
+    std::fs::write(broken.join("project.json"), r#"{ "project_id": "3f0e4d2a-8c1b-4e5f-9a6d-7b2c1d0e9f8a", "name": "not a whole project" }"#).unwrap();
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    let session = h.app.session;
+    // (an autosave this session wrote: a failed open must not forget it)
+    let autosaves = vec![a.join("recovery").join("autosave-of-this-session.json")];
+    h.app.files.session_autosaves = autosaves.clone();
+    let refused = |h: &mut Harness, what: &str| {
+        assert_eq!(h.app.files.session_autosaves, autosaves, "{what}: the session's autosaves are still known");
+        let texts = h.window_texts(open);
+        assert!(texts.iter().any(|t| t.starts_with("Could not open")), "{what}: {texts:?}");
+        assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "{what}: the window stays");
+        assert_eq!((h.app.project_path.as_deref(), h.app.session, note_count(h)), (Some(a.as_path()), session, 1), "{what}");
+        assert!(locked(&a) && h.app.files.lock.is_some() && h.app.files.read_only.is_none(), "{what}: A is still held");
+    };
+    open_window_from_the_menu(&mut h);
+    type_and_enter(&mut h, open, "Nope");
+    h.settle_open();
+    refused(&mut h, "a name that is not there");
+    assert_eq!(h.app.files.open.text, "Nope", "the text stays for correcting");
+    // typing takes the old error away
+    h.window_click(open, "Nope");
+    h.window_key(open, egui::Key::A, egui::Modifiers::COMMAND);
+    h.window_type(open, "notes.txt");
+    assert!(h.app.files.error.is_none());
+    h.window_key(open, egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle_open();
+    refused(&mut h, "a file that is no project");
+    // a project whose manifest does not read
+    h.window_double_click(open, "Broken.rawdawg");
+    h.settle_open();
+    refused(&mut h, "a damaged project");
+    // moving on takes the error away
+    h.window_double_click(open, "Drafts");
+    h.settle_open();
+    assert!(h.app.files.error.is_none() && !h.window_texts(open).iter().any(|t| t.starts_with("Could not open")));
+    h.window_click(open, "Up");
+    h.settle_open();
+    // with unsaved changes: Discard and open on a project that does not open discards nothing
+    add_note(&mut h, 960);
+    h.window_double_click(open, "Broken.rawdawg");
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_some());
+    h.window_click(open, "Discard and open");
+    h.settle_open();
+    assert!(h.app.files.open_prompt.is_none(), "the question is answered");
+    assert!(h.window_texts(open).iter().any(|t| t.starts_with("Could not open")));
+    assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(a.as_path()), 2), "A with its edit");
+    assert!(h.app.history.is_dirty() && h.app.history.can_undo() && locked(&a));
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn open_window_says_why_nothing_opens_while_a_take_is_recorded() {
+    let music = save_as_fixture("open-recording");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(music.join("Current"));
+    let current = music.join("Current.rawdawg");
+    let open = super::open_window::viewport_id();
+    let (pid, cid) = (h.app.project.patterns[0].id, h.app.project.channels[0].id);
+    let tempo = h.app.project.tempo_map().unwrap();
+    h.app.show_open_window();
+    h.settle_open();
+    h.window_click(open, "Old.rawdawg");
+    // (a take lives only while the engine plays, which no test window does: it is put there for
+    // the moment the window's choice arrives, and the choice made as the window makes it)
+    h.app.record.take = Some(rawdawg_audio_engine::record::Take::new(pid, cid, 3840, 0, false, tempo, h.app.project.sample_rate_hz, 0.0));
+    super::open_window::choose(&mut h.app, music.join("Old.rawdawg"), None);
+    h.app.record.take = None;
+    assert_eq!(h.app.project_path.as_deref(), Some(current.as_path()), "still the project being recorded into");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    // in the window: the status line is in the main window, behind it
+    assert!(h.window_texts(open).iter().any(|t| t.starts_with("Recording… stop recording first")), "{:?}", h.window_texts(open));
+    h.window_click(open, "Open");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Old.rawdawg").as_path()), "once the take is stopped it opens");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+/// Lookups of what was typed that wait until the test lets each one through (a slow network folder).
+fn gated_lookups(h: &mut Harness) -> std::sync::mpsc::Sender<()> {
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    h.app.files.open.resolve = std::sync::Arc::new(move |dir: &std::path::Path, typed: &str| {
+        let _ = gate.lock().unwrap().recv();
+        super::file_browser::resolve_open(dir, typed)
+    });
+    open
+}
+
+#[test]
+fn open_window_never_waits_for_the_disk_and_drops_an_answer_nobody_waits_for() {
+    let music = save_as_fixture("open-slow");
+    let a = saved_song(&music, "A", 1, 3);
+    saved_song(&music, "Song", 2, 3);
+    let open = super::open_window::viewport_id();
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    // (pressed and let go: a second press of a key still down is a repeat, which the field ignores)
+    let enter_up = || egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    let release = gated_lookups(&mut h);
+    let still_a = |h: &mut Harness, why: &str| {
+        // until a let-go lookup has answered and its answer was taken, and some frames more
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while h.app.files.open.busy() && std::time::Instant::now() < deadline {
+            h.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()), "{why}");
+        assert!(!h.app.files.open.busy(), "{why}");
+    };
+    // a lookup that does not answer: the window says so and goes on drawing; it takes no typing
+    open_window_from_the_menu(&mut h);
+    let row = h.window_node(open, "A.rawdawg").expect("A in the list").center();
+    let field = h.window_node(open, "Project:").expect("the field's label").right_center() + egui::vec2(80.0, 0.0);
+    h.in_window_now(open, vec![egui::Event::Text("Song".into()), key(egui::Key::Enter)]);
+    h.in_window_now(open, vec![enter_up()]);
+    assert!(h.app.files.open.busy());
+    assert!(window_texts_now(&mut h, open).iter().any(|t| t == "Looking for “Song”…"));
+    // (a click on a project would name it, a click in the field and a key would change the text)
+    fast_click(&mut h, open, row);
+    assert_eq!(h.app.files.open.text, "Song", "the list takes no click while it looks");
+    fast_click(&mut h, open, field);
+    h.in_window_now(open, vec![egui::Event::Text("x".into())]);
+    assert_eq!(h.app.files.open.text, "Song", "the text it is looking for stays as it is");
+    assert!(h.app.files.open.busy());
+    // Escape gives the lookup up and keeps the window; the answer that comes later opens nothing
+    h.in_window_now(open, vec![key(egui::Key::Escape)]);
+    assert!(!h.app.files.open.busy() && h.app.files.dialog.is_some());
+    release.send(()).unwrap();
+    still_a(&mut h, "a lookup given up with Escape");
+    // the window closed while it looked: nothing opens afterwards, nor in the window opened next
+    h.app.files.open.text = "Song".into();
+    h.in_window_now(open, vec![key(egui::Key::Enter)]);
+    h.in_window_now(open, vec![enter_up()]);
+    assert!(h.app.files.open.busy(), "{:?}", h.app.files.error);
+    h.window_close(open);
+    assert!(h.app.files.dialog.is_none());
+    h.app.show_open_window();
+    release.send(()).unwrap();
+    still_a(&mut h, "a lookup whose window closed");
+    // the browser went elsewhere meanwhile (a start folder that could not be read falls back):
+    // the answer was for another folder
+    h.app.files.open.text = "Song".into();
+    h.in_window_now(open, vec![key(egui::Key::Enter)]);
+    h.in_window_now(open, vec![enter_up()]);
+    assert!(h.app.files.open.busy(), "{:?}", h.app.files.error);
+    h.app.files.open.browser.go(music.join("Drafts"));
+    release.send(()).unwrap();
+    still_a(&mut h, "a lookup for the folder left");
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open));
+    // and one that is waited for opens
+    h.app.files.open.browser.go(music.clone());
+    h.settle_open();
+    h.app.files.open.text = "Song".into();
+    h.in_window_now(open, vec![key(egui::Key::Enter)]);
+    h.in_window_now(open, vec![enter_up()]);
+    release.send(()).unwrap();
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(music.join("Song.rawdawg").as_path()));
+    // a folder that does not answer: the window draws, says it is reading, and takes the field
+    let (list_release, list_gate) = std::sync::mpsc::channel::<()>();
+    let list_gate = std::sync::Mutex::new(list_gate);
+    h.app.files.open.browser.lister = super::file_browser::Lister::new(std::sync::Arc::new(move |dir: &std::path::Path| {
+        let _ = list_gate.lock().unwrap().recv();
+        super::file_browser::list_dir(dir)
+    }));
+    h.app.show_open_window();
+    h.frame(vec![]);
+    assert!(window_texts_now(&mut h, open).iter().any(|t| t == "Reading folder…"));
+    h.in_window_now(open, vec![egui::Event::Text("Typed meanwhile".into())]);
+    assert_eq!(h.app.files.open.text, "Typed meanwhile");
+    list_release.send(()).unwrap();
+    h.settle_open();
+    assert!(h.window_texts(open).iter().any(|t| t == "A.rawdawg"));
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn inside_the_main_window_the_open_window_holds_nothing_up_and_escape_answers_then_closes() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-embedded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    let b = saved_song(&root, "B", 2, 3);
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    // (only A in the Browser's Projects list: "B.rawdawg" is the Open window's row)
+    assert_eq!(h.app.prefs.recent_projects, vec![a.clone()]);
+    h.ctx.set_embed_viewports(true);
+    open_window_from_the_menu(&mut h);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Project:") && texts.iter().any(|t| t == "B.rawdawg"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "Choose a project in the Open window."), "nothing is held up");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "Escape closed it");
+    // opened over Settings, it is the one in front: Escape closes it, and Settings stays
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.app.show_open_window();
+    h.settle_open();
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none() && h.app.show_settings, "the Open window first");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!h.app.show_settings);
+    // with unsaved changes: the question is in that window, once; Escape answers it, then closes
+    add_note(&mut h, 960);
+    open_window_from_the_menu(&mut h);
+    click(&mut h, "B.rawdawg");
+    click(&mut h, "Open");
+    h.settle_open();
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Save “A” before opening B.rawdawg?"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.starts_with("Save the current project before opening")), "asked once, in that window: {texts:?}");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.open_prompt.is_none() && h.app.files.dialog.is_some(), "the first Escape answers no");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none(), "the second closes the window");
+    assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(a.as_path()), 2));
+    // another file dialog taking the window's place (the main window is not held here) ends its
+    // question too: it is not asked again in the main window beside that dialog
+    for other in ["New…", "Save As…"] {
+        open_window_from_the_menu(&mut h);
+        click(&mut h, "B.rawdawg");
+        click(&mut h, "Open");
+        h.settle_open();
+        assert!(h.app.files.open_prompt.is_some(), "{other}: asked");
+        // (the window moved off the menu bar first)
+        let window = h.node("Open project").expect("the embedded window's title");
+        h.drag(egui::pos2(window.center().x, window.top() + 10.0), egui::pos2(window.center().x + 300.0, 300.0), egui::PointerButton::Primary);
+        let file = h.node("File").expect("File menu");
+        h.click_at(file.center(), egui::PointerButton::Primary);
+        let item = h.node(other).unwrap_or_else(|| panic!("{other} in the File menu"));
+        h.click_at(item.center(), egui::PointerButton::Primary);
+        h.settle_workers();
+        assert!(h.app.files.dialog.is_some_and(|d| d != super::project_files::FileDialog::Open), "{other}: {:?}", h.app.files.dialog);
+        assert!(h.app.files.open_prompt.is_none(), "{other}: the question ended with the Open window");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.app.files.dialog.is_none(), "{other}: closed");
+    }
+    assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(a.as_path()), 2));
+    // and a choice opens
+    h.app.history.mark_saved();
+    open_window_from_the_menu(&mut h);
+    click(&mut h, "B.rawdawg");
+    click(&mut h, "Open");
+    h.settle_open();
+    assert_eq!(h.app.project_path.as_deref(), Some(b.as_path()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn closing_rawdawg_gives_the_open_window_up_and_asks_about_unsaved_changes() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-close-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    let b = saved_song(&root, "B", 2, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    add_note(&mut h, 960);
+    // the Open window with its question up, and the main window's close button
+    open_window_from_the_menu(&mut h);
+    h.window_double_click(open, "B.rawdawg");
+    h.settle_open();
+    assert_eq!(h.app.files.open_prompt.as_ref().map(|p| p.path.as_path()), Some(b.as_path()));
+    h.close_main_window();
+    assert!(h.app.files.dialog.is_none() && h.window(open).is_none(), "the Open window is given up");
+    assert!(h.app.files.open_prompt.is_none(), "and its question with it");
+    assert!(h.app.files.close_prompt && !h.app.files.closing, "the unsaved changes are asked about before anything closes");
+    assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(a.as_path()), 2));
+    assert!(h.drawn_texts().iter().any(|t| t == "Save the project before closing?"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn open_window_shows_a_recent_project_in_its_folder_on_a_click_and_opens_it_on_a_double_click() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-open-recent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let a = saved_song(&root, "A", 1, 3);
+    let far = saved_song(&root.join("elsewhere"), "Far", 3, 3);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    h.app.request_open(a.clone());
+    h.app.prefs.recent_projects = vec![a.clone(), far.clone()];
+    open_window_from_the_menu(&mut h);
+    assert_eq!(h.app.files.open.browser.dir, root);
+    let texts = h.window_texts(open);
+    assert!(["Recent projects", "A", "Far", "Places"].iter().all(|s| texts.iter().any(|t| t == s)), "{texts:?}");
+    // a click: its folder, the project selected there, its path in the field; nothing opened
+    h.window_click(open, "Far");
+    h.settle_open();
+    assert_eq!(h.app.files.open.browser.dir, root.join("elsewhere"));
+    assert_eq!(h.app.files.open.browser.selected.as_deref(), Some(far.as_path()));
+    assert_eq!(h.app.files.open.text, far.display().to_string());
+    assert!(h.window_texts(open).iter().any(|t| t == "Far.rawdawg"), "listed in its folder");
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
+    // Open opens what the field names
+    h.window_click(open, "Open");
+    h.settle_open();
+    assert_eq!((h.app.project_path.as_deref(), note_count(&h)), (Some(far.as_path()), 3));
+    // a double click opens at once
+    choose_in_open_window(&mut h, |h, open| h.window_double_click(open, "A"));
+    assert_eq!(h.app.project_path.as_deref(), Some(a.as_path()));
+    assert!(h.app.files.dialog.is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
 

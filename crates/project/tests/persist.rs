@@ -110,15 +110,15 @@ fn recovery_offers_any_change_of_the_work_and_never_saved_folders_their_newest_s
     let mut q = p.clone();
     q.tracks[0].solo = true;
     autosave(&dir, &q).unwrap();
-    let saved_at = |offset_ms: i64| {
-        let now = std::time::SystemTime::now();
-        let by = std::time::Duration::from_millis(offset_ms.unsigned_abs());
-        let t = if offset_ms >= 0 { now + by } else { now - by };
-        std::fs::File::options().write(true).open(dir.join("project.json")).unwrap().set_modified(t).unwrap();
-    };
-    saved_at(-500);
+    // the save's time set against the autosave's own stamp (not against the clock now: on a slow
+    // machine the time between the two calls would eat into the margin)
+    let save_time = |t: std::time::SystemTime| std::fs::File::options().write(true).open(dir.join("project.json")).unwrap().set_modified(t).unwrap();
+    save_time(std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
+    let stamped = recovery_candidates(&dir).first().expect("written an hour after the save").saved_unix_ms;
+    let saved_before = |ms: u64| save_time(std::time::UNIX_EPOCH + std::time::Duration::from_millis(stamped - ms));
+    saved_before(500);
     assert!(recovery_candidates(&dir).is_empty(), "written within a second of the save: taken as the same moment");
-    saved_at(-1_500);
+    saved_before(1_500);
     assert_eq!(recovery_candidates(&dir).len(), 1, "written well after the save");
     autosave(&dir, &Project { revision: 40, ..p.clone() }).unwrap();
     assert_eq!(highest_autosave_revision(&dir), 40, "read from the names");

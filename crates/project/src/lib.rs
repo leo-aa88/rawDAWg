@@ -14,7 +14,7 @@ pub mod routing;
 pub mod smf;
 pub mod validate;
 
-pub use commands::{Command, CommandError, History};
+pub use commands::{Command, CommandError, GestureOwner, History};
 pub use model::*;
 pub use persist::{PersistError, autosave, load_project_dir, recovery_candidates, save_as, save_as_locked, save_project_dir, save_project_in_place};
 pub use validate::{ValidationError, validate};

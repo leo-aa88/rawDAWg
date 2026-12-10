@@ -52,7 +52,8 @@ pub(crate) fn pattern_selector(app: &mut App, ui: &mut egui::Ui, cmds: &mut Vec<
                 app.sequencer.new_name = pat.name.clone();
             }
             let te = ui.text_edit_singleline(&mut app.sequencer.new_name);
-            if te.lost_focus() && app.sequencer.new_name.trim() != pat.name && !app.sequencer.new_name.trim().is_empty() {
+            // (left by the user, not by a file window holding the main window: the name waits)
+            if app.field_left_by_the_user(ui.ctx(), &te) && app.sequencer.new_name.trim() != pat.name && !app.sequencer.new_name.trim().is_empty() {
                 cmds.push(Command::RenamePattern { id, name: app.sequencer.new_name.trim().to_owned() });
                 ui.close();
             }
