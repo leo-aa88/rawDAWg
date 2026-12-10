@@ -260,8 +260,12 @@ the preferences' schema, the project format.
    control by its widget's id), and only that owner previews into it, commits or cancels it
    (`History::preview`, `commit_gesture`, `cancel_gesture`, refused for anyone else). A control
    dragged while another gesture is open (a fader during a quantize preview) cannot start its
-   own, so it changes nothing and resolves nothing; the end-of-frame cleanup commits only a
-   control's gesture, in the frame a drag ended (one drag at a time: it is that control's). An import (a
+   own, so it changes nothing and resolves nothing. A control's gesture is owned by the widget
+   egui drags for it (`gesture_owner::of_control`: a slider's rail or its value field), and is
+   committed at the end of any frame in which egui no longer drags that widget
+   (`App::end_control_gestures_left_open`, every frame): let go, or Escape, which ends egui's
+   drag with the button still down, also while the control is hidden (no stop signal and
+   button-up need land in one frame); no other owner's gesture is touched. An import (a
    sample, a SoundFont, a MIDI file, a relink) does not start while a gesture is open: its own
    edit would be refused, leaving a copied file behind; it copies nothing and says so. A pointer click is egui's: judged against the modal layer of the frame before, so a
    click of the frame in which a window opens is the main window's, as it was when the frame

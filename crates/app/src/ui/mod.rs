@@ -218,10 +218,18 @@ pub(crate) mod gesture_owner {
     pub(crate) const PLAYLIST: GestureOwner = GestureOwner(3);
     /// Controls' owners carry this bit (the editors' never do).
     const CONTROL: u64 = 1 << 63;
-    /// A control dragged (a fader, a knob, the tempo): its widget's id (the id of the response it
-    /// reads, which egui need not report as the dragged widget's).
+    /// The owner for the widget egui drags with `id`.
     pub(crate) fn control(id: egui::Id) -> GestureOwner {
         GestureOwner(id.value() | CONTROL)
+    }
+    /// A control's gesture (a fader, a knob, the tempo) is owned by the widget egui drags for it
+    /// (a slider's rail or its value field: not always the id of the response the control
+    /// reads), as egui reports it while it drags and in the frame that drag stops; outside a
+    /// drag, by the response's own id (which owns no gesture). So the end-of-frame check can
+    /// tell when egui no longer drags that very widget (`App::end_control_gestures_left_open`).
+    pub(crate) fn of_control(r: &egui::Response) -> GestureOwner {
+        let dragged = if r.drag_stopped() { r.ctx.drag_stopped_id() } else { r.ctx.dragged_id() };
+        control(dragged.unwrap_or(r.id))
     }
     /// Whether `owner` is a control's (`control`).
     pub(crate) fn is_control(owner: GestureOwner) -> bool {
@@ -1622,21 +1630,29 @@ impl App {
             || waveform::edit_in_progress(self)
     }
 
-    /// Ends every drag whose release no editor saw (the editor was hidden with the button still
-    /// down: F6 to F9, a view tab), as its release would have; called at the end of a frame in
-    /// which no pointer button is down. Each editor ends its own (its undo gesture, auditioned
-    /// notes and working copy with it). A control's gesture (a fader, a knob, the tempo) still
-    /// open in the frame egui ended a drag in is that control's whose release was not drawn (a
-    /// control opens its gesture as its own drag starts, one drag at a time; a drawn one commits
-    /// as it is drawn, before this), and is committed as its release commits it. No other
-    /// owner's gesture is touched (the quantize preview's stays, for its dialog).
-    fn finish_abandoned_gestures(&mut self, ctx: &egui::Context) {
+    /// Ends every editor drag whose release the editor did not see (it was hidden with the
+    /// button still down: F6 to F9, a view tab), as its release would have; called at the end of
+    /// a frame in which no pointer button is down. Each editor ends its own (its undo gesture,
+    /// auditioned notes and working copy with it). Controls' gestures are ended by
+    /// `end_control_gestures_left_open`, every frame.
+    fn finish_abandoned_gestures(&mut self) {
         synth_panel::finish_abandoned(self);
         waveform::finish_abandoned(self);
         piano_roll::finish_abandoned(self);
         automation::finish_abandoned(self);
-        if ctx.drag_stopped_id().is_some()
-            && let Some(owner) = self.history.gesture_owner().filter(|o| gesture_owner::is_control(*o))
+    }
+
+    /// A control's gesture (a fader, a knob, the tempo: `gesture_owner::of_control`) whose
+    /// widget egui no longer drags is over (let go, Escape, which ends egui's drag with the
+    /// button still down, or a drag that ended unseen because the control was hidden), and is
+    /// committed as the control's release commits it. Called at the end of every frame: a
+    /// control drawn when its drag ends commits as it is drawn, before this; one hidden does not
+    /// see it, and the frame its drag ended in need not be one with the button up. Only the
+    /// widget that owns the gesture counts (one drag at a time), and no other owner's gesture is
+    /// touched (the quantize preview's stays, for its dialog).
+    fn end_control_gestures_left_open(&mut self, ctx: &egui::Context) {
+        if let Some(owner) = self.history.gesture_owner().filter(|o| gesture_owner::is_control(*o))
+            && ctx.dragged_id().map(gesture_owner::control) != Some(owner)
         {
             let _ = self.history.commit_gesture(owner);
             self.recompile();
@@ -2563,7 +2579,7 @@ impl App {
                 let mut gain = ch.gain_db.0;
                 let r = ui.add(rawdawg_ui::params::slider(ui, &mut gain, -60.0..=12.0).suffix(" dB").fixed_decimals(1).show_value(true));
                 // (its own gesture: refused while another is open, and then it previews nothing)
-                let owner = gesture_owner::control(r.id);
+                let owner = gesture_owner::of_control(&r);
                 if r.drag_started() {
                     let _ = self.history.begin_gesture(owner);
                 }
@@ -2579,7 +2595,7 @@ impl App {
                 }
                 let mut pan = ch.pan.0;
                 let r = ui.add(rawdawg_ui::params::slider(ui, &mut pan, -1.0..=1.0).text("Pan").fixed_decimals(2));
-                let owner = gesture_owner::control(r.id);
+                let owner = gesture_owner::of_control(&r);
                 if r.drag_started() {
                     let _ = self.history.begin_gesture(owner);
                 }
@@ -2677,7 +2693,7 @@ impl App {
             }
             Some(Command::SetTempoMap { tempo })
         };
-        let owner = gesture_owner::control(r.id);
+        let owner = gesture_owner::of_control(&r);
         if r.drag_started() {
             let _ = self.history.begin_gesture(owner);
         }
@@ -3242,8 +3258,9 @@ impl App {
         }
         // a drag whose release no control saw (its panel was hidden mid-drag) is committed now
         if !ui.ctx().input(|i| i.pointer.any_down()) {
-            self.finish_abandoned_gestures(ui.ctx());
+            self.finish_abandoned_gestures();
         }
+        self.end_control_gestures_left_open(ui.ctx());
         // Record which window layer owns keyboard focus at the end of the pass (before Escape
         // clears focus in the next frame's begin_pass).
         let focused_id = ui.ctx().memory(|m| m.focused());

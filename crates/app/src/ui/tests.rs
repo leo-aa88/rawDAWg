@@ -6860,6 +6860,58 @@ fn a_control_dragged_during_a_quantize_preview_never_resolves_it() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A control's gesture ends when egui stops dragging that control, also when the drag ends
+/// before the button comes up: a rack fader dragged, F7 hiding the Rack with the button held,
+/// then Escape (egui ends the drag, the button still down) and the release in frames of their
+/// own. The fader's gesture is committed as Escape ends the drag, so later edits apply and Save
+/// As can hold the project and write it.
+#[test]
+fn a_hidden_controls_drag_ended_by_escape_before_the_release_is_committed() {
+    use rawdawg_project::Command;
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-escape-drag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    let fader = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" dB")).map(|(_, r)| r).expect("a channel's gain fader");
+    let (gain, depth) = (h.app.project.channels[0].gain_db.0, h.app.history.undo_len());
+    let to = fader.center() - egui::vec2(30.0, 0.0);
+    h.move_to(fader.center());
+    h.frame(vec![button(true, fader.center())]);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    assert!(h.app.history.gesture_owner().is_some_and(super::gesture_owner::is_control), "the fader's own gesture");
+    h.frame(vec![key(egui::Key::F7, true)]);
+    h.frame(vec![key(egui::Key::F7, false)]);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    assert!(h.app.history.gesture_active(), "still dragging, the Rack hidden");
+    // Escape, the button still down: egui ends the drag
+    h.frame(vec![key(egui::Key::Escape, true)]);
+    h.frame(vec![key(egui::Key::Escape, false)]);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active(), "the fader's gesture ended with its drag");
+    assert_ne!(h.app.project.channels[0].gain_db.0, gain, "at the dragged gain");
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    // the release, a frame of its own: nothing more
+    h.frame(vec![button(false, to)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.history.undo_len(), depth + 1);
+    // later edits apply, and Save As holds the project and writes it
+    let channel = h.app.project.channels[0].id;
+    h.app.apply(Command::RenameChannel { id: channel, name: "After".into() });
+    assert_eq!(h.app.project.channels[0].name, "After", "an edit applies: {}", h.app.status_line);
+    let dir = root.join("Saved.rawdawg");
+    h.app.start_save(dir.clone(), None);
+    assert!(h.app.files.save_job.is_some(), "Save As started: {:?}", h.app.files.error);
+    h.settle_trash();
+    assert!(h.app.files.error.is_none(), "{:?}", h.app.files.error);
+    let saved = rawdawg_project::load_project_dir(&dir).unwrap();
+    assert_eq!((saved.channels[0].name.as_str(), saved.channels[0].gain_db.0), ("After", h.app.project.channels[0].gain_db.0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// While a file window holds the main window, its wait box has the main window's keyboard: a
 /// playlist track being renamed gives it up (it asks for it once, as the rename starts), Tab
 /// reaches the box's buttons and Space on **Cancel Open** gives Open up; the typed name waits,
