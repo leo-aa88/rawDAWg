@@ -6637,6 +6637,96 @@ fn a_quantize_preview_is_applied_or_cancelled_before_saving_or_switching_project
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Automatic writes record the committed project, never an open gesture's preview: an autosave
+/// that falls due while the quantize previews (an unrelated edit unsaved) holds that edit and the
+/// note where it was, so after Cancel the recovery offer is the committed work; a never-saved
+/// project's first working manifest is written the same way; and an import while the quantize
+/// previews copies nothing in (its edit could not be applied) and says so.
+#[test]
+fn automatic_writes_record_the_committed_project_not_a_quantize_preview() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-committed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let ticks_of = |p: &rawdawg_project::Project, cid| {
+        p.pattern(p.selected_pattern.unwrap()).unwrap().lanes.iter().filter(|l| l.channel_id == cid).flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect::<Vec<_>>()
+    };
+    let add_note = |h: &mut Harness| {
+        let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+        h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![off_grid(130)] });
+        channel_id
+    };
+    let preview_quantize = |h: &mut Harness| {
+        h.app.editor_view = EditorView::PianoRoll;
+        h.frame(vec![]);
+        let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+        h.click_at(quantize.center(), egui::PointerButton::Primary);
+        let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+        h.click_at(preview.center(), egui::PointerButton::Primary);
+        h.frame(vec![]);
+        assert!(super::piano_roll::quantize_previewing(&h.app), "previewing");
+    };
+
+    // a saved project with an off-grid note, an unrelated edit unsaved, the quantize previewing
+    let dir = root.join("A.rawdawg");
+    let mut h = Harness::new(None);
+    let cid = add_note(&mut h);
+    h.app.save_project_as(dir.clone());
+    assert!(!h.app.history.is_dirty());
+    let channel = h.app.project.channels[0].id;
+    // (no autosave before the preview: the one that falls due below is the only one)
+    h.app.autosave_enabled = true;
+    h.app.files.last_autosave = Some(std::time::Instant::now());
+    h.app.apply(Command::RenameChannel { id: channel, name: "Edited".into() });
+    preview_quantize(&mut h);
+    assert!(rawdawg_project::recovery_candidates(&dir).is_empty(), "nothing autosaved yet");
+    assert_ne!(ticks_of(&h.app.project, cid), vec![130], "the preview shows the note on the grid");
+    // the autosave falls due while it previews
+    h.app.files.last_autosave = Some(std::time::Instant::now() - super::project_files::AUTOSAVE_EVERY - std::time::Duration::from_secs(1));
+    h.frame(vec![]);
+    assert!(h.app.files.last_autosave_note.as_ref().is_some_and(|n| n.is_ok()), "autosaved: {:?}", h.app.files.last_autosave_note);
+    // cancelled: the recovery offer is the committed work, not the preview
+    let cancel = h.node("Cancel").expect("the quantize dialog's Cancel");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    assert!(!h.app.history.gesture_active());
+    assert_eq!(ticks_of(&h.app.project, cid), vec![130]);
+    let offers = rawdawg_project::recovery_candidates(&dir);
+    assert_eq!(offers.len(), 1, "the one autosave is offered: {offers:?}");
+    let offer = &offers[0];
+    assert_eq!(offer.revision, h.app.history.revision(), "at the committed revision");
+    let recovered = rawdawg_project::persist::load_candidate(offer).unwrap();
+    assert_eq!(recovered.channels[0].name, "Edited", "the unrelated edit is in it");
+    assert_eq!(ticks_of(&recovered, cid), vec![130], "the note where it was, not the preview");
+
+    // a never-saved project's first working manifest, written while the quantize previews
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+    let cid = add_note(&mut h);
+    preview_quantize(&mut h);
+    // an import now copies nothing in, and says why
+    let wav = root.join("tone.wav");
+    let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+    for i in 0..4800 {
+        w.write_sample(((i % 100) as i16) * 100).unwrap();
+    }
+    w.finalize().unwrap();
+    let assets = h.app.project.assets.len();
+    assert!(h.app.import_asset_only(&wav).is_err());
+    assert!(h.app.status_line.starts_with("Apply or cancel the quantize preview first"), "{}", h.app.status_line);
+    assert!(h.app.project_path.is_none() && h.app.project.assets.len() == assets, "no working folder made, nothing imported");
+    let channels = h.app.project.channels.len();
+    h.app.import_file_as_channel(&wav);
+    assert!(h.app.status_line.starts_with("Apply or cancel the quantize preview first"), "{}", h.app.status_line);
+    assert!(h.app.project_path.is_none() && h.app.project.channels.len() == channels, "nor as a sampler channel");
+    let work = h.app.working_dir().expect("the working folder");
+    let manifest = rawdawg_project::load_project_dir(&work).unwrap();
+    assert_eq!(ticks_of(&manifest, cid), vec![130], "its manifest holds the note where it was");
+    assert_ne!(ticks_of(&h.app.project, cid), vec![130], "while the preview goes on");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// While a file window holds the main window, its wait box has the main window's keyboard: a
 /// playlist track being renamed gives it up (it asks for it once, as the rename starts), Tab
 /// reaches the box's buttons and Space on **Cancel Open** gives Open up; the typed name waits,

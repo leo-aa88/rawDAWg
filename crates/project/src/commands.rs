@@ -1303,6 +1303,19 @@ impl History {
         Ok(())
     }
 
+    /// The project as committed: `p` without the open gesture's preview (its inverse applied to a
+    /// copy; `p` itself unchanged), `p` as it is when no gesture is open. A preview (a drag, the
+    /// quantize preview) is no edit until it is committed: what an automatic write records (an
+    /// autosave, a never-saved project's first working manifest) is this, at the committed
+    /// revision.
+    pub fn committed(&self, p: &Project) -> Result<Project, CommandError> {
+        let mut committed = p.clone();
+        if let Some((inverse, _)) = &self.gesture {
+            inverse.clone().apply(&mut committed)?;
+        }
+        Ok(committed)
+    }
+
     /// Cancel the gesture, restoring the pre-gesture state exactly.
     pub fn cancel_gesture(&mut self, p: &mut Project) -> Result<(), CommandError> {
         let Some((inverse, _)) = self.gesture.take() else { return Err(CommandError::NoGesture) };
@@ -1561,6 +1574,24 @@ mod tests {
         h.preview(&mut p, Command::RenameChannel { id: cid, name: "X".into() }).unwrap();
         h.cancel_gesture(&mut p).unwrap();
         assert_eq!(p, original);
+    }
+
+    #[test]
+    fn the_committed_project_leaves_out_an_open_gestures_preview() {
+        let mut p = proj();
+        let mut h = History::new();
+        let cid = p.channels[0].id;
+        assert_eq!(h.committed(&p).unwrap(), p, "no gesture: the project as it is");
+        h.apply(&mut p, Command::RenameChannel { id: cid, name: "Kept".into() }).unwrap();
+        let committed = p.clone();
+        h.begin_gesture().unwrap();
+        h.preview(&mut p, Command::SetChannelGain { id: cid, gain_db: Db(-20.0) }).unwrap();
+        h.preview(&mut p, Command::RenameChannel { id: cid, name: "Previewed".into() }).unwrap();
+        assert_eq!(h.committed(&p).unwrap(), committed, "the committed edit kept, the preview left out");
+        assert_eq!((p.channels[0].name.as_str(), p.channels[0].gain_db), ("Previewed", Db(-20.0)), "the live project untouched");
+        assert!(h.gesture_active(), "and the gesture still open");
+        h.commit_gesture().unwrap();
+        assert_eq!(h.committed(&p).unwrap(), p, "committed: the preview is the project");
     }
 
     #[test]

@@ -1242,6 +1242,22 @@ impl App {
 
     /// The project is held (a Save As writes it): media imports, recordings and other changes
     /// wait until the save is done. Says so when they do.
+    /// An edit is open (a gesture: the quantize preview, a drag): an import's own edit would be
+    /// refused until it ends (`History::apply`), so the import does not start, copies nothing
+    /// into the project's folder, and says so.
+    pub(crate) fn import_waits_for_an_edit(&mut self) -> bool {
+        if self.history.gesture_active() {
+            self.status_line = if super::piano_roll::quantize_previewing(self) {
+                "Apply or cancel the quantize preview first: nothing was imported".into()
+            } else {
+                "Finish the edit first: nothing was imported".into()
+            };
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn held_for_saving(&mut self) -> bool {
         if self.history.is_held() {
             self.status_line = "Saving… the project changes again once the save is done".into();
@@ -1277,14 +1293,17 @@ impl App {
         self.project.revision = self.history.revision();
         self.files.last_autosave = Some(Instant::now());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        self.files.last_autosave_note = Some(match rawdawg_project::autosave(dir, &self.project) {
+        // the committed project: an open gesture's preview (a drag, the quantize preview) is no
+        // edit, and is never recovered as work (`History::committed`)
+        let committed = self.history.committed(&self.project);
+        self.files.last_autosave_note = Some(match committed.map_err(|e| e.to_string()).and_then(|p| rawdawg_project::autosave(dir, &p).map_err(|e| e.to_string())) {
             Ok(p) => {
                 // the ring prunes old files: keep the list to the ones still there
                 self.files.session_autosaves.retain(|f| f.is_file());
                 self.files.session_autosaves.push(p.clone());
                 Ok((now, p))
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e),
         });
     }
 
@@ -1395,6 +1414,9 @@ impl App {
     /// Relink a missing asset: same content restores the file; different content replaces
     /// the asset and rewrites every reference (undoable).
     pub(crate) fn relink_asset(&mut self, id: &rawdawg_types::AssetId, source: &Path) {
+        if self.import_waits_for_an_edit() {
+            return;
+        }
         if let Some(r) = &self.files.read_only {
             self.status_line = format!("Read-only: {r} — the file was not copied in");
             return;

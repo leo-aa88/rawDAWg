@@ -1125,7 +1125,10 @@ impl App {
                 }
             }
         }
-        if rawdawg_project::save_project_dir(&dir, &self.project).is_err() {
+        // the committed project, as an autosave (`History::committed`): an open gesture's preview
+        // is no edit, and this manifest is offered for recovery like one
+        let Ok(committed) = self.history.committed(&self.project) else { return None };
+        if rawdawg_project::save_project_dir(&dir, &committed).is_err() {
             return None;
         }
         self.project_path = Some(dir.clone());
@@ -1147,7 +1150,7 @@ impl App {
     /// the pattern as a clip, and — when the project has no notes yet — its tempo and
     /// meter maps. One undo step. Warnings go to the status line.
     pub(crate) fn import_midi_file(&mut self, path: &std::path::Path) {
-        if self.held_for_saving() {
+        if self.held_for_saving() || self.import_waits_for_an_edit() {
             return;
         }
         let bytes = match std::fs::read(path) {
@@ -1248,7 +1251,7 @@ impl App {
 
     /// Import a file into the project's managed assets (no channel). Returns the asset id.
     pub(crate) fn import_asset_only(&mut self, path: &std::path::Path) -> Result<String, String> {
-        if self.held_for_saving() {
+        if self.held_for_saving() || self.import_waits_for_an_edit() {
             return Err(self.status_line.clone());
         }
         let dir = self.working_dir().ok_or("No writable folder for assets")?;
@@ -1261,7 +1264,7 @@ impl App {
     }
 
     pub(crate) fn import_file_as_channel(&mut self, path: &std::path::Path) {
-        if self.held_for_saving() {
+        if self.held_for_saving() || self.import_waits_for_an_edit() {
             return;
         }
         let Some(dir) = self.working_dir() else {
