@@ -112,6 +112,9 @@ fn snap_round(tick: i64, grid: Option<i64>) -> i64 {
     }
 }
 
+/// The playlist's clip drags own the history's gesture under this name.
+const OWNER: rawdawg_project::GestureOwner = super::gesture_owner::PLAYLIST;
+
 fn track_color(t: &Track, i: usize) -> Color32 {
     match t.color {
         Some([r, g, b]) => Color32::from_rgb(r, g, b),
@@ -124,8 +127,8 @@ fn track_color(t: &Track, i: usize) -> Color32 {
 }
 
 pub(crate) fn cancel_gesture(app: &mut App) {
-    if app.playlist.gesture.take().is_some() && app.history.gesture_active() {
-        let _ = app.history.cancel_gesture(&mut app.project);
+    if app.playlist.gesture.take().is_some() && app.history.owns_gesture(OWNER) {
+        let _ = app.history.cancel_gesture(OWNER, &mut app.project);
         app.recompile();
     }
 }
@@ -300,19 +303,19 @@ fn thumbnail(app: &mut App, asset_id: &AssetId) -> Option<Arc<Vec<(f32, f32)>>> 
 }
 
 fn preview_clips(app: &mut App, clips: Vec<Clip>) {
-    if !app.history.gesture_active() {
-        let _ = app.history.begin_gesture();
+    if !app.history.owns_gesture(OWNER) {
+        let _ = app.history.begin_gesture(OWNER);
     }
     for c in clips {
-        if let Err(e) = app.history.preview(&mut app.project, Command::UpdateClip { clip: c }) {
+        if let Err(e) = app.history.preview(OWNER, &mut app.project, Command::UpdateClip { clip: c }) {
             app.status_line = format!("Edit rejected: {e}");
         }
     }
 }
 
 fn commit(app: &mut App) {
-    if app.history.gesture_active() {
-        let _ = app.history.commit_gesture();
+    if app.history.owns_gesture(OWNER) {
+        let _ = app.history.commit_gesture(OWNER);
         app.recompile();
     }
 }
@@ -1027,15 +1030,15 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             Some(Gesture::Move { moved: false, .. }) => {
-                if app.history.gesture_active() {
-                    let _ = app.history.cancel_gesture(&mut app.project);
+                if app.history.owns_gesture(OWNER) {
+                    let _ = app.history.cancel_gesture(OWNER, &mut app.project);
                 }
             }
             Some(Gesture::Move { orig, copy: true, .. }) => {
                 // Ctrl-drag copy: restore the originals and add the moved copies
                 let moved: Vec<Clip> = app.project.clips.iter().filter(|c| orig.iter().any(|o| o.id == c.id)).cloned().collect();
-                if app.history.gesture_active() {
-                    let _ = app.history.cancel_gesture(&mut app.project);
+                if app.history.owns_gesture(OWNER) {
+                    let _ = app.history.cancel_gesture(OWNER, &mut app.project);
                 }
                 let copies: Vec<Clip> = moved.into_iter().map(|c| Clip { id: ClipId::new(), ..c }).collect();
                 app.playlist.selection = copies.iter().map(|c| c.id).collect();

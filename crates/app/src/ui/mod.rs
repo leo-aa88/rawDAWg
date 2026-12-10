@@ -205,6 +205,30 @@ pub(crate) enum EditorView {
     Effect,
 }
 
+/// Who opens the history's gesture (`rawdawg_project::GestureOwner`): only that owner previews
+/// into it, commits or cancels it, so an edit whose own gesture was refused (the quantize preview
+/// or a drag is open) never resolves another one's preview.
+pub(crate) mod gesture_owner {
+    use rawdawg_project::GestureOwner;
+    /// The piano roll's note drags (draw, move, resize).
+    pub(crate) const PIANO_ROLL: GestureOwner = GestureOwner(1);
+    /// The quantize dialog's preview.
+    pub(crate) const QUANTIZE: GestureOwner = GestureOwner(2);
+    /// The playlist's clip drags.
+    pub(crate) const PLAYLIST: GestureOwner = GestureOwner(3);
+    /// Controls' owners carry this bit (the editors' never do).
+    const CONTROL: u64 = 1 << 63;
+    /// A control dragged (a fader, a knob, the tempo): its widget's id (the id of the response it
+    /// reads, which egui need not report as the dragged widget's).
+    pub(crate) fn control(id: egui::Id) -> GestureOwner {
+        GestureOwner(id.value() | CONTROL)
+    }
+    /// Whether `owner` is a control's (`control`).
+    pub(crate) fn is_control(owner: GestureOwner) -> bool {
+        owner.0 & CONTROL != 0
+    }
+}
+
 /// The main-window fields that held or lost the keyboard while a file window held the main
 /// window (ADR 0013 invariant 6). egui reports a focus loss for two frames after it happened
 /// (`Response::lost_focus` looks back two frames), so a loss the file window caused (Escape while
@@ -1601,17 +1625,20 @@ impl App {
     /// Ends every drag whose release no editor saw (the editor was hidden with the button still
     /// down: F6 to F9, a view tab), as its release would have; called at the end of a frame in
     /// which no pointer button is down. Each editor ends its own (its undo gesture, auditioned
-    /// notes and working copy with it). An undo gesture still open in the frame egui ended a
-    /// drag in was a control's whose release was not drawn (a fader, a knob, the tempo: a drawn
-    /// one commits its gesture as it is drawn, before this), and is committed as its release
-    /// commits it. The quantize preview's undo gesture is its dialog's, and stays.
+    /// notes and working copy with it). A control's gesture (a fader, a knob, the tempo) still
+    /// open in the frame egui ended a drag in is that control's whose release was not drawn (a
+    /// control opens its gesture as its own drag starts, one drag at a time; a drawn one commits
+    /// as it is drawn, before this), and is committed as its release commits it. No other
+    /// owner's gesture is touched (the quantize preview's stays, for its dialog).
     fn finish_abandoned_gestures(&mut self, ctx: &egui::Context) {
         synth_panel::finish_abandoned(self);
         waveform::finish_abandoned(self);
         piano_roll::finish_abandoned(self);
         automation::finish_abandoned(self);
-        if ctx.drag_stopped_id().is_some() && self.history.gesture_active() && !piano_roll::quantize_previewing(self) {
-            let _ = self.history.commit_gesture();
+        if ctx.drag_stopped_id().is_some()
+            && let Some(owner) = self.history.gesture_owner().filter(|o| gesture_owner::is_control(*o))
+        {
+            let _ = self.history.commit_gesture(owner);
             self.recompile();
         }
     }
@@ -2535,32 +2562,35 @@ impl App {
                 });
                 let mut gain = ch.gain_db.0;
                 let r = ui.add(rawdawg_ui::params::slider(ui, &mut gain, -60.0..=12.0).suffix(" dB").fixed_decimals(1).show_value(true));
+                // (its own gesture: refused while another is open, and then it previews nothing)
+                let owner = gesture_owner::control(r.id);
                 if r.drag_started() {
-                    let _ = self.history.begin_gesture();
+                    let _ = self.history.begin_gesture(owner);
                 }
-                if r.changed() && self.history.gesture_active() {
-                    let _ = self.history.preview(&mut self.project, Command::SetChannelGain { id: ch.id, gain_db: rawdawg_types::units::Db(gain) });
+                if r.changed() && self.history.owns_gesture(owner) {
+                    let _ = self.history.preview(owner, &mut self.project, Command::SetChannelGain { id: ch.id, gain_db: rawdawg_types::units::Db(gain) });
                     self.recompile_gain_only();
                 } else if r.changed() {
                     cmds.push(Command::SetChannelGain { id: ch.id, gain_db: rawdawg_types::units::Db(gain) });
                 }
-                if r.drag_stopped() && self.history.gesture_active() {
-                    let _ = self.history.commit_gesture();
+                if r.drag_stopped() && self.history.owns_gesture(owner) {
+                    let _ = self.history.commit_gesture(owner);
                     self.recompile();
                 }
                 let mut pan = ch.pan.0;
                 let r = ui.add(rawdawg_ui::params::slider(ui, &mut pan, -1.0..=1.0).text("Pan").fixed_decimals(2));
+                let owner = gesture_owner::control(r.id);
                 if r.drag_started() {
-                    let _ = self.history.begin_gesture();
+                    let _ = self.history.begin_gesture(owner);
                 }
-                if r.changed() && self.history.gesture_active() {
-                    let _ = self.history.preview(&mut self.project, Command::SetChannelPan { id: ch.id, pan: rawdawg_types::units::Pan(pan) });
+                if r.changed() && self.history.owns_gesture(owner) {
+                    let _ = self.history.preview(owner, &mut self.project, Command::SetChannelPan { id: ch.id, pan: rawdawg_types::units::Pan(pan) });
                     self.recompile_gain_only();
                 } else if r.changed() {
                     cmds.push(Command::SetChannelPan { id: ch.id, pan: rawdawg_types::units::Pan(pan) });
                 }
-                if r.drag_stopped() && self.history.gesture_active() {
-                    let _ = self.history.commit_gesture();
+                if r.drag_stopped() && self.history.owns_gesture(owner) {
+                    let _ = self.history.commit_gesture(owner);
                     self.recompile();
                 }
                 let kind = match ch.instrument.type_id.as_str() {
@@ -2647,8 +2677,9 @@ impl App {
             }
             Some(Command::SetTempoMap { tempo })
         };
+        let owner = gesture_owner::control(r.id);
         if r.drag_started() {
-            let _ = self.history.begin_gesture();
+            let _ = self.history.begin_gesture(owner);
         }
         // A typed tempo is applied by egui itself as its field loses the keyboard (the text is
         // egui's: `update_while_editing(false)`). Only a loss the user caused applies it
@@ -2659,15 +2690,15 @@ impl App {
             && (left || !r.lost_focus())
             && let Some(cmd) = set(&self.project, bpm)
         {
-            if self.history.gesture_active() {
-                let _ = self.history.preview(&mut self.project, cmd);
+            if self.history.owns_gesture(owner) {
+                let _ = self.history.preview(owner, &mut self.project, cmd);
                 self.recompile();
             } else {
                 self.apply(cmd);
             }
         }
-        if r.drag_stopped() && self.history.gesture_active() {
-            let _ = self.history.commit_gesture();
+        if r.drag_stopped() && self.history.owns_gesture(owner) {
+            let _ = self.history.commit_gesture(owner);
             self.recompile();
         }
     }

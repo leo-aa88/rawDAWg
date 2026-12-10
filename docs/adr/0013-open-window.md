@@ -254,7 +254,14 @@ the preferences' schema, the project format.
    describes the bytes written (Escape cancelling a drag after a Save leaves the project clean
    and as saved), a recovery offer holds committed work only, and no writer has to wait. The
    quantize preview takes a preview step only when its strength or grid changes: left open, it
-   adds no step and recompiles nothing. An import (a
+   adds no step and recompiles nothing. That snapshot holds only while the open gesture stays
+   its owner's until the owner applies or cancels it: the history's gesture has an owner
+   (`GestureOwner`: the piano roll's drags, the quantize preview, the playlist's drags, and each
+   control by its widget's id), and only that owner previews into it, commits or cancels it
+   (`History::preview`, `commit_gesture`, `cancel_gesture`, refused for anyone else). A control
+   dragged while another gesture is open (a fader during a quantize preview) cannot start its
+   own, so it changes nothing and resolves nothing; the end-of-frame cleanup commits only a
+   control's gesture, in the frame a drag ended (one drag at a time: it is that control's). An import (a
    sample, a SoundFont, a MIDI file, a relink) does not start while a gesture is open: its own
    edit would be refused, leaving a copied file behind; it copies nothing and says so. A pointer click is egui's: judged against the modal layer of the frame before, so a
    click of the frame in which a window opens is the main window's, as it was when the frame
@@ -339,7 +346,8 @@ file window opened in its middle, a track rename keeping the keyboard from the w
 drag whose editor was hidden before its release blocking both windows, a quantize preview
 carried into the next project or refused only by Save As's Save, an autosave or a first
 working manifest recording a preview, Save in place recording a drag that Escape then took
-back, a recovery snapshot growing with an idle preview)
+back, a recovery snapshot growing with an idle preview, a fader committing the quantize
+preview)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

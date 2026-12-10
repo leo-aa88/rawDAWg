@@ -243,6 +243,11 @@ pub(crate) struct QuantizeDialog {
     previewed: Option<(f32, i64)>,
 }
 
+/// The piano roll's note drags and its quantize preview each own the history's gesture under a
+/// name of their own (`super::gesture_owner`): neither resolves the other's, nor a control's.
+const OWNER: rawdawg_project::GestureOwner = super::gesture_owner::PIANO_ROLL;
+const QUANTIZE: rawdawg_project::GestureOwner = super::gesture_owner::QUANTIZE;
+
 /// Screen position of (tick, pitch) inside the grid for the current view (tests).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn grid_point(st: &PianoRollState, full: Rect, tick: i64, pitch: f32) -> Pos2 {
@@ -383,8 +388,8 @@ pub(crate) fn finish_abandoned(app: &mut App) {
     match app.piano_roll.gesture.take() {
         Some(Gesture::Box { .. }) => {}
         Some(Gesture::Move { moved: false, .. }) => {
-            if app.history.gesture_active() {
-                let _ = app.history.cancel_gesture(&mut app.project);
+            if app.history.owns_gesture(OWNER) {
+                let _ = app.history.cancel_gesture(OWNER, &mut app.project);
             }
         }
         Some(_) => commit_gesture(app),
@@ -411,8 +416,8 @@ pub(crate) fn close_quantize(app: &mut App) {
 /// Cancel the active gesture (Escape): restores the pre-gesture notes.
 pub(crate) fn cancel_gesture(app: &mut App) {
     if app.piano_roll.gesture.take().is_some() {
-        if app.history.gesture_active() {
-            let _ = app.history.cancel_gesture(&mut app.project);
+        if app.history.owns_gesture(OWNER) {
+            let _ = app.history.cancel_gesture(OWNER, &mut app.project);
             app.recompile();
         }
         audition_off(app);
@@ -422,25 +427,26 @@ pub(crate) fn cancel_gesture(app: &mut App) {
     {
         q.previewing = false;
         q.preview = false;
-        if app.history.gesture_active() {
-            let _ = app.history.cancel_gesture(&mut app.project);
+        if app.history.owns_gesture(QUANTIZE) {
+            let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
             app.recompile();
         }
     }
 }
 
 fn preview_update(app: &mut App, pid: PatternId, cid: ChannelId, notes: Vec<Note>) {
-    if !app.history.gesture_active() {
-        let _ = app.history.begin_gesture();
+    // (refused while another edit's gesture is open: the previews below are then refused too)
+    if !app.history.owns_gesture(OWNER) {
+        let _ = app.history.begin_gesture(OWNER);
     }
     // notes stretched past the end grow the pattern, in the same gesture (one undo step)
     let end = notes.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
     if let Some(grow) = grown_length(&app.project, pid, end)
-        && let Err(e) = app.history.preview(&mut app.project, grow)
+        && let Err(e) = app.history.preview(OWNER, &mut app.project, grow)
     {
         app.status_line = format!("Edit rejected: {e}");
     }
-    if let Err(e) = app.history.preview(&mut app.project, Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes }) {
+    if let Err(e) = app.history.preview(OWNER, &mut app.project, Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes }) {
         app.status_line = format!("Edit rejected: {e}");
     }
 }
@@ -466,8 +472,8 @@ pub(crate) fn grown_length(project: &rawdawg_project::Project, pid: PatternId, e
 }
 
 fn commit_gesture(app: &mut App) {
-    if app.history.gesture_active() {
-        let _ = app.history.commit_gesture();
+    if app.history.owns_gesture(OWNER) {
+        let _ = app.history.commit_gesture(OWNER);
         app.recompile();
     }
 }
@@ -891,10 +897,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     };
                     // the insertion opens the gesture its length drag continues: one drawn note
                     // is one undo step (committed on release)
-                    if !app.history.gesture_active() {
-                        let _ = app.history.begin_gesture();
+                    if !app.history.owns_gesture(OWNER) {
+                        let _ = app.history.begin_gesture(OWNER);
                     }
-                    if let Err(e) = app.history.preview(&mut app.project, insert) {
+                    if let Err(e) = app.history.preview(OWNER, &mut app.project, insert) {
                         app.status_line = format!("Edit rejected: {e}");
                     }
                     // dragging right after insertion resizes the new notes
@@ -1043,8 +1049,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             Some(Gesture::Move { moved: false, .. }) => {
                 // plain click on a note: selection only
-                if app.history.gesture_active() {
-                    let _ = app.history.cancel_gesture(&mut app.project);
+                if app.history.owns_gesture(OWNER) {
+                    let _ = app.history.cancel_gesture(OWNER, &mut app.project);
                 }
             }
             Some(_) => commit_gesture(app),
@@ -1206,34 +1212,35 @@ fn quantize_dialog(app: &mut App, ui: &mut egui::Ui, pid: PatternId, cid: Channe
     };
     if q.previewing {
         // preview through the history gesture so the raw notes come back on cancel
-        if !app.history.gesture_active() {
-            let _ = app.history.begin_gesture();
+        // its own gesture: refused while another edit's is open (it then previews nothing, and
+        // takes the next frame's chance)
+        if !app.history.owns_gesture(QUANTIZE) && app.history.begin_gesture(QUANTIZE).is_ok() {
             let base = target_notes(app);
             app.piano_roll.clipboard_preview = base;
             q.previewed = None;
         }
-        if q.previewed != Some((q.strength, grid)) {
+        if app.history.owns_gesture(QUANTIZE) && q.previewed != Some((q.strength, grid)) {
             let base = app.piano_roll.clipboard_preview.clone();
             let quantized = quantize_notes(&base, grid, q.strength);
-            let _ = app.history.preview(&mut app.project, Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: quantized });
+            let _ = app.history.preview(QUANTIZE, &mut app.project, Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: quantized });
             app.recompile();
             q.previewed = Some((q.strength, grid));
         }
-    } else if app.history.gesture_active() && !app.piano_roll.gesture_active() {
-        let _ = app.history.cancel_gesture(&mut app.project);
+    } else if app.history.owns_gesture(QUANTIZE) {
+        let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
         app.recompile();
     }
     if apply {
-        if app.history.gesture_active() {
-            let _ = app.history.cancel_gesture(&mut app.project);
+        if app.history.owns_gesture(QUANTIZE) {
+            let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
         }
         let base = target_notes(app);
         let quantized = quantize_notes(&base, grid, q.strength);
         app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: quantized });
         app.status_line = format!("Quantized {} note(s) at {:.0} %", base.len(), q.strength * 100.0);
     } else if cancel || !open {
-        if app.history.gesture_active() && !app.piano_roll.gesture_active() {
-            let _ = app.history.cancel_gesture(&mut app.project);
+        if app.history.owns_gesture(QUANTIZE) {
+            let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
             app.recompile();
         }
     } else {

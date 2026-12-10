@@ -577,17 +577,19 @@ fn deleted_strip_message(name: &str, r: &rawdawg_project::routing::Rerouted) -> 
 
 /// Fader/pan gesture: live preview through the history gesture, one undo entry on release.
 fn gesture_slider(app: &mut App, r: &egui::Response, cmd: impl Fn() -> Command, cmds: &mut Vec<Command>) {
+    // (its own gesture: refused while another is open, and then it previews nothing)
+    let owner = super::gesture_owner::control(r.id);
     if r.drag_started() {
-        let _ = app.history.begin_gesture();
+        let _ = app.history.begin_gesture(owner);
     }
-    if r.changed() && app.history.gesture_active() {
-        let _ = app.history.preview(&mut app.project, cmd());
+    if r.changed() && app.history.owns_gesture(owner) {
+        let _ = app.history.preview(owner, &mut app.project, cmd());
         app.recompile();
     } else if r.changed() {
         cmds.push(cmd());
     }
-    if r.drag_stopped() && app.history.gesture_active() {
-        let _ = app.history.commit_gesture();
+    if r.drag_stopped() && app.history.owns_gesture(owner) {
+        let _ = app.history.commit_gesture(owner);
         app.recompile();
     }
 }

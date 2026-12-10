@@ -4,6 +4,9 @@
 use super::*;
 use rawdawg_types::units::Tick;
 
+/// The owner of a gesture a test opens itself, for another edit's drag holding the history.
+const ANOTHER_EDIT: rawdawg_project::GestureOwner = rawdawg_project::GestureOwner(99);
+
 struct Harness {
     ctx: egui::Context,
     app: App,
@@ -3409,14 +3412,14 @@ fn an_audition_does_not_start_over_an_edit_waiting_to_be_kept() {
     let at = h.scroll_into_view("👤 Preset B", |h| h.node("👤 Preset B")).center();
     // another edit's drag holds the history (a clip dragged in the playlist): the controller's
     // change cannot be kept yet when Preset B is clicked
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     assert!(h.app.handle_midi_control(&cc(0.4)), "moved");
     h.click_at(at, egui::PointerButton::Primary);
     assert!(h.app.synth_panel.audition.is_none(), "not previewed");
     assert!(h.app.status_line.starts_with("Not previewed: finish the edit first"), "{}", h.app.status_line);
     assert!(!super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &b), "the controls keep the instrument's sound");
     // the drag ends: the controller's change is kept, on A
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     h.app.commit_deferred_edits();
     assert!(!super::presets::same_sound(&state(&h), &b), "the project never takes B");
     assert_eq!(rawdawg_synthesizer::Synth::new(state(&h)).param(cutoff), Some(0.4));
@@ -4281,12 +4284,12 @@ fn a_save_as_answer_during_a_slider_drag_links_after_the_drag() {
     let other_window = rawdawg_project::preset::lock_preset_dir(&user_preset_dir(&h)).unwrap();
     press_preset_save(&mut h, "Dragged Pad");
     // a slider is being dragged as the answer arrives: the project takes no edit meanwhile
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     drop(other_window);
     settle_presets(&mut h);
     assert!(user_preset_dir(&h).join("Dragged Pad.rawdawgpreset").exists());
     assert_eq!(current_link(&h), None, "not while the drag goes on");
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert_eq!(current_link(&h).map(|l| l.name), Some("Dragged Pad".to_owned()), "linked right after it");
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
@@ -6059,14 +6062,14 @@ fn mixer_rename_dialog_drops_provisional_ime_preedit_and_keeps_draft_on_rejected
     open_mixer_rename_dialog(&mut h, "Vocals", false);
     h.key(egui::Key::A, egui::Modifiers::COMMAND);
     h.frame(vec![egui::Event::Text("Lead".into())]);
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(h.app.project.mixer.channels[1].name, "Vocals");
     assert!(h.app.status_line.contains("Edit rejected"), "{}", h.app.status_line);
     assert!(h.node("Rename channel").is_some(), "rejected rename keeps the dialog open");
     assert!(h.drawn_texts().iter().any(|t| t == "Lead"), "draft preserved after rejection");
     // Once the gesture ends, clicking Rename commits the preserved draft.
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     let btn = h.node("Rename").expect("Rename confirm button");
     h.click_at(btn.center(), egui::PointerButton::Primary);
     assert_eq!(h.app.project.mixer.channels[1].name, "Lead");
@@ -6799,6 +6802,64 @@ fn a_save_in_the_middle_of_a_drag_writes_the_committed_project() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The history's gesture has an owner: a rack fader dragged while the quantize previews cannot
+/// start its own, so it neither changes the gain nor commits the preview on release; Cancel then
+/// takes the preview back, and the saved manifest holds the off-grid note where it was.
+#[test]
+fn a_control_dragged_during_a_quantize_preview_never_resolves_it() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut h = Harness::new(None);
+    let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(130), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
+    let dir = root.join("A.rawdawg");
+    h.app.save_project_as(dir.clone());
+    let ticks = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
+    // the quantize previews the note onto the grid
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(super::piano_roll::quantize_previewing(&h.app));
+    assert_ne!(ticks(&h), vec![130]);
+    let (gain, revision, depth) = (h.app.project.channels[0].gain_db.0, h.app.history.revision(), h.app.history.undo_len());
+    // the Rack: a gain fader dragged and let go
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    let fader = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" dB")).map(|(_, r)| r).expect("a channel's gain fader");
+    h.move_to(fader.center());
+    h.frame(vec![button(true, fader.center())]);
+    for dx in [10.0, 20.0, 30.0] {
+        h.frame(vec![egui::Event::PointerMoved(fader.center() - egui::vec2(dx, 0.0))]);
+    }
+    h.frame(vec![button(false, fader.center() - egui::vec2(30.0, 0.0))]);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.channels[0].gain_db.0, gain, "the fader changed nothing while another edit was open");
+    assert!(h.app.history.owns_gesture(super::gesture_owner::QUANTIZE), "the preview is still the quantize dialog's");
+    assert_eq!((h.app.history.revision(), h.app.history.undo_len()), (revision, depth), "nothing committed");
+    // Cancel takes the preview back; saved, the manifest holds the note where it was
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let cancel = h.node("Cancel").expect("the quantize dialog's Cancel");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    assert!(!h.app.history.gesture_active());
+    assert_eq!(ticks(&h), vec![130], "the preview taken back");
+    assert!(!h.app.history.is_dirty(), "nothing to save");
+    h.key(egui::Key::S, egui::Modifiers::CTRL);
+    let saved = rawdawg_project::load_project_dir(&dir).unwrap();
+    let on_disk: Vec<i64> = saved.pattern(pattern_id).unwrap().lanes.iter().flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect();
+    assert_eq!(on_disk, vec![130], "the saved note where it was");
+    assert_eq!(saved.channels[0].gain_db.0, gain);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// While a file window holds the main window, its wait box has the main window's keyboard: a
 /// playlist track being renamed gives it up (it asks for it once, as the rename starts), Tab
 /// reaches the box's buttons and Space on **Cancel Open** gives Open up; the typed name waits,
@@ -7007,10 +7068,10 @@ fn mixer_rename_dialog_keeps_the_keyboard_after_a_refused_submission() {
     open_mixer_rename_dialog(&mut h, "z", false);
     h.key(egui::Key::A, egui::Modifiers::COMMAND);
     h.frame(vec![egui::Event::Text("Lea".into())]);
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert!(h.app.status_line.contains("Edit rejected"), "{}", h.app.status_line);
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     type_key(&mut h, egui::Key::D, "d");
     assert!(h.app.live_log.is_empty(), "{:?}", h.app.live_log);
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
@@ -10474,11 +10535,11 @@ fn while_a_save_as_writes_the_project_is_held_as_it_is() {
     assert_eq!(h.app.project.assets.len(), assets + 1, "the drop is taken now");
     // Save As does not start while an edit gesture is open
     open_save_as_from_the_menu(&mut h);
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.app.files.save_as.name = "Mid-gesture".into();
     h.window_click(super::save_as::viewport_id(), "Save");
     assert!(h.app.files.save_job.is_none() && h.app.files.error.as_deref().is_some_and(|e| e.starts_with("Finish the edit first")));
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     // ... nor while a recording runs (it would change the project halfway)
     let (pid, cid) = (h.app.project.patterns[0].id, h.app.project.channels[0].id);
     let tempo = h.app.project.tempo_map().unwrap();
@@ -10650,11 +10711,11 @@ fn edits_still_in_flight_wait_for_a_save_as_instead_of_being_lost() {
     // the pass ends (playback stops) while another edit's drag holds the history: kept, and
     // written once the drag is done (only then reported)
     h.app.automation.test_transport = Some((false, plen / 2));
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert!(super::automation::capture_in_progress(&h.app), "kept while it cannot be written");
     assert!(!h.app.status_line.starts_with("Automation written"));
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert!(!super::automation::capture_in_progress(&h.app));
     assert!(h.app.status_line.starts_with("Automation written"), "{}", h.app.status_line);
@@ -10697,11 +10758,11 @@ fn edits_still_in_flight_wait_for_a_save_as_instead_of_being_lost() {
     h.app.plugin_editor_edits.insert(hosted, std::time::Instant::now() - crate::plugins::EDITOR_COMMIT_AFTER);
     let synth = *h.app.synth_mirrors.keys().next().unwrap();
     h.app.midi_dirty.insert(synth, std::time::Instant::now() - std::time::Duration::from_secs(5));
-    h.app.history.begin_gesture().unwrap();
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert!(h.app.plugin_editor_edits.contains_key(&hosted) && h.app.project.instance(hosted).unwrap().state == stored, "the plugin edit waits for the drag");
     assert!(h.app.midi_dirty.contains_key(&synth), "so does the controller's change");
-    h.app.history.commit_gesture().unwrap();
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
     h.frame(vec![]);
     assert!(h.app.plugin_editor_edits.is_empty() && !h.app.midi_dirty.contains_key(&synth));
     assert_ne!(h.app.project.instance(hosted).unwrap().state, stored);
