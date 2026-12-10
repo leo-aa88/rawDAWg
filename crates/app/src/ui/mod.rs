@@ -1579,19 +1579,38 @@ impl App {
     }
 
     /// Whether the main window is in the middle of a gesture: a pointer button held on it (a drag,
-    /// or a press egui may still turn into one), or an edit begun and not finished (a control's
-    /// undo gesture, a note, clip or automation drag, a synth control or waveform stroke). A
-    /// file window opens only from a main window at rest (ADR 0013 invariant 6): egui keeps a
-    /// drag going behind a modal layer, and the editors' gestures would go on changing the
-    /// project behind the wait box and commit on release.
+    /// or a press egui may still turn into one), or an editor's drag not yet ended (a note, clip
+    /// or automation drag, a synth control or waveform stroke). A file window opens only from a
+    /// main window at rest (ADR 0013 invariant 6): egui keeps a drag going behind a modal layer,
+    /// and the editors' gestures would go on changing the project behind the wait box and commit
+    /// on release. Once no button is down no drag outlives its frame, also one whose editor was
+    /// hidden before the release (`finish_abandoned_gestures`). (The quantize preview holds an
+    /// undo gesture without any drag, until its dialog applies or cancels it: no gesture here.)
     pub(crate) fn main_window_mid_gesture(&self) -> bool {
         self.pointer_held
-            || self.history.gesture_active()
             || self.piano_roll.gesture_active()
             || self.playlist.gesture_active()
             || self.automation.gesture_active()
             || synth_panel::edit_in_progress(self)
             || waveform::edit_in_progress(self)
+    }
+
+    /// Ends every drag whose release no editor saw (the editor was hidden with the button still
+    /// down: F6 to F9, a view tab), as its release would have; called at the end of a frame in
+    /// which no pointer button is down. Each editor ends its own (its undo gesture, auditioned
+    /// notes and working copy with it). An undo gesture still open in the frame egui ended a
+    /// drag in was a control's whose release was not drawn (a fader, a knob, the tempo: a drawn
+    /// one commits its gesture as it is drawn, before this), and is committed as its release
+    /// commits it. The quantize preview's undo gesture is its dialog's, and stays.
+    fn finish_abandoned_gestures(&mut self, ctx: &egui::Context) {
+        synth_panel::finish_abandoned(self);
+        waveform::finish_abandoned(self);
+        piano_roll::finish_abandoned(self);
+        automation::finish_abandoned(self);
+        if ctx.drag_stopped_id().is_some() && self.history.gesture_active() && !piano_roll::quantize_previewing(self) {
+            let _ = self.history.commit_gesture();
+            self.recompile();
+        }
     }
 
     /// Refuses to open the file window `what` (Save As, the Open window) in the middle of a
@@ -3188,8 +3207,7 @@ impl App {
         }
         // a drag whose release no control saw (its panel was hidden mid-drag) is committed now
         if !ui.ctx().input(|i| i.pointer.any_down()) {
-            synth_panel::finish_abandoned(self);
-            waveform::finish_abandoned(self);
+            self.finish_abandoned_gestures(ui.ctx());
         }
         // Record which window layer owns keyboard focus at the end of the pass (before Escape
         // clears focus in the next frame's begin_pass).

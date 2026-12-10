@@ -231,10 +231,17 @@ the preferences' schema, the project format.
    the graph's node search only while the main window takes keys). A file window opens only
    from a main window at rest (`App::main_window_mid_gesture`, checked where Save As and the
    Open window open): not while a pointer button is held on it (a drag, or a press egui may
-   still make one: egui keeps a drag going behind a modal layer) nor while an edit is begun
-   and not finished (a control's undo gesture, a note, clip or automation drag, a synth control
-   or waveform stroke). Ctrl+S then opens nothing and the status line says to let go first; the
-   drag stays the user's, and its release commits it as always. A pointer click is egui's: judged against the modal layer of the frame before, so a
+   still make one: egui keeps a drag going behind a modal layer) nor while an editor's drag has
+   not ended (a note, clip or automation drag, a synth control or waveform stroke). Ctrl+S then
+   opens nothing and the status line says to let go first; the drag stays the user's, and its
+   release commits it as always. No drag outlives the button: at the end of a frame with no
+   button down, a drag whose editor was hidden before its release (F6 to F9 or a view tab with
+   the button still down) ends as its release would have, by its own editor (its undo gesture,
+   auditioned notes and working copy with it), and an undo gesture still open in the frame egui
+   ended a drag in, a control's whose release was not drawn (a fader, a knob, the tempo; a drawn
+   one commits as it is drawn), is committed (`App::finish_abandoned_gestures`). The quantize
+   preview holds an undo gesture without any drag, until its dialog applies or cancels it: it
+   stays, and keeps no file window from opening. A pointer click is egui's: judged against the modal layer of the frame before, so a
    click of the frame in which a window opens is the main window's, as it was when the frame
    began. **Cancel Open** wins over an open the
    window asks for in the same frame. At most one file window (Open or Save As) exists.
@@ -313,7 +320,8 @@ wait box and in the frame Ctrl+S opens Save As, a project file that cannot be lo
 either spelling, the mixer rename's save behind the wait box, drafts committed by an
 opening frame's Enter or by Escape while held, and by that loss still reported in the free
 frames after it, in the project's rename and the song tempo too, a drag going on behind a
-file window opened in its middle, a track rename keeping the keyboard from the wait box)
+file window opened in its middle, a track rename keeping the keyboard from the wait box, a
+drag whose editor was hidden before its release blocking both windows)
 found the defects recorded in `PROGRESS.md` ("File › Open window"); their fixes are part of this decision's text above, each with a test that fails
 without it. The plan and
 its test table: `docs/plans/open-project-window.md`.

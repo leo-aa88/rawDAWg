@@ -312,6 +312,12 @@ impl PianoRollState {
     pub fn gesture_active(&self) -> bool {
         self.gesture.is_some()
     }
+
+    /// Notes sounding while the pointer draws or moves them.
+    #[cfg(test)]
+    pub(crate) fn auditioning(&self) -> bool {
+        !self.audition.is_empty()
+    }
 }
 
 /// Snap a tick down to the grid (`None` = no snap).
@@ -363,6 +369,32 @@ pub(crate) fn audition_off(app: &mut App) {
             app.send(EngineCommand::Live { channel: ch, event: off });
         }
     }
+}
+
+/// A gesture whose release the roll did not see (it was hidden mid-drag: F6, F8, F9 or a tab
+/// switched the editor view with the button still down) ends once no button is down, as its
+/// release would have: a drawn, moved or resized note is one undo step, a click on a note
+/// changes nothing, a box selection is dropped (there is no pointer over the roll to judge it),
+/// and the auditioned notes stop. The quantize preview is not a gesture: its dialog ends it.
+pub(crate) fn finish_abandoned(app: &mut App) {
+    match app.piano_roll.gesture.take() {
+        Some(Gesture::Box { .. }) => {}
+        Some(Gesture::Move { moved: false, .. }) => {
+            if app.history.gesture_active() {
+                let _ = app.history.cancel_gesture(&mut app.project);
+            }
+        }
+        Some(_) => commit_gesture(app),
+        None => {}
+    }
+    if !app.piano_roll.audition.is_empty() {
+        audition_off(app);
+    }
+}
+
+/// The quantize dialog previews its result through the history gesture (no pointer involved).
+pub(crate) fn quantize_previewing(app: &App) -> bool {
+    app.piano_roll.quantize.as_ref().is_some_and(|q| q.previewing)
 }
 
 /// Cancel the active gesture (Escape): restores the pre-gesture notes.

@@ -6419,6 +6419,119 @@ fn a_file_window_does_not_open_in_the_middle_of_a_drag() {
     assert_eq!((bpm(&h), h.app.history.revision()), (tempo, revision), "nothing behind the wait box was dragged");
 }
 
+/// A drag whose editor is hidden before its release (F6 to F9 with the button still down) ends
+/// once the button is up, as its release would have: no gesture outlives it, so Save As and the
+/// Open window open from the new view. The piano roll's drawn note is one undo step and its
+/// auditioned note stops; a dragged automation point is kept; a rack fader's undo gesture is
+/// committed. The quantize preview's undo gesture (no drag) stays, and keeps neither file window
+/// from opening.
+#[test]
+fn a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windows_open() {
+    fn both_open(h: &mut Harness, after: &str) {
+        h.key(egui::Key::S, egui::Modifiers::CTRL);
+        assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As opens after {after}: {}", h.app.status_line);
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.app.files.dialog.is_none());
+        h.app.show_open_window();
+        h.frame(vec![]);
+        assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "the Open window opens after {after}: {}", h.app.status_line);
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.app.files.dialog.is_none());
+    }
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut h = Harness::new(None);
+    assert!(h.app.is_never_saved());
+
+    // the piano roll: a note drawn (pressed on the grid, dragged longer), F6 before the release
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let (notes, depth) = (h.lane_notes().len(), h.app.history.undo_len());
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 100, 64.5);
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(40.0, 0.0))]);
+    assert!(h.app.piano_roll.gesture_active() && h.app.piano_roll.auditioning(), "drawing a note, heard");
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    assert!(h.app.piano_roll.gesture_active(), "the hidden roll saw no release yet");
+    h.frame(vec![button(false, at + egui::vec2(40.0, 0.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active(), "the release ended the roll's gesture");
+    assert!(!h.app.piano_roll.auditioning(), "and its note stopped sounding");
+    assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (notes + 1, depth + 1), "the drawn note kept, one undo step");
+    both_open(&mut h, "a piano-roll drag");
+
+    // the automation editor: a point dragged, F6 before the release
+    let instance = h.app.project.channels[0].instrument.id;
+    super::automation::create_pattern_curve_for(&mut h.app, instance, rawdawg_synthesizer::params::MASTER_GAIN);
+    assert_eq!(h.app.editor_view, EditorView::Automation);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let curve_id = h.app.project.automation.last().unwrap().id;
+    let points = |h: &Harness| h.app.project.automation.iter().find(|c| c.id == curve_id).unwrap().points.clone();
+    let before = points(&h);
+    let point = h
+        .shapes()
+        .into_iter()
+        .find_map(|c| match c.shape {
+            egui::Shape::Circle(s) if s.fill == crate::ui::theme::WARNING => Some(s.center),
+            _ => None,
+        })
+        .expect("a point of the curve is painted");
+    let depth = h.app.history.undo_len();
+    h.move_to(point);
+    h.frame(vec![button(true, point)]);
+    h.frame(vec![egui::Event::PointerMoved(point + egui::vec2(0.0, 25.0))]);
+    assert!(h.app.automation.gesture_active(), "dragging the point");
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    h.frame(vec![button(false, point + egui::vec2(0.0, 25.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.automation.gesture_active(), "the release ended the point drag");
+    assert_ne!(points(&h), before, "the dragged point kept");
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    both_open(&mut h, "an automation drag");
+
+    // the rack: a channel's gain fader dragged, F7 before the release
+    h.frame(vec![]);
+    let fader = h.drawn_nodes().into_iter().find(|(t, _)| t.ends_with(" dB")).map(|(_, r)| r).expect("a channel's gain fader");
+    let (gain, depth) = (h.app.project.channels[0].gain_db.0, h.app.history.undo_len());
+    h.move_to(fader.center());
+    h.frame(vec![button(true, fader.center())]);
+    h.frame(vec![egui::Event::PointerMoved(fader.center() - egui::vec2(30.0, 0.0))]);
+    assert!(h.app.history.gesture_active(), "dragging the fader");
+    h.frame(vec![key(egui::Key::F7, true)]);
+    h.frame(vec![key(egui::Key::F7, false)]);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    h.frame(vec![button(false, fader.center() - egui::vec2(30.0, 0.0))]);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active(), "the release committed the fader's gesture");
+    assert_ne!(h.app.project.channels[0].gain_db.0, gain, "at the dragged gain");
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    both_open(&mut h, "a fader drag");
+
+    // the quantize preview: an undo gesture without a drag, which stays
+    h.frame(vec![]);
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.app.history.gesture_active(), "the preview holds its undo gesture");
+    let depth = h.app.history.undo_len();
+    // (a drag of its Strength ends while it previews: that ends no undo gesture)
+    let strength = h.drawn_nodes().into_iter().find(|(t, _)| t == "100 %").map(|(_, r)| r).expect("the Strength slider");
+    h.drag(strength.center(), strength.center() - egui::vec2(40.0, 0.0), egui::PointerButton::Primary);
+    assert!(h.app.history.gesture_active(), "the preview, at the new strength, still holds its undo gesture");
+    both_open(&mut h, "a quantize preview");
+    assert!(h.app.history.gesture_active(), "the preview stays, for its dialog to apply or cancel");
+    assert_eq!(h.app.history.undo_len(), depth, "and nothing of it was committed");
+}
+
 /// While a file window holds the main window, its wait box has the main window's keyboard: a
 /// playlist track being renamed gives it up (it asks for it once, as the rename starts), Tab
 /// reaches the box's buttons and Space on **Cancel Open** gives Open up; the typed name waits,

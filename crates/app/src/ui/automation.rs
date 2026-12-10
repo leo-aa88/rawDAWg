@@ -715,6 +715,15 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let _ = AudioState::Disabled;
 }
 
+/// A point drag whose release the editor did not see (it was hidden mid-drag) ends once no button
+/// is down, as its release would have: the dragged curve is kept, one undo step.
+pub(crate) fn finish_abandoned(app: &mut App) {
+    let Some((_, mut working)) = app.automation.drag.take() else { return };
+    let Some(curve) = app.automation.curve.and_then(|id| app.project.automation.iter().find(|c| c.id == id)).cloned() else { return };
+    working.sort_by_key(|q| q.tick.0);
+    app.apply(Command::UpdateAutomationCurve { curve: AutomationCurve { points: working, ..curve } });
+}
+
 fn mode_label(m: AutomationMode) -> &'static str {
     match m {
         AutomationMode::Off => "Off",
