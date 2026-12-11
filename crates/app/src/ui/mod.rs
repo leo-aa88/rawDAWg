@@ -2841,7 +2841,7 @@ impl App {
                     self.editor_view = EditorView::Rack;
                     ui.close();
                 }
-                if ui.button("Synth (F7)").clicked() {
+                if ui.button("Synth (F8)").clicked() {
                     self.editor_view = EditorView::Synth;
                     ui.close();
                 }
@@ -2860,7 +2860,7 @@ impl App {
                 ui.separator();
                 ui.label("Typing keys: Z S X D C V G B H N J M , L . ; /");
                 ui.label("Space play/stop · Esc panic · Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+S save");
-                ui.label("F6 rack · F7 synth");
+                ui.label("F6 rack · F7 piano roll · F8 synth · F9 mixer");
             });
         });
     }

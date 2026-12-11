@@ -9691,6 +9691,43 @@ fn no_menu_of_the_bar_opens_in_the_frame_a_file_window_takes_the_main_window() {
 }
 
 #[test]
+fn the_keys_the_menus_name_open_those_views() {
+    // View's items name their key ("Synth (F8)") and Help lists them ("F6 rack · …"): pressing
+    // each key so named opens that view
+    let view = |name: &str| match name {
+        "Channel rack" | "rack" => EditorView::Rack,
+        "piano roll" => EditorView::PianoRoll,
+        "Synth" | "synth" => EditorView::Synth,
+        "mixer" => EditorView::Mixer,
+        other => panic!("{other:?} names no view"),
+    };
+    let mut h = Harness::new(None);
+    let bar = bar_titles(&mut h);
+    let mut named = Vec::new();
+    h.click_at(bar[2].center(), egui::PointerButton::Primary);
+    for text in h.drawn_texts() {
+        if let Some((name, key)) = text.strip_suffix(')').and_then(|t| t.rsplit_once(" (F")) {
+            named.push((view(name), format!("F{key}")));
+        }
+    }
+    assert_eq!(named.len(), 2, "Channel rack and Synth in View: {named:?}");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.click_at(bar[3].center(), egui::PointerButton::Primary);
+    let keys = h.drawn_texts().into_iter().find(|t| t.starts_with("F6 ")).expect("the keys in Help");
+    for entry in keys.split(" · ") {
+        let (key, name) = entry.split_once(' ').expect("a key and a view");
+        named.push((view(name), key.to_owned()));
+    }
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    for (expected, key) in named {
+        h.app.editor_view = EditorView::Automation;
+        h.key(egui::Key::from_name(&key).unwrap_or_else(|| panic!("{key} is a key")), egui::Modifiers::NONE);
+        assert_eq!(h.app.editor_view, expected, "{key} opens the view the menus name for it");
+    }
+}
+
+#[test]
 fn the_effect_search_takes_the_focus_once_and_escape_is_its_only_where_it_shows() {
     let mut h = Harness::new(None);
     h.app.editor_view = EditorView::Mixer;
