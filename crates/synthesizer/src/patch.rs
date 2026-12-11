@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub const PATCH_VERSION: u32 = 1;
 pub const MAX_LAYERS: usize = 4;
 pub const MAX_UNISON: usize = 8;
+/// A layer's transposition reaches ±11 semitones; whole octaves are the coarse tuning's.
+pub const MAX_TRANSPOSE: i32 = 11;
 pub const MAX_FRAMES: usize = 16;
 pub const MAX_LFOS: usize = 4;
 pub const MAX_MOD_ROUTES: usize = 16;
@@ -319,6 +321,10 @@ pub struct Layer {
     pub level_db: f32,
     pub pan: f32,
     pub coarse_semitones: i32,
+    /// Semitones added to the coarse tuning (−11..=11), the oscillator's interval to the note
+    /// within the octave; absent in sounds saved before it existed, which read 0.
+    #[serde(default)]
+    pub transpose_semitones: i32,
     pub fine_cents: f32,
     /// `true` = deterministic phase 0 at note start, `false` = free-running.
     pub reset_phase: bool,
@@ -351,6 +357,7 @@ impl Layer {
             level_db: 0.0,
             pan: 0.0,
             coarse_semitones: 0,
+            transpose_semitones: 0,
             fine_cents: 0.0,
             reset_phase: true,
             unison: 1,
@@ -367,6 +374,13 @@ impl Layer {
     pub fn disabled() -> Self {
         Self { enabled: false, ..Self::basic(BasicWave::Sine) }
     }
+    /// The layer's pitch relative to the note, in semitones: coarse tuning plus transposition
+    /// (added as integers, so a sound without transposition computes exactly what it did before
+    /// transposition existed, and coarse `c` with transposition `t` equals coarse `c + t`), plus
+    /// the fine tuning.
+    pub fn pitch_offset_semitones(&self) -> f64 {
+        f64::from(self.coarse_semitones + self.transpose_semitones) + f64::from(self.fine_cents) / 100.0
+    }
     pub fn is_valid(&self) -> bool {
         self.generator.is_valid()
             && self.level_db.is_finite()
@@ -374,6 +388,7 @@ impl Layer {
             && self.pan.is_finite()
             && (-1.0..=1.0).contains(&self.pan)
             && (-48..=48).contains(&self.coarse_semitones)
+            && (-MAX_TRANSPOSE..=MAX_TRANSPOSE).contains(&self.transpose_semitones)
             && self.fine_cents.is_finite()
             && (-100.0..=100.0).contains(&self.fine_cents)
             && (1..=MAX_UNISON as u8).contains(&self.unison)
@@ -867,5 +882,59 @@ mod tests {
         let p = Patch { version: 99, ..Patch::default() };
         assert!(Patch::from_json(&p.to_json()).is_err());
         assert!(Patch::from_json(b"not json").is_err());
+    }
+
+    /// A layer's JSON as a sound saved before transposition existed: without the field.
+    fn without_transpose(p: &Patch) -> Vec<u8> {
+        let mut v: serde_json::Value = serde_json::from_slice(&p.to_json()).unwrap();
+        for l in v["layers"].as_array_mut().unwrap() {
+            assert!(l.as_object_mut().unwrap().remove("transpose_semitones").is_some(), "saved with the field");
+        }
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    #[test]
+    fn sounds_saved_before_transposition_load_untransposed_and_out_of_range_values_are_refused() {
+        let mut p = Patch::default();
+        p.layers.push(Layer { coarse_semitones: 7, fine_cents: 3.0, ..Layer::basic(BasicWave::Saw) });
+        let old = Patch::from_json(&without_transpose(&p)).unwrap();
+        assert!(old.layers.iter().all(|l| l.transpose_semitones == 0));
+        assert_eq!(old, p);
+        // saved again, it carries the field
+        let again: serde_json::Value = serde_json::from_slice(&old.to_json()).unwrap();
+        assert_eq!(again["layers"][1]["transpose_semitones"], 0);
+        // in range both ways; one past either end, or not a whole number, is refused
+        for t in [-11, -1, 1, 11] {
+            p.layers[1].transpose_semitones = t;
+            assert_eq!(Patch::from_json(&p.to_json()).unwrap().layers[1].transpose_semitones, t);
+        }
+        for t in [12, -12, 48] {
+            p.layers[1].transpose_semitones = t;
+            assert!(Patch::from_json(&p.to_json()).is_err(), "{t}");
+        }
+        p.layers[1].transpose_semitones = 0;
+        let mut v: serde_json::Value = serde_json::from_slice(&p.to_json()).unwrap();
+        v["layers"][1]["transpose_semitones"] = serde_json::json!(2.5);
+        assert!(Patch::from_json(&serde_json::to_vec(&v).unwrap()).is_err());
+    }
+
+    #[test]
+    fn without_transposition_a_layer_is_tuned_exactly_as_before_and_transposition_adds_to_coarse() {
+        // what the voice computed before transposition existed
+        let before = |l: &Layer| f64::from(l.coarse_semitones) + f64::from(l.fine_cents) / 100.0;
+        let fines = (-400..=400).map(|i| i as f32 * 0.25).chain([-99.99, 0.01, 33.333, -66.6667, 12.5]);
+        for fine in fines {
+            for coarse in -48..=48 {
+                let l = Layer { coarse_semitones: coarse, fine_cents: fine, ..Layer::basic(BasicWave::Sine) };
+                assert_eq!(l.pitch_offset_semitones().to_bits(), before(&l).to_bits(), "coarse {coarse} fine {fine}");
+                for t in -MAX_TRANSPOSE..=MAX_TRANSPOSE {
+                    if (-48..=48).contains(&(coarse + t)) {
+                        let moved = Layer { transpose_semitones: t, ..l.clone() };
+                        let folded = Layer { coarse_semitones: coarse + t, ..l.clone() };
+                        assert_eq!(moved.pitch_offset_semitones().to_bits(), folded.pitch_offset_semitones().to_bits(), "coarse {coarse} transpose {t} fine {fine}");
+                    }
+                }
+            }
+        }
     }
 }

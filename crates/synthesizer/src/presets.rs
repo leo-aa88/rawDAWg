@@ -170,7 +170,7 @@ pub fn factory_presets() -> Vec<FactoryPreset> {
         let mut p = base("Hollow Choir");
         p.layers = vec![
             layer(Generator::Additive(AdditiveSettings { amplitudes: vec![1.0, 0.0, 0.6, 0.0, 0.3, 0.0, 0.15, 0.0, 0.08], phases: vec![0.0; 9], stretch: 0.0, detuned: false })),
-            Layer { coarse_semitones: 7, level_db: -9.0, unison: 3, unison_detune_cents: 9.0, ..layer(Generator::Basic { wave: BasicWave::Triangle, pulse_width: 0.5 }) },
+            Layer { transpose_semitones: 7, level_db: -9.0, unison: 3, unison_detune_cents: 9.0, ..layer(Generator::Basic { wave: BasicWave::Triangle, pulse_width: 0.5 }) },
         ];
         p.amp_env = env(0.6, 0.5, 0.9, 1.2);
         p.lfos[0] = lfo(LfoShape::Sine, 5.0, 1.0, true);
@@ -403,7 +403,12 @@ pub fn factory_presets() -> Vec<FactoryPreset> {
         let mut p = base("Stretched String");
         p.layers = vec![
             layer(Generator::Pluck(PluckSettings { damping: 0.02, brightness: 0.95, excitation: Excitation::Impulse })),
-            Layer { level_db: -8.0, coarse_semitones: 19, ..layer(Generator::Pluck(PluckSettings { damping: 0.1, brightness: 0.3, excitation: Excitation::Noise })) },
+            Layer {
+                level_db: -8.0,
+                coarse_semitones: 12,
+                transpose_semitones: 7,
+                ..layer(Generator::Pluck(PluckSettings { damping: 0.1, brightness: 0.3, excitation: Excitation::Noise }))
+            },
         ];
         p.amp_env = env(0.001, 2.0, 0.9, 1.5);
         add("Stretched String", Character::Experimental, "Two strings, one bright and endless, one dull a twelfth up.", true, p);
@@ -464,6 +469,20 @@ mod tests {
             assert!(p.patch.validate().is_ok(), "{}: {:?}", p.name, p.patch.validate());
             assert_eq!(p.patch.name, p.name);
         }
+    }
+
+    #[test]
+    fn factory_sounds_keep_octaves_in_the_coarse_tuning_and_intervals_in_the_transposition() {
+        for preset in factory_presets() {
+            for (i, l) in preset.patch.layers.iter().enumerate() {
+                assert_eq!(l.coarse_semitones % 12, 0, "{} layer {i}: coarse {}", preset.name, l.coarse_semitones);
+            }
+        }
+        let fifths = |name: &str| {
+            factory_presets().into_iter().find(|p| p.name == name).unwrap().patch.layers.iter().map(|l| (l.coarse_semitones, l.transpose_semitones)).collect::<Vec<_>>()
+        };
+        assert_eq!(fifths("Hollow Choir"), [(0, 0), (0, 7)], "a fifth up");
+        assert_eq!(fifths("Stretched String"), [(0, 0), (12, 7)], "a twelfth up");
     }
 
     #[test]

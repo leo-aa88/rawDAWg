@@ -1,6 +1,6 @@
 //! Stable parameter descriptors for `native.synth`. IDs are never reused.
 //!
-//! Layout: globals 1..99; per-layer core block `100 + layer*20 + offset`;
+//! Layout: globals 1..99; per-layer core block `100 + layer*20 + offset` (offsets 0..=13);
 //! per-layer generator block `200 + layer*40 + offset`; LFO block
 //! `400 + lfo*10 + offset`; modulation routes `500 + route*4 + offset`.
 
@@ -48,7 +48,9 @@ pub const L_UNISON_SPREAD: u32 = 10;
 pub const L_WT_POSITION: u32 = 11;
 /// Generator kind (read-only through the RT path: switching allocates).
 pub const L_KIND: u32 = 12;
-pub const LAYER_CORE_COUNT: usize = 13;
+/// Semitones within the octave, added to the coarse tuning (−11…+11; ADR 0015).
+pub const L_TRANSPOSE: u32 = 13;
+pub const LAYER_CORE_COUNT: usize = 14;
 
 /// Layer generator block.
 pub const GEN_BASE: u32 = 200;
@@ -265,6 +267,18 @@ macro_rules! layer_block {
             )
             .stepped()
             .with_display_offset(-48),
+            // steps 0…22 are −11…+11 semitones
+            ParamDescriptor::continuous(
+                LAYER_BASE + $l * LAYER_STRIDE + L_TRANSPOSE,
+                concat!("layer", $l, ".transpose"),
+                concat!("L", $l, " Transpose"),
+                ParamUnit::Semitones,
+                ParamMapping::Discrete { steps: 23 },
+                0.5,
+                ParamCategory::Pitch,
+            )
+            .stepped()
+            .with_display_offset(-11),
             ParamDescriptor::continuous(
                 LAYER_BASE + $l * LAYER_STRIDE + L_FINE,
                 concat!("layer", $l, ".fine"),
@@ -764,6 +778,41 @@ mod tests {
     }
 
     #[test]
+    fn each_layer_has_a_transpose_of_whole_semitones_beside_unchanged_tuning_parameters() {
+        use rawdawg_dsp::processor::{PrepareSpec, Processor};
+        let d = |id: u32| DESCRIPTORS.iter().find(|d| d.id.0 == id).unwrap();
+        // the layer block's earlier parameters keep their ids and keys
+        let earlier = ["enabled", "wave", "pulse_width", "level", "pan", "coarse", "fine", "reset_phase", "unison", "unison_detune", "unison_spread", "wt_position", "kind"];
+        for l in 0..4u32 {
+            for (offset, key) in earlier.iter().enumerate() {
+                assert_eq!(d(LAYER_BASE + l * LAYER_STRIDE + offset as u32).key, format!("layer{l}.{key}"));
+            }
+            let id = LAYER_BASE + l * LAYER_STRIDE + 13;
+            assert_eq!(id, layer_param(l, L_TRANSPOSE));
+            assert_eq!(decode(id), Some(ParamBlock::Layer { layer: l as usize, offset: L_TRANSPOSE }));
+            let t = d(id);
+            assert_eq!((t.key, t.name), (format!("layer{l}.transpose").as_str(), format!("L{l} Transpose").as_str()));
+            assert_eq!(t.category, ParamCategory::Pitch);
+            assert_eq!(t.format(t.default_normalized), "+0 st");
+            assert_eq!((t.format(0.0), t.format(1.0)), ("-11 st".to_owned(), "+11 st".to_owned()));
+        }
+        assert_eq!([113, 133, 153, 173].map(|id| d(id).key), ["layer0.transpose", "layer1.transpose", "layer2.transpose", "layer3.transpose"]);
+        // a typed interval, and values from outside the range, set whole semitones within it
+        let mut synth = crate::Synth::default();
+        synth.prepare(&PrepareSpec::new(48_000.0, 256, rawdawg_dsp::BusLayout::Stereo)).unwrap();
+        let id = layer_param(0, L_TRANSPOSE);
+        let t = d(id);
+        for (n, want) in [(t.parse("7").unwrap(), 7), (t.parse("-3").unwrap(), -3), (-0.5, -11), (1.5, 11), (t.default_normalized, 0)] {
+            assert!(synth.set_param(rawdawg_types::ParamId(id), n));
+            assert_eq!(synth.patch().layers[0].transpose_semitones, want, "{n}");
+            assert_eq!(synth.patch().layers[0].coarse_semitones, 0, "coarse untouched");
+            assert_eq!(t.to_physical(synth.param(rawdawg_types::ParamId(id)).unwrap()) as i32 - 11, want, "read back");
+        }
+        // a layer the sound does not have
+        assert!(!synth.set_param(rawdawg_types::ParamId(layer_param(2, L_TRANSPOSE)), 0.7));
+    }
+
+    #[test]
     fn grain_window_and_pluck_type_names_choose_what_they_say() {
         use crate::patch::{Excitation, Generator, GrainWindow};
         use rawdawg_dsp::processor::{PrepareSpec, Processor};
@@ -806,7 +855,7 @@ mod tests {
             assert!(keys.insert(d.key), "duplicate key {}", d.key);
             assert!(decode(d.id.0).is_some(), "undecodable id {}", d.id.0);
         }
-        assert_eq!(DESCRIPTORS.len(), 239);
+        assert_eq!(DESCRIPTORS.len(), 243);
         assert_eq!(decode_layer_param(layer_param(2, L_PAN)), Some((2, L_PAN)));
         assert_eq!(decode_layer_param(5), None);
         assert_eq!(decode(layer_param(4, 0)), None);

@@ -314,6 +314,7 @@ fn process_path_is_allocation_free() {
     let pedal = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::Control { cc: 64, value: 1.0 });
     let bend = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::PitchBend { value: 0.3 });
     let param = TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(params::FILTER_CUTOFF), value: 0.4 });
+    let transpose = TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(params::layer_param(1, params::L_TRANSPOSE)), value: 0.8 });
     let mut events: Vec<TimedEvent> = Vec::new();
     for i in 0..40u32 {
         events.push(on(100 + i, 36 + (i % 40) as u8, 0.8));
@@ -321,6 +322,7 @@ fn process_path_is_allocation_free() {
     events.push(pedal);
     events.push(bend);
     events.push(param);
+    events.push(transpose);
     for i in 0..10u32 {
         events.push(off(100 + i, 36 + i as u8));
     }
@@ -474,6 +476,71 @@ fn every_generator_plays_in_tune_and_finite() {
         assert!((f - 220.0).abs() < 2.5, "{name}: fundamental {f}");
         assert_eq!(h.synth.stats().active_voices, 1, "{name}");
     }
+}
+
+/// One layer of each generator kind (the pitch tests' set, with a sine and Init's wavetable).
+fn generators_of_every_kind() -> Vec<(&'static str, Generator)> {
+    use rawdawg_synthesizer::patch::*;
+    vec![
+        ("sine", Generator::Basic { wave: rawdawg_dsp::oscillator::BasicWave::Sine, pulse_width: 0.5 }),
+        ("wavetable", Layer::default_soft_saw().generator),
+        ("fm", Generator::Fm(FmSettings::default())),
+        ("additive", Generator::Additive(AdditiveSettings::default())),
+        ("additive-detuned", Generator::Additive(AdditiveSettings { detuned: true, ..AdditiveSettings::default() })),
+        ("granular", Generator::Granular { settings: GranularSettings { jitter: 0.0, ..GranularSettings::default() }, source: rawdawg_dsp::wavetable::cycles::saw() }),
+        ("pluck", Generator::Pluck(PluckSettings::default())),
+    ]
+}
+
+fn tuned(generator: Generator, coarse: i32, transpose: i32, fine: f32) -> Patch {
+    Patch { layers: vec![Layer { coarse_semitones: coarse, transpose_semitones: transpose, fine_cents: fine, ..Layer::with_generator(generator) }], ..Patch::default() }
+}
+
+#[test]
+fn transposition_moves_every_generator_by_its_interval() {
+    use rawdawg_dsp::analysis::fundamental_frequency;
+    for (name, g) in generators_of_every_kind() {
+        for (t, want) in [(0, 220.0), (7, 220.0 * 2f64.powf(7.0 / 12.0)), (-5, 220.0 * 2f64.powf(-5.0 / 12.0))] {
+            let mut h = Harness::new(tuned(g.clone(), 0, t, 0.0), SR, 256);
+            let buf = h.render(48_000, 256, &[(0, on(1, 57, 1.0))]);
+            assert!(buf.iter().all(|s| s.is_finite()), "{name} {t}");
+            let f = fundamental_frequency(&buf[4800..30_000], SR, 0.15);
+            assert!((f / want - 1.0).abs() < 0.01, "{name} transposed {t}: fundamental {f}, want {want}");
+        }
+    }
+}
+
+#[test]
+fn coarse_and_transposition_render_exactly_like_their_sum_in_the_coarse_tuning() {
+    for (name, g) in generators_of_every_kind() {
+        for (c, t) in [(0, 7), (12, -5), (-12, 11), (24, -11)] {
+            for fine in [0.0, 13.0] {
+                let notes = [(0, on(1, 57, 0.9)), (2_000, on(2, 64, 0.7)), (20_000, off(1, 57))];
+                let split = Harness::new(tuned(g.clone(), c, t, fine), SR, 256).render(30_000, 256, &notes);
+                let folded = Harness::new(tuned(g.clone(), c + t, 0, fine), SR, 256).render(30_000, 256, &notes);
+                assert!(rms(&split) > 0.005, "{name} audible");
+                assert!(split.iter().zip(&folded).all(|(a, b)| a.to_bits() == b.to_bits()), "{name}: coarse {c} transpose {t} fine {fine}");
+            }
+        }
+    }
+}
+
+#[test]
+fn transposing_a_held_note_changes_its_pitch_without_a_new_note() {
+    let mut h = Harness::new(sine_patch(), SR, 256);
+    let id = ParamId(params::layer_param(0, params::L_TRANSPOSE));
+    let d = h.synth.descriptors().iter().find(|d| d.id == id).unwrap();
+    let fifth = TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id, value: d.to_normalized(18.0) });
+    let buf = h.render(48_000, 256, &[(0, on(1, 69, 1.0)), (24_000, fifth)]);
+    let before = dominant_frequency(&buf[8_000..24_000], SR);
+    let after = dominant_frequency(&buf[26_000..48_000], SR);
+    assert!((before - 440.0).abs() < 0.5, "{before}");
+    assert!((after - 440.0 * 2f64.powf(7.0 / 12.0)).abs() < 1.0, "a fifth up: {after}");
+    assert_eq!(h.synth.stats().active_voices, 1, "the same note, still held");
+    // no restart of the envelope: the level right after the change is the level before it
+    let (pre, post) = (peak(&buf[23_000..24_000]), peak(&buf[24_000..24_240]));
+    assert!(post > pre * 0.9, "held level {pre}, after the change {post}");
+    assert_eq!(h.synth.patch().layers[0].transpose_semitones, 7);
 }
 
 #[test]
