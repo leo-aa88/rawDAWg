@@ -15,8 +15,15 @@ use rawdawg_dsp::wavetable::CYCLE_LEN;
 use rawdawg_types::ParamId;
 use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping};
 
-/// Bumped whenever the mutation algorithm changes (stored with presets).
-pub const ALGORITHM_VERSION: u32 = 1;
+/// The version of the algorithm below, stamped on every sound it generates (`mutate_once`,
+/// `breed`; stored with the sound and with presets). Bumped whenever the same inputs (parent,
+/// seed, chaos, locks) can give another sound; a sound keeps the version it was made with.
+/// A test pins what this version decides (`the_algorithm_decides_what_its_version_says`).
+///
+/// 1: rawDAWg up to 0.4. 2: per-oscillator Transpose (ADR 0015): a new layer's fifth is a
+/// transposition instead of coarse tuning, and the four transposition parameters are among the
+/// parameters a mutation picks from.
+pub const ALGORITHM_VERSION: u32 = 2;
 /// Bounded candidate attempts before falling back to a smaller mutation.
 pub const MAX_ATTEMPTS: u32 = 8;
 
@@ -402,6 +409,92 @@ pub fn changed_params(a: &Patch, b: &Patch) -> Vec<ParamId> {
 mod tests {
     use super::*;
     use crate::audition::{AuditionSpec, render_patch};
+
+    /// An existing sound, made by version 1 of the algorithm, with a second layer.
+    fn sound_made_by_version_1() -> Patch {
+        let mut p = Patch::default();
+        p.layers.push(Layer { transpose_semitones: 3, ..Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) });
+        p.mutation.algorithm_version = 1;
+        p.mutation.seed = 77;
+        p
+    }
+
+    #[test]
+    fn new_sounds_carry_version_2_and_existing_sounds_keep_theirs() {
+        let old = sound_made_by_version_1();
+        // the sound keeps its version through saving, loading and editing
+        let back = Patch::from_json(&old.to_json()).unwrap();
+        assert_eq!(back.mutation.algorithm_version, 1);
+        let mut synth = crate::synth::Synth::new(back);
+        synth.set_param(ParamId(params::FILTER_CUTOFF), 0.4);
+        assert_eq!(synth.patch().mutation.algorithm_version, 1, "an edit is not a mutation");
+        // everything generated from it is stamped with the version that generated it
+        let mut unlocked = Locks::default();
+        unlocked.set_category(ParamCategory::Pitch, false);
+        for seed in 0..20u64 {
+            for locks in [Locks::default(), unlocked.clone()] {
+                let child = mutate_once(&old, seed, 60.0, &locks);
+                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (2, seed));
+                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 2);
+            }
+            let r = evolve(&old, 9, 1, seed as u32, 80.0, &Locks::default(), None);
+            assert_eq!(r.patch.mutation.algorithm_version, 2, "evolve {seed}");
+        }
+        // chaos 0 changes nothing, so the sound stays what it was
+        assert_eq!(mutate(&old, &spec(5, 0.0)).patch.mutation.algorithm_version, 1);
+    }
+
+    /// What the algorithm decided for one child, in terms no float rounding can change: layer
+    /// kinds and tunings, modulation routes, and which parameters moved by more than 0.001.
+    fn decisions(parent: &Patch, child: &Patch) -> String {
+        use std::fmt::Write;
+        let (a, b) = (crate::synth::Synth::new(parent.clone()), crate::synth::Synth::new(child.clone()));
+        let mut s = String::new();
+        for l in &child.layers {
+            let _ = write!(s, "{}:{}:{}:{} ", l.generator.kind_index(), l.coarse_semitones, l.transpose_semitones, l.enabled);
+        }
+        for r in &child.mod_routes {
+            let _ = write!(s, "{:?}>{:?} ", r.source, r.target);
+        }
+        for d in DESCRIPTORS.iter() {
+            match (a.param(d.id), b.param(d.id)) {
+                (Some(x), Some(y)) if (x - y).abs() > 1e-3 => {
+                    let _ = write!(s, "{},", d.id.0);
+                }
+                (x, y) if x.is_some() != y.is_some() => {
+                    let _ = write!(s, "~{},", d.id.0);
+                }
+                _ => {}
+            }
+        }
+        s.push('\n');
+        s
+    }
+
+    #[test]
+    fn the_algorithm_decides_what_its_version_says() {
+        let parent = sound_made_by_version_1();
+        let mut pitch_free = Locks::default();
+        pitch_free.set_category(ParamCategory::Pitch, false);
+        let nothing_locked = Locks { categories: vec![], params: vec![] };
+        let mut all = String::new();
+        for locks in [Locks::default(), pitch_free, nothing_locked] {
+            for chaos in [20.0, 60.0, 100.0] {
+                for seed in 0..48u64 {
+                    let child = mutate_once(&parent, seed, chaos, &locks);
+                    all += &decisions(&parent, &child);
+                    all += &decisions(&parent, &breed(&parent, &child, seed, &locks));
+                }
+            }
+        }
+        // FNV-1a, 64 bits
+        let hash = all.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        assert_eq!(
+            (ALGORITHM_VERSION, hash),
+            (2, 0x5214_5c58_cdb0_82ad),
+            "the same seeds now give other sounds: bump ALGORITHM_VERSION, say what changed in its comment, and pin the new hash"
+        );
+    }
 
     #[test]
     fn a_new_layer_takes_its_fifth_as_a_transposition_and_its_octave_as_coarse_tuning() {

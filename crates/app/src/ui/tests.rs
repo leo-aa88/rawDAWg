@@ -8097,7 +8097,30 @@ fn transpose_moves_one_oscillator_by_whole_semitones_apart_from_its_octave_and_i
     assert_eq!((p.layers[1].coarse_semitones, p.layers[0].transpose_semitones, p.layers[0].coarse_semitones), (12, 0, 0), "only OSC 2's transposition moved");
     assert_eq!(h.app.history.undo_len(), depth + 1);
     assert!(h.drawn_texts().iter().any(|x| *x == format!("{t:+} st")), "readout {t:+} st");
-    // Octave + on OSC 2 moves the octave and keeps the transposition
+    // the export plays the interval: exactly what the same sound plays with the interval folded
+    // into OSC 2's coarse tuning (ADR 0015 invariant 3), and not what it played before
+    let folded = |p: &rawdawg_project::Project| -> rawdawg_project::Project {
+        let mut p = p.clone();
+        let mut patch: rawdawg_synthesizer::Patch = serde_json::from_value(p.channels[0].instrument.state.clone()).unwrap();
+        for l in &mut patch.layers {
+            (l.coarse_semitones, l.transpose_semitones) = (l.coarse_semitones + l.transpose_semitones, 0);
+        }
+        p.channels[0].instrument.state = serde_json::to_value(&patch).unwrap();
+        p
+    };
+    let reference = render(&folded(&h.app.project));
+    assert!(render(&h.app.project) == reference, "the export plays OSC 2 {t:+} semitones above its octave");
+    assert!(reference != untransposed, "the interval is audible");
+    // a saved and reopened project keeps the transposition and still plays it
+    let dir = std::env::temp_dir().join(format!("rawdawg-ui-transpose-{}.rawdawg", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
+    let reopened = rawdawg_project::load_project_dir(&dir).unwrap();
+    let back: rawdawg_synthesizer::Patch = serde_json::from_value(reopened.channels[0].instrument.state.clone()).unwrap();
+    assert_eq!(back.layers[1].transpose_semitones, t);
+    assert!(render(&reopened) == reference, "the reopened project plays the interval");
+    let _ = std::fs::remove_dir_all(&dir);
+    // Octave + on OSC 2 moves the octave and keeps the transposition; the export plays both
     let osc2 = h.node("OSC 2").unwrap();
     let plus = h
         .drawn_nodes()
@@ -8108,17 +8131,8 @@ fn transpose_moves_one_oscillator_by_whole_semitones_apart_from_its_octave_and_i
         .unwrap();
     h.click_at(plus.center(), egui::PointerButton::Primary);
     assert_eq!((saved(&h).layers[1].coarse_semitones, saved(&h).layers[1].transpose_semitones), (24, t));
-    // the export plays it, and a saved and reopened project plays the same
-    let transposed = render(&h.app.project);
-    assert_ne!(transposed, untransposed);
-    let dir = std::env::temp_dir().join(format!("rawdawg-ui-transpose-{}.rawdawg", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
-    let reopened = rawdawg_project::load_project_dir(&dir).unwrap();
-    let back: rawdawg_synthesizer::Patch = serde_json::from_value(reopened.channels[0].instrument.state.clone()).unwrap();
-    assert_eq!(back.layers[1].transpose_semitones, t);
-    assert!(render(&reopened) == transposed, "the reopened project renders as it did");
-    let _ = std::fs::remove_dir_all(&dir);
+    let both = render(&folded(&h.app.project));
+    assert!(render(&h.app.project) == both && both != reference, "an octave above the interval");
     // undo: the octave, then the transposition
     h.key(egui::Key::Z, egui::Modifiers::CTRL);
     assert_eq!((saved(&h).layers[1].coarse_semitones, saved(&h).layers[1].transpose_semitones), (12, t));

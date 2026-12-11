@@ -34,6 +34,13 @@ layer pitch offset (semitones) = (coarse_semitones + transpose_semitones) + fine
   stepped slider with a `+7 st` readout and the interval's name in its tooltip. Octave keeps
   stepping the coarse tuning by 12 and never touches Transpose.
 - `PATCH_VERSION` stays 1 and nothing is migrated: a saved coarse 7 stays coarse 7.
+- The randomizer's algorithm version (`mutate::ALGORITHM_VERSION`, stamped on every sound
+  Randomize, Evolve and Breed make, and stored with presets) goes from 1 to 2, independently of
+  the patch version: the same seed now gives another sound, because a new layer's fifth is a
+  transposition instead of coarse tuning and the four transposition parameters are among those
+  a mutation picks from. Existing sounds keep the version they record. A test pins what
+  version 2 decides for a fixed set of seeds, so a later change to the algorithm cannot keep the
+  number (owner review 6292802409 on PR #66).
 
 ## Alternatives
 
@@ -68,5 +75,9 @@ gain four parameters; hosts address parameters by ID, so existing sessions keep 
 ## Verification
 
 Tests T1–T12 of `docs/plans/oscillator-transpose.md` (each mutation-checked), the render
-comparison above, and the workspace checks of `AGENTS.md`. Open: listening on a real device,
+comparison above, and the workspace checks of `AGENTS.md`. After review 6292802409: the UI
+export test renders right after the Transpose edit and compares with the same sound with the
+interval folded into Coarse (also after save and reopen), before testing Octave apart; the
+mutation tests `new_sounds_carry_version_2_and_existing_sounds_keep_theirs` and
+`the_algorithm_decides_what_its_version_says`. Open: listening on a real device,
 the panel on real desktops on both systems, the new parameters in an independent host.
