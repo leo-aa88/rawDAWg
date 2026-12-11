@@ -1,7 +1,7 @@
 # Implementation plan — save changes into an existing user preset (issue #67)
 
 Status: implemented on `feat/save-into-preset` (PR #69, 2026-12-07); GUI-01 desktop checks open. Owner decisions 1–4 were answered on 2026-12-06 ·
-Date: 2026-12-06 · Issue: [leo-aa88/rawDAWg#67](https://github.com/leo-aa88/rawDAWg/issues/67) ·
+Date: 2026-12-06 · Issue: [rawdawg-audio/rawDAWg#67](https://github.com/rawdawg-audio/rawDAWg/issues/67) ·
 Requirements: SYN-08 (save/favorite/rename), DATA-02 (save/load native patches), UI_UX.md
 ("Avoid modal dialogs except destructive irreversible actions"; "visibly disabled with reason") ·
 Decision record to write: ADR 0016 (0013 is `feat/open-window`; 0014 is claimed by both

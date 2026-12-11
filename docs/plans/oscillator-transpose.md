@@ -1,7 +1,7 @@
 # Implementation plan — Transpose for each oscillator
 
 Status: implemented on branch `feat/oscillator-transpose` with the four defaults (owner accepted 2026-12-04; ADR 0015; numbered 0015 on 2026-12-07, as `main` took 0014 for the app icon) · Date: 2026-12-02 ·
-Issue: [leo-aa88/rawDAWg#40](https://github.com/leo-aa88/rawDAWg/issues/40) ·
+Issue: [rawdawg-audio/rawDAWg#40](https://github.com/rawdawg-audio/rawDAWg/issues/40) ·
 Requirements: SYN-01 (layer tuning), DATA-02 (patches and presets round-trip), PLUG-01 (the
 exported synth has the same parameters); no specification text changes · ADR to write with
 slice 1: `docs/adr/0015-oscillator-transpose.md` (0013 is the Open window's, 0014 the app icon's)
