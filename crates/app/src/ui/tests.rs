@@ -9528,6 +9528,36 @@ fn escape_goes_to_a_gesture_then_a_menu_then_the_dialog_and_otherwise_is_panic()
 }
 
 #[test]
+fn once_a_menu_is_open_hovering_another_in_the_menu_bar_opens_that_one() {
+    // as in any application's menu bar: File opened by a click, the pointer slid over Edit
+    // opens Edit in its place, and so on along the bar and back; before any click, hovering
+    // opens nothing
+    let mut h = Harness::new(None);
+    h.frame(vec![]);
+    // the start of an item each menu alone draws
+    let items = [("File", "Save As…"), ("Edit", "Undo "), ("View", "Channel rack (F6)"), ("Help", "User guide (offline)")];
+    let open_menus = |h: &mut Harness| {
+        let texts = h.drawn_texts();
+        items.iter().filter(|(_, item)| texts.iter().any(|t| t.starts_with(item))).map(|(menu, _)| *menu).collect::<Vec<_>>()
+    };
+    let bar: Vec<egui::Rect> = items.iter().map(|(menu, _)| h.node(menu).unwrap_or_else(|| panic!("{menu} in the menu bar"))).collect();
+    h.move_to(bar[1].center());
+    assert!(open_menus(&mut h).is_empty(), "hovering Edit with no menu open opens nothing");
+    h.click_at(bar[0].center(), egui::PointerButton::Primary);
+    assert_eq!(open_menus(&mut h), ["File"], "the click opened File");
+    for (i, (menu, _)) in items.iter().enumerate().skip(1).chain(items.iter().enumerate().rev().skip(1)) {
+        h.move_to(bar[i].center());
+        assert_eq!(open_menus(&mut h), [*menu], "hovering {menu} opened it in place of the menu open before");
+    }
+    // the menu opened by hovering works like one opened by a click
+    h.move_to(bar[3].center());
+    let guide = h.node("User guide (offline)").expect("Help is open");
+    h.click_at(guide.center(), egui::PointerButton::Primary);
+    assert!(h.app.show_help, "Help › User guide opened the guide");
+    assert!(!egui::Popup::is_any_open(&h.ctx), "and the menu closed");
+}
+
+#[test]
 fn the_effect_search_takes_the_focus_once_and_escape_is_its_only_where_it_shows() {
     let mut h = Harness::new(None);
     h.app.editor_view = EditorView::Mixer;

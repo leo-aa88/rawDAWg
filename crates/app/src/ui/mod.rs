@@ -2786,7 +2786,10 @@ impl App {
     }
 
     fn menu(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        // a menu bar, not a plain row of menu buttons: once one menu is open, hovering another
+        // opens it in its place (egui tracks the open menu per bar); the buttons keep the app's
+        // look instead of egui's frameless menu-bar style
+        egui::MenuBar::new().style(egui::style::StyleModifier::default()).ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("New…").clicked() {
                     self.leave_open_window();

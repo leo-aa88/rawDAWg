@@ -176,6 +176,8 @@ A project is a folder (`Song.rawdawg/`); every save writes a small `project.rawd
 
 **Help › User guide (offline)** shows this guide inside the app.
 
+The menu bar (**File**, **Edit**, **View**, **Help**) works like other applications' menus: click one to open it, then slide the pointer along the bar to open the others in turn; a click outside, or Escape, closes the menu.
+
 ## Troubleshooting
 
 - **"Audio unavailable"** in the status bar: no output device could be opened. Check `rawdawg --list-audio-devices`, pick a device in **Settings › Audio**, then **Apply** (or **Retry audio** in the status bar; **Start audio** when audio was turned off). A long error is cut in the status bar; point at it for the whole text. Everything except playback keeps working.
