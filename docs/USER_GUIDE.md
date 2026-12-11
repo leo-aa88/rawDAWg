@@ -176,6 +176,8 @@ A project is a folder (`Song.rawdawg/`); every save writes a small `project.rawd
 
 **Help › User guide (offline)** shows this guide inside the app.
 
+The menu bar (**File**, **Edit**, **View**, **Help**): click a title to open its menu (click it again to close it), then slide the pointer along the bar to open the others in turn; clicking a title you slid onto keeps its menu open. **Escape** closes the menu. No menu opens while the Save As or Open window is up. **F6**, **F7**, **F8** and **F9** open the channel rack, piano roll, synth and mixer.
+
 ## Troubleshooting
 
 - **"Audio unavailable"** in the status bar: no output device could be opened. Check `rawdawg --list-audio-devices`, pick a device in **Settings › Audio**, then **Apply** (or **Retry audio** in the status bar; **Start audio** when audio was turned off). A long error is cut in the status bar; point at it for the whole text. Everything except playback keeps working.
