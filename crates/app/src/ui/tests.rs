@@ -9728,6 +9728,30 @@ fn the_keys_the_menus_name_open_those_views() {
 }
 
 #[test]
+fn the_edit_menu_names_what_undo_and_redo_take_back() {
+    // "Undo <what> (Ctrl+Z)" with something to undo, plain "Undo (Ctrl+Z)" without (it read
+    // "Undo Undo (Ctrl+Z)"); the same for Redo
+    let mut h = Harness::new(None);
+    let bar = bar_titles(&mut h);
+    let edit_items = |h: &mut Harness| {
+        h.click_at(bar[1].center(), egui::PointerButton::Primary);
+        assert_eq!(open_bar_menus(h), ["Edit"]);
+        let items: Vec<String> = h.drawn_texts().into_iter().filter(|t| t.ends_with("(Ctrl+Z)") || t.ends_with("(Ctrl+Shift+Z)")).collect();
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        items
+    };
+    assert_eq!(edit_items(&mut h), ["Undo (Ctrl+Z)", "Redo (Ctrl+Shift+Z)"], "nothing to undo or redo");
+    add_note(&mut h, 0);
+    let what = h.app.history.undo_label().expect("the note is in the history");
+    assert_eq!(edit_items(&mut h), [format!("Undo {what} (Ctrl+Z)"), "Redo (Ctrl+Shift+Z)".to_owned()], "the note to undo");
+    h.click_at(bar[1].center(), egui::PointerButton::Primary);
+    let undo = h.node(&format!("Undo {what} (Ctrl+Z)")).expect("Edit › Undo");
+    h.click_at(undo.center(), egui::PointerButton::Primary);
+    assert_eq!(note_count(&h), 0, "the menu's Undo took the note back");
+    assert_eq!(edit_items(&mut h), ["Undo (Ctrl+Z)".to_owned(), format!("Redo {what} (Ctrl+Shift+Z)")], "the note to redo");
+}
+
+#[test]
 fn the_effect_search_takes_the_focus_once_and_escape_is_its_only_where_it_shows() {
     let mut h = Harness::new(None);
     h.app.editor_view = EditorView::Mixer;

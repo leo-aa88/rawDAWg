@@ -2825,13 +2825,14 @@ impl App {
                     .on_hover_text("A project is a folder ending in .rawdawg; while it has unsaved changes rawDAWg autosaves it every two minutes");
             });
             bar_menu(ui, held, "Edit", |ui| {
-                let undo_label = self.history.undo_label().unwrap_or("Undo");
-                if ui.add_enabled(self.history.can_undo(), egui::Button::new(format!("Undo {undo_label} (Ctrl+Z)"))).clicked() {
+                // "Undo <what>", or plain "Undo" with nothing to undo
+                let undo_text = self.history.undo_label().map_or_else(|| "Undo (Ctrl+Z)".to_owned(), |what| format!("Undo {what} (Ctrl+Z)"));
+                if ui.add_enabled(self.history.can_undo(), egui::Button::new(undo_text)).clicked() {
                     self.undo();
                     ui.close();
                 }
-                let redo_label = self.history.redo_label().unwrap_or("Redo");
-                if ui.add_enabled(self.history.can_redo(), egui::Button::new(format!("Redo {redo_label} (Ctrl+Shift+Z)"))).clicked() {
+                let redo_text = self.history.redo_label().map_or_else(|| "Redo (Ctrl+Shift+Z)".to_owned(), |what| format!("Redo {what} (Ctrl+Shift+Z)"));
+                if ui.add_enabled(self.history.can_redo(), egui::Button::new(redo_text)).clicked() {
                     self.redo();
                     ui.close();
                 }
