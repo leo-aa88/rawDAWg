@@ -9,7 +9,7 @@
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="rawdawg.ico" SourceFile="$(var.Payload)\rawdawg.ico" />
     <Property Id="ARPPRODUCTICON" Value="rawdawg.ico" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/leo-aa88/rawDAWg" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/rawdawg-audio/rawDAWg" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="rawDAWg">

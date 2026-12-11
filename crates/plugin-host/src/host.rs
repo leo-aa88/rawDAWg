@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 pub const HOST_NAME: &str = "rawDAWg";
 pub const HOST_VENDOR: &str = "rawDAWg";
-pub const HOST_URL: &str = "https://github.com/leo-aa88/rawDAWg";
+pub const HOST_URL: &str = "https://github.com/rawdawg-audio/rawDAWg";
 
 /// Shortest timer period granted to plugins (they may ask for less).
 pub const MIN_TIMER_MS: u32 = 15;

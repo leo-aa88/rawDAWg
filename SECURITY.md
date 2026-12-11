@@ -8,7 +8,7 @@ maintained release branches.
 ## Reporting a vulnerability
 
 Please **do not open a public issue** for security problems. Report them privately through
-[GitHub private vulnerability reporting](https://github.com/leo-aa88/rawDAWg/security/advisories/new).
+[GitHub private vulnerability reporting](https://github.com/rawdawg-audio/rawDAWg/security/advisories/new).
 Include the affected version or commit (`rawdawg --version`), the steps or file that reproduce it,
 and the impact you expect. You should get an acknowledgement within a week.
 

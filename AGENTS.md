@@ -206,7 +206,7 @@ packages for Ubuntu and Windows.
   push does not cover the next. If the remote has new commits, rebase onto it (never force).
   After pushing, check the CI run (`gh run list`, `gh run view`) and record its result in
   `PROGRESS.md`.
-- **Issues:** bugs found in manual GUI passes are filed as GitHub issues on `leo-aa88/rawDAWg`.
+- **Issues:** bugs found in manual GUI passes are filed as GitHub issues on `rawdawg-audio/rawDAWg`.
   Reference the fixing commit when closing one, and close issues only when the owner asks.
 - Never access secrets, publish packages or releases, run elevated commands, or install anything
   system-wide without permission.

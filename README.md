@@ -1,8 +1,8 @@
 <img width="1774" height="887" alt="Cão Áudio RawDAWg em Alto Contraste" src="https://github.com/user-attachments/assets/a032c7d7-46e2-4b36-9fc7-40c888325eb8" />
 
-[![CI](https://github.com/leo-aa88/rawDAWg/actions/workflows/ci.yml/badge.svg)](https://github.com/leo-aa88/rawDAWg/actions/workflows/ci.yml)
-[![Release](https://github.com/leo-aa88/rawDAWg/actions/workflows/release.yml/badge.svg)](https://github.com/leo-aa88/rawDAWg/actions/workflows/release.yml)
-[![Latest release](https://img.shields.io/github/v/release/leo-aa88/rawDAWg?include_prereleases&sort=semver)](https://github.com/leo-aa88/rawDAWg/releases)
+[![CI](https://github.com/rawdawg-audio/rawDAWg/actions/workflows/ci.yml/badge.svg)](https://github.com/rawdawg-audio/rawDAWg/actions/workflows/ci.yml)
+[![Release](https://github.com/rawdawg-audio/rawDAWg/actions/workflows/release.yml/badge.svg)](https://github.com/rawdawg-audio/rawDAWg/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/rawdawg-audio/rawDAWg?include_prereleases&sort=semver)](https://github.com/rawdawg-audio/rawDAWg/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Rust 1.99](https://img.shields.io/badge/rust-1.99-orange.svg)](rust-toolchain.toml)
 [![Platforms: Windows | Ubuntu](https://img.shields.io/badge/platforms-Windows%20%7C%20Ubuntu-lightgrey.svg)](#install)
@@ -51,7 +51,7 @@ to its evidence.
 ## Install
 
 Download the package for your system from the
-[latest release](https://github.com/leo-aa88/rawDAWg/releases):
+[latest release](https://github.com/rawdawg-audio/rawDAWg/releases):
 
 | System | Package |
 |---|---|

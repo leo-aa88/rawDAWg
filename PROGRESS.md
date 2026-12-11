@@ -8,6 +8,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Repository transferred to `rawdawg-audio` (2026-12-11, on `main` at `ca709fd`)
+
+- The owner transferred the repository from the personal account `leo-aa88` to the organization `rawdawg-audio`: `gh repo view` reports `rawdawg-audio/rawDAWg`. GitHub redirects the old URLs.
+- The repository URL is updated to `github.com/rawdawg-audio/rawDAWg` in `Cargo.toml`, the exported plugins' metadata (`rawdawg_plugin_api::exported::URL`, used by the CLAP descriptor and the VST3 factory info and `moduleinfo.json`), the plugin host's `HOST_URL`, the deb `Homepage` and man page, the MSI `ARPURLINFOABOUT`, the README badges and release links, `SECURITY.md`, the issue template links, `AGENTS.md` and the issue links in `docs/plans/`. Plugin IDs, the vendor and the package maintainer are unchanged.
+- Kept as they are: `CODEOWNERS` (`@leo-aa88`, a person; `gh api repos/rawdawg-audio/rawDAWg/codeowners/errors` reports no errors) and the maintainer contact in `CODE_OF_CONDUCT.md`.
+- Open: private vulnerability reporting is off on the transferred repository (`gh api repos/rawdawg-audio/rawDAWg/private-vulnerability-reporting` → `{"enabled":false}`), so the report link in `SECURITY.md` does not take reports until the owner enables it.
+- The local `origin` now points at `git@github.com:rawdawg-audio/rawDAWg.git` (`git ls-remote` returned `ca709fd` for `HEAD`).
+- Commands (WSL2), each exit 0: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `DOCS_RS=1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings`; `cargo test --workspace --locked`; `cargo xtask verify --suite headless`; `cargo xtask verify --suite plugins` (PL-01, PL-02, GUI-02, E2E-07 and E2E-08 subsets, QA-01 PASS; PL-03, PL-04 and PL-05 BLOCKED as before: no clap-validator, no VST3 SDK validator, manual host gate).
+
 ### Menu bar: hovering switches menus (2026-12-11, UI_UX top bar, no requirement ID; branch `fix/menu-bar-hover` from `main` at `673cd94`, ADR 0017)
 
 - Owner report (v0.4.4, Windows): with File open by a click, hovering Edit did not open Edit. Cause: `App::menu` (`crates/app/src/ui/mod.rs`) laid the four `ui.menu_button`s out in a plain `ui.horizontal`, each a menu of its own; egui 0.37 switches menus on hover only inside an `egui::MenuBar`.
