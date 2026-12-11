@@ -9527,27 +9527,48 @@ fn escape_goes_to_a_gesture_then_a_menu_then_the_dialog_and_otherwise_is_panic()
     assert!(!h.app.held_notes.contains(60), "Escape is panic");
 }
 
+/// The menu bar's menus, each with the start of an item that menu alone draws.
+const BAR_MENUS: [(&str, &str); 4] = [("File", "Save As…"), ("Edit", "Undo "), ("View", "Channel rack (F6)"), ("Help", "User guide (offline)")];
+
+/// The menus of the menu bar whose items are drawn, two frames on (a popup's first frame is an
+/// invisible sizing pass: a menu opened a frame late shows by then).
+fn open_bar_menus(h: &mut Harness) -> Vec<&'static str> {
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let texts = h.drawn_texts();
+    BAR_MENUS.iter().filter(|(_, item)| texts.iter().any(|t| t.starts_with(item))).map(|(menu, _)| *menu).collect()
+}
+
+/// The titles of the menu bar, in order.
+fn bar_titles(h: &mut Harness) -> Vec<egui::Rect> {
+    h.frame(vec![]);
+    BAR_MENUS.iter().map(|(menu, _)| h.node(menu).unwrap_or_else(|| panic!("{menu} in the menu bar"))).collect()
+}
+
 #[test]
 fn once_a_menu_is_open_hovering_another_in_the_menu_bar_opens_that_one() {
     // as in any application's menu bar: File opened by a click, the pointer slid over Edit
     // opens Edit in its place, and so on along the bar and back; before any click, hovering
     // opens nothing
     let mut h = Harness::new(None);
-    h.frame(vec![]);
-    // the start of an item each menu alone draws
-    let items = [("File", "Save As…"), ("Edit", "Undo "), ("View", "Channel rack (F6)"), ("Help", "User guide (offline)")];
-    let open_menus = |h: &mut Harness| {
-        let texts = h.drawn_texts();
-        items.iter().filter(|(_, item)| texts.iter().any(|t| t.starts_with(item))).map(|(menu, _)| *menu).collect::<Vec<_>>()
-    };
-    let bar: Vec<egui::Rect> = items.iter().map(|(menu, _)| h.node(menu).unwrap_or_else(|| panic!("{menu} in the menu bar"))).collect();
+    let bar = bar_titles(&mut h);
+    // (the pointer's first position in the window is no movement: it comes from File)
+    h.move_to(bar[0].center());
     h.move_to(bar[1].center());
-    assert!(open_menus(&mut h).is_empty(), "hovering Edit with no menu open opens nothing");
+    assert!(open_bar_menus(&mut h).is_empty(), "the pointer moving onto Edit with no menu open opens nothing");
+    // nor with another popup open (the playlist's Snap list): only a menu of the bar switches
+    let snap = h.node("Beat").expect("the playlist's Snap list");
+    h.click_at(snap.center(), egui::PointerButton::Primary);
+    assert!(egui::Popup::is_any_open(&h.ctx), "the Snap list is open");
+    h.move_to(bar[0].center());
+    h.move_to(bar[1].center());
+    assert!(open_bar_menus(&mut h).is_empty(), "the pointer moving along the bar with the Snap list open opens no menu");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
     h.click_at(bar[0].center(), egui::PointerButton::Primary);
-    assert_eq!(open_menus(&mut h), ["File"], "the click opened File");
-    for (i, (menu, _)) in items.iter().enumerate().skip(1).chain(items.iter().enumerate().rev().skip(1)) {
+    assert_eq!(open_bar_menus(&mut h), ["File"], "the click opened File");
+    for (i, (menu, _)) in BAR_MENUS.iter().enumerate().skip(1).chain(BAR_MENUS.iter().enumerate().rev().skip(1)) {
         h.move_to(bar[i].center());
-        assert_eq!(open_menus(&mut h), [*menu], "hovering {menu} opened it in place of the menu open before");
+        assert_eq!(open_bar_menus(&mut h), [*menu], "hovering {menu} opened it in place of the menu open before");
     }
     // the menu opened by hovering works like one opened by a click
     h.move_to(bar[3].center());
@@ -9555,6 +9576,118 @@ fn once_a_menu_is_open_hovering_another_in_the_menu_bar_opens_that_one() {
     h.click_at(guide.center(), egui::PointerButton::Primary);
     assert!(h.app.show_help, "Help › User guide opened the guide");
     assert!(!egui::Popup::is_any_open(&h.ctx), "and the menu closed");
+}
+
+#[test]
+fn clicking_another_title_while_a_menu_is_open_opens_that_one() {
+    // the habit from before hovering switched menus: File clicked, then Edit clicked, shows
+    // Edit (the pointer opens it on its way, the click keeps it); a second click on the open
+    // menu's title closes it, as one on File does
+    let mut h = Harness::new(None);
+    let bar = bar_titles(&mut h);
+    h.click_at(bar[0].center(), egui::PointerButton::Primary);
+    assert_eq!(open_bar_menus(&mut h), ["File"]);
+    h.click_at(bar[0].center(), egui::PointerButton::Primary);
+    assert!(open_bar_menus(&mut h).is_empty(), "a click on the open menu's title closes it");
+    h.click_at(bar[0].center(), egui::PointerButton::Primary);
+    h.click_at(bar[1].center(), egui::PointerButton::Primary);
+    assert_eq!(open_bar_menus(&mut h), ["Edit"], "File, then a click on Edit, shows Edit");
+    h.click_at(bar[1].center(), egui::PointerButton::Primary);
+    assert!(open_bar_menus(&mut h).is_empty(), "a second click on Edit closes it");
+    // a tap (or a quick click): the pointer reaches Edit in the frame of the press
+    h.click_at(bar[0].center(), egui::PointerButton::Primary);
+    let at = bar[1].center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.pointer = at;
+    h.frame(vec![egui::Event::PointerMoved(at), button(true)]);
+    h.frame(vec![button(false)]);
+    assert_eq!(open_bar_menus(&mut h), ["Edit"], "File, then a tap on Edit, shows Edit");
+}
+
+#[test]
+fn a_menu_opened_without_the_mouse_stays_open_under_a_resting_pointer() {
+    // the pointer resting on File: Edit opened by an accessibility tool, or from the keyboard,
+    // stays Edit (only the pointer moving onto another title switches menus)
+    let mut h = Harness::new(None);
+    let bar = bar_titles(&mut h);
+    h.move_to(bar[0].center());
+    let edit = h.main_node_ids("Edit");
+    assert_eq!(edit.len(), 1, "one Edit in the main window");
+    h.frame(vec![accessibility_click(edit[0])]);
+    h.frame(vec![]);
+    assert_eq!(open_bar_menus(&mut h), ["Edit"], "a screen reader's click on Edit opened Edit");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(open_bar_menus(&mut h).is_empty());
+    let focus = egui::accesskit::ActionRequest { action: egui::accesskit::Action::Focus, target_node: edit[0], target_tree: egui::accesskit::TreeId::ROOT, data: None };
+    h.frame(vec![egui::Event::AccessKitActionRequest(focus)]);
+    assert_eq!(h.main_focus().as_deref(), Some("Edit"));
+    h.key(egui::Key::Space, egui::Modifiers::NONE);
+    assert_eq!(open_bar_menus(&mut h), ["Edit"], "Space on the focused Edit opened Edit");
+    // the pointer moving over File then opens File, as for a menu opened by a click
+    h.move_to(bar[0].center() + egui::vec2(2.0, 0.0));
+    assert_eq!(open_bar_menus(&mut h), ["File"]);
+}
+
+#[test]
+fn no_menu_of_the_bar_opens_in_the_frame_a_file_window_takes_the_main_window() {
+    // Ctrl+S on a project never saved opens Save As, which holds the main window: a menu the
+    // pointer would open in that very frame (moving onto its title, or a click released there)
+    // would be drawn over the wait box, its items in reach. ADR 0013 invariant 6: the main
+    // window takes no edit meanwhile. (Save As shown once before puts its wait box in egui's
+    // layer order, under a menu opened after it.)
+    let ctrl_s = |pressed| {
+        let modifiers = if pressed { egui::Modifiers::CTRL } else { egui::Modifiers::NONE };
+        vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key { key: egui::Key::S, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::CTRL }]
+    };
+    let save_as_in = |h: &mut Harness, mut events: Vec<egui::Event>| {
+        events.extend(ctrl_s(true));
+        h.frame(events);
+        h.frame(ctrl_s(false));
+        assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Ctrl+S opened Save As");
+        h.settle_save_as();
+    };
+    let cancel = |h: &mut Harness| {
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.app.files.dialog.is_none() && !egui::Popup::is_any_open(&h.ctx));
+    };
+    let mut h = Harness::new(None);
+    add_note(&mut h, 0);
+    let bar = bar_titles(&mut h);
+    save_as_in(&mut h, vec![]);
+    cancel(&mut h);
+    let revision = h.app.history.revision();
+    // Edit open; the pointer moves onto File in the frame of Ctrl+S
+    h.click_at(bar[1].center(), egui::PointerButton::Primary);
+    h.pointer = bar[0].center();
+    save_as_in(&mut h, vec![egui::Event::PointerMoved(bar[0].center())]);
+    assert!(!open_bar_menus(&mut h).contains(&"File"), "File did not open while Save As holds the main window");
+    if let Some(export) = h.node("Export…") {
+        h.click_at(export.center(), egui::PointerButton::Primary);
+    }
+    assert!(!h.app.export.open && h.app.files.dialog == Some(super::project_files::FileDialog::SaveAs), "File › Export… out of reach");
+    cancel(&mut h);
+    // File open; the pointer moves onto Edit in the frame of Ctrl+S
+    h.click_at(bar[0].center(), egui::PointerButton::Primary);
+    h.pointer = bar[1].center();
+    save_as_in(&mut h, vec![egui::Event::PointerMoved(bar[1].center())]);
+    assert!(!open_bar_menus(&mut h).contains(&"Edit"), "Edit did not open while Save As holds the main window");
+    if let Some(undo) = h.drawn_nodes().into_iter().find(|(t, _)| t.starts_with("Undo ")).map(|(_, r)| r) {
+        h.click_at(undo.center(), egui::PointerButton::Primary);
+    }
+    assert_eq!((note_count(&h), h.app.history.revision()), (1, revision), "Edit › Undo out of reach");
+    cancel(&mut h);
+    // no menu open; a click on File released in the frame of Ctrl+S
+    let at = bar[0].center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(at);
+    h.frame(vec![button(true)]);
+    save_as_in(&mut h, vec![button(false)]);
+    assert!(open_bar_menus(&mut h).is_empty(), "the click did not open File while Save As holds the main window");
+    if let Some(export) = h.node("Export…") {
+        h.click_at(export.center(), egui::PointerButton::Primary);
+    }
+    assert!(!h.app.export.open, "File › Export… out of reach");
 }
 
 #[test]

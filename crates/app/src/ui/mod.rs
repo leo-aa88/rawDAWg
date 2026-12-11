@@ -2786,11 +2786,10 @@ impl App {
     }
 
     fn menu(&mut self, ui: &mut egui::Ui) {
-        // a menu bar, not a plain row of menu buttons: once one menu is open, hovering another
-        // opens it in its place (egui tracks the open menu per bar); the buttons keep the app's
-        // look instead of egui's frameless menu-bar style
-        egui::MenuBar::new().style(egui::style::StyleModifier::default()).ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
+        // (taken as the bar is drawn: also in the frame whose logic opened the file window)
+        let held = self.file_window_blocks_main_window(ui.ctx());
+        ui.horizontal(|ui| {
+            bar_menu(ui, held, "File", |ui| {
                 if ui.button("New…").clicked() {
                     self.leave_open_window();
                     self.files.dialog = Some(project_files::FileDialog::New);
@@ -2825,7 +2824,7 @@ impl App {
                 ui.add(egui::Label::new(egui::RichText::new("Projects are .rawdawg folders · autosave every 2 min").color(theme::TEXT_SECONDARY).small()).truncate())
                     .on_hover_text("A project is a folder ending in .rawdawg; while it has unsaved changes rawDAWg autosaves it every two minutes");
             });
-            ui.menu_button("Edit", |ui| {
+            bar_menu(ui, held, "Edit", |ui| {
                 let undo_label = self.history.undo_label().unwrap_or("Undo");
                 if ui.add_enabled(self.history.can_undo(), egui::Button::new(format!("Undo {undo_label} (Ctrl+Z)"))).clicked() {
                     self.undo();
@@ -2837,7 +2836,7 @@ impl App {
                     ui.close();
                 }
             });
-            ui.menu_button("View", |ui| {
+            bar_menu(ui, held, "View", |ui| {
                 if ui.button("Channel rack (F6)").clicked() {
                     self.editor_view = EditorView::Rack;
                     ui.close();
@@ -2851,7 +2850,7 @@ impl App {
                     ui.close();
                 }
             });
-            ui.menu_button("Help", |ui| {
+            bar_menu(ui, held, "Help", |ui| {
                 if ui.button("User guide (offline)").clicked() {
                     self.show_help = true;
                     ui.close();
@@ -2865,6 +2864,79 @@ impl App {
             });
         });
     }
+}
+
+/// What the menu bar remembers between frames (in egui's memory).
+#[derive(Clone, Copy, Default)]
+struct MenuBarMemory {
+    /// The popup of the bar's menu shown last (open unless it was closed since).
+    shown: Option<egui::Id>,
+    /// The bar's menu the pointer opened by moving onto its title, while it stays on that title.
+    opened_by_hover: Option<egui::Id>,
+}
+
+/// One menu of the main window's menu bar, which behaves like a desktop menu bar:
+/// - a click on the title (or Enter/Space on it, or an accessibility tool's click) opens or
+///   closes the menu;
+/// - while another menu of the bar is open, the pointer moving onto this title opens this menu in
+///   its place, and a click that follows on the title keeps it open (the habit "click File, then
+///   click Edit" shows Edit);
+/// - a pointer resting on a title takes nothing over: a menu opened from the keyboard or by an
+///   accessibility tool stays open;
+/// - while `held` (a file window holds the main window) no menu opens, also in the frame whose
+///   logic opened that window, before the wait box covers the bar: a menu opened then would be
+///   drawn over the wait box, its items in reach.
+///
+/// (egui's `MenuBar` switches menus on hover alone and leaves the click to toggle, so it closes
+/// the menu the pointer opened on its way, and lets a resting pointer take over a menu opened
+/// from the keyboard.)
+fn bar_menu(ui: &mut egui::Ui, held: bool, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let memory_id = egui::Id::unique("rawdawg-menu-bar");
+    let mut bar: MenuBarMemory = ui.data(|d| d.get_temp(memory_id)).unwrap_or_default();
+    let response = ui.button(title);
+    let ctx = ui.ctx().clone();
+    // (a menu popup: the click's own toggle is replaced below)
+    let popup = egui::Popup::menu(&response);
+    let id = popup.get_id();
+    let was_open = egui::Popup::is_id_open(&ctx, id);
+    if bar.opened_by_hover == Some(id) && !(was_open && response.hovered()) {
+        bar.opened_by_hover = None;
+    }
+    let another_open = bar.shown.is_some_and(|shown| shown != id && egui::Popup::is_id_open(&ctx, shown));
+    let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+    let mut keep_open = false;
+    let command = if held {
+        None
+    } else if response.clicked() {
+        if was_open && bar.opened_by_hover == Some(id) {
+            // the pointer opened it on its way here: the click confirms it (a second one closes it)
+            bar.opened_by_hover = None;
+            keep_open = true;
+            None
+        } else {
+            Some(egui::SetOpenCommand::Toggle)
+        }
+    } else if response.hovered() && pointer_moved && another_open {
+        bar.opened_by_hover = Some(id);
+        Some(egui::SetOpenCommand::Bool(true))
+    } else {
+        None
+    };
+    let config = egui::menu::MenuConfig::default();
+    let shown = popup
+        .open_memory(command)
+        .close_behavior(config.close_behavior)
+        .style(config.style.clone())
+        .info(egui::UiStackInfo::new(egui::UiKind::Menu).with_tag_value(egui::menu::MenuConfig::MENU_CONFIG_TAG, config))
+        .show(add_contents);
+    if keep_open {
+        // (a click whose press began while the menu was open closes it: reopen it)
+        egui::Popup::open_id(&ctx, id);
+    }
+    if shown.is_some() {
+        bar.shown = Some(id);
+    }
+    ui.data_mut(|d| d.insert_temp(memory_id, bar));
 }
 
 /// The offline user guide (docs/USER_GUIDE.md), shown from Help.
