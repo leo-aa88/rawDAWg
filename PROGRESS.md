@@ -1895,6 +1895,7 @@ Commands (2026-12-04): `cargo fmt --all -- --check` exit 0; `git diff --check` e
 - 2026-12-07, merged `main` (`7464377`, PRs #41, #42, #68) into the branch for PR #66's conflicts: `PROGRESS.md` only (both sides kept). `main` took ADR 0014 for the app icon (PR #68), so this decision is now ADR 0015 (`docs/adr/0015-oscillator-transpose.md`; 0013 is the Open window's, 0016 the user-preset save's). On the merge: `git diff --check`, `cargo fmt --all -- --check`, both clippy runs, `cargo test --workspace --locked` (941 passed), `cargo xtask verify --suite headless` and `--suite plugins` all exit 0 (PL-03/04/05 BLOCKED as before).
 - 2026-12-07, merged `main` again for PR #76 (`serde_json` 1.0.157, RUSTSEC-2026-0649/0650): CI run 47864572064 on `1c4b1a0` green (Dependency audit, Windows 2022; Ubuntu 24.04 green on the re-run of its one failure, the preset-save timing flake fixed by `1c5877e` on PR #69's branch).
 - 2026-12-10, merged `main` (`26876b0`, PRs #53 and #69) for PR #66's conflict: `PROGRESS.md` only (both sides kept); ADR 0015 still unclaimed. On the merge: `git diff --check`, fmt, both clippy runs, `cargo test --workspace --locked` (1073 passed), `cargo xtask verify --suite headless` and `--suite plugins` exit 0 (PL-03/04/05 BLOCKED as before).
+- CI run 48676281590 on `da37cbf`: success (Dependency audit, Ubuntu 24.04, Windows 2022).
 
 ## Commands and results (this machine, 2026-11-24)
 
