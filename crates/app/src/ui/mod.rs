@@ -2789,155 +2789,179 @@ impl App {
         // (taken as the bar is drawn: also in the frame whose logic opened the file window)
         let held = self.file_window_blocks_main_window(ui.ctx());
         ui.horizontal(|ui| {
-            bar_menu(ui, held, "File", |ui| {
-                if ui.button("New…").clicked() {
-                    self.leave_open_window();
-                    self.files.dialog = Some(project_files::FileDialog::New);
-                    ui.close();
+            let titles = MENU_BAR_TITLES.map(|title| ui.button(title));
+            let Some((menu, popup)) = menu_bar(ui.ctx(), held, &titles) else { return };
+            popup.show(|ui| {
+                if held {
+                    // a file window holds the main window: the menu's items do nothing (Escape
+                    // still closes it), also in that window's first frame, before its wait box
+                    // covers the menu
+                    ui.disable();
                 }
-                if ui.button("Open…").clicked() {
-                    self.show_open_window();
-                    ui.close();
+                match menu {
+                    0 => self.file_menu(ui),
+                    1 => self.edit_menu(ui),
+                    2 => self.view_menu(ui),
+                    _ => self.help_menu(ui),
                 }
-                if ui.add_enabled(self.files.read_only.is_none(), egui::Button::new("Save (Ctrl+S)")).clicked() {
-                    self.save_project_checked();
-                    ui.close();
-                }
-                if ui.button("Save As…").clicked() {
-                    self.open_save_as();
-                    ui.close();
-                }
-                if ui.button(format!("Rename project ({})…", self.project.name)).on_hover_text("The name proposes export file names").clicked() {
-                    self.files.rename = Some(self.project.name.clone());
-                    self.files.focus_rename = true;
-                    ui.close();
-                }
-                // one short line (a wrapped label in a menu is justified letter by letter)
-                if let Some((line, detail, failed)) = self.autosave_summary() {
-                    let color = if failed { theme::WARNING } else { theme::TEXT_SECONDARY };
-                    ui.add(egui::Label::new(egui::RichText::new(line).color(color).small()).truncate()).on_hover_text(detail);
-                }
-                if ui.button("Export…").on_hover_text("Render to WAV/FLAC (and stems) or a MIDI file with the playback engine").clicked() {
-                    self.export.open = true;
-                    ui.close();
-                }
-                ui.add(egui::Label::new(egui::RichText::new("Projects are .rawdawg folders · autosave every 2 min").color(theme::TEXT_SECONDARY).small()).truncate())
-                    .on_hover_text("A project is a folder ending in .rawdawg; while it has unsaved changes rawDAWg autosaves it every two minutes");
-            });
-            bar_menu(ui, held, "Edit", |ui| {
-                // "Undo <what>", or plain "Undo" with nothing to undo
-                let undo_text = self.history.undo_label().map_or_else(|| "Undo (Ctrl+Z)".to_owned(), |what| format!("Undo {what} (Ctrl+Z)"));
-                if ui.add_enabled(self.history.can_undo(), egui::Button::new(undo_text)).clicked() {
-                    self.undo();
-                    ui.close();
-                }
-                let redo_text = self.history.redo_label().map_or_else(|| "Redo (Ctrl+Shift+Z)".to_owned(), |what| format!("Redo {what} (Ctrl+Shift+Z)"));
-                if ui.add_enabled(self.history.can_redo(), egui::Button::new(redo_text)).clicked() {
-                    self.redo();
-                    ui.close();
-                }
-            });
-            bar_menu(ui, held, "View", |ui| {
-                if ui.button("Channel rack (F6)").clicked() {
-                    self.editor_view = EditorView::Rack;
-                    ui.close();
-                }
-                if ui.button("Synth (F8)").clicked() {
-                    self.editor_view = EditorView::Synth;
-                    ui.close();
-                }
-                if ui.button("Settings").clicked() {
-                    self.show_settings = true;
-                    ui.close();
-                }
-            });
-            bar_menu(ui, held, "Help", |ui| {
-                if ui.button("User guide (offline)").clicked() {
-                    self.show_help = true;
-                    ui.close();
-                }
-                ui.label(format!("{PRODUCT_NAME} {VERSION}"));
-                ui.label(TAGLINE);
-                ui.separator();
-                ui.label("Typing keys: Z S X D C V G B H N J M , L . ; /");
-                ui.label("Space play/stop · Esc panic · Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+S save");
-                ui.label("F6 rack · F7 piano roll · F8 synth · F9 mixer");
             });
         });
     }
+
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("New…").clicked() {
+            self.leave_open_window();
+            self.files.dialog = Some(project_files::FileDialog::New);
+            ui.close();
+        }
+        if ui.button("Open…").clicked() {
+            self.show_open_window();
+            ui.close();
+        }
+        if ui.add_enabled(self.files.read_only.is_none(), egui::Button::new("Save (Ctrl+S)")).clicked() {
+            self.save_project_checked();
+            ui.close();
+        }
+        if ui.button("Save As…").clicked() {
+            self.open_save_as();
+            ui.close();
+        }
+        if ui.button(format!("Rename project ({})…", self.project.name)).on_hover_text("The name proposes export file names").clicked() {
+            self.files.rename = Some(self.project.name.clone());
+            self.files.focus_rename = true;
+            ui.close();
+        }
+        // one short line (a wrapped label in a menu is justified letter by letter)
+        if let Some((line, detail, failed)) = self.autosave_summary() {
+            let color = if failed { theme::WARNING } else { theme::TEXT_SECONDARY };
+            ui.add(egui::Label::new(egui::RichText::new(line).color(color).small()).truncate()).on_hover_text(detail);
+        }
+        if ui.button("Export…").on_hover_text("Render to WAV/FLAC (and stems) or a MIDI file with the playback engine").clicked() {
+            self.export.open = true;
+            ui.close();
+        }
+        ui.add(egui::Label::new(egui::RichText::new("Projects are .rawdawg folders · autosave every 2 min").color(theme::TEXT_SECONDARY).small()).truncate())
+            .on_hover_text("A project is a folder ending in .rawdawg; while it has unsaved changes rawDAWg autosaves it every two minutes");
+    }
+
+    fn edit_menu(&mut self, ui: &mut egui::Ui) {
+        // "Undo <what>", or plain "Undo" with nothing to undo
+        let undo_text = self.history.undo_label().map_or_else(|| "Undo (Ctrl+Z)".to_owned(), |what| format!("Undo {what} (Ctrl+Z)"));
+        if ui.add_enabled(self.history.can_undo(), egui::Button::new(undo_text)).clicked() {
+            self.undo();
+            ui.close();
+        }
+        let redo_text = self.history.redo_label().map_or_else(|| "Redo (Ctrl+Shift+Z)".to_owned(), |what| format!("Redo {what} (Ctrl+Shift+Z)"));
+        if ui.add_enabled(self.history.can_redo(), egui::Button::new(redo_text)).clicked() {
+            self.redo();
+            ui.close();
+        }
+    }
+
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Channel rack (F6)").clicked() {
+            self.editor_view = EditorView::Rack;
+            ui.close();
+        }
+        if ui.button("Synth (F8)").clicked() {
+            self.editor_view = EditorView::Synth;
+            ui.close();
+        }
+        if ui.button("Settings").clicked() {
+            self.show_settings = true;
+            ui.close();
+        }
+    }
+
+    fn help_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("User guide (offline)").clicked() {
+            self.show_help = true;
+            ui.close();
+        }
+        ui.label(format!("{PRODUCT_NAME} {VERSION}"));
+        ui.label(TAGLINE);
+        ui.separator();
+        ui.label("Typing keys: Z S X D C V G B H N J M , L . ; /");
+        ui.label("Space play/stop · Esc panic · Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+S save");
+        ui.label("F6 rack · F7 piano roll · F8 synth · F9 mixer");
+    }
 }
+
+/// The titles of the main window's menu bar, in order (`App::menu` draws each one's menu).
+const MENU_BAR_TITLES: [&str; 4] = ["File", "Edit", "View", "Help"];
 
 /// What the menu bar remembers between frames (in egui's memory).
 #[derive(Clone, Copy, Default)]
 struct MenuBarMemory {
-    /// The popup of the bar's menu shown last (open unless it was closed since).
-    shown: Option<egui::Id>,
     /// The bar's menu the pointer opened by moving onto its title, while it stays on that title.
     opened_by_hover: Option<egui::Id>,
 }
 
-/// One menu of the main window's menu bar, which behaves like a desktop menu bar:
-/// - a click on the title (or Enter/Space on it, or an accessibility tool's click) opens or
-///   closes the menu;
-/// - while another menu of the bar is open, the pointer moving onto this title opens this menu in
-///   its place, and a click that follows on the title keeps it open (the habit "click File, then
-///   click Edit" shows Edit);
-/// - a pointer resting on a title takes nothing over: a menu opened from the keyboard or by an
-///   accessibility tool stays open;
-/// - while `held` (a file window holds the main window) no menu opens, also in the frame whose
-///   logic opened that window, before the wait box covers the bar: a menu opened then would be
-///   drawn over the wait box, its items in reach.
+/// The main window's menu bar, which behaves like a desktop menu bar. From this frame's input on
+/// all its `titles`, before any menu is drawn, it settles which menu is open and returns that one
+/// (its index in `titles` and its popup) for the caller to draw: a menu the pointer leaves draws
+/// nothing in the frame of the switch.
+/// - A title activated (a click, Enter/Space on it, an accessibility tool's click) opens or
+///   closes its menu.
+/// - While another menu of the bar is open, the pointer moving onto a title opens that title's
+///   menu in its place. A pointer click that follows on that title keeps it open (the habit
+///   "click File, then click Edit" shows Edit) and a second one closes it; Enter/Space or an
+///   accessibility tool's click on it closes it, and Escape in the frame of the pointer's click
+///   still closes the menu.
+/// - A pointer resting on a title takes nothing over: a menu opened from the keyboard or by an
+///   accessibility tool stays open.
+/// - While `held` (a file window holds the main window) no menu opens or switches, also in the
+///   frame whose logic opened that window, before the wait box covers the bar.
 ///
-/// (egui's `MenuBar` switches menus on hover alone and leaves the click to toggle, so it closes
-/// the menu the pointer opened on its way, and lets a resting pointer take over a menu opened
-/// from the keyboard.)
-fn bar_menu(ui: &mut egui::Ui, held: bool, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+/// (egui's `MenuBar` switches menus on hover alone, while drawing them, and leaves the click to
+/// toggle: it closes the menu the pointer opened on its way, lets a resting pointer take over a
+/// menu opened from the keyboard, and draws the menu it leaves in the frame of the switch.)
+fn menu_bar(ctx: &egui::Context, held: bool, titles: &[egui::Response]) -> Option<(usize, egui::Popup<'static>)> {
     let memory_id = egui::Id::unique("rawdawg-menu-bar");
-    let mut bar: MenuBarMemory = ui.data(|d| d.get_temp(memory_id)).unwrap_or_default();
-    let response = ui.button(title);
-    let ctx = ui.ctx().clone();
-    // (a menu popup: the click's own toggle is replaced below)
-    let popup = egui::Popup::menu(&response);
-    let id = popup.get_id();
-    let was_open = egui::Popup::is_id_open(&ctx, id);
-    if bar.opened_by_hover == Some(id) && !(was_open && response.hovered()) {
-        bar.opened_by_hover = None;
-    }
-    let another_open = bar.shown.is_some_and(|shown| shown != id && egui::Popup::is_id_open(&ctx, shown));
-    let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
-    let mut keep_open = false;
-    let command = if held {
-        None
-    } else if response.clicked() {
-        if was_open && bar.opened_by_hover == Some(id) {
-            // the pointer opened it on its way here: the click confirms it (a second one closes it)
+    let mut bar: MenuBarMemory = ctx.data(|d| d.get_temp(memory_id)).unwrap_or_default();
+    let ids: Vec<egui::Id> = titles.iter().map(egui::Popup::default_response_id).collect();
+    let was_open = ids.iter().position(|&id| egui::Popup::is_id_open(ctx, id));
+    let mut open = was_open;
+    // (the pointer's menu stays so while it is open and the pointer stays on its title)
+    let opened_by_hover = bar.opened_by_hover.and_then(|id| ids.iter().position(|&i| i == id)).filter(|&i| open == Some(i) && titles[i].hovered());
+    bar.opened_by_hover = opened_by_hover.map(|i| ids[i]);
+    let mut confirmed = false;
+    if !held {
+        let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+        if let Some(i) = titles.iter().position(egui::Response::clicked) {
+            // the pointer opened it on its way here: its click confirms it
+            confirmed = opened_by_hover == Some(i) && titles[i].clicked_by(egui::PointerButton::Primary);
+            if !confirmed {
+                open = if open == Some(i) { None } else { Some(i) };
+            }
             bar.opened_by_hover = None;
-            keep_open = true;
-            None
-        } else {
-            Some(egui::SetOpenCommand::Toggle)
+        } else if let Some(i) = titles.iter().position(egui::Response::hovered)
+            && pointer_moved
+            && open.is_some_and(|o| o != i)
+        {
+            open = Some(i);
+            bar.opened_by_hover = Some(ids[i]);
         }
-    } else if response.hovered() && pointer_moved && another_open {
-        bar.opened_by_hover = Some(id);
-        Some(egui::SetOpenCommand::Bool(true))
-    } else {
-        None
-    };
+    }
+    if open != was_open {
+        match (open, was_open) {
+            (Some(i), _) => egui::Popup::open_id(ctx, ids[i]),
+            (None, Some(i)) => egui::Popup::close_id(ctx, ids[i]),
+            (None, None) => {}
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(memory_id, bar));
+    let i = open?;
     let config = egui::menu::MenuConfig::default();
-    let shown = popup
-        .open_memory(command)
-        .close_behavior(config.close_behavior)
+    // (egui closes a menu on a click whose press began while it was open: not on the click that
+    // confirms it; Escape and the items' own close still do)
+    let close_behavior = if confirmed { egui::PopupCloseBehavior::IgnoreClicks } else { config.close_behavior };
+    let popup = egui::Popup::menu(&titles[i])
+        .open_memory(None)
+        .close_behavior(close_behavior)
         .style(config.style.clone())
-        .info(egui::UiStackInfo::new(egui::UiKind::Menu).with_tag_value(egui::menu::MenuConfig::MENU_CONFIG_TAG, config))
-        .show(add_contents);
-    if keep_open {
-        // (a click whose press began while the menu was open closes it: reopen it)
-        egui::Popup::open_id(&ctx, id);
-    }
-    if shown.is_some() {
-        bar.shown = Some(id);
-    }
-    ui.data_mut(|d| d.insert_temp(memory_id, bar));
+        .info(egui::UiStackInfo::new(egui::UiKind::Menu).with_tag_value(egui::menu::MenuConfig::MENU_CONFIG_TAG, config));
+    Some((i, popup))
 }
 
 /// The offline user guide (docs/USER_GUIDE.md), shown from Help.
