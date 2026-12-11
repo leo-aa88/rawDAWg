@@ -2788,6 +2788,7 @@ impl App {
     fn menu(&mut self, ui: &mut egui::Ui) {
         // (taken as the bar is drawn: also in the frame whose logic opened the file window)
         let held = self.file_window_blocks_main_window(ui.ctx());
+        let mut choice = None;
         ui.horizontal(|ui| {
             let titles = MENU_BAR_TITLES.map(|title| ui.button(title));
             let Some((menu, popup)) = menu_bar(ui.ctx(), held, &titles) else { return };
@@ -2798,93 +2799,120 @@ impl App {
                     // covers the menu
                     ui.disable();
                 }
-                match menu {
+                choice = match menu {
                     0 => self.file_menu(ui),
                     1 => self.edit_menu(ui),
                     2 => self.view_menu(ui),
                     _ => self.help_menu(ui),
+                };
+                if choice.is_some() {
+                    ui.close();
                 }
             });
         });
+        // one choice a frame, taken once the menu is drawn: an accessibility tool can click
+        // several items in one frame, and the first may open a window that holds the main window
+        if let Some(choice) = choice {
+            self.apply_menu_choice(choice);
+        }
     }
 
-    fn file_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("New…").clicked() {
-            self.leave_open_window();
-            self.files.dialog = Some(project_files::FileDialog::New);
-            ui.close();
-        }
-        if ui.button("Open…").clicked() {
-            self.show_open_window();
-            ui.close();
-        }
-        if ui.add_enabled(self.files.read_only.is_none(), egui::Button::new("Save (Ctrl+S)")).clicked() {
-            self.save_project_checked();
-            ui.close();
-        }
-        if ui.button("Save As…").clicked() {
-            self.open_save_as();
-            ui.close();
-        }
-        if ui.button(format!("Rename project ({})…", self.project.name)).on_hover_text("The name proposes export file names").clicked() {
-            self.files.rename = Some(self.project.name.clone());
-            self.files.focus_rename = true;
-            ui.close();
-        }
+    /// File's items; the first one clicked, in their order.
+    fn file_menu(&self, ui: &mut egui::Ui) -> Option<MenuChoice> {
+        let mut choice = None;
+        let mut pick = |response: egui::Response, item| {
+            if response.clicked() {
+                choice.get_or_insert(item);
+            }
+        };
+        pick(ui.button("New…"), MenuChoice::New);
+        pick(ui.button("Open…"), MenuChoice::Open);
+        pick(ui.add_enabled(self.files.read_only.is_none(), egui::Button::new("Save (Ctrl+S)")), MenuChoice::Save);
+        pick(ui.button("Save As…"), MenuChoice::SaveAs);
+        pick(ui.button(format!("Rename project ({})…", self.project.name)).on_hover_text("The name proposes export file names"), MenuChoice::Rename);
         // one short line (a wrapped label in a menu is justified letter by letter)
         if let Some((line, detail, failed)) = self.autosave_summary() {
             let color = if failed { theme::WARNING } else { theme::TEXT_SECONDARY };
             ui.add(egui::Label::new(egui::RichText::new(line).color(color).small()).truncate()).on_hover_text(detail);
         }
-        if ui.button("Export…").on_hover_text("Render to WAV/FLAC (and stems) or a MIDI file with the playback engine").clicked() {
-            self.export.open = true;
-            ui.close();
-        }
+        pick(ui.button("Export…").on_hover_text("Render to WAV/FLAC (and stems) or a MIDI file with the playback engine"), MenuChoice::Export);
         ui.add(egui::Label::new(egui::RichText::new("Projects are .rawdawg folders · autosave every 2 min").color(theme::TEXT_SECONDARY).small()).truncate())
             .on_hover_text("A project is a folder ending in .rawdawg; while it has unsaved changes rawDAWg autosaves it every two minutes");
+        choice
     }
 
-    fn edit_menu(&mut self, ui: &mut egui::Ui) {
+    /// Edit's items; the first one clicked, in their order.
+    fn edit_menu(&self, ui: &mut egui::Ui) -> Option<MenuChoice> {
         // "Undo <what>", or plain "Undo" with nothing to undo
         let undo_text = self.history.undo_label().map_or_else(|| "Undo (Ctrl+Z)".to_owned(), |what| format!("Undo {what} (Ctrl+Z)"));
-        if ui.add_enabled(self.history.can_undo(), egui::Button::new(undo_text)).clicked() {
-            self.undo();
-            ui.close();
-        }
         let redo_text = self.history.redo_label().map_or_else(|| "Redo (Ctrl+Shift+Z)".to_owned(), |what| format!("Redo {what} (Ctrl+Shift+Z)"));
-        if ui.add_enabled(self.history.can_redo(), egui::Button::new(redo_text)).clicked() {
-            self.redo();
-            ui.close();
-        }
+        let undo = ui.add_enabled(self.history.can_undo(), egui::Button::new(undo_text)).clicked();
+        let redo = ui.add_enabled(self.history.can_redo(), egui::Button::new(redo_text)).clicked();
+        [(undo, MenuChoice::Undo), (redo, MenuChoice::Redo)].into_iter().find_map(|(clicked, item)| clicked.then_some(item))
     }
 
-    fn view_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Channel rack (F6)").clicked() {
-            self.editor_view = EditorView::Rack;
-            ui.close();
-        }
-        if ui.button("Synth (F8)").clicked() {
-            self.editor_view = EditorView::Synth;
-            ui.close();
-        }
-        if ui.button("Settings").clicked() {
-            self.show_settings = true;
-            ui.close();
-        }
+    /// View's items; the first one clicked, in their order.
+    fn view_menu(&self, ui: &mut egui::Ui) -> Option<MenuChoice> {
+        let rack = ui.button("Channel rack (F6)").clicked();
+        let synth = ui.button("Synth (F8)").clicked();
+        let settings = ui.button("Settings").clicked();
+        [(rack, MenuChoice::Rack), (synth, MenuChoice::Synth), (settings, MenuChoice::Settings)].into_iter().find_map(|(clicked, item)| clicked.then_some(item))
     }
 
-    fn help_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("User guide (offline)").clicked() {
-            self.show_help = true;
-            ui.close();
-        }
+    /// Help's items; the user guide if it was clicked.
+    fn help_menu(&self, ui: &mut egui::Ui) -> Option<MenuChoice> {
+        let guide = ui.button("User guide (offline)").clicked();
         ui.label(format!("{PRODUCT_NAME} {VERSION}"));
         ui.label(TAGLINE);
         ui.separator();
         ui.label("Typing keys: Z S X D C V G B H N J M , L . ; /");
         ui.label("Space play/stop · Esc panic · Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+S save");
         ui.label("F6 rack · F7 piano roll · F8 synth · F9 mixer");
+        guide.then_some(MenuChoice::UserGuide)
     }
+
+    /// What a menu item chosen in the menu bar does.
+    fn apply_menu_choice(&mut self, choice: MenuChoice) {
+        match choice {
+            MenuChoice::New => {
+                self.leave_open_window();
+                self.files.dialog = Some(project_files::FileDialog::New);
+            }
+            MenuChoice::Open => self.show_open_window(),
+            MenuChoice::Save => {
+                self.save_project_checked();
+            }
+            MenuChoice::SaveAs => self.open_save_as(),
+            MenuChoice::Rename => {
+                self.files.rename = Some(self.project.name.clone());
+                self.files.focus_rename = true;
+            }
+            MenuChoice::Export => self.export.open = true,
+            MenuChoice::Undo => self.undo(),
+            MenuChoice::Redo => self.redo(),
+            MenuChoice::Rack => self.editor_view = EditorView::Rack,
+            MenuChoice::Synth => self.editor_view = EditorView::Synth,
+            MenuChoice::Settings => self.show_settings = true,
+            MenuChoice::UserGuide => self.show_help = true,
+        }
+    }
+}
+
+/// An item of the menu bar's menus (`App::menu` takes one a frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuChoice {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Rename,
+    Export,
+    Undo,
+    Redo,
+    Rack,
+    Synth,
+    Settings,
+    UserGuide,
 }
 
 /// The titles of the main window's menu bar, in order (`App::menu` draws each one's menu).

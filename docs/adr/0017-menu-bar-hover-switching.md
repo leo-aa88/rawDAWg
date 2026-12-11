@@ -3,7 +3,8 @@
 Status: accepted · Date: 2026-12-11 · Revised 2026-12-11 after review 6295270605 of PR #78 (the
 open menu settled before any menu is drawn; only a pointer click confirms a menu the pointer
 opened, and Escape still closes it; an open menu's items do nothing while a file window holds
-the main window) · Branch `fix/menu-bar-hover` · Requirements: none by ID (UI_UX.md top bar;
+the main window), and after review 6302408106 (a menu takes one choice a frame, applied once it
+is drawn) · Branch `fix/menu-bar-hover` · Requirements: none by ID (UI_UX.md top bar;
 ADR 0013 invariant 6 for the held main window)
 
 ## Context
@@ -62,6 +63,12 @@ The rules, per title:
    (a pointer release on one in that first frame, before the wait box covers the menu, used to
    act); Escape still closes it.
 
+**A menu takes one choice a frame.** Its items only report which was clicked first, in the
+menu's order (`MenuChoice`); `App::menu` closes the menu and applies that one choice
+(`apply_menu_choice`) once the menu is drawn. An accessibility tool can click several items in
+one frame, and the first may open a window that holds the main window: File › Open… and Save As…
+clicked together used to open Open and replace it by Save As before either window was drawn.
+
 The bar's memory (the menu the pointer opened, while it stays on its title) lives in egui's
 temporary data, as egui's own menu bar keeps it.
 
@@ -88,9 +95,9 @@ defaults, as before.
 
 ## Scope
 
-Changes: how the four titles of the main window's menu bar open and close their menus, and that
-an open menu's items do nothing while a file window holds the main window. Leaves untouched: what
-the menus' items do otherwise, other popups and context menus, the toolbar, the Save As / Open
+Changes: how the four titles of the main window's menu bar open and close their menus, that an
+open menu's items do nothing while a file window holds the main window, and that a menu takes one
+choice a frame. Leaves untouched: what each of the menus' items does, other popups and context menus, the toolbar, the Save As / Open
 windows and their wait box, keyboard shortcuts.
 
 ## Invariants
@@ -106,6 +113,8 @@ windows and their wait box, keyboard shortcuts.
 5. A pointer that does not move switches no menu.
 6. While a file window holds the main window, including that window's first frame, no menu of the
    bar opens or switches and an open menu's items do nothing; Escape still closes it.
+7. An open menu takes at most one choice a frame, the first clicked in its order, applied once the
+   menu is drawn; the menu closes on it.
 
 ## Failure model
 
@@ -117,6 +126,8 @@ windows and their wait box, keyboard shortcuts.
   (egui's one popup per window), as before.
 - Escape, or an item's close, in the frame of a confirming click: the menu closes (only the
   click's own close is set aside).
+- Several items activated in one frame (an accessibility tool's queued clicks): only the first,
+  in the menu's order, acts.
 
 ## Accepted limitations
 
@@ -142,6 +153,8 @@ click closes; Escape wins over the confirming click),
 keyboard), `no_menu_of_the_bar_opens_in_the_frame_a_file_window_takes_the_main_window` (6, by
 hover and by click; File › Export… and Edit › Undo out of reach),
 `an_open_menus_items_do_nothing_once_a_file_window_takes_the_main_window` (6, a release on Undo
-in the frame of Ctrl+S; Escape closes a menu left open). Each rule was broken on purpose (eleven
-mutations of `App::menu` and `menu_bar`) and each break failed a test. Not checked: a real GUI
+in the frame of Ctrl+S; Escape closes a menu left open),
+`a_menu_takes_one_choice_a_frame_the_first_in_its_order` (7, File › Open… with Save As…, Edit ›
+Undo with Redo, by accessibility clicks in one frame). Each rule was broken on purpose (fourteen
+mutations of `App::menu`, the menus and `menu_bar`) and each break failed a test. Not checked: a real GUI
 pass on Windows and Ubuntu (GUI-01).

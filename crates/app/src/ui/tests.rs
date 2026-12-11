@@ -9700,6 +9700,36 @@ fn an_open_menus_items_do_nothing_once_a_file_window_takes_the_main_window() {
 }
 
 #[test]
+fn a_menu_takes_one_choice_a_frame_the_first_in_its_order() {
+    // an accessibility tool can click several items of an open menu in one frame: the menu takes
+    // the first, in its order, and closes. File › Open… and Save As… together: Open opens and
+    // stays (Save As does not replace it before either window is drawn). Edit › Undo and Redo
+    // together: one Undo.
+    let mut h = Harness::new(None);
+    let bar = bar_titles(&mut h);
+    h.click_at(bar[0].center(), egui::PointerButton::Primary);
+    let (open, save_as) = (h.main_node_ids("Open…"), h.main_node_ids("Save As…"));
+    assert_eq!((open.len(), save_as.len()), (1, 1), "File › Open… and Save As…");
+    h.frame(vec![accessibility_click(open[0]), accessibility_click(save_as[0])]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open… was the choice");
+    h.settle_open();
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "and Open stays");
+    h.window_key(super::open_window::viewport_id(), egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    add_note(&mut h, 0);
+    add_note(&mut h, 120);
+    h.app.undo();
+    assert_eq!(note_count(&h), 1, "one note to undo, one to redo");
+    h.frame(vec![]);
+    h.click_at(bar[1].center(), egui::PointerButton::Primary);
+    let (undo, redo) = (h.main_node_ids_where(|l| l.starts_with("Undo ")), h.main_node_ids_where(|l| l.starts_with("Redo ")));
+    assert_eq!((undo.len(), redo.len()), (1, 1), "Edit › Undo and Redo");
+    h.frame(vec![accessibility_click(undo[0]), accessibility_click(redo[0])]);
+    assert_eq!(note_count(&h), 0, "one Undo, no Redo after it");
+    assert!(open_bar_menus(&mut h).is_empty(), "and Edit closed");
+}
+
+#[test]
 fn a_menu_opened_without_the_mouse_stays_open_under_a_resting_pointer() {
     // the pointer resting on File: Edit opened by an accessibility tool, or from the keyboard,
     // stays Edit (only the pointer moving onto another title switches menus)
