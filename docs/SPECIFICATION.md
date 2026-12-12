@@ -37,6 +37,7 @@ Out of v1: web/mobile/macOS, multiplayer, cloud sync, video timeline, notation e
 | CORE-06 | Browser: instruments, effects, samples, projects, presets, search, favorites, drag-and-drop and audio preview at safe level. Native asset paths and local content. |
 | CORE-07 | Shared undo/redo for persistent edits including gestures, mutations, routing and automation. Save/open/new/save-as, dirty status, recoverable autosave. No undo for transport/monitoring/meters. |
 | CORE-08 | Parameter automation: draw/edit curves, step/linear interpolation, record supported parameters, MIDI learn, read/touch/write with explicit arming; sample-accurate where format permits. |
+| CORE-09 | Channel arpeggiator: per rack channel, off by default, for every instrument (native and hosted). Modes up, down, up-down, down-up, as played, random and chord; tempo-synced rate including dotted and triplet values; 1–4 octaves; gate; latch. Sample-accurate and identical in playback and export; held keys follow the channel's sustain pedal; recording keeps the notes played; parameters automatable and MIDI-learnable; undoable; no stuck notes. (Amendment accepted by the owner 2026-12-12, ADR 0018.) |
 
 ## 4. Musical input and audio
 

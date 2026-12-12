@@ -1,0 +1,149 @@
+# ADR 0018 — An arpeggiator for each rack channel, between the event stage and the instrument
+
+Status: accepted · Date: 2026-12-12 · The owner accepted the plan's seven default decisions
+and the CORE-09 / T-ARP amendments on 2026-12-12 (`docs/plans/arpeggiator.md`) ·
+Requirements: **CORE-09** (new); touches
+CORE-02, CORE-07, CORE-08, IO-01, IO-03, IO-06, SYN-10, DATA-01, QUAL-01 · Amends
+ARCHITECTURE.md §4 (one sentence on where the arpeggiator sits) and PROJECT_FORMAT.md §3 (an
+optional field of `channel`)
+
+## Context
+
+rawDAWg has no arpeggiator, and the specification has no requirement for one. The piano roll's
+chord insertion (CORE-03) and per-oscillator Transpose (ADR 0015) stack notes but play them
+together. The owner asked for an arpeggiator: hold a chord, hear its notes one after another,
+in time.
+
+Where the arpeggiator sits decides most of what it can do:
+
+- **The event path today.** Every source of notes is staged per rack channel in the engine:
+  the typing keyboard, the mouse and UI-routed MIDI through the command queue, MIDI devices
+  through the live input queue (ADR 0011), and the transport's schedule. `render_block` then
+  sends the live events to the recorder (`send_echo`), sorts each channel's stage
+  (`sort_events_with`) and calls the channel's `Processor::process` with it. The processor may
+  be the native synth, the sampler, the SF2 player, the morph rack or a hosted CLAP/VST3
+  instrument. Offline export runs the same `Engine`.
+- **The sustain pedal is one per MIDI channel** (ADR 0012), and **a take holds the events
+  played, not inferred state** (ADR 0012, owner decision 2026-12-03).
+- **Sources stay separate.** The engine's cancellation of a source (a device unplugged, the
+  transport's Stop) reaches the instrument as `AllNotesOff { source: Some(_) }` in the same
+  stage, and a panic of every source as `AllNotesOff { source: None }`.
+- **FL Studio**, the workflow the specification names as inspiration, keeps its arpeggiator in
+  each channel's settings, whatever instrument the channel holds.
+
+## Decision
+
+1. **A note stage per rack channel, in the engine.** Every `ChannelNode` has an arpeggiator
+   stage (preallocated, off unless the channel has an arpeggiator and it is switched on). In
+   `render_block`, after the recorder echo and the sort, the stage reads the channel's sorted
+   events and writes the events the instrument then processes. It works for every instrument
+   type, hosted plugins included, because it changes events, not audio.
+2. **Takes and patterns hold what was played.** The recorder's echo is taken before the stage,
+   so a take holds the chord as played, and replay arpeggiates it again through the same stage.
+   The piano roll shows chords, as FL Studio's does.
+3. **One deterministic clock.** The stage gets the block's transport spans (`BlockMap`) and the
+   mode's tempo map. While the transport plays, steps fall on grid lines of the rate: multiples
+   of the rate's ticks from tick 0, converted to frames once through the tempo map, never
+   accumulated. While it is stopped, steps run on a free clock at the tempo at the playhead,
+   anchored at the chord's first key. The output depends only on the input events, their
+   frames, the spans, the tempo map and the settings. It does not depend on the block size, so
+   export equals playback.
+4. **No added latency.** A chord's first step sounds at the frame of the key that starts it.
+   Later steps fall on the grid, counted from the grid line nearest that key, so a chord struck
+   a little early or late does not flam.
+5. **An instance of its own, type `native.arp`.** `Channel.arpeggiator: Option<Instance>`
+   (absent by default) holds versioned JSON settings with stable enum strings. Its parameters
+   have descriptors (`arp.on`, `arp.mode`, `arp.rate`, `arp.octaves`, `arp.gate`, `arp.latch`),
+   so automation, MIDI learn, the parameter right-click menu, the mirrors and undo work as for
+   any instance. `Project::instance` / `instance_mut` find it. Processor slots become
+   channels, then inserts, then arpeggiators (`Slot::Arp`), in `slot_layout`, which the compiler
+   and the scheduler share. The arpeggiator implements `Processor` for descriptors, parameters
+   and state. Its real-time work is a separate method on the concrete type that the engine
+   calls, with no dynamic dispatch and no downcast on the audio thread.
+6. **Held keys are the stage's.** While on, the stage takes note-ons, note-offs and the
+   sustain pedal (CC 64, one per MIDI channel, last presser decides, as in ADR 0012) of its
+   channel. All Notes Off (CC 123) and All Sound Off (CC 120) release the sender's keys there
+   and pass on. It sends the instrument notes of its own
+   (each with the source and MIDI channel of the key it plays, and an id from the stage's own
+   counter). Everything else passes through unchanged and in order: pitch bend, other CCs,
+   channel pressure, CC 121, parameter events, `Reset`, `AllNotesOff`. A cancellation or panic also
+   clears the keys it covers, latched keys included. The stage never passes or sends a note-off
+   for a note-on the instrument did not get through it (keys pressed while the arpeggiator is
+   on are never forwarded, so neither are their note-offs, also after it is switched off).
+7. **Switching is a parameter, not a rebuild.** Turning the arpeggiator on ends the notes that
+   are sounding directly at that frame (lifting the instrument's pedal where it is down), and
+   the held keys arpeggiate from that frame. Turning it off ends its notes at that frame (and
+   presses the instrument's pedal where the player's is down), and keys still held stay silent
+   until pressed again (no retroactive attack, ARCHITECTURE.md §4). Removing the arpeggiator (undoing its creation)
+   compiles to "off", and the channel's stage stays.
+8. **Edits while playing carry the stage.** A plan swap moves each channel's stage live state
+   to the new plan by channel id: held and latched keys, pedal state, the cycle position, the
+   clock anchor and pending note-offs. Changed settings apply from the next step.
+9. **Bounded.** At most 128 tracked key presses and 32 distinct pitches per stage, and 4
+   octaves. The output buffer is sized at prepare time for the stage's capacity plus the most
+   steps a block can hold (shortest rate 1/32T, 400 BPM, the plan's sample rate and maximum
+   block) times 32 notes, plus every pending note-off. It cannot overflow. Presses beyond the
+   bound are ignored, never stuck, and counted in `EngineStatus` and on the status line.
+
+The modes, rates, gate, latch and pedal rules are specified in the plan's "Behaviour" section,
+which is the acceptance reference.
+
+## Alternatives
+
+- **The arpeggiator inside the synth patch** (a section of `native.synth`). Presets and the
+  exported CLAP/VST3 synth would carry it. Rejected: the sampler, the SF2 player and hosted
+  instruments would have none, and each native instrument would need its own copy, against
+  "one DSP implementation".
+- **A chain of MIDI effects per channel** (arpeggiator, chord, scale, note repeat as reorderable
+  instances). The general form of this decision. Not now: one stage, one field. The field and
+  the slot kind are named for the arpeggiator. A chain would be a later schema amendment with
+  its own ADR.
+- **Arpeggiate at recording time** (the take holds the steps). Rejected: it breaks ADR 0012's
+  "events, not state" (a take would hold notes nobody played) and makes the chord uneditable.
+  Writing the steps as notes is offered as an explicit piano-roll command instead (plan slice
+  5, separable).
+- **Arpeggiate in the UI thread or the scheduler** (compile the steps into the schedule).
+  Rejected: live keys would wait a UI frame (ADR 0011), and a schedule cannot see live input.
+- **A plain settings struct on `Channel` instead of an `Instance`.** Smaller, but automation
+  targets, MIDI mappings and the parameter menus address `{instance_id, param_id}`. A struct
+  would need a second addressing scheme for each.
+- **The first step on the next grid line** (quantized start). Rhythmically exact but adds up to
+  one step of latency (500 ms at 1/4 and 120 BPM) to a live key. Kept as the owner's
+  alternative to decision 4.
+
+## Accepted limitations
+
+- The exported CLAP/VST3 synth has no arpeggiator, and synth presets do not carry arpeggiator
+  settings: it belongs to the channel, as in FL Studio (hosts have their own).
+- Patterns, takes and MIDI export hold the chords played, not the steps (until the
+  piano-roll command of slice 5 writes them as notes).
+- Per-note expression and polyphonic pressure of held keys are not applied to arpeggiated notes
+  while the arpeggiator is on. Channel-wide controllers (bend, mod wheel, channel pressure) are.
+- Replay of a take matches what was heard to within the take's tick resolution for a chord's
+  first step (0.52 ms at 120 BPM). Keys held before recording started are not in the take
+  (ADR 0012).
+- Play, a seek and a loop wrap re-align the grid: the step after one may be shorter than the
+  rate. A rate change applies from the next step.
+- Random mode repeats the same sequence for a chord started at the same project tick (so loops
+  and exports repeat). While stopped it varies from chord to chord.
+- rawDAWg versions without this change ignore the field. They play the chords unarpeggiated,
+  and saving there drops the arpeggiator (the project schema version stays 1, as in ADR 0015).
+- Beyond 32 distinct pitches or 128 tracked presses per channel, keys are ignored (counted).
+
+## Compatibility
+
+- A project without the field loads with no arpeggiator, renders bit-identically and saves
+  without the field.
+- Processor slot indices are runtime only. Appending arpeggiator slots after the inserts moves
+  no stored id.
+- New parameter IDs (0–5 of `native.arp`) are permanent once released.
+- The exported plugins, the patch format and the preset format are unchanged.
+
+## Verification
+
+Tests A1–A21 and U1–U6 of `docs/plans/arpeggiator.md` (each mutation-checked), the render
+comparison of every existing fixture with the arpeggiator absent (invariant 1), the allocation
+guard on the worst-case block, and the workspace checks of `AGENTS.md`. Open until run on real
+setups: listening with a MIDI keyboard and the sustain pedal (MIDI-01/HW-02), the strip on real
+desktops on both systems (GUI-01), a third-party hosted instrument fed by the arpeggiator on
+Windows and Ubuntu (PL-05).
