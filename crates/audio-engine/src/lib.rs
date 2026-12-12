@@ -2,6 +2,7 @@
 //! renders it either in real time (behind `RenderSource`) or offline to a file.
 //! The same `Engine::render_block` is used by both paths.
 
+pub mod arp;
 pub mod assets;
 pub mod commands;
 pub mod engine;

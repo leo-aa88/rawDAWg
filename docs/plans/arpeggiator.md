@@ -212,13 +212,22 @@ stage's own counter. Direct notes and arpeggio notes never sound at the same tim
   playing or `Free { anchor, step_frames }`), the pending note-offs `[PendingOff; 128]`, the
   next own note id, the RNG and the dropped-key counter. All fixed-size; built and sized off the
   audio thread.
-- `Arp::run(&mut self, input: &[TimedEvent], clock: &StepClock, out: &mut EventBuf)`. It merges
-  three things in frame order: the input events, its own parameter events (from its slot, applied
-  sample-accurately), and the steps and pending note-offs due in the block. The result is the
-  instrument's events in schedule order (`schedule_cmp`). `StepClock` gives the step frames
-  inside the block from the `BlockMap`, the mode's tempo map, the sample rate and whether the
-  transport plays. It is pure and has no engine reference, so unit tests drive it with
-  hand-made spans.
+- `Arp::run(&mut self, input: &[TimedEvent], params: &[TimedEvent], clock: &StepClock) ->
+  &[TimedEvent]`. It merges three things in frame order: the input events, its own parameter
+  events (from its slot, applied sample-accurately), and the steps and pending note-offs due in
+  the block. It returns the instrument's events in schedule order (`schedule_cmp`), from an
+  output buffer it owns (sized by `Arp::prepare_for` off the audio thread). `StepClock` carries
+  the block's transport spans as the `BlockMap` has them, the mode's tempo map, the sample rate
+  and whether the transport plays. The stage has no engine reference, so unit tests drive it
+  with hand-made spans.
+- Internal time is the stage's own clock (frames since it was built, carried across plan
+  swaps). Gates and the free clock are measured on it; grid lines come from project ticks.
+  Contiguous project spans form a "run": Play, a seek or a loop wrap starts a new run, which is
+  how the first step's skipped grid line is scoped.
+- `Arp::take_live_state` (and `Processor::migrate_from`) moves the live state into a new
+  stage; the new stage's settings are queued and applied at the next block's start, as
+  parameter changes (`Arp::queue_settings`). `Arp::is_idle` tells the engine when a stage that
+  is off has nothing left to do.
 - `impl Processor for Arp` covers descriptors, `param` / `set_param`, `save_state` /
   `load_state` and `param_text` for the UI mirrors and the generic parameter machinery. Its
   `process` is never called by the engine (it leaves audio untouched if it were).
@@ -326,7 +335,12 @@ browser's and Evolve's previews that do not play through a channel.
   note-offs taken, the count shown. No stuck note.
 - **Extremes:** 400 BPM at 1/32T at 192 kHz with an 8192-frame block, Chord mode, 32 keys, 4
   octaves. The output fits by construction. A debug assertion guards it; in release, if it were
-  ever exceeded, note-ons are dropped first and counted, never a note-off.
+  ever exceeded, note-ons are dropped first and counted, never a note-off. A loop shorter than a
+  step can put more grid lines in one block than that bound (each wrap starts at a grid line):
+  grid steps beyond the bound in one block are skipped and counted (`Arp::dropped_steps`).
+- **More presses than the stage tracks while off** (128): the extra note-on still goes to the
+  instrument. When the arpeggiator is switched on, it ends that source's direct notes with an
+  all-notes-off for the source, as it ends the tracked ones with note-offs.
 - **Any event order** the engine can stage. A note-on and its note-off sent at one frame reach
   the stage one frame apart (ADR 0011's source ordering), and the press is taken and released
   there. A note-off for a press the stage does not have, a pedal lift with no press, CC 123
@@ -352,7 +366,9 @@ browser's and Evolve's previews that do not play through a channel.
 - Random repeats its sequence for a chord started at the same tick while playing (loops and
   exports repeat). While stopped it varies.
 - More than 32 distinct pitches or 128 presses on one channel: the extra keys are not played
-  (shown).
+  (shown). Chord mode plays at most the 32 lowest keys a step.
+- A loop shorter than a step, at the highest rates: grid steps beyond the per-block bound are
+  skipped (counted).
 - Older rawDAWg ignores the field: chords play unarpeggiated there, and saving there drops it.
 - A latched arpeggio played live keeps going after Stop (it is live input, like a held key).
   Panic, Latch off or On off stops it.
