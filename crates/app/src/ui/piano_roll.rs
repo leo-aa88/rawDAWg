@@ -357,6 +357,63 @@ fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
     Some((pid, cid, notes, pat.length_ticks))
 }
 
+/// The piano roll's Arpeggiate (CORE-09): one command that replaces the selected notes (or all)
+/// of the channel's lane with the steps its arpeggiator plays them as, with its settings and the
+/// pattern's tempo, through the stage itself; the arpeggiator, when on, goes off in the same step,
+/// so the notes play as written. Returns the command and the new notes' ids.
+pub(crate) fn arpeggiate_command(app: &App, pid: PatternId, cid: ChannelId) -> Option<(Command, Vec<NoteId>)> {
+    use rawdawg_audio_engine::arp::{WrittenNote, arpeggiate};
+    let pattern = app.project.pattern(pid)?;
+    let lane = pattern.lanes.iter().find(|l| l.channel_id == cid)?;
+    // the selected notes of the lane, or all when none of them is selected (a selection left by
+    // notes an undo took away selects nothing)
+    let selected: Vec<&Note> = lane.notes.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).collect();
+    let mut chosen: Vec<&Note> = if selected.is_empty() { lane.notes.iter().collect() } else { selected };
+    // (a valid pattern holds none past its end; never one it could not write back)
+    chosen.retain(|n| n.tick < pattern.length_ticks);
+    if chosen.is_empty() {
+        return None;
+    }
+    let settings = super::arp_strip::settings(app, cid);
+    // Pattern mode plays the pattern at the tempo at tick 0
+    let tempo = rawdawg_transport::TempoMap::constant(app.project.tempo_map().ok()?.tempo_at(Tick::ZERO));
+    let input: Vec<WrittenNote> =
+        chosen.iter().map(|n| WrittenNote { tick: n.tick.0, duration: n.duration_ticks.0, pitch: n.pitch, velocity: n.velocity, channel: n.channel }).collect();
+    let steps = arpeggiate(&input, settings, &tempo, app.project.sample_rate_hz, pattern.length_ticks.0);
+    let notes: Vec<Note> =
+        steps.iter().map(|w| Note { id: NoteId::new(), tick: Tick(w.tick), duration_ticks: Tick(w.duration), pitch: w.pitch, velocity: w.velocity, channel: w.channel }).collect();
+    let ids = notes.iter().map(|n| n.id).collect();
+    let mut commands = vec![
+        Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: chosen.iter().map(|n| n.id).collect() },
+        Command::AddNotes { pattern_id: pid, channel_id: cid, notes },
+    ];
+    if let Some(arp) = super::arp_strip::instance(app, cid)
+        && settings.on
+    {
+        let off = rawdawg_types::arp::ArpSettings { on: false, ..settings };
+        commands.push(Command::SetInstanceState { instance_id: arp, state_version: rawdawg_types::arp::STATE_VERSION, state: serde_json::to_value(off).ok()? });
+    }
+    Some((Command::Batch { commands }, ids))
+}
+
+fn arpeggiate_notes(app: &mut App, pid: PatternId, cid: ChannelId) {
+    let Some((cmd, ids)) = arpeggiate_command(app, pid, cid) else {
+        app.status_line = "Nothing to arpeggiate: draw or select notes first".into();
+        return;
+    };
+    let was_on = super::arp_strip::instance(app, cid).is_some() && super::arp_strip::settings(app, cid).on;
+    let count = ids.len();
+    if app.try_apply(cmd) {
+        // the arpeggiator's controls show what the project now holds
+        if let Some(arp) = super::arp_strip::instance(app, cid) {
+            app.other_mirrors.remove(&arp);
+        }
+        app.piano_roll.selection = ids.into_iter().collect();
+        app.status_line =
+            if was_on { format!("Arpeggiated into {count} notes; the channel's arpeggiator is off so they play as written") } else { format!("Arpeggiated into {count} notes") };
+    }
+}
+
 fn audition_on(app: &mut App, pitch: u8, velocity: f32) {
     let id = app.piano_roll.next_live_id;
     app.piano_roll.next_live_id = app.piano_roll.next_live_id.wrapping_add(1);
@@ -501,6 +558,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // header
     let mut cmds: Vec<Command> = Vec::new();
+    let mut arpeggiate = false;
     ui.horizontal_wrapped(|ui| {
         ui.heading("Piano roll");
         super::sequencer::pattern_selector(app, ui, &mut cmds);
@@ -551,6 +609,13 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         if ui.button("Quantize…").on_hover_text("Move the selected notes (or all) toward the snap grid with a strength").clicked() && app.piano_roll.quantize.is_none() {
             app.piano_roll.quantize = Some(QuantizeDialog { strength: 1.0, preview: false, previewing: false, previewed: None });
         }
+        if ui
+            .button("Arpeggiate")
+            .on_hover_text("Write the selected notes (or all) as the steps the channel's arpeggiator plays them, with its settings; it is then switched off so they play as written (one undo step)")
+            .clicked()
+        {
+            arpeggiate = true;
+        }
         let sel = app.piano_roll.selection.len();
         ui.label(egui::RichText::new(if sel == 0 { format!("{} notes", notes.len()) } else { format!("{sel} of {} selected", notes.len()) }).color(theme::TEXT_SECONDARY));
         let ctrl_count = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.controllers.len()).unwrap_or(0);
@@ -564,6 +629,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     });
     for c in cmds {
         app.apply(c);
+    }
+    if arpeggiate {
+        arpeggiate_notes(app, pid, cid);
     }
     // the pattern may have changed through the selector
     let Some((pid2, cid2, notes, length)) = target(app).filter(|t| t.0 == pid && t.1 == cid).or_else(|| target(app)) else { return };

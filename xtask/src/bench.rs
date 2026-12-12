@@ -104,6 +104,7 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
             mute: false,
             solo: false,
             mixer_id: mix,
+            arpeggiator: None,
         });
         let notes = (0..4i64)
             .flat_map(|b| {
@@ -132,6 +133,7 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
             mute: false,
             solo: false,
             mixer_id: mix,
+            arpeggiator: None,
         });
         let notes = (0..16i64).map(|beat| Note { id: NoteId::new(), tick: Tick(beat * PPQ), duration_ticks: Tick(PPQ / 2), pitch: 60, velocity: 0.8, channel: 0 }).collect();
         p.patterns[0].lanes.push(Lane { channel_id: id, notes, controllers: vec![] });

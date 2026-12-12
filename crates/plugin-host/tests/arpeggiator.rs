@@ -1,0 +1,164 @@
+//! CORE-09 (ADR 0018), T-ARP A18: a hosted instrument behind a channel's arpeggiator. rawDAWg
+//! hosting its own exported synth (CLAP and VST3) renders the arpeggio as the native synth does,
+//! also when a device is cancelled mid-arpeggio (a plugin cannot be told one source's
+//! all-notes-off: the stage ends that source's notes with note-offs) and when the arpeggiator
+//! is switched off; nothing is left hanging.
+
+use rawdawg_audio_engine::arp::{Arp, StepClock};
+use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportView};
+use rawdawg_dsp::{AudioBlock, BusLayout};
+use rawdawg_plugin_host::clap::{ClapInstance, ModuleCache};
+use rawdawg_plugin_host::vst3::{Vst3Instance, Vst3ModuleCache, describe_vst3_module};
+use rawdawg_transport::TempoMap;
+use rawdawg_types::ParamId;
+use rawdawg_types::arp::{ArpSettings, Mode, P_ON, Rate};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+use rawdawg_types::units::{SampleRate, UsPerQuarter};
+use std::path::PathBuf;
+
+const SR: f64 = 48_000.0;
+const BLOCK: usize = 256;
+const BLOCKS: usize = 240;
+
+fn built_module(package: &str, stem: &str) -> PathBuf {
+    let status = std::process::Command::new(env!("CARGO")).args(["build", "-q", "-p", package]).status().expect("cargo build");
+    assert!(status.success());
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap().parent().unwrap();
+    let name = if cfg!(target_os = "windows") { format!("{stem}.dll") } else { format!("lib{stem}.so") };
+    let p = dir.join(name);
+    assert!(p.is_file(), "{}", p.display());
+    p
+}
+
+/// The exported VST3 module laid out as a bundle, built once per process.
+fn vst3_bundle() -> PathBuf {
+    static BUNDLE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            let module = built_module("rawdawg-plugin-vst3", "rawdawg_vst3");
+            let base = std::env::temp_dir().join(format!("rawdawg-arp-vst3-{}", std::process::id()));
+            let arch = if cfg!(target_os = "windows") { "x86_64-win" } else { "x86_64-linux" };
+            let dir = base.join("rawDAWg.vst3").join("Contents").join(arch);
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join(if cfg!(target_os = "windows") { "rawDAWg.vst3" } else { "rawDAWg.so" });
+            let tmp = dir.join("partial.tmp");
+            std::fs::copy(&module, &tmp).unwrap();
+            std::fs::rename(&tmp, &target).unwrap();
+            base.join("rawDAWg.vst3")
+        })
+        .clone()
+}
+
+fn spec() -> PrepareSpec {
+    PrepareSpec::new(SR, BLOCK, BusLayout::Stereo)
+}
+
+fn native() -> Box<dyn Processor> {
+    let mut p = rawdawg_plugin_api::exported_plugins().into_iter().find(|p| p.clap_id == "rawdawg.synth").expect("exported synth").make().unwrap();
+    p.prepare(&spec()).unwrap();
+    p
+}
+
+/// Two devices on two MIDI channels play a chord with the pedal; device A is cancelled (its
+/// note-offs, then its all-notes-off, as the MIDI route ends a device) while one of the
+/// arpeggio's notes of its keys still sounds; the arpeggiator is switched off later, then B lets
+/// go. (block, event) pairs, and the parameter changes.
+/// Events by block: (block, event).
+type Timeline = Vec<(usize, TimedEvent)>;
+
+fn scenario() -> (Timeline, Timeline) {
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let at = |block: usize, frame: u32, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(frame, source, channel, kind));
+    let input = vec![
+        at(0, 3, a, 0, EventKind::NoteOn { note_id: 1, pitch: 57, velocity: 0.8 }),
+        at(0, 3, a, 0, EventKind::NoteOn { note_id: 2, pitch: 60, velocity: 0.7 }),
+        at(0, 9, b, 1, EventKind::NoteOn { note_id: 1, pitch: 64, velocity: 0.9 }),
+        at(5, 0, a, 0, EventKind::Control { cc: 64, value: 1.0 }),
+        // a sixteenth is 6000 frames: the step at 18 000 plays A's key an octave up (Up-down over
+        // two octaves: 57 60 64 69 …); A ends 6 frames into it (block 70 starts at 17 920)
+        at(70, 86, a, 0, EventKind::NoteOff { note_id: 1, pitch: 57 }),
+        at(70, 86, a, 0, EventKind::NoteOff { note_id: 2, pitch: 60 }),
+        at(70, 86, a, 0, EventKind::Control { cc: 64, value: 0.0 }),
+        at(70, 87, a, 0, EventKind::AllNotesOff { source: Some(a) }),
+        at(185, 0, b, 1, EventKind::NoteOff { note_id: 1, pitch: 64 }),
+    ];
+    let params = vec![(170, TimedEvent::new(10, EventSource::Transport, 0, EventKind::Param { id: ParamId(P_ON), value: 0.0 }))];
+    (input, params)
+}
+
+/// The scenario through an arpeggiator stage into `p`; returns left then right, and the notes
+/// the stage sent (note-ons, note-offs).
+fn render(p: &mut dyn Processor, arpeggiated: bool) -> (Vec<f32>, usize, usize) {
+    let settings = ArpSettings { on: arpeggiated, mode: Mode::UpDown, rate: Rate::Sixteenth, octaves: 2, gate: 0.6, latch: false };
+    let mut arp = Arp::new(settings);
+    arp.prepare_for(4096, BLOCK, SR);
+    let tempo = TempoMap::constant(UsPerQuarter(500_000));
+    let (input, params) = scenario();
+    let transport = TransportView::stopped(SR);
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    let (mut out_l, mut out_r) = (Vec::new(), Vec::new());
+    let (mut ons, mut offs) = (0, 0);
+    for block in 0..BLOCKS {
+        let evs: Vec<TimedEvent> = input.iter().filter(|(b, _)| *b == block).map(|(_, e)| *e).collect();
+        let ps: Vec<TimedEvent> = params.iter().filter(|(b, _)| *b == block).map(|(_, e)| *e).collect();
+        let clock = StepClock::stopped(BLOCK as u32, 0, &tempo, SampleRate(48_000));
+        let events = arp.run(&evs, &ps, &clock).to_vec();
+        ons += events.iter().filter(|e| e.kind.is_note_on()).count();
+        offs += events.iter().filter(|e| matches!(e.kind, EventKind::NoteOff { .. })).count();
+        l.fill(0.0);
+        r.fill(0.0);
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        let mut ctx = ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events: &events, transport: &transport };
+        p.process(&mut ctx);
+        out_l.extend_from_slice(&l);
+        out_r.extend_from_slice(&r);
+    }
+    out_l.extend(out_r);
+    (out_l, ons, offs)
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+}
+
+fn check(format: &str, hosted: &mut dyn Processor) {
+    let (reference, ons, offs) = render(native().as_mut(), true);
+    assert!(ons >= 7, "the arpeggio plays: {ons} notes");
+    let (plain, _, _) = render(native().as_mut(), false);
+    assert!(max_diff(&reference, &plain) > 0.02, "arpeggiated differs from the chord");
+    let (got, _, _) = render(hosted, true);
+    let n = got.len() / 2;
+    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: nothing hangs");
+    let d = max_diff(&got, &reference);
+    assert!(d < 1e-5, "{format}: the hosted synth plays the arpeggio as the native one (max diff {d})");
+    assert_eq!(ons, offs, "every note the stage starts, it ends");
+}
+
+#[test]
+fn clap_a_hosted_instrument_plays_the_arpeggio_as_the_native_one() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    check("CLAP", &mut rt);
+}
+
+#[test]
+fn vst3_a_hosted_instrument_plays_the_arpeggio_as_the_native_one() {
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    // SAFETY: the module was described above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    check("VST3", &mut rt);
+}

@@ -69,6 +69,9 @@ pub struct EngineStatus {
     pub preview_active: AtomicBool,
     /// Frames of streamed audio clips that were not ready (output as silence).
     pub stream_dropouts: Counter,
+    /// Key presses an arpeggiator ignored because it held as many as it plays (CORE-09: 32
+    /// pitches, 128 presses); the status line says so.
+    pub arp_dropped_keys: Counter,
     /// Stream frame (frames rendered so far) and process-clock time (µs, `rawdawg_rt::clock`)
     /// at the start of the last block: timed live input (MIDI) is placed on this clock.
     pub block_start_frame: AtomicU64,
@@ -121,6 +124,7 @@ impl Default for EngineStatus {
             count_in_frames: AtomicI64::new(0),
             preview_active: AtomicBool::new(false),
             stream_dropouts: Counter::new(),
+            arp_dropped_keys: Counter::new(),
             block_start_frame: AtomicU64::new(0),
             block_wall_us: AtomicU64::new(0),
             block_frames: std::sync::atomic::AtomicU32::new(0),
@@ -2783,6 +2787,22 @@ impl Engine {
         let bpm = tempo.tempo_at(rawdawg_types::units::Tick(start_ticks.floor() as i64)).bpm().0;
         self.status.tempo_bpm.store(bpm);
         let plan = &mut self.plan;
+        // where the transport went, for the channels' arpeggiators (CORE-09): the spans of the
+        // block on the tempo map this mode plays
+        let map = self.block_map;
+        let step_clock = crate::arp::StepClock {
+            frames: frames as u32,
+            playing: map.first_len > 0 || map.loop_len > 0,
+            first_start: map.first_start,
+            first_len: map.first_len as u32,
+            loop_start: map.loop_start,
+            loop_len: map.loop_len as u32,
+            tempo: match self.mode {
+                TransportMode::Pattern => &plan.pattern_tempo,
+                TransportMode::Song => &plan.tempo,
+            },
+            rate: self.sample_rate,
+        };
         let transport = TransportView {
             playing: self.playing,
             block_start_frame: block_start,
@@ -2795,13 +2815,33 @@ impl Engine {
         let mut voices = 0u64;
         for (ci, ch) in plan.channels.iter_mut().enumerate() {
             let stage = &mut self.stage;
-            let events = stage.events.get_mut(ci).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
-            sort_events_with(events, &mut stage.scratch);
+            if let Some(v) = ch.arp.slot.and_then(|s| stage.events.get_mut(s)) {
+                sort_events_with(v, &mut stage.scratch);
+            }
+            if let Some(v) = stage.events.get_mut(ci) {
+                sort_events_with(v, &mut stage.scratch);
+            }
+            let input: &[TimedEvent] = stage.events.get(ci).map_or(&[], |v| v.as_slice());
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             {
+                // the arpeggiator's notes, or (without one) the channel's events as they are
+                let events: &[TimedEvent] = if ch.arp.plays() {
+                    let params = ch.arp.slot.and_then(|s| stage.events.get(s)).map_or(&[][..], |v| v.as_slice());
+                    ch.arp.stage.run(input, params, &step_clock)
+                } else {
+                    ch.arp.stage.observe(input, &step_clock);
+                    input
+                };
                 let mut outs: [&mut [f32]; 2] = [sl, sr];
                 let mut ctx = ProcessContext { audio: AudioBlock::output_only(frames, &mut outs), events, transport: &transport };
                 ch.processor.process(&mut ctx);
+            }
+            let (keys, steps, overflows) = ch.arp.stage.take_unreported();
+            if ch.arp.instance_id.is_some() {
+                self.status.arp_dropped_keys.add(keys);
+            }
+            if steps + overflows > 0 {
+                self.status.dropped_events.add(steps + overflows);
             }
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             let bad = sanitize(sl) + sanitize(sr);
