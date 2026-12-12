@@ -3572,6 +3572,9 @@ fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
         p
     };
     h.app.synth_panel.evolve.morph_corners = [Some(corner(0.0)), Some(corner(0.0)), Some(corner(0.0)), Some(corner(1.0))];
+    // (Freeze may have scrolled the panel: the pad is found again)
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (top_left, bottom_right) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
     pause(&mut h);
     h.click_at(top_left, egui::PointerButton::Primary);
     let near_a = rms(&h.listen_loop());
@@ -6293,7 +6296,10 @@ fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
         h.frame(vec![]);
     }
     let original = "tanh(x * (1 + ctrl1 * 6)) * 0.7";
-    let field = h.main_node_with_value(original).expect("the Math node's expression field");
+    // (the field itself: the expression is also drawn as the node's label)
+    let field = h
+        .main_node_where(|n| n.value() == Some(original) && matches!(n.role(), egui::accesskit::Role::TextInput | egui::accesskit::Role::MultilineTextInput))
+        .expect("the Math node's expression field");
     let focus = |node| {
         egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
             action: egui::accesskit::Action::Focus,
@@ -6319,7 +6325,9 @@ fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
     assert_eq!(h.app.synth_panel.graph.expr_draft(), Some("x * 0.5"), "the draft kept");
     assert!(!h.app.suspended_fields.is_empty(), "the field waits for the user");
     // editing resumes: back in the field, Enter commits it
-    let field = h.main_node_with_value("x * 0.5").expect("the field shows the draft");
+    let field = h
+        .main_node_where(|n| n.value() == Some("x * 0.5") && matches!(n.role(), egui::accesskit::Role::TextInput | egui::accesskit::Role::MultilineTextInput))
+        .expect("the field shows the draft");
     h.frame(vec![focus(field)]);
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert!(serde_json::to_string(&h.app.project).unwrap().contains("x * 0.5"), "committed once the main window takes its keys again");
@@ -7626,10 +7634,12 @@ fn the_amplitude_envelope_is_edited_by_dragging_its_points_and_the_values_follow
         sustain: phys(h, params::AMP_SUSTAIN),
         release_s: phys(h, params::AMP_RELEASE),
     };
-    let rect = h.scroll_into_view("the envelope", |h| {
+    // the envelope and the Release row below it, in view together
+    h.scroll_into_view("the envelope and its Release row", |h| {
         h.frame(vec![]);
-        h.ctx.read_response(id).map(|r| r.rect)
+        Some(h.ctx.read_response(id)?.rect.union(h.node("Release")?))
     });
+    let rect = h.ctx.read_response(id).map(|r| r.rect).expect("the envelope");
     for name in ["Attack", "Decay", "Sustain", "Release"] {
         assert!(h.node(name).is_some(), "{name} slider");
     }
