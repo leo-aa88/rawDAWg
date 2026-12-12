@@ -97,7 +97,7 @@ fn render_with(
     while at < total {
         if let Some(s) = swap(at, arp) {
             let mut fresh = arp_with(s, rate);
-            fresh.take_live_state(arp);
+            fresh.take_live_state(arp, true);
             *arp = fresh;
         }
         let n = i64::from(blocks().max(1)).min(total - at) as u32;
@@ -776,10 +776,10 @@ fn settings_round_trip_and_invalid_states_are_refused() {
     let s = ArpSettings { on: true, mode: Mode::AsPlayed, rate: Rate::SixteenthTriplet, octaves: 3, gate: 0.25, latch: true };
     let json = serde_json::to_value(s).unwrap();
     assert_eq!(json, serde_json::json!({"on": true, "mode": "as_played", "rate": "1/16T", "octaves": 3, "gate": 0.25, "latch": true}));
-    assert_eq!(ArpSettings::from_json(json.to_string().as_bytes()).unwrap(), s);
-    assert_eq!(ArpSettings::from_json(b"{}").unwrap(), ArpSettings::default());
+    assert_eq!(parse_settings(json.to_string().as_bytes()).unwrap(), s);
+    assert_eq!(parse_settings(b"{}").unwrap(), ArpSettings::default());
     for bad in [r#"{"octaves": 0}"#, r#"{"octaves": 5}"#, r#"{"gate": 0.01}"#, r#"{"gate": 1.5}"#, r#"{"mode": "sideways"}"#, r#"{"rate": "1/3"}"#, r#"{"on": 1}"#] {
-        assert!(ArpSettings::from_json(bad.as_bytes()).is_err(), "{bad}");
+        assert!(parse_settings(bad.as_bytes()).is_err(), "{bad}");
     }
     let mut a = Arp::new(ArpSettings::default());
     assert!(a.load_state(br#"{"octaves": 9}"#).is_err());

@@ -1240,6 +1240,7 @@ impl App {
                 mute: false,
                 solo: false,
                 mixer_id: mixer.id,
+                arpeggiator: None,
             };
             lanes.push(rawdawg_project::Lane { channel_id: channel.id, notes: t.notes.clone(), controllers: t.controllers.clone() });
             commands.push(Command::AddMixerChannel { channel: mixer, index: None });
@@ -1362,6 +1363,7 @@ impl App {
             mute: false,
             solo: false,
             mixer_id: mixer.id,
+            arpeggiator: None,
         };
         let new_id = channel.id;
         self.apply(Command::Batch {

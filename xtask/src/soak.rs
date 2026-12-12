@@ -333,6 +333,7 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                         mute: false,
                         solo: false,
                         mixer_id: track_mixers[0],
+                        arpeggiator: None,
                     };
                     cmds.push(Command::AddChannel { channel: ch, index: None });
                     cmds.push(Command::AddNotes {

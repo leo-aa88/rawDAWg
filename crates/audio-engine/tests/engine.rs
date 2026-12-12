@@ -1261,6 +1261,7 @@ fn third_party_instances_compile_as_stand_ins_and_their_state_is_preserved() {
         mute: false,
         solo: false,
         mixer_id: mix_id,
+        arpeggiator: None,
     });
     rawdawg_project::validate(&p).unwrap();
     let limits = EngineLimits::DEFAULT;

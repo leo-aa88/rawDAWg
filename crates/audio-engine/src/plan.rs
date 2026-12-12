@@ -1,5 +1,6 @@
 //! Compile a project into a prepared render plan (off the RT thread).
 
+use crate::arp::{Arp, ArpSettings};
 use crate::assets::AssetResolver;
 use crate::schedule::Schedule;
 use rawdawg_dsp::delayline::DelayLine;
@@ -55,13 +56,70 @@ pub struct ChannelNode {
     pub latency: u32,
     pub comp_frames: usize,
     pub comp: [DelayLine; 2],
+    /// The note stage between the channel's events and its instrument (CORE-09).
+    pub arp: ArpNode,
 }
 
-/// What a processor slot refers to (slots: channels first, then inserts in mixer order).
+/// A channel's arpeggiator stage (CORE-09, ADR 0018). Every channel has one. With an
+/// arpeggiator in the project it is prepared and plays its notes; without one it only keeps
+/// track of the keys held (so that an arpeggiator created while keys are down takes them over)
+/// and the instrument gets the channel's events as they are.
+pub struct ArpNode {
+    /// The project's arpeggiator instance (`None`: the channel has none).
+    pub instance_id: Option<InstanceId>,
+    pub stage: Box<Arp>,
+    /// As [`ChannelNode::fingerprint`], `carry_over` and `built_at`, for its settings.
+    pub fingerprint: u64,
+    pub carry_over: bool,
+    pub built_at: u64,
+    /// Its parameter slot (after the inserts), when it has an instance.
+    pub slot: Option<usize>,
+}
+
+impl ArpNode {
+    /// No arpeggiator: an unprepared stage that only tracks the keys.
+    pub fn absent() -> Self {
+        Self { instance_id: None, stage: Box::new(Arp::new(ArpSettings::default())), fingerprint: 0, carry_over: false, built_at: 0, slot: None }
+    }
+
+    /// Whether the stage plays this block (else it only watches the keys and the instrument gets
+    /// the events as they are): it has an arpeggiator, or one removed still has notes to end.
+    pub fn plays(&self) -> bool {
+        self.stage.is_prepared() && (self.instance_id.is_some() || !self.stage.is_idle())
+    }
+
+    /// RT-safe: continue the stage of the plan playing (held and latched keys, pedals, cycle,
+    /// clock, notes to end), whatever changed. Settings this plan was built with apply at the
+    /// next block as parameter changes; a stage whose settings did not change keeps the ones it
+    /// plays (live parameter changes included).
+    fn migrate_from(&mut self, prev: &mut ArpNode) {
+        let keep = self.carry_over && self.instance_id.is_some() && prev.instance_id == self.instance_id;
+        if !self.stage.is_prepared() && prev.stage.is_prepared() {
+            // this plan has no arpeggiator here and the playing one has notes to end: it moves
+            // over with its buffers and switches off at the next block
+            let fresh = self.stage.settings();
+            std::mem::swap(&mut self.stage, &mut prev.stage);
+            self.stage.queue_settings(fresh);
+        } else {
+            self.stage.take_live_state(&mut prev.stage, !keep);
+        }
+        if keep {
+            self.built_at = prev.built_at;
+        }
+    }
+}
+
+/// What a processor slot refers to (slots: channels first, then inserts in mixer order, then the
+/// channels' arpeggiators in channel order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     Channel(usize),
-    Insert { mixer: usize, insert: usize },
+    Insert {
+        mixer: usize,
+        insert: usize,
+    },
+    /// The arpeggiator of channel `.0`.
+    Arp(usize),
 }
 
 pub struct MixerNode {
@@ -213,12 +271,14 @@ pub struct AudioClipNode {
 pub const MAX_AUDIO_CLIPS: usize = 4096;
 
 /// Processor slot layout shared by the compiler and the scheduler: channels in project
-/// order, then every insert of every mixer channel in project order.
+/// order, then every insert of every mixer channel in project order, then the arpeggiators of
+/// the channels that have one, in channel order.
 pub fn slot_layout(project: &Project) -> Vec<InstanceId> {
     let mut v: Vec<InstanceId> = project.channels.iter().map(|c| c.instrument.id).collect();
     for m in &project.mixer.channels {
         v.extend(m.inserts.iter().map(|i| i.id));
     }
+    v.extend(project.channels.iter().filter_map(|c| c.arpeggiator.as_ref().map(|a| a.id)));
     v
 }
 
@@ -673,6 +733,21 @@ pub fn compile_with(
         }
         let (pl, pr) = pan_gains(c.pan);
         let mixer_index = project.mixer.channels.iter().position(|m| m.id == c.mixer_id).ok_or_else(|| CompileError::Invalid("channel routed to missing mixer channel".into()))?;
+        let arp = match &c.arpeggiator {
+            Some(a) => {
+                let settings = match state_bytes(a, &c.name)? {
+                    Some(bytes) => crate::arp::parse_settings(&bytes).map_err(|e| CompileError::InstrumentState(c.name.clone(), e))?,
+                    None => ArpSettings::default(),
+                };
+                let mut stage = Box::new(Arp::new(settings));
+                // sized for the most events a channel's stage holds in one block
+                stage.prepare_for(limits.max_scheduled_events_per_block as usize, max_frames, sr);
+                let fingerprint = fingerprint_state(a.type_id.as_str(), &a.state);
+                fingerprints.insert(a.id, fingerprint);
+                ArpNode { instance_id: Some(a.id), stage, fingerprint, carry_over: live.get(&a.id) == Some(&fingerprint), built_at: 0, slot: None }
+            }
+            None => ArpNode::absent(),
+        };
         channels.push(ChannelNode {
             id: c.id,
             instance_id: c.instrument.id,
@@ -690,7 +765,16 @@ pub fn compile_with(
             latency: 0,
             comp_frames: 0,
             comp: [DelayLine::new(0), DelayLine::new(0)],
+            arp,
         });
+    }
+    // the arpeggiators' parameter slots, after the inserts (`slot_layout`)
+    for (ci, ch) in channels.iter_mut().enumerate() {
+        if let Some(id) = ch.arp.instance_id {
+            ch.arp.slot = Some(slots.len());
+            slots.push(Slot::Arp(ci));
+            slot_instances.push(id);
+        }
     }
     for ch in channels.iter_mut() {
         ch.latency = ch.processor.latency_frames();
@@ -894,6 +978,7 @@ impl Plan {
         self.commands_before = commands_before;
         for c in &mut self.channels {
             c.built_at = commands_before;
+            c.arp.built_at = commands_before;
         }
         for i in self.mixer.iter_mut().flat_map(|m| m.inserts.iter_mut()) {
             i.built_at = commands_before;
@@ -905,6 +990,7 @@ impl Plan {
         match self.slots.get(slot) {
             Some(Slot::Channel(ci)) => self.channels.get(*ci).map_or(0, |c| c.built_at),
             Some(Slot::Insert { mixer, insert }) => self.mixer.get(*mixer).and_then(|m| m.inserts.get(*insert)).map_or(0, |i| i.built_at),
+            Some(Slot::Arp(ci)) => self.channels.get(*ci).map_or(0, |c| c.arp.built_at),
             None => 0,
         }
     }
@@ -924,6 +1010,7 @@ impl Plan {
         match self.slots.get(self.slot_of(id)?)? {
             Slot::Channel(ci) => self.channels.get(*ci).map(|c| (c.processor.as_ref(), c.carry_over)),
             Slot::Insert { mixer, insert } => self.mixer.get(*mixer)?.inserts.get(*insert).map(|i| (i.processor.as_ref(), i.carry_over)),
+            Slot::Arp(ci) => self.channels.get(*ci).map(|c| (c.arp.stage.as_ref() as &dyn Processor, c.arp.carry_over)),
         }
     }
 
@@ -940,6 +1027,7 @@ impl Plan {
     ///   this plan was compiled with: an edited volume glides to the new value, an unchanged
     ///   one stays where it is.
     /// - The master limiter keeps its envelope and lookahead.
+    /// - Every channel's arpeggiator stage continues, matched by channel ([`ArpNode::migrate_from`]).
     ///
     /// Only pointer swaps and smoother hand-overs; `old` ends up holding the fresh state and is
     /// retired off the audio thread.
@@ -956,6 +1044,12 @@ impl Plan {
             node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
+            }
+        }
+        // the note stage belongs to the channel, whatever happened to its instrument
+        for node in self.channels.iter_mut() {
+            if let Some(prev) = old.channels.iter_mut().find(|o| o.id == node.id) {
+                node.arp.migrate_from(&mut prev.arp);
             }
         }
         for mi in 0..self.mixer.len() {

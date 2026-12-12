@@ -125,6 +125,41 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
         }
         Ok((format!("max abs error {worst:.2e} ≤ 1e-5"), None))
     }));
+    checks.push(check("HL-ARP arpeggiator demo renders its steps on the grid, as the notes written out would", &["CORE-09", "T-ARP", "QUAL-01"], || {
+        use rawdawg_project::Note;
+        use rawdawg_types::NoteId;
+        use rawdawg_types::units::Tick;
+        let dir = root.join("fixtures/demo-arp.rawdawg");
+        let p = rawdawg_project::load_project_dir(&dir)?;
+        let path = out.join("demo-arp.wav");
+        let stats = render_project_to_wav(&p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() }, WavFormat::Float32, &path)?;
+        if stats.nonfinite_blocks > 0 || stats.dropped_events > 0 || stats.peak <= 0.01 {
+            bail!("render: nonfinite {} dropped {} peak {}", stats.nonfinite_blocks, stats.dropped_events, stats.peak);
+        }
+        let arpeggiated = render_project(&p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() })?;
+        // the oracle: no arpeggiator, the steps it should play written out as notes on the grid
+        // lines of the tempo map (eighths, half an eighth long). Up-down over two octaves: C E G C'
+        // for the C major half bar, then the A minor chord starts over: A C E A'
+        let mut oracle = p.clone();
+        oracle.channels[0].arpeggiator = None;
+        let steps = [60u8, 64, 67, 72, 57, 60, 64, 69];
+        oracle.patterns[0].lanes[0].notes = steps
+            .iter()
+            .enumerate()
+            .map(|(k, &pitch)| Note { id: NoteId::new(), tick: Tick(k as i64 * 480), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 })
+            .collect();
+        let written = render_project(&oracle, &OfflineOptions { tail_seconds: 0.5, ..Default::default() })?;
+        if arpeggiated.0 != written.0 || arpeggiated.1 != written.1 {
+            bail!("the arpeggiated render differs from the render of its steps written out");
+        }
+        for block in [37usize, 1000, 4096] {
+            let other = render_project(&p, &OfflineOptions { block_frames: block, tail_seconds: 0.5, ..Default::default() })?;
+            if other.0 != arpeggiated.0 {
+                bail!("block {block}: the render differs");
+            }
+        }
+        Ok((format!("{} steps, bit-identical to the notes written out and at blocks 37/256/1000/4096; peak {:.3}", steps.len(), stats.peak), Some(path.display().to_string())))
+    }));
     checks.push(check("HL-05 repeated render identical (determinism)", &["DATA-02", "QUAL-01"], || {
         let p = rawdawg_project::load_project_dir(&demo)?;
         let a = render_project(&p, &OfflineOptions::default())?;
@@ -555,7 +590,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 let mix = MixerChannelId::new();
                 history.apply(&mut project, Command::AddMixerChannel { channel: MixerChannel { id: mix, name: t.name.clone(), color: None, gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, inserts: vec![], sends: vec![], output_id: Some(master) }, index: None })?;
                 let ch = ChannelId::new();
-                history.apply(&mut project, Command::AddChannel { channel: Channel { id: ch, name: t.name.clone(), color: None, instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::to_value(rawdawg_synthesizer::Patch::default())?), gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix }, index: None })?;
+                history.apply(&mut project, Command::AddChannel { channel: Channel { id: ch, name: t.name.clone(), color: None, instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::to_value(rawdawg_synthesizer::Patch::default())?), gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix, arpeggiator: None }, index: None })?;
                 lanes.push(Lane { channel_id: ch, notes: t.notes.clone(), controllers: t.controllers.clone() });
             }
             let pid = PatternId::new();
@@ -656,7 +691,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             inst_b.display_name = "B".into();
             history.apply(
                 &mut project,
-                Command::AddChannel { channel: Channel { id: ch_b, name: "B".into(), color: None, instrument: inst_b, gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix_b }, index: None },
+                Command::AddChannel { channel: Channel { id: ch_b, name: "B".into(), color: None, instrument: inst_b, gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix_b, arpeggiator: None }, index: None },
             )?;
             let eighths: Vec<Note> = (0..8).map(|k| Note { id: NoteId::new(), tick: Tick(k * PPQ / 2), duration_ticks: Tick(PPQ / 4), pitch: 72, velocity: 0.9, channel: 0 }).collect();
             history.apply(&mut project, Command::AddNotes { pattern_id: pattern, channel_id: ch_a, notes: eighths })?;

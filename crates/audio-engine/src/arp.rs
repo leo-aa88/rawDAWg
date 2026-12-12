@@ -19,228 +19,32 @@
 
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor};
 use rawdawg_transport::TempoMap;
+pub use rawdawg_types::arp::*;
 use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, sort_events_with};
-use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamId, ParamMapping, ParamUnit};
+use rawdawg_types::params::{ParamDescriptor, ParamId};
 use rawdawg_types::units::{PPQ, SampleRate, Tick};
-use serde::{Deserialize, Serialize};
 
-/// Instance type of the arpeggiator (`Channel.arpeggiator`).
-pub const TYPE_ID: &str = "native.arp";
-/// Version of the stored settings (`Instance.state_version`).
-pub const STATE_VERSION: u32 = 1;
 /// Key presses one stage keeps track of (every source and MIDI channel together).
 pub const MAX_PRESSES: usize = 128;
 /// Distinct pitches the arpeggiator plays; a press of one more is ignored and counted.
 pub const MAX_KEYS: usize = 32;
 /// Notes of its own a stage has sounding at once (their note-offs pending).
 pub const MAX_PENDING: usize = 128;
-/// Highest octave range.
-pub const MAX_OCTAVES: u8 = 4;
-/// Shortest gate, as a fraction of the step.
-pub const MIN_GATE: f32 = 0.05;
 /// Input events a stage built through [`Processor::prepare`] is sized for (the engine's default
 /// event stage per channel and block).
 pub const DEFAULT_INPUT_CAPACITY: usize = 4096;
-/// The shortest step: 1/32T (80 ticks) at the fastest tempo (400 BPM), in seconds.
-const MIN_STEP_SECONDS: f64 = 80.0 / 960.0 * 0.15;
+/// The shortest step: 1/32T at the fastest tempo (400 BPM, 150 000 µs a quarter), in seconds.
+const MIN_STEP_SECONDS: f64 = Rate::MIN_TICKS as f64 / PPQ as f64 * 0.15;
 /// Sources whose notes went to the instrument while the stage could not track them.
 const UNTRACKED_SOURCES: usize = 8;
 /// Output room kept for note-offs and switch events: note-ons are refused before it is used.
 const RESERVE: usize = MAX_PENDING + MAX_PRESSES + 16 + UNTRACKED_SOURCES + 8;
 
-pub const P_ON: u32 = 0;
-pub const P_MODE: u32 = 1;
-pub const P_RATE: u32 = 2;
-pub const P_OCTAVES: u32 = 3;
-pub const P_GATE: u32 = 4;
-pub const P_LATCH: u32 = 5;
-
-/// In what order the held keys play.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    Up,
-    Down,
-    UpDown,
-    DownUp,
-    AsPlayed,
-    Random,
-    Chord,
-}
-
-impl Mode {
-    pub const ALL: [Mode; 7] = [Mode::Up, Mode::Down, Mode::UpDown, Mode::DownUp, Mode::AsPlayed, Mode::Random, Mode::Chord];
-
-    pub fn index(self) -> usize {
-        Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
-    }
-
-    pub fn label(self) -> &'static str {
-        MODE_LABELS[self.index()]
-    }
-
-    fn starts_descending(self) -> bool {
-        matches!(self, Mode::Down | Mode::DownUp)
-    }
-}
-
-/// How long each step lasts, as a note value (D dotted, T triplet). Every rate is a whole
-/// number of ticks at PPQ 960.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Rate {
-    #[serde(rename = "1/1")]
-    Whole,
-    #[serde(rename = "1/2")]
-    Half,
-    #[serde(rename = "1/4D")]
-    QuarterDotted,
-    #[serde(rename = "1/2T")]
-    HalfTriplet,
-    #[serde(rename = "1/4")]
-    Quarter,
-    #[serde(rename = "1/8D")]
-    EighthDotted,
-    #[serde(rename = "1/4T")]
-    QuarterTriplet,
-    #[serde(rename = "1/8")]
-    Eighth,
-    #[serde(rename = "1/16D")]
-    SixteenthDotted,
-    #[serde(rename = "1/8T")]
-    EighthTriplet,
-    #[serde(rename = "1/16")]
-    Sixteenth,
-    #[serde(rename = "1/16T")]
-    SixteenthTriplet,
-    #[serde(rename = "1/32")]
-    ThirtySecond,
-    #[serde(rename = "1/32T")]
-    ThirtySecondTriplet,
-}
-
-impl Rate {
-    /// Longest first, as the Rate list shows them.
-    pub const ALL: [Rate; 14] = [
-        Rate::Whole,
-        Rate::Half,
-        Rate::QuarterDotted,
-        Rate::HalfTriplet,
-        Rate::Quarter,
-        Rate::EighthDotted,
-        Rate::QuarterTriplet,
-        Rate::Eighth,
-        Rate::SixteenthDotted,
-        Rate::EighthTriplet,
-        Rate::Sixteenth,
-        Rate::SixteenthTriplet,
-        Rate::ThirtySecond,
-        Rate::ThirtySecondTriplet,
-    ];
-    const TICKS: [i64; 14] = [3840, 1920, 1440, 1280, 960, 720, 640, 480, 360, 320, 240, 160, 120, 80];
-
-    pub fn index(self) -> usize {
-        Self::ALL.iter().position(|r| *r == self).unwrap_or(0)
-    }
-
-    /// Length of one step in ticks (PPQ 960).
-    pub fn ticks(self) -> i64 {
-        Self::TICKS[self.index()]
-    }
-
-    pub fn label(self) -> &'static str {
-        RATE_LABELS[self.index()]
-    }
-}
-
-pub static MODE_LABELS: [&str; 7] = ["Up", "Down", "Up-down", "Down-up", "As played", "Random", "Chord"];
-pub static RATE_LABELS: [&str; 14] = ["1/1", "1/2", "1/4D", "1/2T", "1/4", "1/8D", "1/4T", "1/8", "1/16D", "1/8T", "1/16", "1/16T", "1/32", "1/32T"];
-
-/// The arpeggiator's parameters. IDs are permanent once released.
-pub static DESCRIPTORS: [ParamDescriptor; 6] = [
-    ParamDescriptor::continuous(P_ON, "arp.on", "On", ParamUnit::None, ParamMapping::Toggle, 0.0, ParamCategory::Topology).stepped(),
-    ParamDescriptor::continuous(P_MODE, "arp.mode", "Mode", ParamUnit::None, ParamMapping::Discrete { steps: 7 }, 0.0, ParamCategory::Topology).stepped().with_labels(&MODE_LABELS),
-    ParamDescriptor::continuous(P_RATE, "arp.rate", "Rate", ParamUnit::None, ParamMapping::Discrete { steps: 14 }, 10.0 / 13.0, ParamCategory::Topology)
-        .stepped()
-        .with_labels(&RATE_LABELS),
-    ParamDescriptor::continuous(P_OCTAVES, "arp.octaves", "Octaves", ParamUnit::None, ParamMapping::Discrete { steps: 4 }, 0.0, ParamCategory::Topology)
-        .stepped()
-        .with_display_offset(1),
-    ParamDescriptor::continuous(P_GATE, "arp.gate", "Gate", ParamUnit::Percent, ParamMapping::Linear { min: 0.05, max: 1.0 }, 0.45 / 0.95, ParamCategory::Topology)
-        .with_smoothing(0.0),
-    ParamDescriptor::continuous(P_LATCH, "arp.latch", "Latch", ParamUnit::None, ParamMapping::Toggle, 0.0, ParamCategory::Topology).stepped(),
-];
-
-/// What the arpeggiator does: the state stored in the project (`Instance.state`, version
-/// [`STATE_VERSION`]), with enums as stable strings.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ArpSettings {
-    pub on: bool,
-    pub mode: Mode,
-    pub rate: Rate,
-    /// 1–4.
-    pub octaves: u8,
-    /// Fraction of the step a note lasts, [`MIN_GATE`]–1.
-    pub gate: f32,
-    pub latch: bool,
-}
-
-impl Default for ArpSettings {
-    fn default() -> Self {
-        Self { on: false, mode: Mode::Up, rate: Rate::Sixteenth, octaves: 1, gate: 0.5, latch: false }
-    }
-}
-
-impl ArpSettings {
-    /// Refuse values a stored state may not hold (never clamped silently).
-    pub fn validate(&self) -> Result<(), String> {
-        if !(1..=MAX_OCTAVES).contains(&self.octaves) {
-            return Err(format!("arpeggiator octaves {} is outside 1–{MAX_OCTAVES}", self.octaves));
-        }
-        if !self.gate.is_finite() || !(MIN_GATE..=1.0).contains(&self.gate) {
-            return Err(format!("arpeggiator gate {} is outside {MIN_GATE}–1", self.gate));
-        }
-        Ok(())
-    }
-
-    /// Parse and validate a stored state; missing fields take their defaults.
-    pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
-        let s: Self = serde_json::from_slice(bytes).map_err(|e| format!("arpeggiator state: {e}"))?;
-        s.validate()?;
-        Ok(s)
-    }
-
-    /// The normalized value of a parameter.
-    pub fn normalized(&self, id: u32) -> Option<f32> {
-        let d = DESCRIPTORS.get(id as usize)?;
-        let phys = match id {
-            P_ON => f64::from(u8::from(self.on)),
-            P_MODE => self.mode.index() as f64,
-            P_RATE => self.rate.index() as f64,
-            P_OCTAVES => f64::from(self.octaves.clamp(1, MAX_OCTAVES) - 1),
-            P_GATE => f64::from(self.gate),
-            P_LATCH => f64::from(u8::from(self.latch)),
-            _ => return None,
-        };
-        Some(d.to_normalized(phys))
-    }
-
-    /// Set a parameter from its normalized value (clamped by the descriptor's mapping).
-    pub fn set_normalized(&mut self, id: u32, normalized: f32) -> bool {
-        let Some(d) = DESCRIPTORS.get(id as usize) else { return false };
-        let phys = d.to_physical(normalized);
-        match id {
-            P_ON => self.on = phys >= 0.5,
-            P_MODE => self.mode = Mode::ALL[(phys as usize).min(Mode::ALL.len() - 1)],
-            P_RATE => self.rate = Rate::ALL[(phys as usize).min(Rate::ALL.len() - 1)],
-            P_OCTAVES => self.octaves = (phys as u8).min(MAX_OCTAVES - 1) + 1,
-            // to 0.1 % steps, so the default reads back exactly as 50 %
-            P_GATE => self.gate = (((phys * 1000.0).round() / 1000.0) as f32).clamp(MIN_GATE, 1.0),
-            P_LATCH => self.latch = phys >= 0.5,
-            _ => return false,
-        }
-        true
-    }
+/// Parse and validate a stored state (`Instance.state`); missing fields take their defaults.
+pub fn parse_settings(bytes: &[u8]) -> Result<ArpSettings, String> {
+    let s: ArpSettings = serde_json::from_slice(bytes).map_err(|e| format!("arpeggiator state: {e}"))?;
+    s.validate()?;
+    Ok(s)
 }
 
 /// Where the transport is during one block, as the engine plays it (`Engine::block_map`): the
@@ -396,6 +200,10 @@ pub struct Arp {
     dropped_keys: u64,
     dropped_steps: u64,
     overflows: u64,
+    /// Of the above, how many were already reported ([`Arp::take_unreported`]).
+    reported: (u64, u64, u64),
+    /// Watching only ([`Arp::observe`]): nothing is sent.
+    silent: bool,
 }
 
 fn splitmix(mut x: u64) -> u64 {
@@ -441,7 +249,14 @@ impl Arp {
             dropped_keys: 0,
             dropped_steps: 0,
             overflows: 0,
+            reported: (0, 0, 0),
+            silent: false,
         }
+    }
+
+    /// Whether [`Self::prepare_for`] gave it its buffers (only then can it [`Self::run`]).
+    pub fn is_prepared(&self) -> bool {
+        self.out.capacity() > 0
     }
 
     /// Size the output for `input_capacity` events a block, blocks up to `max_frames` and this
@@ -490,6 +305,24 @@ impl Arp {
     /// Events refused for lack of output room (zero when the bound holds).
     pub fn overflows(&self) -> u64 {
         self.overflows
+    }
+
+    /// Dropped keys, dropped steps and overflows since the last call (for the engine's status).
+    pub fn take_unreported(&mut self) -> (u64, u64, u64) {
+        let (k, s, o) = self.reported;
+        self.reported = (self.dropped_keys, self.dropped_steps, self.overflows);
+        (self.dropped_keys - k, self.dropped_steps - s, self.overflows - o)
+    }
+
+    /// Watch one block while switched off with nothing of its own sounding, without sending
+    /// anything: the keys and pedals are tracked as [`Self::run`] tracks them, and the
+    /// instrument gets `input` as it is. A channel without an arpeggiator does this, so that
+    /// one created while keys are held takes them over (and ends them). Allocates nothing.
+    pub fn observe(&mut self, input: &[TimedEvent], clock: &StepClock<'_>) {
+        debug_assert!(!self.settings.on && self.n_pending == 0, "only a stage that sends nothing can watch");
+        self.silent = true;
+        self.run(input, &[], clock);
+        self.silent = false;
     }
 
     /// Run one block: `input` is the channel's staged events and `params` the arpeggiator's own
@@ -586,6 +419,9 @@ impl Arp {
     }
 
     fn emit(&mut self, ev: TimedEvent) {
+        if self.silent {
+            return;
+        }
         debug_assert!(self.out.len() < self.out.capacity(), "arpeggiator output exceeds its prepared capacity");
         if self.out.len() < self.out.capacity() {
             self.out.push(ev);
@@ -1204,12 +1040,13 @@ impl Arp {
     }
 
     /// Take over the live state of `old` (a plan swap): keys, pedals, position, clock and the
-    /// notes still to end. This stage's own settings are queued, so a change between the two
-    /// applies at the next block as a parameter change does.
-    pub fn take_live_state(&mut self, old: &mut Arp) {
+    /// notes still to end, keeping this stage's buffers. With `adopt_own_settings`, this
+    /// stage's settings are queued, so a change between the two applies at the next block as a
+    /// parameter change does; without, it plays on with `old`'s (and what `old` had queued).
+    pub fn take_live_state(&mut self, old: &mut Arp, adopt_own_settings: bool) {
         // this stage's settings (the new plan's) win over any the old one still had queued
+        self.queued = if adopt_own_settings { Some(self.settings) } else { old.queued };
         old.queued = None;
-        self.queued = Some(self.settings);
         self.settings = old.settings;
         std::mem::swap(&mut self.presses, &mut old.presses);
         self.n_presses = std::mem::take(&mut old.n_presses);
@@ -1234,6 +1071,7 @@ impl Arp {
         self.dropped_keys = old.dropped_keys;
         self.dropped_steps = old.dropped_steps;
         self.overflows = old.overflows;
+        self.reported = old.reported;
     }
 }
 
@@ -1246,7 +1084,7 @@ impl Processor for Arp {
     }
     fn migrate_from(&mut self, old: &mut dyn Processor) {
         if let Some(old) = old.as_any_mut().downcast_mut::<Arp>() {
-            self.take_live_state(old);
+            self.take_live_state(old, true);
         }
     }
     fn descriptors(&self) -> &'static [ParamDescriptor] {
@@ -1274,7 +1112,7 @@ impl Processor for Arp {
         serde_json::to_vec(&self.settings).unwrap_or_default()
     }
     fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.settings = ArpSettings::from_json(bytes)?;
+        self.settings = parse_settings(bytes)?;
         Ok(())
     }
 }
