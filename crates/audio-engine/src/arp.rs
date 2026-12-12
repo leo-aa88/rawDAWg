@@ -483,18 +483,21 @@ impl Arp {
                         self.release_press(i);
                     }
                 }
-                // the instrument ends the sender's notes on that channel, ours among them
-                for i in 0..MAX_PENDING {
-                    if self.pending[i].is_some_and(|p| p.source == ev.source && usize::from(p.channel) == ch) {
-                        self.pending[i] = None;
-                        self.n_pending -= 1;
-                    }
-                }
+                // our notes of the sender on that channel end with note-offs (they sort before the
+                // controller): a hosted plugin without a MIDI input never sees the controller
+                let source = ev.source;
+                self.end_pending(f, |p| p.source == source && usize::from(p.channel) == ch);
                 self.emit(ev);
             }
             EventKind::AllNotesOff { source: Some(s) } => {
+                // while on, nothing of that source sounds directly: our notes of it end with
+                // note-offs, which a hosted plugin follows too (CLAP and VST3 cannot be told one
+                // source's all-notes-off, so the adapters drop it), and the event is not passed
+                self.end_pending(f, |p| p.source == s);
                 self.cancel_source(s);
-                self.emit(ev);
+                if !on {
+                    self.emit(ev);
+                }
             }
             EventKind::AllNotesOff { source: None } | EventKind::Reset => {
                 self.clear_all();
@@ -603,6 +606,22 @@ impl Arp {
         }
     }
 
+    /// End our sounding notes `which` selects, at `f`.
+    fn end_pending(&mut self, f: u32, which: impl Fn(&Pending) -> bool) {
+        if self.n_pending == 0 {
+            return;
+        }
+        for i in 0..MAX_PENDING {
+            if let Some(p) = self.pending[i]
+                && which(&p)
+            {
+                self.pending[i] = None;
+                self.n_pending -= 1;
+                self.emit(TimedEvent::note_off(f, p.source, p.channel, p.note_id, p.pitch));
+            }
+        }
+    }
+
     fn cancel_source(&mut self, s: EventSource) {
         for i in 0..MAX_PRESSES {
             if self.presses[i].is_some_and(|p| p.source == s) {
@@ -613,13 +632,6 @@ impl Arp {
             if self.pedal[ch] == Some(s) {
                 self.pedal[ch] = None;
                 self.lift_pedal(ch);
-            }
-        }
-        // the instrument ends this source's notes itself (the event is passed on)
-        for i in 0..MAX_PENDING {
-            if self.pending[i].is_some_and(|p| p.source == s) {
-                self.pending[i] = None;
-                self.n_pending -= 1;
             }
         }
         for u in self.untracked.iter_mut() {
@@ -1073,6 +1085,86 @@ impl Arp {
         self.overflows = old.overflows;
         self.reported = old.reported;
     }
+}
+
+/// A note to arpeggiate, or one step written out ([`arpeggiate`]): ticks, pitch, velocity and
+/// MIDI channel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WrittenNote {
+    pub tick: i64,
+    pub duration: i64,
+    pub pitch: u8,
+    pub velocity: f32,
+    pub channel: u8,
+}
+
+/// The arpeggio of `notes`, written out (the piano roll's Arpeggiate, CORE-09 slice 5): the
+/// steps the stage plays with `settings` (switched on) when the transport plays `notes` once
+/// from tick 0 at the tempo map `tempo`, up to `length` ticks. It runs the stage itself, so the
+/// notes are the ones it plays: a step on its frame's tick, its end rounded to the nearest tick
+/// (at least one tick long) and cut at `length`. Off the audio thread (allocates).
+pub fn arpeggiate(notes: &[WrittenNote], settings: ArpSettings, tempo: &TempoMap, rate: SampleRate, length: i64) -> Vec<WrittenNote> {
+    const BLOCK: u32 = 4096;
+    let end = tempo.tick_to_frame(Tick(length.max(1)), rate).max(1);
+    let mut input: Vec<(i64, TimedEvent)> = Vec::with_capacity(notes.len() * 2);
+    for (i, n) in notes.iter().enumerate() {
+        let id = i as u32 + 1;
+        let on = tempo.tick_to_frame(Tick(n.tick), rate);
+        let off = tempo.tick_to_frame(Tick((n.tick + n.duration.max(1)).min(length)), rate).max(on + 1);
+        input.push((on, TimedEvent::note_on(0, EventSource::Transport, n.channel & 15, id, n.pitch & 127, n.velocity)));
+        input.push((off, TimedEvent::note_off(0, EventSource::Transport, n.channel & 15, id, n.pitch & 127)));
+    }
+    input.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.schedule_cmp(&b.1)));
+    let mut arp = Arp::new(ArpSettings { on: true, ..settings });
+    arp.prepare_for(input.len() + 16, BLOCK as usize, rate.as_f64());
+    let mut started: Vec<(u32, i64, TimedEvent)> = Vec::new();
+    let mut written: Vec<(i64, i64, TimedEvent)> = Vec::new();
+    let (mut at, mut next) = (0i64, 0usize);
+    let mut block: Vec<TimedEvent> = Vec::new();
+    // the pattern once; at its end the stage is switched off, which ends the notes still
+    // sounding there (a written note ends at the pattern's end at the latest)
+    loop {
+        let playing = at < end;
+        let n = if playing { (end - at).min(i64::from(BLOCK)) as u32 } else { 1 };
+        block.clear();
+        while playing && next < input.len() && input[next].0 < at + i64::from(n) {
+            block.push(TimedEvent { frame: (input[next].0 - at) as u32, ..input[next].1 });
+            next += 1;
+        }
+        if !playing {
+            arp.queue_settings(ArpSettings { on: false, ..arp.settings });
+        }
+        let clock = if playing { StepClock::playing(n, at, tempo, rate) } else { StepClock::stopped(n, at, tempo, rate) };
+        for e in arp.run(&block, &[], &clock) {
+            let frame = at + i64::from(e.frame);
+            match e.kind {
+                EventKind::NoteOn { note_id, .. } => started.push((note_id, frame, *e)),
+                EventKind::NoteOff { note_id, .. } => {
+                    if let Some(k) = started.iter().position(|(id, _, _)| *id == note_id) {
+                        let (_, on, ev) = started.swap_remove(k);
+                        written.push((on, frame, ev));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !playing {
+            break;
+        }
+        at += i64::from(n);
+    }
+    written.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.schedule_cmp(&b.2)));
+    let tick_of = |frame: i64| tempo.first_tick_at_or_after_frame(frame, rate).0;
+    written
+        .into_iter()
+        .filter(|(on, _, _)| *on < end)
+        .filter_map(|(on, off, ev)| {
+            let EventKind::NoteOn { pitch, velocity, .. } = ev.kind else { return None };
+            let tick = tick_of(on).min(length - 1);
+            let off_tick = (tempo.frame_to_tick_f64(off, rate).round() as i64).min(length);
+            Some(WrittenNote { tick, duration: (off_tick - tick).max(1), pitch, velocity, channel: ev.channel })
+        })
+        .collect()
 }
 
 impl Processor for Arp {

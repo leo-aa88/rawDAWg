@@ -25,6 +25,7 @@ macro_rules! test_engine {
 }
 
 mod app_icon;
+mod arp_strip;
 mod automation;
 mod channels;
 mod effect_panel;
@@ -387,6 +388,10 @@ pub(crate) struct App {
     pub plugin_host: crate::plugins::PluginHost,
     plugin_refresh_counter: u32,
     pub instrument_panel: instrument_panel::InstrumentPanelState,
+    /// The Arp strip at the top of the instrument view (CORE-09).
+    pub arp_strip: arp_strip::ArpStripState,
+    /// Key presses the arpeggiators ignored, as last reported on the status line.
+    arp_dropped_seen: u64,
     pub import_path: String,
     pub synth_panel: synth_panel::SynthPanelState,
     pub keyboard: keyboard::KeyboardState,
@@ -562,6 +567,8 @@ impl App {
             plugin_host: crate::plugins::PluginHost::load(opts.safe_mode, persist_prefs, opts.catalog.clone()),
             plugin_refresh_counter: 0,
             instrument_panel: Default::default(),
+            arp_strip: Default::default(),
+            arp_dropped_seen: 0,
             import_path: String::new(),
             synth_panel: Default::default(),
             keyboard: Default::default(),
@@ -977,6 +984,15 @@ impl App {
         if committed.is_some() && self.live_fingerprints.get(&instance_id) == committed.as_ref() {
             self.live_fingerprints.insert(instance_id, rawdawg_audio_engine::fingerprint_state(type_id, state));
         }
+    }
+
+    /// Say on the status line when an arpeggiator ignored keys (it plays 32 at most).
+    fn report_arp_drops(&mut self) {
+        let Some(dropped) = engine_handle!(self).map(|h| h.status.arp_dropped_keys.get()) else { return };
+        if dropped > self.arp_dropped_seen {
+            self.status_line = "Arpeggiator: keys beyond 32 are not played".into();
+        }
+        self.arp_dropped_seen = dropped;
     }
 
     /// Rebuild the plan when one is waiting and the engine has room for it (once per UI frame).
@@ -2601,6 +2617,15 @@ impl App {
                     other => other,
                 };
                 ui.label(egui::RichText::new(kind).color(theme::TEXT_SECONDARY));
+                if arp_strip::is_on(self, ch.id)
+                    && ui
+                        .small_button(egui::RichText::new("ARP").strong().color(theme::ACCENT))
+                        .on_hover_text("This channel's arpeggiator is on: click to open its controls")
+                        .clicked()
+                {
+                    select = Some(ch.id);
+                    self.editor_view = EditorView::Synth;
+                }
                 let mixer_name = self.project.mixer_channel(ch.mixer_id).map(|m| m.name.clone()).unwrap_or_else(|| "?".into());
                 egui::ComboBox::from_id_salt(("ch-mixer", ch.id)).selected_text(format!("→ {mixer_name}")).width(90.0).show_ui(ui, |ui| {
                     for m in &self.project.mixer.channels {
@@ -3217,6 +3242,7 @@ impl App {
         self.poll_audio_take();
         self.sample_input_meter();
         self.commit_quiet_midi_changes();
+        self.report_arp_drops();
         automation::poll_capture(self);
         // a waiting plan first: changes sent after it reach the processors it plays
         self.retry_recompile();
@@ -3405,6 +3431,10 @@ impl App {
                 }
             },
             EditorView::Synth => {
+                if let Some(channel) = self.selected_channel.filter(|c| self.project.channel(*c).is_some()) {
+                    arp_strip::show(self, ui, channel);
+                    ui.separator();
+                }
                 let is_synth =
                     self.selected_channel.and_then(|id| self.project.channel(id)).is_some_and(|c| c.instrument.type_id.as_str() == rawdawg_types::ids::native_types::SYNTH);
                 match (is_synth, self.selected_channel.and_then(|id| self.project.channel(id)).map(|c| c.instrument.id)) {

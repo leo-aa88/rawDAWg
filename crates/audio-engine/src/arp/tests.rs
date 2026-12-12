@@ -499,7 +499,10 @@ fn a_cancelled_source_loses_its_keys_and_the_others_play_on() {
     let mut a = arp_with(on_with(Mode::Up), SR);
     let out = render(&mut a, &bpm120(), playing(), &input, &[], 5 * STEP, 512);
     assert_eq!(pitches(&out), [60, 67, 60, 60, 60]);
-    assert!(out.iter().any(|(t, e)| *t == 7000 && e.kind == EventKind::AllNotesOff { source: Some(DEV) }), "passed on");
+    // its sounding note ends with a note-off (a hosted plugin cannot be told one source's
+    // all-notes-off), and the cancellation, with nothing of that source left, is not passed on
+    assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::AllNotesOff { .. })), "not passed while on");
+    assert!(out.iter().any(|(t, e)| *t == 7000 && e.source == DEV && matches!(e.kind, EventKind::NoteOff { pitch: 67, .. })), "the device's note ends at its cancellation");
     // the arpeggio's notes carry the source of the key they play
     let sources: Vec<EventSource> = out.iter().filter(|(_, e)| e.kind.is_note_on()).map(|(_, e)| e.source).collect();
     assert_eq!(sources, [KB, DEV, KB, KB, KB]);
@@ -822,4 +825,26 @@ fn parameters_map_onto_the_settings_and_read_as_musicians_say_them() {
     s.set_normalized(P_GATE, -3.0);
     assert_eq!(s.gate, MIN_GATE);
     assert_eq!(Rate::ALL.map(Rate::ticks), [3840, 1920, 1440, 1280, 960, 720, 640, 480, 360, 320, 240, 160, 120, 80]);
+}
+
+// ---- A21 (unit): the arpeggio written out ----
+
+#[test]
+fn arpeggiate_writes_the_steps_and_a_latched_chord_plays_to_the_patterns_end() {
+    let chord: Vec<WrittenNote> = [60u8, 64, 67].iter().map(|&pitch| WrittenNote { tick: 0, duration: 240, pitch, velocity: 0.8, channel: 0 }).collect();
+    // held for one step: one note
+    let w = arpeggiate(&chord, ArpSettings::default(), &bpm120(), SR, 3840);
+    assert_eq!(w, [WrittenNote { tick: 0, duration: 120, pitch: 60, velocity: 0.8, channel: 0 }]);
+    // latched: every sixteenth to the pattern's end, and no further
+    let w = arpeggiate(&chord, ArpSettings { latch: true, ..ArpSettings::default() }, &bpm120(), SR, 3840);
+    let got: Vec<(i64, i64, u8)> = w.iter().map(|n| (n.tick, n.duration, n.pitch)).collect();
+    assert_eq!(got, (0..16).map(|k| (k * 240, 120, [60u8, 64, 67][k as usize % 3])).collect::<Vec<_>>());
+    // a note longer than what is left of the pattern ends at its end
+    let w = arpeggiate(&chord, ArpSettings { latch: true, gate: 1.0, rate: Rate::Whole, ..ArpSettings::default() }, &bpm120(), SR, 3000);
+    assert_eq!(w.iter().map(|n| (n.tick, n.duration)).collect::<Vec<_>>(), [(0, 3000)]);
+    // at 97 BPM the steps are the tempo map's frames, written back as their ticks
+    let tempo = tempo_map(&[(0, 618_557)]);
+    let w = arpeggiate(&chord, ArpSettings { latch: true, rate: Rate::SixteenthTriplet, ..ArpSettings::default() }, &tempo, SR, 3840);
+    assert_eq!(w.iter().map(|n| n.tick).collect::<Vec<_>>(), (0..24).map(|k| k * 160).collect::<Vec<_>>());
+    assert!(w.iter().all(|n| (79..=81).contains(&n.duration)), "half a step, to the nearest tick");
 }

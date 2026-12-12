@@ -1,7 +1,8 @@
 # Implementation plan — Channel arpeggiator
 
 Status: accepted 2026-12-12 with the seven defaults and the amendments below (applied to
-SPECIFICATION.md and TESTING.md); in implementation on branch `feat/arpeggiator` · Date:
+SPECIFICATION.md and TESTING.md); slices 1–5 implemented on branch `feat/arpeggiator` (manual
+gates open, see "Not provable here") · Date:
 2026-12-12 · ADR: `docs/adr/0018-channel-arpeggiator.md` · Requirements: **CORE-09** (new);
 touches CORE-02 (rack), CORE-07 (undo), CORE-08 (automation, MIDI learn),
 IO-01/IO-03 (MIDI input, recording), IO-06 (export uses the playback engine), SYN-10 (sustain,
@@ -175,12 +176,13 @@ pressed at frame 0 with the transport playing from tick 0. Note-ons C4 at 0, E4 
 |---|---|
 | Note-on, note-off | taken; the instrument gets the arpeggio's notes |
 | CC 64 | taken (the pedal rule above) |
-| CC 120, CC 123 | release the sender's keys on that MIDI channel, then pass |
+| CC 120, CC 123 | release the sender's keys on that MIDI channel, end the arpeggio's notes of that sender there with note-offs, then pass |
 | CC 121 | lifts the stage's pedal on that MIDI channel, and passes |
 | Pitch bend, other CCs, channel pressure | pass, in order |
 | Parameter and modulation events for the instrument | pass, in order |
 | Polyphonic pressure, per-note expression of a held key | not applied (accepted limitation) |
-| `AllNotesOff { source }` (a source's cancellation, or every source's), `Reset` | clear the keys they cover, then pass |
+| `AllNotesOff { source: Some(s) }` (a source's cancellation) | clear that source's keys and end the arpeggio's notes of it with note-offs; not passed (nothing of that source sounds directly while on, and a hosted plugin cannot be told one source's all-notes-off) |
+| `AllNotesOff { source: None }` (a panic), `Reset` | clear every key, then pass |
 
 The arpeggio's notes carry the source and MIDI channel of the key they play, and ids from the
 stage's own counter. Direct notes and arpeggio notes never sound at the same time on one stage
@@ -356,11 +358,14 @@ browser's and Evolve's previews that do not play through a channel.
 
 - The exported CLAP/VST3 synth has no arpeggiator, and synth presets do not carry its settings
   (decision 1).
-- Patterns, takes and MIDI export hold chords, not steps (until slice 5).
+- Patterns, takes and MIDI export hold chords, not steps; Arpeggiate (slice 5) writes the steps
+  as notes on request. A note it writes ends at the pattern's end at the latest.
 - Polyphonic pressure and per-note expression of a held key are not applied to the arpeggio's
   notes.
-- Replay matches live within the take's tick resolution for a chord's first step. Keys held
-  before recording started are not in the take (ADR 0012).
+- Replay matches live within the take's tick resolution: a chord's first step, and a step that
+  falls within a tick of a key press or release (live, one source's events of one frame reach
+  the stage a frame apart, ADR 0011; the take stores them on one tick). Keys held before
+  recording started are not in the take (ADR 0012).
 - After Play, a seek or a loop wrap, the next step can be shorter than the rate. A rate change
   applies from the next step.
 - Random repeats its sequence for a chord started at the same tick while playing (loops and

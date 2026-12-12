@@ -67,7 +67,11 @@ Where the arpeggiator sits decides most of what it can do:
    (each with the source and MIDI channel of the key it plays, and an id from the stage's own
    counter). Everything else passes through unchanged and in order: pitch bend, other CCs,
    channel pressure, CC 121, parameter events, `Reset`, `AllNotesOff`. A cancellation or panic also
-   clears the keys it covers, latched keys included. The stage never passes or sends a note-off
+   clears the keys it covers, latched keys included. One source's cancellation, and CC 120/123,
+   end the stage's own notes of that source with note-offs: a hosted plugin cannot be told one
+   source's all-notes-off (the CLAP and VST3 adapters drop it) and one without a MIDI input sees
+   no controller. While the arpeggiator is on, a source's all-notes-off is not passed on, since
+   nothing of that source sounds directly then. The stage never passes or sends a note-off
    for a note-on the instrument did not get through it (keys pressed while the arpeggiator is
    on are never forwarded, so neither are their note-offs, also after it is switched off).
 7. **Switching is a parameter, not a rebuild.** Turning the arpeggiator on ends the notes that
@@ -119,8 +123,10 @@ which is the acceptance reference.
   piano-roll command of slice 5 writes them as notes).
 - Per-note expression and polyphonic pressure of held keys are not applied to arpeggiated notes
   while the arpeggiator is on. Channel-wide controllers (bend, mod wheel, channel pressure) are.
-- Replay of a take matches what was heard to within the take's tick resolution for a chord's
-  first step (0.52 ms at 120 BPM). Keys held before recording started are not in the take
+- Replay of a take matches what was heard to within the take's tick resolution (0.52 ms at
+  120 BPM): a chord's first step, and a step that falls within a tick of a key press or
+  release. Live, one source's events of one frame reach the stage a frame apart (ADR 0011);
+  the take stores them on one tick. Keys held before recording started are not in the take
   (ADR 0012).
 - Play, a seek and a loop wrap re-align the grid: the step after one may be shorter than the
   rate. A rate change applies from the next step.
@@ -138,6 +144,22 @@ which is the acceptance reference.
   no stored id.
 - New parameter IDs (0–5 of `native.arp`) are permanent once released.
 - The exported plugins, the patch format and the preset format are unchanged.
+
+## Implementation notes (2026-12-12)
+
+- The settings, modes, rates and descriptors live in `rawdawg_types::arp`, so the project can
+  validate a stored arpeggiator without depending on the engine; the stage
+  (`rawdawg_audio_engine::arp`) re-exports them.
+- A channel without an arpeggiator has an unprepared stage that only watches the keys
+  (`Arp::observe`): the instrument gets the stage's events as they are (invariant 1 by
+  construction), and an arpeggiator created while keys are held takes them over and ends their
+  direct notes. A removed arpeggiator's stage moves to the new plan with its buffers until its
+  notes have ended.
+- A plan swap carries the stage by channel. When the arpeggiator's stored state is unchanged
+  (its fingerprint matches what plays), the stage keeps the settings it plays, live parameter
+  changes included; otherwise the new settings apply at the next block as parameter changes.
+- `rawdawg_audio_engine::arp::arpeggiate` runs the stage over notes to write the arpeggio out
+  (the piano roll's Arpeggiate), so the notes are the ones it plays.
 
 ## Verification
 
