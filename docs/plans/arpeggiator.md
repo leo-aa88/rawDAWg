@@ -297,7 +297,12 @@ browser's and Evolve's previews that do not play through a channel.
    switch to off, a cancellation of its source, Stop (for the transport's keys) or a panic.
    This holds under any well-formed input (each note-off after its note-on) and any order of
    switches, latch and pedal changes, plan swaps, cancellations and panics. While the stage is
-   off, it passes the input on as it comes (invariant 1).
+   off, it passes the input on as it comes (invariant 1). Keys it took while on stay taken after
+   it is switched off: their key-ups are not passed (also for a key beyond the bound, or one a
+   panic, a cancellation or CC 120/123 released while it was still down; at most 64 such keys
+   are remembered at once, counted beyond). As for the engine's own scheduled notes, an
+   instrument rebuilt or replaced while the stage has notes sounding starts silent and ignores
+   their note-offs (`Engine::on_plan_changed`).
 3. **Determinism.** The stage's output depends only on its input events and their frames, the
    transport's spans, the tempo map, the sample rate and the settings. It does not depend on the
    block size, thread timing or the UI. Offline export of a project equals its playback, bit for
@@ -374,6 +379,10 @@ browser's and Evolve's previews that do not play through a channel.
   (shown). Chord mode plays at most the 32 lowest keys a step.
 - A loop shorter than a step, at the highest rates: grid steps beyond the per-block bound are
   skipped (counted).
+- The live engine stages events for the first 128 processor slots only (issue #60, open before
+  this feature: channels, then inserts, then arpeggiators). In a project with more, an
+  arpeggiator's parameter changes and automation are dropped live (counted) while export plays
+  them; channels past the 128th get no events at all.
 - Older rawDAWg ignores the field: chords play unarpeggiated there, and saving there drops it.
 - A latched arpeggio played live keeps going after Stop (it is live input, like a held key).
   Panic, Latch off or On off stops it.

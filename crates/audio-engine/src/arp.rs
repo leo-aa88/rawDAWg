@@ -37,6 +37,8 @@ pub const DEFAULT_INPUT_CAPACITY: usize = 4096;
 const MIN_STEP_SECONDS: f64 = Rate::MIN_TICKS as f64 / PPQ as f64 * 0.15;
 /// Sources whose notes went to the instrument while the stage could not track them.
 const UNTRACKED_SOURCES: usize = 8;
+/// Keys taken while on that the stage no longer tracks but whose key-up is still to come.
+const TAKEN_KEYS: usize = 64;
 /// Output room kept for note-offs and switch events: note-ons are refused before it is used.
 const RESERVE: usize = MAX_PENDING + MAX_PRESSES + 16 + UNTRACKED_SOURCES + 8;
 
@@ -123,6 +125,25 @@ struct Press {
     order: u64,
 }
 
+/// A key the stage took while on (the instrument never got it) and stopped tracking while it is
+/// still down: beyond the bound, or cleared by a panic, a cancellation or CC 120/123. Its key-up
+/// is taken too, also after the stage is switched off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Taken {
+    source: EventSource,
+    channel: u8,
+    note_id: u32,
+    pitch: u8,
+}
+
+impl Taken {
+    /// Whether a note event of `source` on `channel` addresses this key (by id, or by pitch for a
+    /// note known only by its pitch).
+    fn is(&self, source: EventSource, channel: u8, note_id: u32, pitch: u8) -> bool {
+        self.source == source && self.channel == channel && if note_id & PITCH_NOTE_ID != 0 { self.pitch == pitch } else { self.note_id == note_id }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     at: i64,
@@ -175,6 +196,9 @@ pub struct Arp {
     pedal: [Option<EventSource>; 16],
     untracked: [Option<EventSource>; UNTRACKED_SOURCES],
     untracked_all: bool,
+    taken: [Option<Taken>; TAKEN_KEYS],
+    /// Where the next taken key goes when the list is full (the oldest is forgotten, counted).
+    taken_next: usize,
     pending: [Option<Pending>; MAX_PENDING],
     n_pending: usize,
     pos: Position,
@@ -225,6 +249,8 @@ impl Arp {
             pedal: [None; 16],
             untracked: [None; UNTRACKED_SOURCES],
             untracked_all: false,
+            taken: [None; TAKEN_KEYS],
+            taken_next: 0,
             pending: [None; MAX_PENDING],
             n_pending: 0,
             pos: Position::default(),
@@ -346,7 +372,10 @@ impl Arp {
             let f_par = params.get(pi).map(|e| e.frame.min(last));
             let f_off = self.next_off(from);
             let f_step = self.next_step(from, clock);
-            let Some(f) = [f_in, f_par, f_off, f_step].into_iter().flatten().min() else { break };
+            // a chord started before the loop (settings queued by a plan swap switched it on at
+            // the block's start) steps there, also while playing between grid lines
+            let f_start = self.chord_start_now.then_some(from);
+            let Some(f) = [f_in, f_par, f_off, f_step, f_start].into_iter().flatten().min() else { break };
             // time only moves forward, whatever a tempo map's rounding gives (bounded work)
             let f = f.max(from);
             if f >= frames {
@@ -438,10 +467,19 @@ impl Arp {
         let ch = usize::from(ev.channel & 15);
         match ev.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => {
+                // a key pressed again has come up since: an earlier taking of it is over
+                let channel = ev.channel & 15;
+                for t in self.taken.iter_mut() {
+                    if t.is_some_and(|k| k.is(ev.source, channel, note_id, pitch & 127)) {
+                        *t = None;
+                    }
+                }
                 if on {
                     self.latch_new_chord();
                     let was_empty = self.n_presses == 0;
-                    if self.add_press(&ev, note_id, pitch, velocity, false) && was_empty {
+                    if !self.add_press(&ev, note_id, pitch, velocity, false) {
+                        self.remember_taken(Taken { source: ev.source, channel, note_id, pitch: pitch & 127 });
+                    } else if was_empty {
                         self.chord_start(f, clock);
                     }
                 } else {
@@ -458,6 +496,8 @@ impl Arp {
                     }
                     self.release_press(i);
                 }
+                // a key taken while on whose press is no longer tracked: its key-up is taken too
+                None if self.forget_taken(ev.source, ev.channel & 15, note_id, pitch & 127) => {}
                 None if !on => self.emit(ev),
                 None => {}
             },
@@ -479,7 +519,12 @@ impl Arp {
             }
             EventKind::Control { cc: 120 | 123, .. } => {
                 for i in 0..MAX_PRESSES {
-                    if self.presses[i].is_some_and(|p| p.held && p.source == ev.source && usize::from(p.channel) == ch) {
+                    if let Some(p) = self.presses[i]
+                        && p.held
+                        && p.source == ev.source
+                        && usize::from(p.channel) == ch
+                    {
+                        self.take_away(i);
                         self.release_press(i);
                     }
                 }
@@ -505,6 +550,43 @@ impl Arp {
             }
             EventKind::NotePressure { .. } | EventKind::NoteExpression { .. } if on => {}
             _ => self.emit(ev),
+        }
+    }
+
+    /// Remember press `i` as taken when its key is down and the instrument never got it (it is
+    /// about to stop being tracked).
+    fn take_away(&mut self, i: usize) {
+        if let Some(p) = self.presses[i]
+            && p.held
+            && !p.forwarded
+        {
+            self.remember_taken(Taken { source: p.source, channel: p.channel, note_id: p.note_id, pitch: p.pitch });
+        }
+    }
+
+    fn remember_taken(&mut self, k: Taken) {
+        let slot = match self.taken.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                // full: the oldest is forgotten (its key-up, if it ever comes after Off, reaches
+                // the instrument as a note-off it ignores)
+                self.overflows += 1;
+                let i = self.taken_next;
+                self.taken_next = (i + 1) % TAKEN_KEYS;
+                i
+            }
+        };
+        self.taken[slot] = Some(k);
+    }
+
+    /// Whether a key-up addresses a taken key (it is then forgotten).
+    fn forget_taken(&mut self, source: EventSource, channel: u8, note_id: u32, pitch: u8) -> bool {
+        match self.taken.iter().position(|t| t.is_some_and(|k| k.is(source, channel, note_id, pitch))) {
+            Some(i) => {
+                self.taken[i] = None;
+                true
+            }
+            None => false,
         }
     }
 
@@ -625,6 +707,7 @@ impl Arp {
     fn cancel_source(&mut self, s: EventSource) {
         for i in 0..MAX_PRESSES {
             if self.presses[i].is_some_and(|p| p.source == s) {
+                self.take_away(i);
                 self.remove_press(i);
             }
         }
@@ -642,6 +725,9 @@ impl Arp {
     }
 
     fn clear_all(&mut self) {
+        for i in 0..MAX_PRESSES {
+            self.take_away(i);
+        }
         self.presses = [None; MAX_PRESSES];
         self.n_presses = 0;
         self.pedal = [None; 16];
@@ -893,7 +979,9 @@ impl Arp {
             }
             fr.n += 1;
             self.free = Some(fr);
-            fr.step_frames
+            // to the next step's frame, rounded as that step is (a full gate ends on it exactly)
+            let next = fr.anchor + (fr.n as f64 * fr.step_frames).round() as i64;
+            (next - c).max(1) as f64
         };
         let gate_frames = ((f64::from(self.settings.gate) * length).round() as i64).max(1);
         self.last_step = Some(c);
@@ -1066,6 +1154,8 @@ impl Arp {
         std::mem::swap(&mut self.pedal, &mut old.pedal);
         std::mem::swap(&mut self.untracked, &mut old.untracked);
         self.untracked_all = std::mem::take(&mut old.untracked_all);
+        std::mem::swap(&mut self.taken, &mut old.taken);
+        self.taken_next = old.taken_next;
         std::mem::swap(&mut self.pending, &mut old.pending);
         self.n_pending = std::mem::take(&mut old.n_pending);
         self.pos = old.pos;

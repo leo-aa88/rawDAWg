@@ -135,6 +135,10 @@ which is the acceptance reference.
 - rawDAWg versions without this change ignore the field. They play the chords unarpeggiated,
   and saving there drops the arpeggiator (the project schema version stays 1, as in ADR 0015).
 - Beyond 32 distinct pitches or 128 tracked presses per channel, keys are ignored (counted).
+- The live engine stages events for the first 128 processor slots only (issue #60, open before
+  this feature). Arpeggiator slots come after the channels and inserts, so in a project with
+  more slots an arpeggiator's parameter changes are dropped live (counted) while export plays
+  them.
 
 ## Compatibility
 

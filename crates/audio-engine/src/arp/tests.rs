@@ -848,3 +848,68 @@ fn arpeggiate_writes_the_steps_and_a_latched_chord_plays_to_the_patterns_end() {
     assert_eq!(w.iter().map(|n| n.tick).collect::<Vec<_>>(), (0..24).map(|k| k * 160).collect::<Vec<_>>());
     assert!(w.iter().all(|n| (79..=81).contains(&n.duration)), "half a step, to the nearest tick");
 }
+
+// ---- review finding: keys taken while on stay taken after switching off ----
+
+#[test]
+fn keys_taken_while_on_never_reach_the_instrument_after_switching_off() {
+    let off = |at: i64| param(at, P_ON, 0.0);
+    let check = |what: &str, input: Vec<Abs>, params: Vec<Abs>| {
+        let mut a = arp_with(on_with(Mode::Up), SR);
+        let out = render(&mut a, &bpm120(), playing(), &input, &params, 3 * STEP, 256);
+        let mut model = Instrument::default();
+        for (t, e) in &out {
+            model.apply(*t, e);
+        }
+        assert!(model.sounding.is_empty(), "{what}: nothing left sounding");
+        let late: Vec<&Abs> = out.iter().filter(|(t, e)| *t >= 9000 && matches!(e.kind, EventKind::NoteOff { .. })).collect();
+        assert!(late.is_empty(), "{what}: the key-ups after the switch pass nothing: {late:?}");
+    };
+    // the 33rd distinct key is not played: its key-up after Off is not passed either
+    let mut input: Vec<Abs> = (0..33).map(|k| key(0, KB, 40 + k)).collect();
+    input.extend((0..33).map(|k| key_up(9000, KB, 40 + k)));
+    check("a key beyond 32", input, vec![off(8000)]);
+    // a key whose press a panic cleared, released after Off
+    check("after a panic", vec![key(0, KB, 60), ev(4000, EventSource::Transport, EventKind::AllNotesOff { source: None }), key_up(9000, KB, 60)], vec![off(8000)]);
+    // a key CC 123 released while it was still down
+    check("after CC 123", vec![key(0, DEV, 60), cc(4000, DEV, 123, 0.0), key_up(9000, DEV, 60)], vec![off(8000)]);
+    // a cancelled device's key, its note-off coming after Off
+    check(
+        "after a cancellation",
+        vec![key(0, DEV, 60), key(0, KB, 64), ev(4000, DEV, EventKind::AllNotesOff { source: Some(DEV) }), key_up(9000, DEV, 60), key_up(9100, KB, 64)],
+        vec![off(8000)],
+    );
+    // the same key pressed again after Off (its key-up after the panic never came) is the
+    // instrument's again: its note-off passes, nothing is left sounding
+    let input = vec![key(0, KB, 60), ev(4000, EventSource::Transport, EventKind::AllNotesOff { source: None }), key(9500, KB, 60), key_up(11_000, KB, 60)];
+    let mut a = arp_with(on_with(Mode::Up), SR);
+    let out = render(&mut a, &bpm120(), playing(), &input, &[off(8000)], 3 * STEP, 256);
+    assert_eq!(out.iter().filter(|(t, e)| *t >= 9500 && (e.kind.is_note_on() || matches!(e.kind, EventKind::NoteOff { .. }))).count(), 2, "pressed after Off: on and off pass");
+    // the same again with the stage full (128 other keys held after Off): the key is not tracked
+    // this time, and its key-up must still reach the instrument
+    let mut input = vec![key(0, KB, 60), ev(4000, EventSource::Transport, EventKind::AllNotesOff { source: None })];
+    input.extend((0..128u8).map(|k| (9000, TimedEvent::note_on(0, DEV, 1, 1000 + u32::from(k), k, 0.5))));
+    input.extend([key(9500, KB, 60), key_up(11_000, KB, 60)]);
+    input.extend((0..128u8).map(|k| (12_000, TimedEvent::note_off(0, DEV, 1, 1000 + u32::from(k), k))));
+    let mut a = arp_with(on_with(Mode::Up), SR);
+    let out = render(&mut a, &bpm120(), playing(), &input, &[off(8000)], 3 * STEP, 256);
+    let mut model = Instrument::default();
+    for (t, e) in &out {
+        model.apply(*t, e);
+    }
+    assert!(model.sounding.is_empty(), "the untracked key's note ended: {:?}", model.sounding);
+}
+
+#[test]
+fn stopped_at_a_full_gate_each_note_ends_on_the_next_steps_frame() {
+    // 97 BPM: a sixteenth is 7422.68… frames, so a note-off rounded on its own would miss the
+    // next step by a frame
+    let tempo = tempo_map(&[(0, 618_557)]);
+    let mut a = arp_with(ArpSettings { gate: 1.0, ..on_with(Mode::Up) }, SR);
+    let out = render(&mut a, &tempo, Transport::Stopped { position: 0 }, &CEG.map(|(t, p)| key(t + 100, KB, p)), &[], 20 * 7423, 512);
+    let (on, off) = (ons(&out), offs(&out));
+    assert!(on.len() > 15);
+    for k in 0..on.len() - 1 {
+        assert_eq!(off[k].0, on[k + 1].0, "step {k}: the note ends where the next starts");
+    }
+}

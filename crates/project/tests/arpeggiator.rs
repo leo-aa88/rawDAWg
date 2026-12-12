@@ -159,3 +159,31 @@ fn creating_an_arpeggiator_is_one_undo_step_and_removing_it_takes_its_automation
     assert!(p.instance(id).is_none());
     let _ = InstanceId::new();
 }
+
+#[test]
+fn undoing_a_channel_deletion_brings_back_the_mappings_of_its_instrument_and_its_arpeggiator() {
+    let mut p = Project::new_default("both", serde_json::json!({}));
+    let ch = p.channels[0].id;
+    let synth = p.channels[0].instrument.id;
+    let mut h = History::new();
+    let arp = arp_instance(ArpSettings::default());
+    let arp_id = arp.id;
+    h.apply(&mut p, Command::SetChannelArpeggiator { channel_id: ch, arpeggiator: Some(arp) }).unwrap();
+    let map = |cc: u8, instance_id: InstanceId, param_id: u32| MidiMapping {
+        id: MappingId::new(),
+        device: None,
+        channel: None,
+        cc,
+        target: AutomationTarget { instance_id, param_id },
+        min: 0.0,
+        max: 1.0,
+        invert: false,
+    };
+    h.apply(&mut p, Command::SetMidiMappings { mappings: vec![map(74, synth, 7), map(20, arp_id, arp::P_ON)] }).unwrap();
+    let before = p.clone();
+    h.apply(&mut p, Command::RemoveChannel { id: ch }).unwrap();
+    assert!(p.midi_mappings.is_empty());
+    h.undo(&mut p).unwrap();
+    assert_eq!(p.midi_mappings, before.midi_mappings, "both mappings come back");
+    assert_eq!(p, before);
+}

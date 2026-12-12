@@ -17558,3 +17558,45 @@ fn arpeggiate_writes_the_steps_the_arpeggiator_plays_in_one_undo_step() {
     let expected: Vec<(i64, u8)> = (0..8).map(|k| (k * 240, [60u8, 64, 67][k as usize % 3])).chain([(1920, 57), (1920, 60), (1920, 64)]).collect();
     assert_eq!(notes, expected);
 }
+
+#[test]
+fn a_strip_drag_released_unseen_is_kept_and_the_next_click_on_another_arpeggiator_too() {
+    let mut h = Harness::new(None);
+    let first = h.app.project.channels[0].id;
+    let (cmd, second) = super::channels::new_synth_channel(&h.app.project, Some(first));
+    h.app.apply(cmd);
+    let arp_of = |h: &Harness, ch: rawdawg_types::ChannelId| -> Option<rawdawg_types::arp::ArpSettings> {
+        let a = h.app.project.channel(ch)?.arpeggiator.as_ref()?;
+        Some(serde_json::from_value(a.state.clone()).unwrap())
+    };
+    h.app.editor_view = EditorView::Synth;
+    for ch in [first, second] {
+        h.app.selected_channel = Some(ch);
+        h.frame(vec![]);
+        click(&mut h, "Arp On");
+        assert!(arp_of(&h, ch).unwrap().on);
+    }
+    // a Gate drag on the first channel's arpeggiator, hidden mid-drag (F6) and let go in the rack
+    h.app.selected_channel = Some(first);
+    h.frame(vec![]);
+    let r = h.node("Arp Gate").unwrap();
+    let (from, to) = (r.center(), egui::pos2(r.right() - 2.0, r.center().y));
+    h.move_to(from);
+    h.frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    for i in 1..=4 {
+        h.frame(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 4.0))]);
+    }
+    h.frame(vec![key_down(egui::Key::F6, egui::Modifiers::NONE)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    h.frame(vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert!(arp_of(&h, first).unwrap().gate > 0.9, "the drag is kept once let go, unseen");
+    // then Latch on the second channel's: kept as well, its own undo step
+    let steps = h.app.history.undo_len();
+    h.app.editor_view = EditorView::Synth;
+    h.app.selected_channel = Some(second);
+    h.frame(vec![]);
+    click(&mut h, "Arp Latch");
+    assert!(arp_of(&h, second).unwrap().latch, "the click is kept");
+    assert_eq!(h.app.history.undo_len(), steps + 1);
+}

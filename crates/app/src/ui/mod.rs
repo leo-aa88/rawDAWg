@@ -1664,6 +1664,7 @@ impl App {
     /// `end_control_gestures_left_open`, every frame.
     fn finish_abandoned_gestures(&mut self) {
         synth_panel::finish_abandoned(self);
+        arp_strip::finish_abandoned(self);
         waveform::finish_abandoned(self);
         piano_roll::finish_abandoned(self);
         automation::finish_abandoned(self);

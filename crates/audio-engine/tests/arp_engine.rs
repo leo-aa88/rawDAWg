@@ -636,3 +636,23 @@ fn an_arpeggiator_playing_its_worst_case_allocates_nothing_in_the_audio_path() {
     assert_eq!(allocs, 0, "no heap operation while arpeggiating");
     assert_eq!(engine.status().arp_dropped_keys.get(), 0);
 }
+
+// ---- review findings ----
+
+#[test]
+fn switched_on_by_a_plan_swap_while_playing_the_chord_starts_at_the_swap() {
+    // a held chord, the arpeggiator created (on) between grid lines at 1/4 while the pattern plays:
+    // its first step sounds at the swap, not at the next beat
+    let mut base = project(None, &[(0, 3840, 60), (0, 3840, 64), (0, 3840, 67)]);
+    base.patterns[0].length_ticks = Tick(3840);
+    let mut with = base.clone();
+    with.channels[0].arpeggiator = Some(Box::new(arp_instance(ArpSettings { rate: Rate::Quarter, ..on_with(Mode::Up) })));
+    let mut rig = Rig::new(&base, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(30_000, &mut || 256);
+    rig.install(&with);
+    let swap = rig.left.len() as u64;
+    rig.run_to(BAR, &mut || 256);
+    let after: Vec<(u64, u8)> = rig.ons(0).into_iter().filter(|(t, _)| *t >= swap).collect();
+    assert_eq!(after, [(swap, 60), (48_000, 64), (72_000, 67)], "the first step at the swap, then every beat");
+}

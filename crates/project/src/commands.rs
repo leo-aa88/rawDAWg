@@ -404,7 +404,12 @@ impl Command {
                 let instance_id = channel.instrument.id;
                 let mut orphan_restores = orphan_references(p, instance_id);
                 if let Some(a) = &channel.arpeggiator {
-                    orphan_restores.append(&mut orphan_references(p, a.id));
+                    // taken after the instrument's, so restored before them: each restore puts back
+                    // the mapping list as it was when its references were taken, and the
+                    // instrument's (the whole list) has to come last
+                    let mut arp_restores = orphan_references(p, a.id);
+                    arp_restores.append(&mut orphan_restores);
+                    orphan_restores = arp_restores;
                 }
                 // Lanes with data are preserved in the inverse through a batch.
                 let mut restores = Vec::new();

@@ -252,8 +252,9 @@ fn edit(app: &mut App, channel: ChannelId, id: u32, value: f32, started: bool, s
     };
     ensure_mirror(app, inst);
     super::automation::capture_edit(app, inst, id, value, started, stopped);
-    if started && app.arp_strip.gesture.is_none_or(|(g, _)| g != inst) {
-        // a gesture still open on another arpeggiator (its release was never seen) is committed first
+    if app.arp_strip.gesture.is_none_or(|(g, _)| g != inst) {
+        // a gesture still open on another arpeggiator (its release was never seen) is committed
+        // first, and this change is a gesture of its own, whether or not its start was seen
         finish(app);
         app.arp_strip.gesture = Some((inst, settings(app, channel)));
     }
@@ -263,6 +264,19 @@ fn edit(app: &mut App, channel: ChannelId, id: u32, value: f32, started: bool, s
     app.send(EngineCommand::Param { instance: inst, id: ParamId(id), value });
     if stopped {
         finish(app);
+    }
+}
+
+/// A gesture whose release the strip never saw (it was hidden mid-drag: F6–F9, another channel)
+/// ends once the pointer is up, as its release would have ended it: a change is committed, and a
+/// first change creates the arpeggiator.
+pub(crate) fn finish_abandoned(app: &mut App) {
+    finish(app);
+    if let Some((channel, settings)) = app.arp_strip.pending.take()
+        && app.project.channel(channel).is_some()
+        && instance(app, channel).is_none()
+    {
+        create(app, channel, settings);
     }
 }
 

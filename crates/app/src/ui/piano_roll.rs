@@ -368,7 +368,9 @@ pub(crate) fn arpeggiate_command(app: &App, pid: PatternId, cid: ChannelId) -> O
     // the selected notes of the lane, or all when none of them is selected (a selection left by
     // notes an undo took away selects nothing)
     let selected: Vec<&Note> = lane.notes.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).collect();
-    let chosen: Vec<&Note> = if selected.is_empty() { lane.notes.iter().collect() } else { selected };
+    let mut chosen: Vec<&Note> = if selected.is_empty() { lane.notes.iter().collect() } else { selected };
+    // (a valid pattern holds none past its end; never one it could not write back)
+    chosen.retain(|n| n.tick < pattern.length_ticks);
     if chosen.is_empty() {
         return None;
     }
